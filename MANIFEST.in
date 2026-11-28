@@ -3,8 +3,6 @@
 include README.md
 include CHANGELOG.md
 include LICENSE
-include requirements.txt
-include requirements-dev.txt
 include mkdocs.yml
 include topiary/py.typed
 include *.sh

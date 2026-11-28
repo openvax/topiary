@@ -39,7 +39,7 @@ def check_runtime_metadata(metadata):
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo"):
         assert any(value.startswith(name + ">=") or value.startswith(name + "<")
                    for value in requirements if ";" not in value), name
-    assert not metadata.get_all("Provides-Extra", [])
+    assert metadata.get_all("Provides-Extra", []) == ["dev"]
 
 
 def check_distributions(dist_dir, source_root):
@@ -91,7 +91,7 @@ def check_distributions(dist_dir, source_root):
         }
         required = runtime_files | source_resources | {
             "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml",
-            "requirements.txt", "requirements-dev.txt", "mkdocs.yml", "lint.sh", "test.sh", "deploy.sh",
+            "mkdocs.yml", "lint.sh", "test.sh", "deploy.sh",
         }
         assert required <= relative_names, f"Missing source files: {required - relative_names}"
         manifest_path = f"{root}/tests/data/manifest.json"

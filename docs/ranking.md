@@ -548,30 +548,24 @@ EvalContext(df, alleles={"SIINFEKLA": ["HLA-A*02:01"]})           # per peptide
 EvalContext(df, alleles=lambda keys: genotype_for(keys["peptide"]))
 ```
 
-Use a per-peptide form when peptides were not each reported against the whole
-genotype. A reader that emits one row per (peptide, allele) passing its own
-threshold produces exactly that: each peptide arrives scored against only some
-alleles. Declaring the union then invents a group for every pairing that was
-never scored, and an expression reading only peptide-level evidence —
-`proteasome_cleavage.score`, say — gives each invented group a real number, as
-if that allele had been evaluated. This is easy to miss, because an expression
-containing an allele-scoped term makes the invented groups read NaN and the
-output look unchanged. Unchanged output is not evidence the declaration was
-right.
+Use a per-peptide mapping or callable whenever peptides were not all scored
+against the full genotype (e.g. pre-filtered reports): declaring the global
+union would invent groups for unscored `(peptide, allele)` pairs and let
+peptide-only expressions populate them. A mapping may be keyed by `peptide` or
+by the full peptide-key tuple; undeclared peptides keep only their own rows,
+and keys matching no peptide raise.
 
-A mapping may be keyed by the `peptide` value or by the full peptide-key tuple.
-A peptide it declares nothing for keeps only the groups its own rows name — it
-does not inherit another peptide's genotype. A key matching no peptide in the
-frame raises, since a key that declares nothing looks exactly like a peptide
-left undeclared on purpose.
+`topiary.mhc_dependence(kind, kind_support=..., rows=...)` resolves a kind's
+mode in order: `EvalContext(kind_support=...)` (e.g.
+`TopiaryPredictor.kind_support`, the only source that distinguishes `haplotype`
+from `single_allele`), `allele_set` in the rows, then `KIND_MHC_DEPENDENCE`
+defaults (rows are consulted only for unknown kinds, so a blank allele on
+`pMHC_affinity` warns rather than broadcasting). Inconsistent values or
+conflicting `mhc_dependence` across models raise.
 
-`topiary.mhc_dependence(kind, kind_support=..., rows=...)` answers this directly, and works with nothing but a kind — which is what an external-input run has. Which mode a kind is in comes from several places, in order: a predictor's `kind_support`, an `allele_set` in the rows, then the kind's own default in `KIND_MHC_DEPENDENCE` — `pMHC_*` kinds describe a peptide-MHC pair and are per-allele, while processing-pathway kinds (cleavage, transport, trimming) describe the peptide alone. Rows are consulted only for a kind topiary doesn't know.
-
-That order matters for a row that carries no allele. A peptide-level record and an allele-scoped record that lost its allele look identical row-by-row, so the kind is what separates them: a blank allele on `pMHC_affinity` is a malformed row (warned about, kept per-allele), not a peptide-level fact to spread across a genotype no model scored.
-
-The mode comes from `EvalContext(kind_support=...)` — mhctools' per-(model, kind) metadata, available as `TopiaryPredictor.kind_support` — which is the only thing that can tell `haplotype` from `single_allele`, since both put a real allele on every row. Without it, a kind whose rows carry no allele is treated as allele-free and everything else as per-allele. Inconsistent data is an error, not a silent pick: a peptide-level kind with two different values for one peptide, or models that disagree about `mhc_dependence`, both raise.
-
-Available in string form too, so it works in `--filter-by` / `--sort-by` and in config files: `peptide_view(processing.score)`. Sorting reads the direction through the wrapper, so `peptide_view(affinity.value)` ranks strong binders first under the default `--sort-direction auto`, exactly like the bare field.
+`peptide_view(...)` works identically in string form (`--filter-by`,
+`--sort-by`, and config files), and `--sort-direction auto` preserves the
+inner field's direction (so `peptide_view(affinity.value)` sorts ascending).
 
 ## Group identity
 
@@ -609,30 +603,15 @@ scores = evaluate_scores(kept, Affinity.score, group_keys=group_keys)
 
 `apply_filter`, `apply_sort` and `evaluate_scores` accept the same keyword-only context options — `group_keys`, `default_methods`, `kind_support` and `alleles` — so filtering, sorting and scoring can share one grouping and one method resolution.
 
-Prediction fields require one consistent measurement per group after model and
-version selection. Conflicting values raise `ValueError` in scoring, filtering,
-sorting, best-allele aggregation and peptide-level projection. Reordering rows
-cannot select a different measurement. Equal repeats are allowed, a missing
-value does not contradict a known value, and an entirely missing group stays
-missing. No predictor version is inferred for historical rows that omit it.
-
-As with peptide-level reads, differences within `1e-9 * max(1, abs(min), abs(max))`
-are treated as floating-point noise. The minimum of these equivalent values is
-used consistently in either row order; conflicting values are never averaged.
-The public `prediction_field_values(df, column, group_keys=...)` function applies
-this same numeric reduction to already-selected prediction rows.
-
-Populated `source_label` and `prediction_run_name` columns separate ordinary
-observations automatically. Combined source tables retain their existing
-`source_observation_id` grouping. Explicit `group_keys` remain authoritative:
-include the source/run identity to retain independent measurements, or select
-one observation before evaluating. Simply naming a run does not authorize
-combining it with another run under narrower explicit keys.
-
-If named runs are complementary shards of one prediction (for example one run
-per allele), pass explicit keys without `prediction_run_name` when aggregating
-across them. They can then contribute different alleles or kinds to one group;
-duplicate measurements within that grouping must still agree.
+Prediction fields must agree within each group after model/version selection:
+equal repeats and missing-plus-present rows are allowed, floating-point noise
+within `1e-9 * max(1, abs(min), abs(max))` collapses deterministically to the
+minimum equivalent value (also exposed via
+`prediction_field_values(df, column, group_keys=...)`), and conflicting values
+raise `ValueError` regardless of row order. Populated `source_label` and
+`prediction_run_name` columns separate observations automatically unless you
+pass explicit `group_keys` omitting them (e.g. to aggregate complementary
+per-allele shards where any overlapping measurements still must agree).
 
 When several models produce the same kind, an unqualified reference raises rather than picking one. To say "pick the canonical one" explicitly:
 
@@ -706,12 +685,9 @@ Reindexing onto `ctx.group_index` is what makes the result alignable, so do it e
 
 ### Declaring alleles
 
-Group keys come from the rows, so a peptide whose evidence is allele-free — an
-antigen-processing prediction with nothing in its `allele` column — has no
-per-allele group for a consumer to read. `EvalContext(df, alleles=...)`
-declares the genotype so `peptide_view` has somewhere to broadcast into; see
-[declaring the alleles to evaluate against](#declaring-the-alleles-to-evaluate-against)
-for the three forms it accepts and when a per-peptide form is required.
+Pass `EvalContext(df, alleles=...)` when allele-free evidence needs per-allele
+groups; see
+[declaring the alleles to evaluate against](#declaring-the-alleles-to-evaluate-against).
 
 ### Sharing a context
 
@@ -805,42 +781,17 @@ for allele in ["HLA-A*02:01", "HLA-B*07:02"]:
 combined = combine_predictions(shards)
 ```
 
-`prediction_method_name` is still the logical predictor name (`netmhcpan` in
-the example above).  The optional `prediction_run_name` column is only
-provenance for a particular run or shard.  That distinction lets distinct
-NetMHCpan allele/length shards combine into one logical NetMHCpan result,
-while overlapping shards with the same `(prediction_method_name, kind,
-peptide, allele, sample/source context)` still fail as duplicates.
-`to_wide()` drops `prediction_run_name` from the grouping keys, so a named
-split run has the same wide shape as a single unsplit run.
-
-The helper is intentionally strict. It rejects duplicate
-`(prediction_method_name, kind, identity)` rows, and by default requires every
-emitted `(prediction_method_name, kind)` group to cover the same peptide/allele
-identity grid. This catches incomplete split runs before `to_wide()` can
-produce half-populated rows. If you intentionally want a sparse union, pass
-`coverage="partial"`; duplicate predictions are still rejected.
-
-The combined result preserves the original rows: use each row's
-`prediction_method_name`, `predictor_version`, `kind`, and value/rank columns
-to inspect which predictor produced which quantity.  Use
-`prediction_run_name` only to audit the batch that produced a row, not as a DSL
-selector.
-
-Allele aggregation remains part of the ranking DSL: for example,
-`Affinity["netmhcpan"].best_value_allele` and
-`Presentation["netmhcpan"].best_score_allele` report the allele associated
-with the best BA or EL value across the combined allele grid.  For predictors
-that emit one row per allele, such as NetMHCpan or MHCflurry in single-allele
-mode, this is the best per-allele row after all shards are combined.  For
-MHCflurry presentation in haplotype mode, MHCflurry itself sees the allele set
-together and may emit one deconvolved best-allele row; combining independent
-single-allele MHCflurry shards is therefore not the same calculation as a
-direct haplotype-mode MHCflurry run.  If you intentionally combine haplotype
-presentation rows with per-allele rows, use `coverage="partial"` because those
-kinds have different identity grids by construction.  Processing-only
-quantities that do not depend on allele should be read directly rather than
-through `best_*`.
+`prediction_method_name` stays the logical predictor name (`netmhcpan`), while
+`prediction_run_name` is batch provenance only (dropped by `to_wide()` and not
+a DSL selector). `combine_predictions` rejects duplicate
+`(prediction_method_name, kind, identity)` rows and by default requires every
+`(prediction_method_name, kind)` to cover the same identity grid; pass
+`coverage="partial"` for intentionally sparse unions (such as combining
+haplotype presentation rows with per-allele rows — note that sharded
+single-allele MHCflurry runs are not equivalent to a joint haplotype run).
+Best-allele DSL accessors such as `Affinity["netmhcpan"].best_value_allele` and
+`Presentation["netmhcpan"].best_score_allele` work across the combined grid;
+read allele-free processing quantities directly with `peptide_view(...)`.
 
 ## WEIRDO foreignness
 
@@ -856,27 +807,15 @@ rows = TopiaryPredictor(models="weirdo").predict_from_named_peptides(
 ordered = apply_sort(rows, [peptide_view(Foreignness["weirdo"].score)])
 ```
 
-The equivalent DSL expression is `peptide_view(foreignness[weirdo].score)`.
-Bare `foreignness` continues to read an annotation column, including the
-historical IEDB similarity feature. Select the new prediction explicitly with
-`foreignness[weirdo].score` or `foreignness.score`; these are different measures.
-Use `peptide_view` to broadcast the same allele-independent observation into
-the peptide/allele groups of a mixed prediction table. The stored observation
-keeps an empty `allele`; it is not duplicated for each HLA allele.
-
-The score is `1 - human-category output` under WEIRDO's versioned
-`human-self-complement-v1` policy, with human host taxon 9606. It describes the
-model's training categories. It is not a calibrated probability of processing,
-presentation, recognition, or immune response, and Topiary does not add it to
-default ranking. Other host taxa and score policies are rejected by the
-released model. Opting into this expression changes the ranking explicitly;
-it does not establish a biological benefit.
-
-The row's `predictor_version` includes the wrapper version, WEIRDO version,
-model manifest digest, score policy, and host taxon. Preserve it together with
-`measurement_context` when saving results. `to_tsv` / `read_tsv` and
-`CachedPredictor` retain this identity; a fallback model with a different
-artifact, policy, or host is rejected rather than mixed into the cache.
+Use `peptide_view(foreignness[weirdo].score)` (or `foreignness.score`) to
+broadcast the allele-free score into mixed `(peptide, allele)` tables; bare
+`foreignness` continues to read an annotation column (such as IEDB similarity).
+The score is `1 - human-category output` under WEIRDO's
+`human-self-complement-v1` policy (human taxon 9606; other taxa/policies are
+rejected and it is not added to default ranking). `predictor_version` embeds
+the wrapper/WEIRDO version, manifest digest, policy, and host taxon; preserve
+it with `measurement_context` when saving or caching so mismatched fallback
+artifacts are rejected.
 
 ## Putting it together
 

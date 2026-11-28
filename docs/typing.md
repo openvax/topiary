@@ -5,10 +5,10 @@ type checking as part of `./lint.sh` and CI.
 
 ## Supported checker and stubs
 
-Install the development tools with `pip install -r requirements-dev.txt`, then
+Install the development tools with `pip install -e ".[dev]"`, then
 run `./lint.sh`. The supported checker baseline is mypy 2.4.0 with
 pandas-stubs 3.0.5.260914 (`mypy>=2.4,<3` and `pandas-stubs>=3,<4` in
-`requirements-dev.txt`), pinned together for reproducible pandas 3 signatures.
+`pyproject.toml`), pinned together for reproducible pandas 3 signatures.
 
 ## Checked scope
 

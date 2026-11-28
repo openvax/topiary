@@ -141,14 +141,12 @@ def test_python_argcomplete_ok_marker_within_first_1024_bytes():
 
 
 def test_requirements_declares_argcomplete_floor_3():
-    req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    lines = [
-        line.strip()
-        for line in req_text.splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    assert any(re.match(r"^argcomplete\s*>=\s*3\b", line) for line in lines), (
-        f"Expected argcomplete>=3 in requirements.txt, got: {lines}"
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    assert any(re.match(r"^argcomplete\s*>=\s*3\b", dep) for dep in deps), (
+        f"Expected argcomplete>=3 in pyproject.toml dependencies, got: {deps}"
     )
 
 

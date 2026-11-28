@@ -119,9 +119,8 @@ jobs:
           PANDAS_REQUIREMENT: ${{ matrix.pandas }}
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e . "$PANDAS_REQUIREMENT"
+          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT"
           python -m pip check
           python scripts/check_cpu_torch.py
           python -m pip show pandas pyensembl gtfparse torch
