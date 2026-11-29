@@ -1,46 +1,43 @@
 # Topiary
 
 Topiary predicts which peptides from an antigen source are presented by a
-patient's MHC molecules, and therefore which could be seen by T cells, then
-filters and ranks them. Give it protein sequences (or peptides, somatic
-variants, or another pipeline's report) plus a list of MHC alleles, and it
-scores every candidate peptide with one or more
-[mhctools](https://github.com/openvax/mhctools) prediction models and returns a
-DataFrame ranked by any combination of binding affinity, presentation,
-processing and stability.
+patient's MHC molecules, then filters and ranks them. Give it peptides, protein
+sequences, somatic variants, or another pipeline's report plus a list of MHC
+alleles; Topiary runs one or more [MHCTools](https://github.com/openvax/mhctools)
+predictors and returns a pandas DataFrame with one row per peptide, allele, and
+prediction kind.
 
-It is used in cancer immunotherapy research to find mutant peptides
-(neoantigens) that the immune system could target, and in viral epitope mapping.
-In the openvax stack, Topiary translates variants with
-[varcode](https://github.com/openvax/varcode) and
-[pyensembl](https://github.com/openvax/pyensembl), reads RNA evidence from
-[isovar](https://github.com/openvax/isovar), and supplies the predictions and
-ranking expressions that [vaxrank](https://github.com/openvax/vaxrank) uses.
+In the OpenVax stack, Topiary translates variants with
+[Varcode](https://github.com/openvax/varcode) and
+[PyEnsembl](https://github.com/openvax/pyensembl), reads RNA evidence from
+[Isovar](https://github.com/openvax/isovar), and supplies the predictions and
+ranking expressions that [Vaxrank](https://github.com/openvax/vaxrank) uses.
 
 ## Install
 
-Topiary requires Python 3.11 or newer.
+Topiary requires Python 3.11 or newer. Install Topiary and a predictor such as
+[MHCflurry](https://github.com/openvax/mhcflurry):
 
 ```bash
 pip install topiary
 pip install mhcflurry && mhcflurry-downloads fetch
 ```
 
-MHC predictors are installed separately and called through mhctools. MHCflurry
-installs with pip as above; NetMHCpan and the other DTU tools need a license
-from [DTU Health Tech](https://services.healthtech.dtu.dk/). Variant
-annotation, gene lookups and `SelfProteome` need a local Ensembl annotation
+MHC predictors are installed separately and called through MHCTools; NetMHCpan
+and the other DTU tools require a license from
+[DTU Health Tech](https://services.healthtech.dtu.dk/). Variant annotation,
+gene lookups, and `SelfProteome` also require a local Ensembl annotation
 database:
 
 ```bash
 pyensembl install --release 115 --species human
 ```
 
-The normal install includes Isovar for RNA-derived protein fragments,
-PirlyGenes and OncoRef for cancer-testis antigens and tissue expression,
-and WEIRDO for peptide foreignness. See
-[installation details](cli.md#installation-details) for choosing a different
-Ensembl release and compatible package versions.
+The standard installation includes Isovar for RNA-derived protein fragments,
+PirlyGenes and OncoRef for cancer-testis antigens and tissue expression, and
+WEIRDO for peptide foreignness. See
+[installation details](cli.md#installation-details) for other Ensembl releases
+and compatible package versions.
 
 ## Quick start
 
@@ -61,7 +58,7 @@ df = predictor.predict_from_named_peptides(peptides)
 print(df[columns].to_string(index=False))
 ```
 
-```
+```text
    peptide      allele               kind        value    score  percentile_rank
  GILGFVFTL HLA-A*02:01      pMHC_affinity    25.841361 0.699441         0.130863
  GILGFVFTL HLA-B*07:02      pMHC_affinity 14185.201956 0.116437         8.844587
@@ -73,13 +70,18 @@ TPRVTGGGAM HLA-B*07:02  pMHC_presentation          NaN 0.941776         0.062445
 TPRVTGGGAM             antigen_processing          NaN 0.300611              NaN
 ```
 
-Each row is one peptide, allele and prediction kind. `value` is the raw
-prediction (IC50 in nM for binding affinity), `score` is higher-is-better and
-`percentile_rank` is lower-is-better. MHCflurry predicts affinity for each
-allele, presentation for the genotype (reported under its best allele) and
-antigen processing with no allele.
+Each row is one peptide, allele, and prediction kind:
 
-`filter_by` keeps only the predictions that pass an expression:
+- `value` is the raw physical prediction (IC50 in nM for `pMHC_affinity`;
+  missing where a model has no physical scale).
+- `score` is higher-is-better (not necessarily a probability).
+- `percentile_rank` is lower-is-better relative to a background peptide panel.
+- MHCflurry reports affinity per allele, presentation for the genotype under
+  its best allele, and antigen processing with no allele. Predictions reflect
+  model scores, not measured T-cell immunogenicity.
+
+Pass `filter_by` to keep only predictions matching an expression, and `sort_by`
+to rank them:
 
 ```python
 from topiary import Affinity
@@ -93,7 +95,7 @@ df = predictor.predict_from_named_peptides(peptides)
 print(df[columns].to_string(index=False))
 ```
 
-```
+```text
    peptide      allele               kind     value    score  percentile_rank
  GILGFVFTL HLA-A*02:01      pMHC_affinity 25.841361 0.699441         0.130863
  GILGFVFTL HLA-A*02:01  pMHC_presentation       NaN 0.850049         0.193547
@@ -103,31 +105,30 @@ TPRVTGGGAM HLA-B*07:02  pMHC_presentation       NaN 0.941776         0.062445
 TPRVTGGGAM             antigen_processing       NaN 0.300611              NaN
 ```
 
-`sort_by` ranks with the same expressions; the [ranking DSL](ranking.md) has
-the full grammar. The [command-line interface](cli.md) runs the same pipeline
-from variants, sequence files or gene names.
+<a id="where-to-go-next"></a>
 
-## Where to go next
+## Choose a guide
 
-1. [Quickstart](quickstart.md): scanning whole proteins, more input formats,
-   Ensembl and tissue lookups, exclusion filtering, multiple models.
-2. [Command-line interface](cli.md): predictor names, input modes, output
-   columns and exit status.
-3. [Ranking DSL](ranking.md): the filter and ranking expressions, in Python and
-   as strings.
-4. [Protein fragments](fragments.md): one antigen record for somatic variants,
-   fusions, ERVs, CTAs, viral and synthetic sources.
-5. [Cached predictions](cached.md): iterate on filters and ranking without
-   re-running a predictor.
-6. [API reference](api.md): classes, functions and complete column lists.
+| Task | Guide |
+|---|---|
+| Scan proteins, read FASTA/CSV/VCF, or run multiple models | [Quickstart](quickstart.md) |
+| Run the `topiary` command from files or gene names | [Command-line interface](cli.md) |
+| Build filter and sort expressions in Python or strings | [Ranking DSL](ranking.md) and [Report-wide ranking terms](report-wide-ranking.md) |
+| Represent variants, fusions, ERVs, CTAs, and viral antigens | [Protein fragments](fragments.md) |
+| Replay saved predictions without re-calling predictors | [Cached predictions](cached.md) |
+| Attach RNA expression, peptide properties, or cleavage maps | [RNA Expression](expression.md), [Peptide Properties](properties.md), and [Cleavage Evidence](cleavage.md) |
+| Filter or score cross-reactivity against self proteomes | [Cross-reactivity](self_proteome.md) |
+| Read pVACseq, LENS, or Exacto outputs and combine sources | [Reading pVACseq](pvacseq.md), [Reading Exacto](exacto.md), and [Combining Sources](combined-sources.md) |
+| Inspect structural-variant evidence reports | [SV Evidence Reports](sv-interest.md) |
 
-Several MHC prediction models can run in one pass and be compared or combined in
-one ranking expression: NetMHCpan, [MHCflurry](https://github.com/openvax/mhcflurry),
-[NetMHCIIpan](https://services.healthtech.dtu.dk/services/NetMHCIIpan-4.3/) and
-others. Reports from [pVACseq](https://pvactools.readthedocs.io/),
-[LENS](https://uselens.io/) and [Exacto](exacto.md) can be read in and
-ranked beside fresh predictions, and peptides can be excluded by vital-organ
-proteome membership or prioritized by RNA expression.
+## Start here
+
+Use the [API Reference](api.md) for class signatures and complete column lists,
+and the [Consumer Guide](consumer-guide.md) when integrating Topiary into
+downstream tools. Multiple predictors—including NetMHCpan, MHCflurry, and
+[NetMHCIIpan](https://services.healthtech.dtu.dk/services/NetMHCIIpan-4.3/)—can
+run in one pass and combine with [pVACseq](https://pvactools.readthedocs.io/),
+[LENS](https://uselens.io/), or [Exacto](exacto.md) reports in one ranking.
 
 Dataset-specific Osteosarc regression audit notes are kept alongside the test
 fixtures under

@@ -3,43 +3,71 @@ site_description: Predict cancer & viral epitopes from sequence data
 site_url: https://openvax.github.io/topiary/
 repo_url: https://github.com/openvax/topiary
 repo_name: openvax/topiary
+edit_uri: edit/master/docs/
 strict: true
 
 theme:
   name: material
+  font: false
   palette:
     scheme: default
-    primary: teal
+    primary: white
+    accent: blue
   features:
-    - content.code.copy
+    - navigation.instant
+    - navigation.tracking
     - navigation.sections
+    - navigation.top
+    - search.suggest
+    - content.code.copy
+    - content.action.edit
+
+extra_css:
+  - stylesheets/docs.css
+
+plugins:
+  - search
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
 
 nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Command-line interface: cli.md
   - Guides:
-    - Ranking DSL: ranking.md
-    - Report-wide ranking terms: report-wide-ranking.md
-    - Protein Fragments: fragments.md
-    - RNA Expression: expression.md
-    - Peptide Properties: properties.md
-    - Cleavage Evidence: cleavage.md
-    - Cross-reactivity: self_proteome.md
-    - Cached Predictions: cached.md
+      - Ranking DSL: ranking.md
+      - Report-wide ranking terms: report-wide-ranking.md
+      - Protein Fragments: fragments.md
+      - RNA Expression: expression.md
+      - Peptide Properties: properties.md
+      - Cleavage Evidence: cleavage.md
+      - Cross-reactivity: self_proteome.md
+      - Cached Predictions: cached.md
   - Other pipelines:
-    - Reading pVACseq: pvacseq.md
-    - Reading Exacto: exacto.md
-    - Combining Sources: combined-sources.md
-    - SV Evidence Reports: sv-interest.md
+      - Reading pVACseq: pvacseq.md
+      - Reading Exacto: exacto.md
+      - Combining Sources: combined-sources.md
+      - SV Evidence Reports: sv-interest.md
   - Consumer Guide: consumer-guide.md
   - API Reference: api.md
   - Project notes:
-    - Static Typing & py.typed: typing.md
+      - Static Typing & py.typed: typing.md
+      - Documentation style: dev/documentation-style.md
 
 markdown_extensions:
-  - pymdownx.highlight
-  - pymdownx.superfences
   - admonition
+  - def_list
+  - tables
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
   - toc:
       permalink: true

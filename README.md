@@ -178,7 +178,9 @@ mkdocs build --strict                 # docs site
 Every pull request bumps `__version__` in `topiary/__init__.py` and adds a
 [CHANGELOG](https://github.com/openvax/topiary/blob/master/CHANGELOG.md) entry;
 [RELEASING.md](https://github.com/openvax/topiary/blob/master/RELEASING.md)
-describes the release steps.
+describes the release steps, and the
+[documentation style guide](https://openvax.github.io/topiary/dev/documentation-style/)
+documents conventions for user-facing docs.
 
 The development installer uses `python` from the active environment. Set
 `PYTHON=/path/to/python ./develop.sh` to select an interpreter explicitly;
