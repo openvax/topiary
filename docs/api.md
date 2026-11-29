@@ -639,35 +639,18 @@ Mixing `|` and `&` follows standard precedence (`&` binds tighter than `|`); use
 
 ### Custom metadata in TSV and CSV
 
-`TopiaryResult.extra` stores custom metadata. Put dataset fields under a custom
-key, for example `extra={"dataset": {"source": "sha256 digest", "form": "reads"}}`.
-Nested dictionaries and lists use the existing JSON comment encoding.
-Strings containing line breaks, surrounding whitespace or a `json:` prefix
-also use that encoding, as JSON strings, so their exact text and type survive
-writing and reading. Text under `kind_support` is always quoted to distinguish
-it from legacy dictionary syntax. Ordinary text keeps its readable form;
-existing files, including old structured `kind_support` comments, remain
-readable. Non-JSON objects retain their fallback text representation, with the
-same quoting when needed.
+`TopiaryResult.extra` stores custom metadata (nest dataset fields under a custom
+key, e.g. `extra={"dataset": {"source": "sha256", "form": "reads"}}`). Dicts,
+lists, and strings with line breaks, surrounding whitespace, or a `json:` prefix
+are JSON-encoded in header comments (`kind_support` strings are always quoted).
+Writers validate keys before opening files and reject empty/whitespace/`=` keys
+and reserved built-in keys (`topiary_version`, `form`, `source`, `filter_by`,
+`sort_by`, `topiary_flank_encoding`, `topiary_text_encoding`,
+`topiary_json_encoding`, or `model:*`).
 
-Writers reject top-level extra keys `topiary_version`, `form`, `source`,
-`filter_by`, `sort_by`, `topiary_flank_encoding`, `topiary_text_encoding`,
-`topiary_json_encoding`, and any key starting with `model:`. These comment keys
-belong to the result's built-in metadata; using them in `extra` previously
-changed their meaning on read. Set the corresponding metadata field when
-that is intended, or nest the value under a custom key.
-
-Extra keys must be nonempty strings without surrounding whitespace, line
-breaks or `=`. Invalid keys raise `ValueError` before the output file is opened,
-including when writing over an existing file. TSV and CSV use the same checks;
-reading existing files retains the previous behavior.
-
-The writer derives `topiary_flank_encoding` automatically to preserve empty
-terminal flanks separately from unknown context, and `topiary_json_encoding`
-so columns of dicts and lists such as `measurement_context` read back as the
-same values rather than as their text. See
-[saving and reloading flanking context](combined-sources.md#save-and-reload-flanking-context)
-for the format and the limitations of legacy blank cells.
+Flank and structured-column headers (`topiary_flank_encoding`,
+`topiary_json_encoding`) are derived automatically; see
+[saving and reloading flanking context](combined-sources.md#save-and-reload-flanking-context).
 
 ### Correcting a LENS binding-column mapping
 
@@ -725,29 +708,14 @@ MT value.
 | `best_protein_transcript(gene)` | Selected transcript, or `None` if no protein is available |
 | `representative_transcript(transcripts)` | The same choice over any candidate transcripts |
 
-Gene-name, gene-ID, CTA and tissue sequence sources choose one representative
-protein per gene through `best_protein_transcript`. It ranks complete
-protein-coding translations first, then sequences containing only standard
-amino acids, then protein length; transcript-ID order breaks ties. Genes without
-a protein sequence are omitted. The function returns the original transcript
-object and is also exported as `topiary.best_protein_transcript`.
-
-`best_protein_transcript(gene)` is that ranking over every transcript a gene
-has. `representative_transcript(transcripts)` is the ranking itself, for a
-narrower set of candidates: `--protein-change` passes it the transcripts whose
-protein carries the named reference residue, so naming a gene and naming a
-change within it reach the same transcript. Both are exported from `topiary`
-and return `None` when no candidate translates.
-
-CTA and tissue wrappers resolve their gene sets and pass them to
-`sequences_from_gene_ids`. They use the same transcript selection, protein
-prediction, DSL filtering/ranking and exclusion pipeline as other sequence
-inputs. CTA membership comes from OncoRef through `cta_gene_ids`; it does not
-introduce a second transcript policy or a separate prediction result format.
-
-Explicit transcript-ID and transcript-name requests return the requested
-sequences. Whole-proteome and non-CTA exclusion sources enumerate all proteins
-instead of selecting representatives.
+Gene-name, gene-ID, CTA (`cta_gene_ids` via OncoRef), and tissue sources pick
+one representative protein per gene via `best_protein_transcript(gene)` (or
+`representative_transcript(transcripts)` over a candidate subset, used by
+`--protein-change`): complete coding translations first, then standard amino
+acids only, then length, then transcript-ID order (genes without a protein
+return `None` / are omitted). Explicit transcript requests return the requested
+sequences, while `ensembl_proteome()` and `non_cta_sequences()` enumerate all
+proteins.
 
 ### Which genes count as cancer-testis antigens
 

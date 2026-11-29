@@ -1,9 +1,0 @@
-build
-twine
-ruff
-pytest
-pytest-cov
-pytest-xdist
-mkdocs-material
-mypy>=2.4,<3
-pandas-stubs>=3,<4

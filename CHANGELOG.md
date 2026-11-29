@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.122.2
+
+- **Inline dependencies into `pyproject.toml` and remove legacy requirements files**:
+  - Moved runtime dependencies into static `[project].dependencies` and dev
+    tooling dependencies into `[project.optional-dependencies].dev` in
+    `pyproject.toml`, and removed `requirements.txt` and `requirements-dev.txt`.
+  - Updated `scripts/check_release_environment.py`, CI workflows, packaging
+    checks, and documentation to read dependencies from `pyproject.toml` and
+    install dev tools via `pip install -e ".[dev]"`.
+  - Tightened repetitive prose in the largest documentation guides
+    (`docs/combined-sources.md`, `docs/cached.md`, `docs/ranking.md`,
+    `docs/fragments.md`, and `docs/api.md`) while preserving all API coverage,
+    examples, and internal anchors.
+
 ## 5.122.1
 
 - **Raise `mhctools` dependency floor to `>=4.10.0` (`#639`)**:

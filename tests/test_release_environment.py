@@ -7,7 +7,7 @@ from scripts.check_release_environment import (
     check_release_environment,
     find_project_distributions,
     main,
-    parse_requirements_file,
+    parse_pyproject_dependencies,
     read_source_version,
 )
 
@@ -16,8 +16,9 @@ def _write_repo(tmp_path: Path, *, version: str, requirements: list[str]) -> Pat
     repo = tmp_path / "repo"
     (repo / "topiary").mkdir(parents=True)
     (repo / "topiary" / "__init__.py").write_text(f'__version__ = "{version}"\n')
-    (repo / "requirements.txt").write_text(
-        "# Core runtime requirements\n" + "\n".join(requirements) + "\n"
+    deps_toml = ",\n".join(f'    "{req}"' for req in requirements)
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "topiary"\ndependencies = [\n{deps_toml}\n]\n'
     )
     return repo
 
@@ -200,7 +201,7 @@ def test_helpers_and_cli_exit_status(tmp_path, monkeypatch, capsys):
     reqs = ["isovar>=1.78.0,<2"]
     repo = _write_repo(tmp_path, version="5.116.0", requirements=reqs)
     assert read_source_version(repo) == "5.116.0"
-    assert [r.name for r in parse_requirements_file(repo / "requirements.txt")] == ["isovar"]
+    assert [r.name for r in parse_pyproject_dependencies(repo / "pyproject.toml")] == ["isovar"]
 
     # CLI returns 1 on check failure with clear stderr diagnostic.
     monkeypatch.setattr(

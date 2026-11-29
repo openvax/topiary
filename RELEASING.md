@@ -19,7 +19,7 @@
    refuses stale build-generated `topiary.egg-info` shadowing editable
    `.dist-info` metadata, verifies the selected distribution version matches
    `topiary/__init__.py`, and verifies the complete runtime dependency contract
-   matches `requirements.txt` before lint or tests run
+   matches `pyproject.toml` before lint or tests run
 5. Runs `./lint.sh` (ruff and the declared mypy scope)
 6. Runs `./test.sh` (pytest with coverage)
 7. Builds sdist and wheel via `python -m build`
@@ -66,7 +66,7 @@ interpreter. From the Topiary checkout:
 ```bash
 python3 -m venv .venv
 export PYTHON="$PWD/.venv/bin/python"
-"$PYTHON" -m pip install -e . -r requirements-dev.txt
+"$PYTHON" -m pip install -e ".[dev]"
 "$PYTHON" -m pip check
 "$PYTHON" scripts/check_release_environment.py
 "$PYTHON" -m pip inspect > .venv/environment.json

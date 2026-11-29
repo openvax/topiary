@@ -8,7 +8,7 @@ Validates before expensive lint and test gates that:
 2. The selected ``importlib.metadata`` distribution version matches
    ``topiary/__init__.py`` in the current checkout.
 3. The selected distribution's complete runtime dependency contract matches
-   ``requirements.txt`` in the current checkout.
+   ``pyproject.toml`` in the current checkout.
 4. Importing ``topiary`` resolves to the current editable source checkout.
 
 Release tooling, not library API (#565): invoked by ``deploy.sh`` before
@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 import sys
+import tomllib
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -82,26 +83,22 @@ def read_source_version(repo_root: Path | str) -> str:
     raise ValueError(f"Could not find string literal __version__ in {init_path}")
 
 
-def parse_requirements_file(path: Path | str) -> tuple[Requirement, ...]:
-    """Parse runtime PEP 508 requirements from a ``requirements.txt`` file.
+def parse_pyproject_dependencies(path: Path | str) -> tuple[Requirement, ...]:
+    """Parse runtime PEP 508 requirements from ``pyproject.toml``.
 
     Parameters
     ----------
     path : path-like
-        Path to ``requirements.txt``.
+        Path to ``pyproject.toml``.
 
     Returns
     -------
     tuple of packaging.requirements.Requirement
-        Non-empty, non-comment requirement lines in file order.
+        Runtime requirements declared in ``[project].dependencies``.
     """
-    requirements: list[Requirement] = []
-    for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        requirements.append(Requirement(line))
-    return tuple(requirements)
+    data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    raw_deps = data.get("project", {}).get("dependencies", [])
+    return tuple(Requirement(dep) for dep in raw_deps)
 
 
 def _runtime_requirements(raw_requires: Sequence[str] | None) -> tuple[Requirement, ...]:
@@ -183,7 +180,7 @@ def check_release_environment(
     refreshed PEP 660 ``.dist-info`` metadata, verifies that only one
     ``topiary`` distribution is visible, verifies the selected version against
     ``topiary/__init__.py``, verifies the complete runtime dependency contract
-    against ``requirements.txt``, and (when *imported_file* is provided)
+    against ``pyproject.toml``, and (when *imported_file* is provided)
     verifies that imports resolve inside *repo_root*.
 
     Parameters
@@ -216,7 +213,7 @@ def check_release_environment(
         else Path(repo_root).resolve()
     )
     source_version = read_source_version(root)
-    expected_reqs = parse_requirements_file(root / "requirements.txt")
+    expected_reqs = parse_pyproject_dependencies(root / "pyproject.toml")
     distributions = find_project_distributions(PROJECT_NAME, search_paths=search_paths)
     local_egg_info = (root / f"{PROJECT_NAME}.egg-info").resolve()
 
@@ -296,13 +293,13 @@ def check_release_environment(
         if mismatched:
             diffs = [
                 f"{name}: metadata has {actual_by_name[name][1]!r} vs "
-                f"requirements.txt {expected_by_name[name][1]!r}"
+                f"pyproject.toml {expected_by_name[name][1]!r}"
                 for name in mismatched
             ]
             details.append("mismatched=[" + "; ".join(diffs) + "]")
         raise RuntimeError(
             f"Selected {PROJECT_NAME!r} metadata at {selected.path} disagrees with "
-            f"{root / 'requirements.txt'} ({', '.join(details)}). "
+            f"{root / 'pyproject.toml'} ({', '.join(details)}). "
             'Remove any stale topiary.egg-info and refresh editable metadata: '
             'rm -rf topiary.egg-info && "$PYTHON" -m pip install -e . --no-deps --no-build-isolation'
         )

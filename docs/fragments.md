@@ -268,41 +268,25 @@ Producers are free to invent new subtypes.
 
 ## target_intervals — geometry per source type
 
-Reader frames retain recoverable target geometry through
-`fragments_from_dataframe`. pVACseq's reported `Pos` / `Mutation Position`
-is normalized into JSON-encoded, zero-based half-open
-`mutation_intervals_in_peptide`; disjoint changed positions stay disjoint.
-The legacy start/end columns are populated only for a contiguous interval.
-Missing or unsupported positions remain unknown. A historical representative
-position does not imply the complete altered tail of a frameshift.
+Reader frames preserve recoverable target geometry through
+`fragments_from_dataframe` (and public helpers
+`mutation_intervals_from_positions` / `map_peptide_intervals`):
 
-When a fragment uses longer context, peptide-relative intervals shift through
-an exact, unique peptide occurrence. Repeated or absent matches remain unknown;
-`peptide_offset` is not assumed to be an offset in that context. A negative
-reported peptide does not mark the surrounding context negative. Inspect
-`annotations["target_interval_status"]` for the mapping outcome.
-
-LENS `mut_aa_pos` remains unresolved because its coordinate meaning varies by
-antigen category. Its raw value is preserved as `reported_mut_aa_pos`, with
-pipeline/file `source` and biological `antigen_source` / `source_type` retained
-separately. Unknown coordinates never turn into whole-sequence targets.
-
-`only_novel_epitopes=True` keeps windows overlapping known target intervals,
-including junctions, and excludes unknown geometry. `overlaps_target` is the
-source-independent selection field; `contains_mutant_residues` remains a
-variant-only compatibility field. Neither asserts tumor specificity. For
-unresolved reports, ordinary rescanning and exact reported-peptide rescoring
-remain available; no context scan is required for table-only ranking.
-
-Reported WT peptides fill `reference_sequence` only when the fragment is that
-reported peptide. They are retained as `reported_wt_peptide` for longer contexts;
-Topiary does not invent WT flanks or claim a patient-specific germline baseline.
-Explicit `reference_sequence` and `germline_sequence` columns are preserved.
-
-The public helpers `mutation_intervals_from_positions` and
-`map_peptide_intervals` provide the same normalization and mapping for other
-report adapters. Synthetic report builders for the regression tests are kept
-in `tests/report_geometry_helpers.py`.
+- **pVACseq**: `Pos` / `Mutation Position` normalizes into JSON zero-based
+  half-open `mutation_intervals_in_peptide` (disjoint positions stay disjoint;
+  legacy start/end columns populate only for contiguous intervals; missing
+  positions stay unknown). When shifted onto a longer context, only an exact,
+  unique peptide match is mapped (`annotations["target_interval_status"]`).
+- **LENS**: `mut_aa_pos` is preserved raw as `reported_mut_aa_pos` rather than
+  guessed into whole-sequence targets, with pipeline `source` and biological
+  `antigen_source` / `source_type` kept separate.
+- **Filtering & comparators**: `only_novel_epitopes=True` keeps windows
+  overlapping known target intervals (including junctions) and excludes unknown
+  geometry; `overlaps_target` is source-independent while
+  `contains_mutant_residues` is a variant-only alias. Reported WT peptides fill
+  `reference_sequence` only when the fragment is that exact peptide (otherwise
+  kept as `reported_wt_peptide`), and explicit `reference_sequence` /
+  `germline_sequence` columns are preserved.
 
 The producer computes `target_intervals`; Topiary never interprets. Meaning varies by source type:
 
@@ -409,26 +393,13 @@ always emit only the assay-scoped names.
 For single-fragment / API use: `fragment.to_dict()`, `fragment.to_json()`, and
 the `from_dict` / `from_json` classmethods.
 
-NumPy scalars work like their Python equivalents: `np.bool_(True)` becomes
-`True`, integer scalars become `int`, and ordinary floating scalars become
-`float`. String-backed enums preserve their underlying text: a member whose
-value is `"variant:snv"` stays `"variant:snv"`, not an enum display name.
-Construction and JSON/TSV serialization apply the same conversion, including
-inside nested annotations and to annotations added later. Callers' input data
-is not modified. Strings such as `"False"` stay strings, and unsupported objects
-still raise serialization errors. The shared conversion is also available as
-`topiary.normalize_python_types(value)`.
-
-Normalization is not a universal encoder. Dates, durations, decimals, fractions,
-extended-precision floats, complex numbers and arrays remain intact rather than
-losing units or precision. Use `fragment.to_json(default=your_encoder)` to
-choose an explicit representation for these values. Non-JSON prediction-file
-metadata retains its existing text fallback; reading that fallback returns text,
-not an automatically reconstructed date or duration.
-
-Nested dataclass annotations still serialize as field dictionaries. This
-conversion shares the same traversal (`dataclasses_as_dict=True`) and does not
-invoke custom deep-copy hooks that could alter values before encoding.
+Construction and JSON/TSV serialization normalize NumPy scalars (`bool_`,
+integers, floats) to native Python equivalents, unwrap string-backed enums to
+their underlying text, and serialize nested dataclasses as dicts without
+mutating inputs (exposed via `topiary.normalize_python_types(value, dataclasses_as_dict=True)`).
+Strings like `"False"` stay strings; unsupported types (dates, decimals, arrays,
+complex numbers) are left intact so precision/units are never silently dropped —
+pass `fragment.to_json(default=your_encoder)` for custom encoding.
 
 ## Identity
 
@@ -479,19 +450,14 @@ fails explicitly. Prediction runs this check before any model, preventing
 silent last-record overwrites.
 
 `describe_isovar_result(result)` returns a JSON-compatible diagnostic record for
-every completed upstream result, including empty or filtered reconstructions.
-It preserves separate read/template counts, unknowns as null, transcript IDs
-and named failed filters. It also names the two coordinate systems explicitly:
-`protein_sequence_mutation_*` is the interval in the RNA-assembled sequence
-used by `fragment_from_isovar_result`, whereas
-`predicted_effect_aa_mutation_*` is the DNA-only effect offset and stays null
-when splice alternatives or start-loss do not determine one protein location.
-`mutation_start` / `mutation_end` remain compatibility aliases for the former;
-they are never fallback DNA offsets. `passing` means the supplied result has a
-protein and passes its recorded filters, not clinical eligibility or proof that
-default filters were used. Fragment adapters remain diagnostic: do not promote
-a reconstructed but filtered sequence into accepted inputs. Acquisition errors
-must be reported separately, never as biological negatives.
+every completed upstream result (including empty/filtered reconstructions),
+preserving read/template counts, transcript IDs, failed filter names, and both
+coordinate systems separately: `protein_sequence_mutation_*` (RNA-assembled
+interval, aliased by `mutation_start` / `mutation_end`) vs
+`predicted_effect_aa_mutation_*` (DNA-only effect offset, null when splice
+alternatives or start-loss are ambiguous). `passing` reflects recorded upstream
+filters only, not clinical eligibility; acquisition errors must be reported
+separately rather than as biological negatives.
 
 ## What's not in this release
 

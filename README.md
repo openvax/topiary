@@ -46,7 +46,7 @@ pyensembl install --release 115 --species human
 ```
 
 Isovar, PirlyGenes, OncoRef and WEIRDO are installed with Topiary; there are no
-extras to choose. [Installation details](https://openvax.github.io/topiary/cli/#installation-details)
+runtime extras to choose. [Installation details](https://openvax.github.io/topiary/cli/#installation-details)
 covers other Ensembl releases and compatible package versions.
 
 ## Quick start
@@ -167,8 +167,7 @@ with fresh predictions in one ranking.
 ## Development
 
 ```bash
-./develop.sh                          # editable install with the selected Python
-pip install -r requirements-dev.txt   # lint, test and docs tools
+pip install -e ".[dev]"               # editable install with lint, test and docs tools
 ./lint.sh
 ./test.sh                             # full suite: needs Ensembl data and predictors
 python -m pytest tests --collect-only # collecting loads no Ensembl data or predictors

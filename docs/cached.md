@@ -57,11 +57,10 @@ their types.
 
 ## Incomplete cache coverage
 
-By default, a coverage gap raises `CachedPredictorCoverageError` and stops the
-run. This includes missing peptides and incompatible flank, kind or genotype
-contexts. `raise_on_error=False` only affects variant annotation errors.
-
-To retain successful model/input pairs, explicitly supply a report handler:
+By default, any coverage gap (missing peptides or incompatible flank, kind, or
+genotype context) raises `CachedPredictorCoverageError`. (`raise_on_error=False`
+only affects variant annotation errors.) To retain successful model/input pairs
+instead, pass a report handler:
 
 ```python
 misses = []
@@ -70,48 +69,34 @@ df = predictor.predict_from_named_sequences(proteins)
 # Persist misses alongside df. An empty list means no cache misses were skipped.
 ```
 
-A failed sequence loses **all its rows for the affected model**, including any
-covered windows. Other sequences and other models continue. Failed batches are
-split only as needed to isolate the failing input, using full sequences so
-flank-dependent predictions keep their original context. Whole-peptide,
-fragment, occurrence, wildtype, and self-nearest prediction paths share this
-policy; no predictions are fabricated. Reports identify `source_sequence_name`,
-`model_key`, method/version, `stage` (`protein`, `peptide`, `occurrence`,
-`wildtype`, or `self_nearest`), error type and message. WT or self-nearest
-failures leave their comparator scores missing; they do not remove successful
-primary predictions. Successful rows remain ordinary DataFrame rows, so retain
-the separate report even after filtering. `PartialPredictionWarning` also
-signals incomplete results. Unrelated exceptions and failures in the handler
-still raise.
+A failing sequence drops **all rows for that model**, while other sequences and
+models continue (batches split only as needed, keeping full sequences for flank
+context). Whole-peptide, fragment, occurrence, WT, and self-nearest paths share
+this rule; comparator failures leave comparator scores missing without dropping
+primary predictions. Each record carries `source_sequence_name`, `model_key`,
+method/version, `stage` (`protein`, `peptide`, `occurrence`, `wildtype`, or
+`self_nearest`), error type, and message, accompanied by
+`PartialPredictionWarning`. Lower-level callers can invoke
+`predict_with_cache_miss_report` directly.
 
-The CLI uses a mandatory JSON sidecar for this opt-in mode:
+In the CLI, opt in with a mandatory JSON sidecar (distinct from inputs/outputs,
+written before predictions):
 
 ```bash
 topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \
     --cache-miss-report missing-predictions.json --output-csv results.csv
 ```
 
-The sidecar records `complete`, `prediction_rows` (after filters), and `failures`,
-including when all inputs fail or all succeed. Exit status **3** means a partial
-prediction run (including runs with zero successful predictions); **0** means no
-reported cache misses. A malformed command line exits 2 with the usage text; any
-other fatal error, including a cache that cannot answer without this option,
-exits 1 with one line. CSV stdout remains parseable. The report is written
-before the prediction output, and its path must differ from inputs and outputs.
-`complete` concerns cache coverage only, not biological evidence, filtering, or
-variant annotation skipped under `--skip-variant-errors`.
-
-Lower-level callers can use the public `predict_with_cache_miss_report` policy
-directly.
+The sidecar records `complete` (cache coverage only), `prediction_rows`, and
+`failures`. Exit status is **3** on partial runs (even with zero rows), **0**
+with no misses, **2** on CLI syntax errors, and **1** on fatal errors.
 
 ## Selecting lengths and retrieving different values
 
-A cache replays stored measurements. Different peptide, allele, prediction-kind,
-or stored context entries can have different scores. Selecting a different set
-of entries does not recompute those scores. For example, a table containing
-`SIINFEKL → 11`, `IINFEKLA → 22`, and `SIINFEKLA → 33` returns the first two
-values when scanning 8-mers and the last value when scanning 9-mers. These
-numbers are illustrative test data, not biological predictions.
+A cache replays stored measurements without recomputing them. Setting
+`default_peptide_lengths` restricts the protein windows generated before lookup
+(leaving other lengths in the table intact; explicit peptide inputs query
+peptides as-is; reapply after reload):
 
 ```python
 cache = CachedPredictor.from_topiary_output("predictions.csv")
@@ -122,18 +107,9 @@ df = predictor.predict_from_named_sequences({"protein": "SIINFEKLA"})
 cache.default_peptide_lengths = None   # restore all available lengths
 ```
 
-Length selection limits the protein windows generated before cache lookup.
-An unavailable requested length raises an error; available lengths do not
-guarantee that every peptide/allele/context is covered. An individual miss
-still raises a coverage error or uses the configured fallback.
-
-The selection leaves the cache table intact, including measurements at other
-lengths. Explicit peptide inputs (`--peptide-csv`, `--peptide-fasta`, or
-`predict_from_named_peptides`) query the supplied peptides as-is. Saving and
-reloading a cache preserves its measurements; scan-length selection is a
-per-run setting and must be applied again after loading.
-
-From the CLI:
+Requesting an unavailable length raises; individual misses still raise or hit
+the configured fallback. From the CLI (`--mhc-peptide-lengths` takes precedence
+over legacy `--mhc-epitope-lengths`; omit for all available lengths):
 
 ```bash
 topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \
@@ -142,18 +118,10 @@ topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \
     --output-csv -
 ```
 
-Omitting the length flag uses all available lengths. The legacy
-`--mhc-epitope-lengths` flag also works; `--mhc-peptide-lengths` takes precedence
-if both are supplied. Requested length coverage is checked after selecting
-the requested alleles.
-
-To inspect other metrics, select columns such as `value`, `score`, and
-`percentile_rank` when present; `kind` identifies which prediction each row
-describes. Filters and ranking select or reorder results from the stored
-measurements. To obtain new predictions for an existing entry, run the intended
-live predictor and save a new table, then load that table as the cache.
-`--mhc-cache-predictor-version` is a provenance label, not a request to run a
-different model. CLI cache flags and `--mhc-predictor` are mutually exclusive.
+Select columns (`value`, `score`, `percentile_rank`) and filter/rank on the
+stored rows; to get new predictions, run the live predictor and save a new
+table (`--mhc-cache-predictor-version` is provenance only, and cache flags are
+mutually exclusive with `--mhc-predictor`).
 
 ## Loaders
 
@@ -399,9 +367,8 @@ binary version is their full identity.
 
 ## Exact peptide occurrences and context
 
-`predict_peptide_occurrences` uses the cache's
-`predict_contextual_peptides_dataframe` method to select exactly the requested
-peptide, flanks, kinds and MHC scope:
+`predict_peptide_occurrences` uses `predict_contextual_peptides_dataframe` to
+select exact peptide, flank, kind, and MHC-scope matches:
 
 ```python
 from topiary import CachedPredictor, predict_peptide_occurrences
@@ -417,42 +384,25 @@ predictions = predict_peptide_occurrences([
 cache.save("filled.parquet")
 ```
 
-Only uncovered exact contexts are sent to the fallback. It must declare
-`kind_support`; returned peptides, kinds, alleles and context are validated
-through the same occurrence workflow used for fresh prediction. Its model
-identity is checked before inserting each batch. Existing measurements are
-retained. Valid earlier batches remain cached if a later batch fails.
-
-Every declared kind must cover each occurrence, including every selected
-allele for per-allele kinds. Haplotype queries match the entire genotype,
-independently of the reported best presenter. Assign `cache.alleles` to select
-one genotype; its default is the union of stored and fallback alleles. A
-haplotype fallback must be configured for that same genotype. Primary and
-explicit wild-type comparator occurrences use their own flanks.
-
-Missing request flanks can be derived from that request's nonempty
-`source_sequence` and exact `peptide_offset`. This affects the new cache query,
-not stored prediction metadata: historical flank values and
-`prediction_flanks_supplied` are never reconstructed from a source annotation.
-
-Two strings specify known inference inputs; `""` means an explicitly empty input.
-Missing legacy context cannot satisfy a known-context request. A blank legacy
-flank cannot establish a known terminus without `prediction_flanks_supplied=True`,
-even when the other flank is populated. Peptide-only
-queries require `use_flanks=False` (or omission of both flank sequences in the
-direct contextual method). They accept explicitly peptide-only measurements
-and legacy rows with absent context. Source annotations on a measurement
-marked `prediction_flanks_supplied=False` do not become inference context.
-The public `prediction_flanks_match` function exposes this matching rule.
-
-The legacy `predict_peptides_dataframe` / `predict_dataframe` entry points
-retain their flat lookup behavior, returning all stored contexts. Protein-scan
-fallback remains separate, as described below.
+- **Fallback & scope**: only uncovered exact contexts go to `fallback` (which
+  must declare `kind_support` and match the cache's model identity); valid
+  earlier batches stay cached if a later batch fails. Every declared kind must
+  cover every occurrence (and every selected allele for per-allele kinds). Set
+  `cache.alleles` to select one genotype (default: union of stored and fallback
+  alleles; haplotype queries match the whole genotype regardless of reported
+  best presenter).
+- **Flank matching (`prediction_flanks_match`)**: missing request flanks can be
+  derived from `source_sequence` + `peptide_offset` without altering stored
+  metadata. Two strings specify known flanks (`""` = known terminus); missing
+  legacy flanks never match a known-context request without
+  `prediction_flanks_supplied=True`. Peptide-only queries (`use_flanks=False`)
+  accept peptide-only and legacy context-free rows. Legacy
+  `predict_peptides_dataframe` / `predict_dataframe` keep flat lookup behavior.
 
 ## Fallback: delegate misses to a live predictor
 
-If you want a cache that falls back to a live predictor for peptides
-not yet in the table:
+Route cache misses to a live predictor and merge new results back into the
+cache automatically:
 
 ```python
 from mhctools import MHCflurry
@@ -467,84 +417,35 @@ predictor = TopiaryPredictor(models=cache)
 df = predictor.predict_from_variants(variants)   # misses delegate
 ```
 
-A miss is routed to `fallback`, and the fallback's output is merged into the
-cache, so later queries for the same `(peptide, allele, peptide_length)` are
-served locally. There is no flag for this: caching a hit is always right.
+The version invariant applies to every fallback batch (`also_accept_versions`
+allowed). `CachedPredictor(fallback=live)` works as an empty read-through cache
+whose identity is learned from the first batch; without a fallback, misses raise
+`KeyError`.
 
-The version invariant covers the fallback too — its
-`(prediction_method_name, predictor_version)` must equal the cache's, or be in
-`also_accept_versions`, and this is checked on every fallback batch.
+### Protein-scan fallback and flank limits
 
-An empty cache with only a fallback, `CachedPredictor(fallback=live)`, is a
-supported read-through mode; the identity is discovered from the fallback's
-first output. With no fallback, the default, a miss raises `KeyError` listing
-the missed peptides.
-
-Protein scans resolve missing occurrence contexts through the fallback's
-`predict_proteins_dataframe` when it is available. Topiary sends each affected
-original protein once, keeping its name, full sequence and coordinates. It does
-not first run a peptide-only prediction. The cache's selected window lengths
-apply, without modifying the fallback's lengths or alleles. Assigning
-`cache.alleles` selects one patient genotype from a reusable cache for protein
-scans as well as exact-context queries; `cache.alleles = None` restores the
-union of stored and fallback scopes.
-
-The scanner must declare `kind_support()` and its configured alleles. Every
-requested window in the affected proteins must have all its declared kinds and
-MHC scopes. Topiary validates source coordinates, peptide lengths, bounded
-flanks, genotype, model/version and coverage before inserting anything. Only
-missing compatible measurements are inserted; existing cache hits and stored
-provenance stay intact. A failed scanner response leaves the cache, including
-an empty cache's identity, unchanged. A different haplotype presenter can match
-the same genotype; a different genotype cannot fill its gap.
-
-Repeated queries and saved/reloaded caches reuse the new inference contexts
-offline. With no explicit selection, protein scans retain every stored MHC
-scope. With a selected genotype, per-allele rows outside it and haplotype rows
-for another genotype remain stored but do not participate in lookup or coverage.
-A cache-only scan may retain sparse kinds/genotypes, but a mismatched stored
-context cannot disappear behind another kind's hit. A fallback with only a
-peptide API can fill ordinary peptide misses; it cannot repair stored inference
-flanks that disagree with the requested occurrence.
-
-`prediction_flanks_supplied=False` makes flanks source annotations, so scan
-output rebinds those annotations to the queried occurrence. With `True`, the
-flanks are inference inputs. `prediction_n_flank_limit` and
-`prediction_c_flank_limit` record the scanner's configured maximum windows.
-Topiary obtains them from mhctools' public `protein_flank_lengths()` method;
-MHCflurry resolves its limits from the loaded processing model. A short flank
-can reflect a protein boundary, so its observed length never establishes the
-window limit. Zero means that side supplies no residues, even inside a protein.
-
-For example, a five-residue N window may supply only `MA` for a peptide near
-the start of a protein. Extending that protein to `WWMA...` requires a fresh
-prediction. A complete five-residue window still matches further inside a
-protein when those five neighbours are unchanged. These limits describe
-protein scanning; exact peptide queries continue to compare explicit input
-strings without clipping them.
-
-Both limits are nullable integers and participate in cache identity and
-CSV/TSV/Parquet persistence. Wide output stores these declarations and the
-flank-supplied flag under each model/kind prefix (for example,
-`mhcflurry_affinity_n_flank_limit` and `mhcflurry_affinity_flanks_supplied`).
-A corresponding `*_present` column records which measurements actually existed,
-including rows with missing scores. Reading wide output restores each model's
-own declarations; legacy flat metadata columns remain readable. Conflicting
-input policies for one model/kind slot require long form or separate exports.
-Combined-source observations retain their source/flank identity while these
-model-specific declarations accompany their measurements.
-`PROTEIN_SCAN_METADATA_COLUMNS` lists the three declaration fields. Legacy files retain unknown limits. A populated
-legacy flank must match all available context on that side; a cache cannot
-safely use its length to clip a longer protein. Such a query needs a compatible
-fallback, a regenerated cache, or limits supplied from the original scanner's
-documented configuration. Empty explicit inputs require the corresponding
-boundary unless the limit is zero. Missing legacy annotations remain unknown.
-The public `prediction_matches_protein_context` predicate exposes this rule;
-`prediction_flank_limits` validates and decodes the nullable limits;
-`annotate_protein_prediction_context` attaches a producer's declared windows
-to fresh scanner output without changing the input frame.
-`validate_protein_predictions` validates a configured scanner's complete
-occurrence response for other consumers.
+- **Protein-level delegation**: when `fallback.predict_proteins_dataframe` is
+  available, protein scans send each affected full protein once (respecting
+  `cache.default_peptide_lengths` and `cache.alleles`; `cache.alleles = None`
+  restores the full union). Topiary validates `kind_support()`, coordinates,
+  bounded flanks, genotype, model/version, and complete window coverage before
+  inserting only missing measurements (a failed batch leaves the cache
+  unchanged). A peptide-only fallback fills peptide misses but cannot repair
+  mismatched inference flanks.
+- **Window limits (`PROTEIN_SCAN_METADATA_COLUMNS`)**:
+  `prediction_flanks_supplied`, `prediction_n_flank_limit`, and
+  `prediction_c_flank_limit` (obtained via mhctools' `protein_flank_lengths()`)
+  record whether flanks were inference inputs and the scanner's maximum flank
+  windows (`0` = no residues; `None` = unknown). A short observed flank near a
+  terminus never implies the window limit — e.g. a 5-aa N window seeing `MA` at
+  a protein start must re-predict if extended to `WWMA...`, whereas a full 5-aa
+  window matches anywhere those 5 neighbours match.
+- **Persistence & helpers**: limits persist in long/Parquet/CSV/TSV and under
+  per-(model, kind) wide prefixes (e.g. `mhcflurry_affinity_n_flank_limit`,
+  `*_flanks_supplied`, `*_present`). Legacy files with unknown limits require
+  exact match against all available side context. Public helpers:
+  `prediction_matches_protein_context`, `prediction_flank_limits`,
+  `annotate_protein_prediction_context`, and `validate_protein_predictions`.
 
 ## Persisting a cache
 
