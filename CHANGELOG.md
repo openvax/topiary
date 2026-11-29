@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.122.3
+
+- **Adopt the mhctools documentation style (`#452`)**:
+  - Updated `mkdocs.yml` to the quiet Material white/blue palette with system
+    fonts (`font: false`), added `docs/stylesheets/docs.css`, enabled MkDocs
+    nav and link/anchor validation alongside `strict: true`, added `edit_uri`
+    and `search.suggest`, and aligned `.github/workflows/docs.yml` with
+    `workflow_dispatch` and non-PR Pages artifact upload.
+  - Streamlined `docs/index.md` into the mhctools entry-page layout with a
+    compact guide comparison table while preserving the named-peptide
+    quickstart, `filter_by` example, and anchors.
+  - Added `docs/dev/documentation-style.md`, linked contributor conventions
+    from `AGENTS.md` and `README.md`, and included `docs/**/*.css` in
+    `MANIFEST.in` and `tests/check_distributions.py`.
+
 ## 5.122.2
 
 - **Inline dependencies into `pyproject.toml` and remove legacy requirements files**:

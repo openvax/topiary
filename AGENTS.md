@@ -137,6 +137,7 @@ want to call it. If yes, it is public.
 - Python 3.11+
 - Lint: ruff (config in `pyproject.toml`)
 - Docstrings: numpy style
+- Documentation: follow `docs/dev/documentation-style.md` (mhctools style) and run `mkdocs build --strict` on doc changes
 - Bugfixes include a regression test where feasible
 - topiary's DSL (filters + rankers) is the public API vaxrank consumes — changes here need a coordinated vaxrank bump.
 

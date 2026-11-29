@@ -83,7 +83,7 @@ def check_distributions(dist_dir, source_root):
         source_resources = {
             path.relative_to(source_root).as_posix()
             for directory, pattern in (
-                ("docs", "*.md"), ("tests", "*.py"), ("tests/data", "*"),
+                ("docs", "*.md"), ("docs", "*.css"), ("tests", "*.py"), ("tests/data", "*"),
                 ("scripts", "*.sh"), ("scripts", "*.py"), (".github/workflows", "*.yml"),
             )
             for path in (source_root / directory).rglob(pattern)

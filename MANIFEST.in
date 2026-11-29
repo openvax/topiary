@@ -6,7 +6,7 @@ include LICENSE
 include mkdocs.yml
 include topiary/py.typed
 include *.sh
-recursive-include docs *.md
+recursive-include docs *.md *.css
 recursive-include scripts *.sh
 recursive-include scripts *.py
 recursive-include .github/workflows *.yml
