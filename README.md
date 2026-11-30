@@ -1,10 +1,6 @@
 [![Tests](https://github.com/openvax/topiary/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/openvax/topiary/actions/workflows/tests.yml)
-<a href="https://coveralls.io/github/openvax/topiary?branch=master">
-    <img src="https://coveralls.io/repos/openvax/topiary/badge.svg?branch=master&service=github" alt="Coverage Status" />
-</a>
-<a href="https://pypi.python.org/pypi/topiary/">
-    <img src="https://img.shields.io/pypi/v/topiary.svg?maxAge=1000" alt="PyPI" />
-</a>
+[![Coverage Status](https://coveralls.io/repos/openvax/topiary/badge.svg?branch=master&service=github)](https://coveralls.io/github/openvax/topiary?branch=master)
+[![PyPI](https://img.shields.io/pypi/v/topiary.svg?maxAge=1000)](https://pypi.org/project/topiary/)
 
 # Topiary
 

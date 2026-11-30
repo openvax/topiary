@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""StringTie GTF transcript-quantification loader returning FPKM dictionaries."""
+
 from .expression_loader import load_gtf_expression
 
 

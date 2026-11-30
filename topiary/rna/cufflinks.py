@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Load and filter Cufflinks FPKM tracking tables for genes and transcripts."""
+
 import logging
 
 import pandas as pd

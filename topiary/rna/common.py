@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Shared delimiter-inference and column-validation helpers for RNA loaders."""
+
 import re
 
 
