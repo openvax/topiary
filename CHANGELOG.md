@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.122.4
+
+- **Decompose `topiary/ranking/nodes.py` into focused ranking submodules**:
+  - Split the 4,363-line `topiary/ranking/nodes.py` monolith into seven
+    cohesive modules under `topiary/ranking/`: `kinds.py`, `defaults.py`,
+    `context.py`, `base.py`, `fields.py`, `ops.py`, and `accessors.py`.
+  - Retained `topiary/ranking/nodes.py` as a 100%-compatible facade
+    re-exporting all public and internal symbols with zero breaking changes.
+
 ## 5.122.3
 
 - **Adopt the mhctools documentation style (`#452`)**:
