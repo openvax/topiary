@@ -74,6 +74,13 @@ def test_detect_format_logs_debug_on_unreadable_file(tmp_path, caplog):
     assert any("Could not read TSV header" in record.message for record in caplog.records)
 
 
+@pytest.mark.parametrize("suffix", [".tsv.gz", ".tsv.xz", ".tsv.zip"])
+def test_detect_format_returns_none_on_corrupt_compressed_file(tmp_path, suffix):
+    corrupt = tmp_path / f"corrupt{suffix}"
+    corrupt.write_bytes(b"not valid compressed payload")
+    assert detect_format(str(corrupt)) is None
+
+
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------

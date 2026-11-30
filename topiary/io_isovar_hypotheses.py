@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 import gzip
 import json
 from pathlib import Path
@@ -590,30 +591,36 @@ def _validate_patient_background_edits(
     return removed, retained
 
 
+@dataclass(frozen=True)
+class _PatientBackgroundEventContext:
+    """Validated export- and event-level context shared across patient-background pairs."""
+
+    sample: str
+    source: str
+    policy: str
+    export: Mapping[str, Any]
+    event_id: str
+    complete: bool | None
+    limit: int | None
+    phased: list[str]
+    variant: Mapping[str, Any]
+
+
 def _parse_patient_background_pair(
-    pair,
-    *,
-    event_id,
-    complete,
-    limit,
-    phased,
-    variant,
-    sample,
-    source,
-    policy,
-    export,
-    pair_ids,
-):
+    pair: Any,
+    context: _PatientBackgroundEventContext,
+    pair_ids: dict[str, tuple[str, Mapping[str, Any]]],
+) -> dict[str, Any] | None:
     """Validate one patient-background pair and return its row dict or ``None`` if duplicate."""
     if not isinstance(pair, Mapping):
         raise ValueError("Isovar patient-background pair must be a mapping")
     pair_id = _named(pair["pair_id"], "pair_id")
     if pair_id in pair_ids:
-        if pair_ids[pair_id] != (event_id, pair):
+        if pair_ids[pair_id] != (context.event_id, pair):
             raise ValueError(f"Conflicting Isovar pair_id: {pair_id!r}")
         return None
-    pair_ids[pair_id] = (event_id, pair)
-    if pair["baseline_policy"] != policy:
+    pair_ids[pair_id] = (context.event_id, pair)
+    if pair["baseline_policy"] != context.policy:
         raise ValueError("Inconsistent Isovar patient-background baseline_policy")
     state = pair["state"]
     if state not in ("paired", "zero_length_baseline", "unavailable"):
@@ -645,14 +652,14 @@ def _parse_patient_background_pair(
     )
     mutant_support = normalize_isovar_rna_support(
         mutant["rna_support"],
-        evidence_sets=export["evidence_sets"],
-        evidence_scope=export["evidence_scope"],
+        evidence_sets=context.export["evidence_sets"],
+        evidence_scope=context.export["evidence_scope"],
     )
     mutant_coding = _coding_support(
         mutant["coding_support"],
         "mutant coding_support",
         len(mutant_nucleotide),
-        export,
+        context.export,
     )
     if mutant_coding["coding_interval"] != mutant_interval:
         raise ValueError("Inconsistent Isovar mutant coding intervals")
@@ -678,11 +685,11 @@ def _parse_patient_background_pair(
         _parse_patient_background_reference(pair)
     )
     background_values, background_nucleotide = _parse_patient_background_baseline(
-        baseline, state, export
+        baseline, state, context.export
     )
     removed, retained = _validate_patient_background_edits(
         pair,
-        policy=policy,
+        policy=context.policy,
         mutant_nucleotide=mutant_nucleotide,
         reference_nucleotide=reference_nucleotide,
         reference_interval=reference_interval,
@@ -698,23 +705,23 @@ def _parse_patient_background_pair(
         protein_comparison = "amino_acid_divergent"
 
     return dict(
-        sample_name=sample,
-        event_id=event_id,
+        sample_name=context.sample,
+        event_id=context.event_id,
         pair_id=pair_id,
         hypothesis_id=_named(pair["hypothesis_id"], "hypothesis_id"),
         translation_id=_named(pair["translation_id"], "translation_id"),
         transcript_id=_named(pair["transcript_id"], "transcript_id"),
-        baseline_policy=policy,
+        baseline_policy=context.policy,
         pair_state=state,
         pair_reason=reason,
         patient_background_protein_comparison=protein_comparison,
         strand=strand,
         translation_table=table,
-        protein_hypotheses_complete=complete,
-        protein_sequence_limit=limit,
-        phased_variants_in_supporting_reads=deepcopy(phased),
-        isovar_variant=deepcopy(dict(variant)),
-        isovar_source=source,
+        protein_hypotheses_complete=context.complete,
+        protein_sequence_limit=context.limit,
+        phased_variants_in_supporting_reads=deepcopy(context.phased),
+        isovar_variant=deepcopy(dict(context.variant)),
+        isovar_source=context.source,
         nucleotide_sequence_id=_named(
             mutant["nucleotide_sequence_id"], "mutant nucleotide_sequence_id"
         ),
@@ -732,7 +739,7 @@ def _parse_patient_background_pair(
         retained_edits=retained,
         **reference_values,
         **background_values,
-        **_support_columns(mutant_support, "mutant", export),
+        **_support_columns(mutant_support, "mutant", context.export),
     )
 
 
@@ -767,21 +774,20 @@ def _parse_patient_background_event(event, *, sample, source, policy, export, ev
     if not isinstance(variant, Mapping):
         raise ValueError("Isovar patient-background variant must be a mapping")
 
+    context = _PatientBackgroundEventContext(
+        sample=sample,
+        source=source,
+        policy=policy,
+        export=export,
+        event_id=event_id,
+        complete=complete,
+        limit=limit,
+        phased=phased,
+        variant=variant,
+    )
     rows = []
     for pair in pairs:
-        row = _parse_patient_background_pair(
-            pair,
-            event_id=event_id,
-            complete=complete,
-            limit=limit,
-            phased=phased,
-            variant=variant,
-            sample=sample,
-            source=source,
-            policy=policy,
-            export=export,
-            pair_ids=pair_ids,
-        )
+        row = _parse_patient_background_pair(pair, context, pair_ids)
         if row is not None:
             rows.append(row)
     return rows

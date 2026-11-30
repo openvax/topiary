@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.122.5
+
+- **Decompose `topiary/predictor.py` and `topiary/cached.py`, flatten helpers, and polish documentation**:
+  - Split model-spec resolution and frame normalization out of `topiary/predictor.py` into `topiary/_predictor_specs.py` and `topiary/_predictor_frames.py`, and split cache identity, coverage checks, and external output parsers out of `topiary/cached.py` into `topiary/_cached_identity.py`, `topiary/_cached_coverage.py`, and `topiary/_cached_parsers.py` while keeping explicit `__all__` public exports and compatible internal re-exports.
+  - Hardened TSV header sniffing in `topiary/rna/expression_loader.py` (single header read, narrowed exception handling including corrupt compressed payloads), and flattened deeply nested helpers in `topiary/io_isovar_hypotheses.py`, `topiary/peptide_occurrences.py`, `topiary/cli/args.py`, and `topiary/ranking/parser.py`.
+  - Documented `TopiaryPredictor` entry points (including accurate `predict_wt` scope), added remaining module docstrings, and polished `README.md` badges.
+
 ## 5.122.4
 
 - **Decompose `topiary/ranking/nodes.py` into focused ranking submodules**:

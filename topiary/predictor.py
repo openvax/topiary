@@ -10,13 +10,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Core MHC epitope prediction orchestration via :class:`TopiaryPredictor`.
+"""Core MHC epitope prediction orchestration via `TopiaryPredictor`.
 
-Coordinates one or more configured ``mhctools`` (or :class:`~topiary.CachedPredictor`)
-models across named protein sequences, whole peptides, explicit peptide
-occurrences, :class:`~topiary.ProteinFragment` records, and ``varcode`` variant
-effects, then normalizes output into Topiary's long-form prediction schema and
-applies optional wildtype/self-nearest passes, DSL filtering, and ranking.
+Coordinates one or more configured `mhctools` (or `CachedPredictor`) models
+across named protein sequences, whole peptides, explicit peptide occurrences,
+`ProteinFragment` records, and `varcode` variant effects, then normalizes
+output into Topiary's long-form prediction schema and applies optional
+wildtype/self-nearest passes, DSL filtering, and ranking.
 """
 
 import logging
@@ -47,35 +47,33 @@ from .sequence_helpers import check_padding_around_mutation
 
 from ._predictor_specs import (
     _build_model_lookup as _build_model_lookup,
-    _describe_model_record as _describe_model_record,
-    _model_integer as _model_integer,
-    _model_metadata_name as _model_metadata_name,
-    _model_metadata_versions as _model_metadata_versions,
+    _describe_model_record,
+    _model_metadata_name,
+    _model_metadata_versions,
     _resolve_model_name as _resolve_model_name,
-    _stated_model_metadata_name as _stated_model_metadata_name,
-    _unique_model_keys as _unique_model_keys,
-    model_from_spec as model_from_spec,
+    _unique_model_keys,
+    model_from_spec,
 )
 from ._predictor_frames import (
-    _EFFECT_SOURCE_TYPES as _EFFECT_SOURCE_TYPES,
-    _JOIN_COLUMNS as _JOIN_COLUMNS,
-    _MHCTOOLS_COLUMNS as _MHCTOOLS_COLUMNS,
     _MUTATION_END_KEY as _MUTATION_END_KEY,
     _MUTATION_START_KEY as _MUTATION_START_KEY,
-    _RECORD_COLUMN as _RECORD_COLUMN,
+    _RECORD_COLUMN,
     _SUBSEQ_OFFSET_KEY as _SUBSEQ_OFFSET_KEY,
-    _add_legacy_mutation_columns as _add_legacy_mutation_columns,
-    _attach_allele_sets as _attach_allele_sets,
+    _add_legacy_mutation_columns,
     _attach_expression_data as _attach_expression_data,
-    _attach_extra_columns as _attach_extra_columns,
     _normalize_prediction_frame as _normalize_prediction_frame,
-    _reject_conflicting_offset_columns as _reject_conflicting_offset_columns,
-    _source_type_from_effect as _source_type_from_effect,
-    _transcript_expression_dict_from_data as _transcript_expression_dict_from_data,
-    fragment_from_effect as fragment_from_effect,
-    from_predictions as from_predictions,
+    _transcript_expression_dict_from_data,
+    fragment_from_effect,
+    from_predictions,
 )
 
+__all__ = [
+    "TopiaryPredictor",
+    "describe_prediction_models",
+    "fragment_from_effect",
+    "from_predictions",
+    "model_from_spec",
+]
 
 _MODEL_KEY_COLUMN = "_topiary_model_key"
 _WT_OFFSET_COLUMN = "_topiary_wt_peptide_offset"
@@ -84,27 +82,33 @@ _WT_OFFSET_COLUMN = "_topiary_wt_peptide_offset"
 class TopiaryPredictor:
     """Predict, annotate, filter, and rank MHC-presented peptides.
 
-    ``TopiaryPredictor`` wraps one or more configured ``mhctools`` models (or
-    :class:`~topiary.CachedPredictor` instances) and exposes uniform entry
-    points for every antigen source supported by Topiary:
+    `TopiaryPredictor` wraps one or more configured `mhctools` models (or
+    `CachedPredictor` instances) and exposes uniform entry points for every
+    antigen source supported by Topiary:
 
-    - :meth:`predict_from_named_sequences` / :meth:`predict_from_sequences` —
+    - `predict_from_named_sequences()` / `predict_from_sequences()` —
       sliding-window scans of protein sequences.
-    - :meth:`predict_from_named_peptides` — whole-peptide scoring without
+    - `predict_from_named_peptides()` — whole-peptide scoring without
       windowing (including allele-free peptide predictors).
-    - :meth:`predict_from_peptide_occurrences` — exact peptide occurrences
+    - `predict_from_peptide_occurrences()` — exact peptide occurrences
       with explicit source coordinates and flanking context.
-    - :meth:`predict_from_fragments` — :class:`~topiary.ProteinFragment`
-      candidates from any source (variants, fusions, splice junctions,
-      non-canonical ORFs, or external pipelines).
-    - :meth:`predict_from_variants` / :meth:`predict_from_mutation_effects` —
-      ``varcode`` variant and effect collections with optional expression data.
+    - `predict_from_fragments()` — `ProteinFragment` candidates from any
+      source (variants, fusions, splice junctions, non-canonical ORFs, or
+      external pipelines).
+    - `predict_from_variants()` / `predict_from_mutation_effects()` —
+      `varcode` variant and effect collections with optional expression data.
 
     All entry points normalize model output into Topiary's long-form
-    ``pandas.DataFrame`` schema (one row per peptide, allele, and prediction
-    kind), optionally attach wildtype comparator (``predict_wt``) and
-    nearest-self (``self_proteome`` / ``predict_self_nearest``) predictions,
-    and apply configured ``filter_by`` and ``sort_by`` DSL expressions.
+    `pandas.DataFrame` schema (one row per peptide, allele, and prediction
+    kind), optionally attach nearest-self (`self_proteome` /
+    `predict_self_nearest`) annotations and predictions, and apply configured
+    `filter_by` and `sort_by` DSL expressions. Optional wildtype comparator
+    scoring (`predict_wt`) applies to fragment, variant, and effect entry
+    points (`predict_from_fragments()`, `predict_from_variants()`,
+    `predict_from_mutation_effects()`) and comparator-bearing occurrence
+    inputs (`predict_from_peptide_occurrences()`), and does not apply to
+    `predict_from_named_sequences()`, `predict_from_sequences()`, or
+    `predict_from_named_peptides()`.
     """
 
     def __init__(

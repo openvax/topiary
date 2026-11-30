@@ -1,5 +1,7 @@
 """Predict explicitly supplied peptide occurrences without scanning proteins."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -29,8 +31,23 @@ _RESERVED_OCCURRENCE_COLUMNS = PREDICTION_COLUMNS | {
 }
 
 
-def _validate_occurrence_model(model):
-    """Validate predictor protocol and return ``(support, alleles, flank_model, contextual_predict)``."""
+@dataclass(frozen=True)
+class _OccurrenceModelSpec:
+    """Validated predictor capabilities and configuration for occurrence scoring."""
+
+    model: Any
+    support: dict[str, dict[str, Any]]
+    alleles: list[str]
+    flank_model: bool
+    contextual_predict: Callable[..., Any] | None
+
+    @property
+    def flank_dependent(self) -> bool:
+        return self.flank_model or self.contextual_predict is not None
+
+
+def _validate_occurrence_model(model: Any) -> _OccurrenceModelSpec:
+    """Validate predictor protocol and return its normalized occurrence spec."""
     if not callable(getattr(model, "predict_dataframe", None)) or not callable(getattr(model, "kind_support", None)):
         raise TypeError("model must expose predict_dataframe and kind_support")
     support = {str(getattr(kind, "value", kind)): spec for kind, spec in model.kind_support().items()}
@@ -49,7 +66,13 @@ def _validate_occurrence_model(model):
     contextual_predict = getattr(model, "predict_contextual_peptides_dataframe", None)
     if not callable(contextual_predict):
         contextual_predict = None
-    return support, alleles, flank_model, contextual_predict
+    return _OccurrenceModelSpec(
+        model=model,
+        support=support,
+        alleles=alleles,
+        flank_model=flank_model,
+        contextual_predict=contextual_predict,
+    )
 
 
 def _normalize_occurrence_peptide_inputs(frame):
@@ -60,9 +83,9 @@ def _normalize_occurrence_peptide_inputs(frame):
     from .cached import coerce_peptide_input
     from .serialization import normalize_python_types
 
-    parsed_peptide_inputs = []
-    normalized_input_dicts = []
-    derived_identities = []
+    parsed_peptide_inputs: list[Any] = []
+    normalized_input_dicts: list[Any] = []
+    derived_identities: list[str] = []
     for peptide, raw_input in zip(frame.peptide.tolist(), frame["peptide_input"].tolist()):
         parsed = (
             coerce_peptide_input(raw_input)
@@ -127,9 +150,11 @@ def _partition_occurrence_indices(frame, *, use_flanks, has_flanks, genotypes, h
 
 
 def _validate_partition_predictions(
-    predicted, *, peptides, support, alleles, flank_model, n_flank, c_flank,
+    predicted, *, peptides, model_spec: _OccurrenceModelSpec, n_flank, c_flank,
 ):
     """Validate coverage, MHC scope, and flank compatibility for one predicted partition."""
+    support = model_spec.support
+    alleles = model_spec.alleles
     if predicted.empty:
         raise ValueError(f"Model returned no prediction for {peptides}")
     if not predicted.peptide.isin(peptides).all():
@@ -159,7 +184,7 @@ def _validate_partition_predictions(
         reported = predicted[column].dropna()
         if context is None:
             matches = reported.eq("")
-        elif flank_model:
+        elif model_spec.flank_model:
             matches = reported.map(
                 lambda value: isinstance(value, str) and (
                     context.endswith(value) if column == "n_flank" else context.startswith(value)
@@ -174,12 +199,8 @@ def _validate_partition_predictions(
 def _predict_occurrence_partition(
     inputs,
     *,
-    model,
-    contextual_predict,
+    model_spec: _OccurrenceModelSpec,
     parsed_peptide_inputs,
-    support,
-    alleles,
-    flank_model,
     n_flank,
     c_flank,
     genotype,
@@ -194,9 +215,9 @@ def _predict_occurrence_partition(
         if n_flank is None
         else dict(n_flanks=[n_flank] * len(peptides), c_flanks=[c_flank] * len(peptides))
     )
-    predict = contextual_predict or model.predict_dataframe
+    predict = model_spec.contextual_predict or model_spec.model.predict_dataframe
     if any(item is not None for item in partition_peptide_inputs):
-        if contextual_predict is not None:
+        if model_spec.contextual_predict is not None:
             kwargs["peptide_inputs"] = partition_peptide_inputs
             predicted = from_predictions(predict(peptides, **kwargs))
         else:
@@ -211,18 +232,18 @@ def _predict_occurrence_partition(
     _validate_partition_predictions(
         predicted,
         peptides=peptides,
-        support=support,
-        alleles=alleles,
-        flank_model=flank_model,
+        model_spec=model_spec,
         n_flank=n_flank,
         c_flank=c_flank,
     )
-    predicted["prediction_mhc_dependence"] = predicted.kind.map(lambda kind: support[kind]["mhc_dependence"])
+    predicted["prediction_mhc_dependence"] = predicted.kind.map(
+        lambda kind: model_spec.support[kind]["mhc_dependence"]
+    )
     predicted["prediction_flanks_supplied"] = bool(kwargs)
     if "allele_set" in predicted:
         reported = predicted.loc[predicted.prediction_mhc_dependence.eq("haplotype"), "allele_set"]
         if any(
-            value and value != format_allele_set(alleles)
+            value and value != format_allele_set(model_spec.alleles)
             for value in reported.map(
                 lambda value: "" if pd.isna(value) else format_allele_set(
                     canonical_allele_name(name) for name in split_allele_set(value)
@@ -232,7 +253,7 @@ def _predict_occurrence_partition(
             raise ValueError("Returned haplotype allele_set differs from the configured model")
     predicted["allele_set"] = np.where(
         predicted.prediction_mhc_dependence.eq("haplotype"),
-        format_allele_set(alleles),
+        format_allele_set(model_spec.alleles),
         genotype,
     )
     # Input context is authoritative; prediction values remain model-owned.
@@ -338,7 +359,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
     if reserved:
         raise ValueError(f"Occurrence input contains prediction columns: {sorted(reserved)}")
 
-    support, alleles, flank_model, contextual_predict = _validate_occurrence_model(model)
+    model_spec = _validate_occurrence_model(model)
     frame = _prepare_occurrence_context(frame)
     frame, parsed_peptide_inputs, has_peptide_input = _normalize_occurrence_peptide_inputs(frame)
 
@@ -352,16 +373,15 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
     if "peptide_length" in frame and not frame.peptide_length.eq(frame.peptide.str.len()).all():
         raise ValueError("peptide_length disagrees with peptide")
 
-    flank_dependent = flank_model or contextual_predict is not None
     has_flanks = (
         frame.n_flank.map(lambda value: isinstance(value, str))
         & frame.c_flank.map(lambda value: isinstance(value, str))
     )
-    if use_flanks and flank_dependent and not has_flanks.all():
+    if use_flanks and model_spec.flank_dependent and not has_flanks.all():
         raise ValueError("Flank-dependent prediction requires both flanks; set use_flanks=False explicitly")
     if predict_wt and "wt_peptide" in frame:
         frame = _prepare_wt_comparators(
-            frame, use_flanks=use_flanks, flank_dependent=flank_dependent,
+            frame, use_flanks=use_flanks, flank_dependent=model_spec.flank_dependent,
         )
 
     genotypes = frame.get("allele_set", pd.Series(None, index=frame.index, dtype=object)).map(
@@ -369,8 +389,8 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
             canonical_allele_name(name) for name in split_allele_set(value)
         )
     )
-    if any(spec["mhc_dependence"] == "haplotype" for spec in support.values()):
-        if any(genotype and genotype != format_allele_set(alleles) for genotype in genotypes):
+    if any(spec["mhc_dependence"] == "haplotype" for spec in model_spec.support.values()):
+        if any(genotype and genotype != format_allele_set(model_spec.alleles) for genotype in genotypes):
             raise ValueError("Haplotype occurrence allele_set must match the configured model")
 
     if on_miss is not None:
@@ -392,7 +412,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
                     getattr(model, "prediction_method_name", getattr(model, "predictor_name", type(model).__name__))
                 ),
                 predictor_version=str(getattr(model, "predictor_version", "")),
-                configured_alleles=alleles,
+                configured_alleles=model_spec.alleles,
                 use_flanks=use_flanks,
             ),
         )
@@ -408,12 +428,8 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
     expanded = [
         _predict_occurrence_partition(
             frame.iloc[indices],
-            model=model,
-            contextual_predict=contextual_predict,
+            model_spec=model_spec,
             parsed_peptide_inputs=parsed_peptide_inputs,
-            support=support,
-            alleles=alleles,
-            flank_model=flank_model,
             n_flank=n_flank,
             c_flank=c_flank,
             genotype=genotype,

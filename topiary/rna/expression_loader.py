@@ -7,7 +7,10 @@ numeric value columns.
 """
 
 import logging
+import lzma
 import os
+import zipfile
+import zlib
 
 import pandas as pd
 
@@ -35,8 +38,10 @@ def _read_tsv_header(filepath):
         return pd.read_csv(filepath, sep="\t", nrows=0).columns.tolist()
     except (
         OSError,
-        UnicodeDecodeError,
         ValueError,
+        zlib.error,
+        lzma.LZMAError,
+        zipfile.BadZipFile,
         pd.errors.EmptyDataError,
         pd.errors.ParserError,
     ) as exc:
