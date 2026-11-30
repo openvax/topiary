@@ -26,6 +26,24 @@ _FORMAT_DEFAULTS = {
 }
 
 
+def _read_tsv_header(filepath):
+    """Read column names from the first line of a tab-delimited file.
+
+    Returns ``None`` if the file cannot be opened or parsed as a TSV header.
+    """
+    try:
+        return pd.read_csv(filepath, sep="\t", nrows=0).columns.tolist()
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        pd.errors.EmptyDataError,
+        pd.errors.ParserError,
+    ) as exc:
+        logger.debug("Could not read TSV header from %s: %s", filepath, exc)
+        return None
+
+
 def detect_format(filepath):
     """Detect expression file format from filename and header.
 
@@ -44,22 +62,18 @@ def detect_format(filepath):
     if basename.endswith(".isoforms.results"):
         return "rsem_transcript"
 
+    header = _read_tsv_header(filepath)
+    if header is None:
+        return None
+
     # Check header for Kallisto
     if "abundance" in basename and basename.endswith(".tsv"):
-        try:
-            header = pd.read_csv(filepath, sep="\t", nrows=0).columns.tolist()
-            if "target_id" in header and "tpm" in header:
-                return "kallisto"
-        except Exception:
-            pass
+        if "target_id" in header and "tpm" in header:
+            return "kallisto"
 
     # Check header for Salmon (if not caught by .sf extension)
-    try:
-        header = pd.read_csv(filepath, sep="\t", nrows=0).columns.tolist()
-        if "Name" in header and "TPM" in header and "NumReads" in header:
-            return "salmon"
-    except Exception:
-        pass
+    if "Name" in header and "TPM" in header and "NumReads" in header:
+        return "salmon"
 
     return None
 

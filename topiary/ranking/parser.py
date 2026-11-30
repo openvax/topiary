@@ -102,6 +102,26 @@ _BEST_ALLELE_ACCESSOR_ALIASES = {
 }
 
 
+_SINGLE_CHAR_TOKENS: dict[str, str] = {
+    "+": "OP",
+    "-": "OP",
+    "*": "OP",
+    "/": "OP",
+    "<": "CMP",
+    ">": "CMP",
+    "|": "BOOLOP",
+    "&": "BOOLOP",
+    "~": "TILDE",
+    "(": "LPAREN",
+    ")": "RPAREN",
+    "[": "LBRACKET",
+    "]": "RBRACKET",
+    ".": "DOT",
+    ":": "COLON",
+    ",": "COMMA",
+}
+
+
 class _Tokenizer:
     """Tokenizer for the DSL."""
 
@@ -156,32 +176,12 @@ class _Tokenizer:
                     i += 2
                     continue
             c = text[i]
-            if c in '+-*/':
-                self.tokens.append(("OP", c))
-            elif c in '<>':
-                self.tokens.append(("CMP", c))
-            elif c in '|&':
-                self.tokens.append(("BOOLOP", c))
-            elif c == '~':
-                self.tokens.append(("TILDE", c))
-            elif c == '(':
-                self.tokens.append(("LPAREN", c))
-            elif c == ')':
-                self.tokens.append(("RPAREN", c))
-            elif c == '[':
-                self.tokens.append(("LBRACKET", c))
-            elif c == ']':
-                self.tokens.append(("RBRACKET", c))
-            elif c == '.':
-                self.tokens.append(("DOT", c))
-            elif c == ':':
-                self.tokens.append(("COLON", c))
-            elif c == ',':
-                self.tokens.append(("COMMA", c))
-            else:
+            token_type = _SINGLE_CHAR_TOKENS.get(c)
+            if token_type is None:
                 raise ValueError(
                     f"Unexpected character {c!r} at position {i} in {self.text!r}"
                 )
+            self.tokens.append((token_type, c))
             i += 1
         self.tokens.append(("EOF", None))
 
