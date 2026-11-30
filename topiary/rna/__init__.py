@@ -1,3 +1,5 @@
+"""RNA expression loaders for Salmon, Kallisto, RSEM, StringTie GTF, Cufflinks, and TSV/CSV."""
+
 from .cufflinks import (
     filter_cufflinks_status,
     load_cufflinks_dataframe,

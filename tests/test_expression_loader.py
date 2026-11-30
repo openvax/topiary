@@ -52,6 +52,35 @@ def test_detect_format_unknown():
     assert detect_format("random_file.txt") is None
 
 
+def test_detect_format_reads_header_once(tmp_path, monkeypatch):
+    path = tmp_path / "salmon_abundance.tsv"
+    path.write_text("Name\tLength\tEffectiveLength\tTPM\tNumReads\nT1\t100\t80\t1.0\t5\n")
+    calls = []
+    real_read_csv = pd.read_csv
+
+    def counting_read_csv(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_read_csv(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", counting_read_csv)
+    assert detect_format(str(path)) == "salmon"
+    assert len(calls) == 1
+
+
+def test_detect_format_logs_debug_on_unreadable_file(tmp_path, caplog):
+    missing = tmp_path / "does_not_exist.tsv"
+    with caplog.at_level("DEBUG", logger="topiary.rna.expression_loader"):
+        assert detect_format(str(missing)) is None
+    assert any("Could not read TSV header" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("suffix", [".tsv.gz", ".tsv.xz", ".tsv.zip"])
+def test_detect_format_returns_none_on_corrupt_compressed_file(tmp_path, suffix):
+    corrupt = tmp_path / f"corrupt{suffix}"
+    corrupt.write_bytes(b"not valid compressed payload")
+    assert detect_format(str(corrupt)) is None
+
+
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------

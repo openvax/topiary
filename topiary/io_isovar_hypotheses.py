@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 import gzip
 import json
 from pathlib import Path
@@ -181,6 +182,119 @@ def _edit_interval(value, field):
     return value
 
 
+def _validate_isovar_export_header(export, *, schemas, schema_error):
+    """Validate common Isovar JSON export envelope fields and return ``(sample, source)``."""
+    if not isinstance(export, dict) or export.get("schema") not in schemas:
+        raise ValueError(schema_error)
+    if export.get("interval_convention") != "zero_based_half_open":
+        raise ValueError("Isovar export requires zero_based_half_open intervals")
+    sample = _named(export.get("sample_id"), "sample_id")
+    source = _named(export.get("source"), "source")
+    if export.get("evidence_scope") != [sample, source]:
+        raise ValueError("Isovar evidence_scope must match sample_id and source")
+    return sample, source
+
+
+def _parse_hypothesis_translations(protein, common, export):
+    """Validate and expand one protein hypothesis's translation records into rows."""
+    translation_records: dict[str, str] = {}
+    stop = _flag(protein["ends_with_stop_codon"], "ends_with_stop_codon")
+    translations = protein["translations"]
+    if not isinstance(translations, list):
+        raise ValueError("Isovar translations must be a list")
+    # Only an empty list represents a protein-only hypothesis.
+    # A malformed element must never become an anonymous row.
+    rows = []
+    sequence = common["protein_hypothesis_sequence"]
+    for translation in translations or [{}]:
+        if not isinstance(translation, dict) or (translations and not translation):
+            raise ValueError("Isovar translation must be a nonempty mapping")
+        identity = translation.get("translation_id")
+        if translations:
+            identity = _named(identity, "translation_id")
+            # Compare the complete wire record, including metadata
+            # not projected into columns. JSON keeps true distinct
+            # from 1 and makes mapping key order irrelevant.
+            record = json.dumps(translation, sort_keys=True, allow_nan=False)
+            if identity in translation_records:
+                if record != translation_records[identity]:
+                    raise ValueError(f"Conflicting Isovar translation_id: {identity!r}")
+                continue
+            translation_records[identity] = record
+            _named(translation["nucleotide_sequence_id"], "nucleotide_sequence_id")
+            nucleotide = _named(translation["nucleotide_sequence"], "nucleotide_sequence")
+            for field in ("translated_interval", "variant_cdna_interval"):
+                _interval(translation[field], field, len(nucleotide))
+            _flag(translation["starts_at_annotated_start_codon"], "starts_at_annotated_start_codon")
+        full_protein = (
+            translation.get("starts_at_annotated_start_codon") is True
+            and protein["c_terminus"] == "stop_codon"
+            and stop is True
+        )
+        rows.append(dict(
+            common,
+            translation_id=identity,
+            nucleotide_sequence_id=translation.get("nucleotide_sequence_id"),
+            nucleotide_sequence=translation.get("nucleotide_sequence"),
+            protein_sequence=sequence if full_protein else None,
+            **_support_columns(translation.get("rna_support"), "translation", export),
+        ))
+    return rows
+
+
+def _parse_hypothesis_event(event, sample, source, export, event_ids):
+    """Validate one hypothesis event and return its projected rows."""
+    event_id = _named(event["event_id"], "event_id")
+    if event_id in event_ids:
+        raise ValueError(f"Duplicate Isovar event_id: {event_id!r}")
+    event_ids.add(event_id)
+    for allele in ("ref", "alt", "other", "total"):
+        normalize_isovar_rna_support(
+            event.get("allele_support", {}).get(allele),
+            evidence_sets=export["evidence_sets"],
+            evidence_scope=export["evidence_scope"],
+        )
+    complete = _flag(event["protein_hypotheses_complete"], "protein_hypotheses_complete")
+    passing = _flag(event["filters"]["passes_all_filters"], "passes_all_filters")
+    if not isinstance(event["protein_hypotheses"], list):
+        raise ValueError("Isovar protein_hypotheses must be a list")
+
+    rows = []
+    hypothesis_ids: set[str] = set()
+    for protein in event["protein_hypotheses"]:
+        hypothesis_id = _named(protein["hypothesis_id"], "hypothesis_id")
+        if hypothesis_id in hypothesis_ids:
+            raise ValueError(f"Duplicate Isovar hypothesis_id: {hypothesis_id!r}")
+        hypothesis_ids.add(hypothesis_id)
+        sequence = _named(protein["amino_acids"], "amino_acids")
+        rank = protein["isovar_rank"]
+        if type(rank) is not int or rank < 1:
+            raise ValueError("Isovar rank must be a positive integer")
+        interval = _interval(protein["mutation_interval"], "mutation_interval", len(sequence))
+        common = dict(
+            sample_name=sample,
+            event_id=event_id,
+            hypothesis_id=hypothesis_id,
+            isovar_protein_sequence_id=_named(
+                protein["protein_sequence_id"], "protein_sequence_id"
+            ),
+            protein_hypothesis_sequence=sequence,
+            isovar_rank=rank,
+            representative=_flag(protein["representative"], "representative"),
+            n_terminus=protein["n_terminus"],
+            c_terminus=protein["c_terminus"],
+            mutation_start=interval[0],
+            mutation_end=interval[1],
+            protein_hypotheses_complete=complete,
+            protein_sequence_limit=event["protein_sequence_limit"],
+            passes_all_filters=passing,
+            isovar_source=source,
+            **_support_columns(protein["rna_support"], "protein", export),
+        )
+        rows.extend(_parse_hypothesis_translations(protein, common, export))
+    return rows
+
+
 def read_isovar_hypotheses(
     data: str | PathLike[str] | Mapping[str, Any], *, tag: str | None = None,
 ) -> TopiaryResult:
@@ -249,93 +363,434 @@ def read_isovar_hypotheses(
     fields. Selecting alternatives for prediction is a separate explicit step.
     """
     export, label = _load_export(data)
-    if not isinstance(export, dict) or export.get("schema") not in _SCHEMAS:
-        raise ValueError("Expected isovar.protein_hypotheses.v1 or v2 JSON export")
-    if export.get("interval_convention") != "zero_based_half_open":
-        raise ValueError("Isovar export requires zero_based_half_open intervals")
-    sample = _named(export.get("sample_id"), "sample_id")
-    source = _named(export.get("source"), "source")
-    if export.get("evidence_scope") != [sample, source]:
-        raise ValueError("Isovar evidence_scope must match sample_id and source")
+    sample, source = _validate_isovar_export_header(
+        export,
+        schemas=_SCHEMAS,
+        schema_error="Expected isovar.protein_hypotheses.v1 or v2 JSON export",
+    )
     if not isinstance(export.get("events"), list) or not isinstance(export.get("evidence_sets"), dict):
         raise ValueError("Isovar export requires events and evidence_sets")
-    rows, event_ids = [], set()
+    rows: list[dict[str, Any]] = []
+    event_ids: set[str] = set()
     try:
         for event in export["events"]:
-            event_id = _named(event["event_id"], "event_id")
-            if event_id in event_ids:
-                raise ValueError(f"Duplicate Isovar event_id: {event_id!r}")
-            event_ids.add(event_id)
-            for allele in ("ref", "alt", "other", "total"):
-                normalize_isovar_rna_support(event.get("allele_support", {}).get(allele),
-                                            evidence_sets=export["evidence_sets"],
-                                            evidence_scope=export["evidence_scope"])
-            complete = _flag(event["protein_hypotheses_complete"], "protein_hypotheses_complete")
-            passing = _flag(event["filters"]["passes_all_filters"], "passes_all_filters")
-            hypothesis_ids = set()
-            if not isinstance(event["protein_hypotheses"], list):
-                raise ValueError("Isovar protein_hypotheses must be a list")
-            for protein in event["protein_hypotheses"]:
-                hypothesis_id = _named(protein["hypothesis_id"], "hypothesis_id")
-                if hypothesis_id in hypothesis_ids:
-                    raise ValueError(f"Duplicate Isovar hypothesis_id: {hypothesis_id!r}")
-                hypothesis_ids.add(hypothesis_id)
-                sequence = _named(protein["amino_acids"], "amino_acids")
-                rank = protein["isovar_rank"]
-                if type(rank) is not int or rank < 1:
-                    raise ValueError("Isovar rank must be a positive integer")
-                interval = _interval(protein["mutation_interval"], "mutation_interval", len(sequence))
-                common = dict(
-                    sample_name=sample, event_id=event_id, hypothesis_id=hypothesis_id,
-                    isovar_protein_sequence_id=_named(protein["protein_sequence_id"], "protein_sequence_id"),
-                    protein_hypothesis_sequence=sequence, isovar_rank=rank,
-                    representative=_flag(protein["representative"], "representative"), n_terminus=protein["n_terminus"],
-                    c_terminus=protein["c_terminus"], mutation_start=interval[0], mutation_end=interval[1],
-                    protein_hypotheses_complete=complete,
-                    protein_sequence_limit=event["protein_sequence_limit"],
-                    passes_all_filters=passing, isovar_source=source,
-                    **_support_columns(protein["rna_support"], "protein", export),
-                )
-                translation_records: dict[str, str] = {}
-                stop = _flag(protein["ends_with_stop_codon"], "ends_with_stop_codon")
-                if not isinstance(protein["translations"], list):
-                    raise ValueError("Isovar translations must be a list")
-                # Only an empty list represents a protein-only hypothesis.
-                # A malformed element must never become an anonymous row.
-                translations = protein["translations"]
-                for translation in translations or [{}]:
-                    if not isinstance(translation, dict) or (translations and not translation):
-                        raise ValueError("Isovar translation must be a nonempty mapping")
-                    identity = translation.get("translation_id")
-                    if translations:
-                        identity = _named(identity, "translation_id")
-                        # Compare the complete wire record, including metadata
-                        # not projected into columns. JSON keeps true distinct
-                        # from 1 and makes mapping key order irrelevant.
-                        record = json.dumps(translation, sort_keys=True, allow_nan=False)
-                        if identity in translation_records:
-                            if record != translation_records[identity]:
-                                raise ValueError(f"Conflicting Isovar translation_id: {identity!r}")
-                            continue
-                        translation_records[identity] = record
-                        _named(translation["nucleotide_sequence_id"], "nucleotide_sequence_id")
-                        nucleotide = _named(translation["nucleotide_sequence"], "nucleotide_sequence")
-                        for field in ("translated_interval", "variant_cdna_interval"):
-                            _interval(translation[field], field, len(nucleotide))
-                        _flag(translation["starts_at_annotated_start_codon"], "starts_at_annotated_start_codon")
-                    full_protein = (translation.get("starts_at_annotated_start_codon") is True
-                                    and protein["c_terminus"] == "stop_codon" and stop is True)
-                    rows.append(dict(
-                        common, translation_id=identity,
-                        nucleotide_sequence_id=translation.get("nucleotide_sequence_id"),
-                        nucleotide_sequence=translation.get("nucleotide_sequence"),
-                        protein_sequence=sequence if full_protein else None,
-                        **_support_columns(translation.get("rna_support"), "translation", export),
-                    ))
+            rows.extend(_parse_hypothesis_event(event, sample, source, export, event_ids))
     except (KeyError, TypeError) as error:
         raise ValueError(f"Malformed Isovar hypothesis export: {error}") from error
     return TopiaryResult(pd.DataFrame(rows, columns=_COLUMNS), sources=[tag or label],
                          extra={"isovar_hypotheses": export})
+
+
+def _parse_patient_background_reference(pair):
+    """Validate optional reference transcript window on a patient-background pair."""
+    reference = pair["reference"]
+    reference_values: dict[str, Any] = dict(
+        reference_nucleotide_sequence_id=None,
+        reference_nucleotide_sequence=None,
+        reference_cdna_interval=None,
+    )
+    if reference is None:
+        return reference_values, None, None
+    if not isinstance(reference, Mapping):
+        raise ValueError("Isovar patient-background reference must be a mapping")
+    if reference["transcript_id"] != pair["transcript_id"]:
+        raise ValueError("Inconsistent Isovar reference transcript_id")
+    reference_nucleotide = _named(
+        reference["nucleotide_sequence"], "reference nucleotide_sequence"
+    )
+    reference_interval = _edit_interval(
+        reference["cdna_interval"], "reference cdna_interval"
+    )
+    if reference_interval[1] - reference_interval[0] != len(reference_nucleotide):
+        raise ValueError("Inconsistent Isovar reference cDNA length")
+    reference_values.update(
+        reference_nucleotide_sequence_id=_named(
+            reference["sequence_id"], "reference sequence_id"
+        ),
+        reference_nucleotide_sequence=reference_nucleotide,
+        # Transcript coordinates are absolute and need not start at zero.
+        reference_cdna_interval=reference_interval,
+    )
+    return reference_values, reference_nucleotide, reference_interval
+
+
+def _parse_patient_background_baseline(baseline, state, export):
+    """Validate optional patient-background baseline coding window and support."""
+    background_values: dict[str, Any] = dict(
+        patient_background_nucleotide_sequence_id=None,
+        patient_background_nucleotide_sequence=None,
+        patient_background_coding_interval=None,
+        patient_background_available_coding_interval=None,
+        patient_background_sequence=None,
+        patient_background_ends_with_stop_codon=None,
+        patient_background_trailing_incomplete_codon_bases=None,
+        patient_background_construction=None,
+        patient_background_observation=None,
+        patient_background_reference_allele_phase=None,
+        patient_background_normal_tissue_observed=None,
+        patient_background_translation_observed=None,
+        patient_background_reference_allele_coding_support=None,
+    )
+    if baseline is None:
+        return background_values, None
+
+    background_nucleotide = _named(
+        baseline["nucleotide_sequence"],
+        "patient-background nucleotide_sequence",
+    )
+    background_interval, background_stop = _translation_window(
+        background_nucleotide,
+        baseline["coding_interval"],
+        baseline["protein_sequence"],
+        baseline["ends_with_stop_codon"],
+        "patient-background",
+        allow_empty=state == "zero_length_baseline",
+    )
+    if (state == "zero_length_baseline") != (baseline["protein_sequence"] == ""):
+        raise ValueError("Inconsistent Isovar zero-length baseline state")
+    available = _interval(
+        baseline["available_coding_interval"],
+        "patient-background available_coding_interval",
+        len(background_nucleotide),
+    )
+    if available[0] != background_interval[0] or background_interval[1] > available[1]:
+        raise ValueError("Inconsistent Isovar patient-background available interval")
+    trailing = baseline["trailing_incomplete_codon_bases"]
+    if type(trailing) is not int or trailing not in (0, 1, 2):
+        raise ValueError("Invalid Isovar patient-background incomplete codon count")
+    if background_stop and trailing:
+        raise ValueError(
+            "Stopped Isovar patient-background cannot have an incomplete codon"
+        )
+    observation = baseline["observation"]
+    background_phase = baseline["reference_allele_phase"]
+    observed_phases = ("single_original_read_span", "allele_observation_span")
+    if (
+        baseline["construction"] != "transcript_cdna_somatic_reversion"
+        or observation not in ("computed_only", "reference_allele_rna_span")
+        or background_phase not in (
+            *observed_phases, "assembly_only", "incomplete_rna_coverage"
+        )
+        or (observation == "reference_allele_rna_span")
+        != (background_phase in observed_phases)
+        or baseline["normal_tissue_observed"] is not False
+        or baseline["translation_observed"] is not False
+    ):
+        raise ValueError("Invalid Isovar patient-background evidence state")
+    background_coding = _coding_support(
+        baseline["reference_allele_coding_support"],
+        "patient-background reference-allele coding_support",
+        len(background_nucleotide),
+        export,
+    )
+    if background_coding["coding_interval"] != background_interval:
+        raise ValueError("Inconsistent Isovar patient-background coding intervals")
+    if background_phase != _coding_phase(background_coding):
+        raise ValueError(
+            "Inconsistent Isovar patient-background reference-allele phase"
+        )
+    background_values.update(
+        patient_background_nucleotide_sequence_id=_named(
+            baseline["nucleotide_sequence_id"],
+            "patient-background nucleotide_sequence_id",
+        ),
+        patient_background_nucleotide_sequence=background_nucleotide,
+        patient_background_coding_interval=background_interval,
+        patient_background_available_coding_interval=available,
+        patient_background_sequence=baseline["protein_sequence"],
+        patient_background_ends_with_stop_codon=background_stop,
+        patient_background_trailing_incomplete_codon_bases=trailing,
+        patient_background_construction=baseline["construction"],
+        patient_background_observation=observation,
+        patient_background_reference_allele_phase=background_phase,
+        patient_background_normal_tissue_observed=False,
+        patient_background_translation_observed=False,
+        patient_background_reference_allele_coding_support=background_coding,
+    )
+    return background_values, background_nucleotide
+
+
+def _validate_patient_background_edits(
+    pair,
+    *,
+    policy,
+    mutant_nucleotide,
+    reference_nucleotide,
+    reference_interval,
+    baseline,
+    background_nucleotide,
+):
+    """Validate positioned transcript edits against reference, mutant, and baseline."""
+    removed = _edit_records(pair["removed_edits"], "removed_edits")
+    retained = _edit_records(pair["retained_edits"], "retained_edits")
+    allowed_origins = {
+        "nominated_variant", "co_somatic_variant",
+        "germline_variant", "unexplained",
+    }
+    if any(edit["origin"] not in allowed_origins for edit in (*removed, *retained)):
+        raise ValueError("Invalid Isovar patient-background edit origin")
+    for edit in (*removed, *retained):
+        if edit["observed_interval"][1] > len(mutant_nucleotide):
+            raise ValueError("Isovar edit lies outside mutant nucleotide sequence")
+        if (
+            reference_interval is not None
+            and not (
+                reference_interval[0]
+                <= edit["cdna_interval"][0]
+                <= edit["cdna_interval"][1]
+                <= reference_interval[1]
+            )
+        ):
+            raise ValueError("Isovar edit lies outside reference cDNA interval")
+
+    if reference_nucleotide is None or reference_interval is None:
+        if baseline is not None or removed or retained:
+            raise ValueError(
+                "Isovar baseline and positioned edits require a reference window"
+            )
+    else:
+        cursor = reference_interval[0]
+        replayed = ""
+        positioned = sorted((*removed, *retained), key=lambda edit: edit["cdna_interval"])
+        for edit in positioned:
+            begin, end = edit["cdna_interval"]
+            if begin < cursor:
+                raise ValueError("Overlapping Isovar transcript edits")
+            replayed += reference_nucleotide[
+                cursor - reference_interval[0]:begin - reference_interval[0]
+            ]
+            replayed += edit["alt_bases"]
+            cursor = end
+        replayed += reference_nucleotide[cursor - reference_interval[0]:]
+        if replayed != mutant_nucleotide:
+            raise ValueError(
+                "Isovar transcript edits do not reproduce mutant nucleotide sequence"
+            )
+
+    if baseline is not None:
+        if sum(edit["origin"] == "nominated_variant" for edit in removed) != 1:
+            raise ValueError("Isovar baseline must remove one nominated variant")
+        removable = (
+            {"nominated_variant"}
+            if policy == "focal"
+            else {"nominated_variant", "co_somatic_variant"}
+        )
+        if (
+            any(edit["origin"] not in removable for edit in removed)
+            or any(edit["origin"] in removable for edit in retained)
+        ):
+            raise ValueError("Inconsistent Isovar removed and retained edits")
+        reverted = mutant_nucleotide
+        for edit in reversed(removed):
+            begin, end = edit["observed_interval"]
+            reverted = reverted[:begin] + edit["reference_bases"] + reverted[end:]
+        if reverted != background_nucleotide:
+            raise ValueError(
+                "Isovar removed edits do not reproduce patient-background sequence"
+            )
+    return removed, retained
+
+
+@dataclass(frozen=True)
+class _PatientBackgroundEventContext:
+    """Validated export- and event-level context shared across patient-background pairs."""
+
+    sample: str
+    source: str
+    policy: str
+    export: Mapping[str, Any]
+    event_id: str
+    complete: bool | None
+    limit: int | None
+    phased: list[str]
+    variant: Mapping[str, Any]
+
+
+def _parse_patient_background_pair(
+    pair: Any,
+    context: _PatientBackgroundEventContext,
+    pair_ids: dict[str, tuple[str, Mapping[str, Any]]],
+) -> dict[str, Any] | None:
+    """Validate one patient-background pair and return its row dict or ``None`` if duplicate."""
+    if not isinstance(pair, Mapping):
+        raise ValueError("Isovar patient-background pair must be a mapping")
+    pair_id = _named(pair["pair_id"], "pair_id")
+    if pair_id in pair_ids:
+        if pair_ids[pair_id] != (context.event_id, pair):
+            raise ValueError(f"Conflicting Isovar pair_id: {pair_id!r}")
+        return None
+    pair_ids[pair_id] = (context.event_id, pair)
+    if pair["baseline_policy"] != context.policy:
+        raise ValueError("Inconsistent Isovar patient-background baseline_policy")
+    state = pair["state"]
+    if state not in ("paired", "zero_length_baseline", "unavailable"):
+        raise ValueError("Invalid Isovar patient-background pair state")
+    reason, baseline = pair["reason"], pair["baseline"]
+    if state == "unavailable":
+        _named(reason, "unavailable reason")
+        if baseline is not None:
+            raise ValueError("Unavailable Isovar pair cannot have a baseline")
+    elif reason is not None or not isinstance(baseline, Mapping):
+        raise ValueError("Available Isovar pair requires a baseline and no reason")
+
+    strand = pair["strand"]
+    table = pair["translation_table"]
+    if strand not in ("+", "-") or type(table) is not int or table < 1:
+        raise ValueError("Invalid Isovar strand or translation_table")
+    mutant = pair["mutant"]
+    if not isinstance(mutant, Mapping):
+        raise ValueError("Isovar patient-background mutant must be a mapping")
+    mutant_nucleotide = _named(
+        mutant["nucleotide_sequence"], "mutant nucleotide_sequence"
+    )
+    mutant_interval, mutant_stop = _translation_window(
+        mutant_nucleotide,
+        mutant["coding_interval"],
+        mutant["protein_sequence"],
+        mutant["ends_with_stop_codon"],
+        "mutant",
+    )
+    mutant_support = normalize_isovar_rna_support(
+        mutant["rna_support"],
+        evidence_sets=context.export["evidence_sets"],
+        evidence_scope=context.export["evidence_scope"],
+    )
+    mutant_coding = _coding_support(
+        mutant["coding_support"],
+        "mutant coding_support",
+        len(mutant_nucleotide),
+        context.export,
+    )
+    if mutant_coding["coding_interval"] != mutant_interval:
+        raise ValueError("Inconsistent Isovar mutant coding intervals")
+    phase = pair["phase"]
+    if (
+        not isinstance(phase, Mapping)
+        or phase.get("state") not in (
+            "single_original_read_span",
+            "allele_observation_span",
+            "assembly_only",
+            "incomplete_rna_coverage",
+        )
+        or phase.get("scope") != "the_mutant_coding_window"
+        or phase.get("normal_tissue_observed") is not False
+    ):
+        raise ValueError("Invalid Isovar patient-background mutant phase")
+    if phase["state"] != _coding_phase(mutant_coding):
+        raise ValueError("Inconsistent Isovar patient-background mutant phase")
+    if pair["translation_observed"] is not False:
+        raise ValueError("Isovar mutant translation_observed must be false")
+
+    reference_values, reference_nucleotide, reference_interval = (
+        _parse_patient_background_reference(pair)
+    )
+    background_values, background_nucleotide = _parse_patient_background_baseline(
+        baseline, state, context.export
+    )
+    removed, retained = _validate_patient_background_edits(
+        pair,
+        policy=context.policy,
+        mutant_nucleotide=mutant_nucleotide,
+        reference_nucleotide=reference_nucleotide,
+        reference_interval=reference_interval,
+        baseline=baseline,
+        background_nucleotide=background_nucleotide,
+    )
+
+    if baseline is None:
+        protein_comparison = "unavailable"
+    elif mutant["protein_sequence"] == baseline["protein_sequence"]:
+        protein_comparison = "identical"
+    else:
+        protein_comparison = "amino_acid_divergent"
+
+    return dict(
+        sample_name=context.sample,
+        event_id=context.event_id,
+        pair_id=pair_id,
+        hypothesis_id=_named(pair["hypothesis_id"], "hypothesis_id"),
+        translation_id=_named(pair["translation_id"], "translation_id"),
+        transcript_id=_named(pair["transcript_id"], "transcript_id"),
+        baseline_policy=context.policy,
+        pair_state=state,
+        pair_reason=reason,
+        patient_background_protein_comparison=protein_comparison,
+        strand=strand,
+        translation_table=table,
+        protein_hypotheses_complete=context.complete,
+        protein_sequence_limit=context.limit,
+        phased_variants_in_supporting_reads=deepcopy(context.phased),
+        isovar_variant=deepcopy(dict(context.variant)),
+        isovar_source=context.source,
+        nucleotide_sequence_id=_named(
+            mutant["nucleotide_sequence_id"], "mutant nucleotide_sequence_id"
+        ),
+        nucleotide_sequence=mutant_nucleotide,
+        mutant_coding_interval=mutant_interval,
+        protein_hypothesis_sequence=mutant["protein_sequence"],
+        mutant_ends_with_stop_codon=mutant_stop,
+        mutant_phase=phase["state"],
+        mutant_phase_scope=phase["scope"],
+        mutant_normal_tissue_observed=False,
+        mutant_translation_observed=False,
+        mutant_rna_support=mutant_support,
+        mutant_coding_support=mutant_coding,
+        removed_edits=removed,
+        retained_edits=retained,
+        **reference_values,
+        **background_values,
+        **_support_columns(mutant_support, "mutant", context.export),
+    )
+
+
+def _parse_patient_background_event(event, *, sample, source, policy, export, event_ids, pair_ids):
+    """Validate one patient-background event and return its projected pair rows."""
+    if not isinstance(event, Mapping):
+        raise ValueError("Isovar patient-background event must be a mapping")
+    event_id = _named(event["event_id"], "event_id")
+    if event_id in event_ids:
+        raise ValueError(f"Duplicate Isovar event_id: {event_id!r}")
+    event_ids.add(event_id)
+    pairs = event["pairs"]
+    if not isinstance(pairs, list):
+        raise ValueError("Isovar patient-background pairs must be a list")
+    expected_event_state = "retained" if pairs else "no_protein_hypotheses"
+    if event["state"] != expected_event_state:
+        raise ValueError("Inconsistent Isovar patient-background event state")
+    complete = _flag(event["protein_hypotheses_complete"], "protein_hypotheses_complete")
+    limit = event["protein_sequence_limit"]
+    # Isovar records 0 for an unlimited creator; None means the
+    # creator settings were not recorded. Preserve that distinction.
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("Isovar protein_sequence_limit must be nonnegative or null")
+    phased = event["phased_variants_in_supporting_reads"]
+    if (
+        not isinstance(phased, list)
+        or any(not isinstance(value, str) or not value for value in phased)
+        or len(phased) != len(set(phased))
+    ):
+        raise ValueError("Invalid Isovar phased_variants_in_supporting_reads")
+    variant = event["variant"]
+    if not isinstance(variant, Mapping):
+        raise ValueError("Isovar patient-background variant must be a mapping")
+
+    context = _PatientBackgroundEventContext(
+        sample=sample,
+        source=source,
+        policy=policy,
+        export=export,
+        event_id=event_id,
+        complete=complete,
+        limit=limit,
+        phased=phased,
+        variant=variant,
+    )
+    rows = []
+    for pair in pairs:
+        row = _parse_patient_background_pair(pair, context, pair_ids)
+        if row is not None:
+            rows.append(row)
+    return rows
 
 
 def read_isovar_patient_background_pairs(
@@ -390,309 +845,38 @@ def read_isovar_patient_background_pairs(
     tissue, protein expression or immunogenicity.
     """
     export, label = _load_export(data)
-    if (not isinstance(export, dict)
-            or export.get("schema") != _PATIENT_BACKGROUND_SCHEMA):
-        raise ValueError(f"Expected {_PATIENT_BACKGROUND_SCHEMA} JSON export")
-    if export.get("interval_convention") != "zero_based_half_open":
-        raise ValueError("Isovar export requires zero_based_half_open intervals")
-    sample = _named(export.get("sample_id"), "sample_id")
-    source = _named(export.get("source"), "source")
-    if export.get("evidence_scope") != [sample, source]:
-        raise ValueError("Isovar evidence_scope must match sample_id and source")
+    sample, source = _validate_isovar_export_header(
+        export,
+        schemas=(_PATIENT_BACKGROUND_SCHEMA,),
+        schema_error=f"Expected {_PATIENT_BACKGROUND_SCHEMA} JSON export",
+    )
     policy = export.get("baseline_policy")
     if policy not in ("focal", "supplied_somatic_haplotype"):
         raise ValueError("Invalid Isovar patient-background baseline_policy")
-    if (not isinstance(export.get("events"), list)
-            or not isinstance(export.get("evidence_sets"), Mapping)
-            or not isinstance(export.get("supplied_variants"), Mapping)):
+    if (
+        not isinstance(export.get("events"), list)
+        or not isinstance(export.get("evidence_sets"), Mapping)
+        or not isinstance(export.get("supplied_variants"), Mapping)
+    ):
         raise ValueError(
             "Isovar patient-background export requires events, evidence_sets "
-            "and supplied_variants")
+            "and supplied_variants"
+        )
 
-    rows, event_ids = [], set()
+    rows: list[dict[str, Any]] = []
+    event_ids: set[str] = set()
     pair_ids: dict[str, tuple[str, Mapping[str, Any]]] = {}
     try:
         for event in export["events"]:
-            if not isinstance(event, Mapping):
-                raise ValueError("Isovar patient-background event must be a mapping")
-            event_id = _named(event["event_id"], "event_id")
-            if event_id in event_ids:
-                raise ValueError(f"Duplicate Isovar event_id: {event_id!r}")
-            event_ids.add(event_id)
-            pairs = event["pairs"]
-            if not isinstance(pairs, list):
-                raise ValueError("Isovar patient-background pairs must be a list")
-            expected_event_state = "retained" if pairs else "no_protein_hypotheses"
-            if event["state"] != expected_event_state:
-                raise ValueError("Inconsistent Isovar patient-background event state")
-            complete = _flag(
-                event["protein_hypotheses_complete"], "protein_hypotheses_complete")
-            limit = event["protein_sequence_limit"]
-            # Isovar records 0 for an unlimited creator; None means the
-            # creator settings were not recorded. Preserve that distinction.
-            if limit is not None and (type(limit) is not int or limit < 0):
-                raise ValueError("Isovar protein_sequence_limit must be nonnegative or null")
-            phased = event["phased_variants_in_supporting_reads"]
-            if (not isinstance(phased, list)
-                    or any(not isinstance(value, str) or not value for value in phased)
-                    or len(phased) != len(set(phased))):
-                raise ValueError("Invalid Isovar phased_variants_in_supporting_reads")
-            variant = event["variant"]
-            if not isinstance(variant, Mapping):
-                raise ValueError("Isovar patient-background variant must be a mapping")
-
-            for pair in pairs:
-                if not isinstance(pair, Mapping):
-                    raise ValueError("Isovar patient-background pair must be a mapping")
-                pair_id = _named(pair["pair_id"], "pair_id")
-                if pair_id in pair_ids:
-                    if pair_ids[pair_id] != (event_id, pair):
-                        raise ValueError(f"Conflicting Isovar pair_id: {pair_id!r}")
-                    continue
-                pair_ids[pair_id] = (event_id, pair)
-                if pair["baseline_policy"] != policy:
-                    raise ValueError("Inconsistent Isovar patient-background baseline_policy")
-                state = pair["state"]
-                if state not in ("paired", "zero_length_baseline", "unavailable"):
-                    raise ValueError("Invalid Isovar patient-background pair state")
-                reason, baseline = pair["reason"], pair["baseline"]
-                if state == "unavailable":
-                    _named(reason, "unavailable reason")
-                    if baseline is not None:
-                        raise ValueError("Unavailable Isovar pair cannot have a baseline")
-                elif reason is not None or not isinstance(baseline, Mapping):
-                    raise ValueError("Available Isovar pair requires a baseline and no reason")
-
-                strand = pair["strand"]
-                table = pair["translation_table"]
-                if strand not in ("+", "-") or type(table) is not int or table < 1:
-                    raise ValueError("Invalid Isovar strand or translation_table")
-                mutant = pair["mutant"]
-                if not isinstance(mutant, Mapping):
-                    raise ValueError("Isovar patient-background mutant must be a mapping")
-                mutant_nucleotide = _named(
-                    mutant["nucleotide_sequence"], "mutant nucleotide_sequence")
-                mutant_interval, mutant_stop = _translation_window(
-                    mutant_nucleotide, mutant["coding_interval"],
-                    mutant["protein_sequence"], mutant["ends_with_stop_codon"], "mutant")
-                mutant_support = normalize_isovar_rna_support(
-                    mutant["rna_support"], evidence_sets=export["evidence_sets"],
-                    evidence_scope=export["evidence_scope"])
-                mutant_coding = _coding_support(
-                    mutant["coding_support"], "mutant coding_support",
-                    len(mutant_nucleotide), export)
-                if mutant_coding["coding_interval"] != mutant_interval:
-                    raise ValueError("Inconsistent Isovar mutant coding intervals")
-                phase = pair["phase"]
-                if (not isinstance(phase, Mapping)
-                        or phase.get("state") not in (
-                            "single_original_read_span", "allele_observation_span",
-                            "assembly_only", "incomplete_rna_coverage")
-                        or phase.get("scope") != "the_mutant_coding_window"
-                        or phase.get("normal_tissue_observed") is not False):
-                    raise ValueError("Invalid Isovar patient-background mutant phase")
-                if phase["state"] != _coding_phase(mutant_coding):
-                    raise ValueError("Inconsistent Isovar patient-background mutant phase")
-                if pair["translation_observed"] is not False:
-                    raise ValueError("Isovar mutant translation_observed must be false")
-
-                reference = pair["reference"]
-                reference_values = dict(
-                    reference_nucleotide_sequence_id=None,
-                    reference_nucleotide_sequence=None,
-                    reference_cdna_interval=None,
-                )
-                if reference is not None:
-                    if not isinstance(reference, Mapping):
-                        raise ValueError("Isovar patient-background reference must be a mapping")
-                    if reference["transcript_id"] != pair["transcript_id"]:
-                        raise ValueError("Inconsistent Isovar reference transcript_id")
-                    reference_nucleotide = _named(
-                        reference["nucleotide_sequence"], "reference nucleotide_sequence")
-                    reference_interval = _edit_interval(
-                        reference["cdna_interval"], "reference cdna_interval")
-                    if reference_interval[1] - reference_interval[0] != len(reference_nucleotide):
-                        raise ValueError("Inconsistent Isovar reference cDNA length")
-                    reference_values.update(
-                        reference_nucleotide_sequence_id=_named(
-                            reference["sequence_id"], "reference sequence_id"),
-                        reference_nucleotide_sequence=reference_nucleotide,
-                        # Transcript coordinates are absolute and need not start at zero.
-                        reference_cdna_interval=reference_interval,
-                    )
-
-                background_values: dict[str, Any] = dict(
-                    patient_background_nucleotide_sequence_id=None,
-                    patient_background_nucleotide_sequence=None,
-                    patient_background_coding_interval=None,
-                    patient_background_available_coding_interval=None,
-                    patient_background_sequence=None,
-                    patient_background_ends_with_stop_codon=None,
-                    patient_background_trailing_incomplete_codon_bases=None,
-                    patient_background_construction=None,
-                    patient_background_observation=None,
-                    patient_background_reference_allele_phase=None,
-                    patient_background_normal_tissue_observed=None,
-                    patient_background_translation_observed=None,
-                    patient_background_reference_allele_coding_support=None,
-                )
-                if baseline is not None:
-                    background_nucleotide = _named(
-                        baseline["nucleotide_sequence"],
-                        "patient-background nucleotide_sequence")
-                    background_interval, background_stop = _translation_window(
-                        background_nucleotide, baseline["coding_interval"],
-                        baseline["protein_sequence"], baseline["ends_with_stop_codon"],
-                        "patient-background", allow_empty=state == "zero_length_baseline")
-                    if ((state == "zero_length_baseline")
-                            != (baseline["protein_sequence"] == "")):
-                        raise ValueError("Inconsistent Isovar zero-length baseline state")
-                    available = _interval(
-                        baseline["available_coding_interval"],
-                        "patient-background available_coding_interval",
-                        len(background_nucleotide))
-                    if (available[0] != background_interval[0]
-                            or background_interval[1] > available[1]):
-                        raise ValueError(
-                            "Inconsistent Isovar patient-background available interval")
-                    trailing = baseline["trailing_incomplete_codon_bases"]
-                    if type(trailing) is not int or trailing not in (0, 1, 2):
-                        raise ValueError(
-                            "Invalid Isovar patient-background incomplete codon count")
-                    if background_stop and trailing:
-                        raise ValueError(
-                            "Stopped Isovar patient-background cannot have an incomplete codon")
-                    observation = baseline["observation"]
-                    background_phase = baseline["reference_allele_phase"]
-                    observed_phases = (
-                        "single_original_read_span", "allele_observation_span")
-                    if (baseline["construction"] != "transcript_cdna_somatic_reversion"
-                            or observation not in (
-                                "computed_only", "reference_allele_rna_span")
-                            or background_phase not in (
-                                *observed_phases, "assembly_only",
-                                "incomplete_rna_coverage")
-                            or (observation == "reference_allele_rna_span")
-                            != (background_phase in observed_phases)
-                            or baseline["normal_tissue_observed"] is not False
-                            or baseline["translation_observed"] is not False):
-                        raise ValueError("Invalid Isovar patient-background evidence state")
-                    background_coding = _coding_support(
-                        baseline["reference_allele_coding_support"],
-                        "patient-background reference-allele coding_support",
-                        len(background_nucleotide), export)
-                    if background_coding["coding_interval"] != background_interval:
-                        raise ValueError(
-                            "Inconsistent Isovar patient-background coding intervals")
-                    if background_phase != _coding_phase(background_coding):
-                        raise ValueError(
-                            "Inconsistent Isovar patient-background reference-allele phase")
-                    background_values.update(
-                        patient_background_nucleotide_sequence_id=_named(
-                            baseline["nucleotide_sequence_id"],
-                            "patient-background nucleotide_sequence_id"),
-                        patient_background_nucleotide_sequence=background_nucleotide,
-                        patient_background_coding_interval=background_interval,
-                        patient_background_available_coding_interval=available,
-                        patient_background_sequence=baseline["protein_sequence"],
-                        patient_background_ends_with_stop_codon=background_stop,
-                        patient_background_trailing_incomplete_codon_bases=trailing,
-                        patient_background_construction=baseline["construction"],
-                        patient_background_observation=observation,
-                        patient_background_reference_allele_phase=background_phase,
-                        patient_background_normal_tissue_observed=False,
-                        patient_background_translation_observed=False,
-                        patient_background_reference_allele_coding_support=background_coding,
-                    )
-
-                removed = _edit_records(pair["removed_edits"], "removed_edits")
-                retained = _edit_records(pair["retained_edits"], "retained_edits")
-                allowed_origins = {
-                    "nominated_variant", "co_somatic_variant",
-                    "germline_variant", "unexplained",
-                }
-                if any(edit["origin"] not in allowed_origins
-                       for edit in (*removed, *retained)):
-                    raise ValueError("Invalid Isovar patient-background edit origin")
-                for edit in (*removed, *retained):
-                    if edit["observed_interval"][1] > len(mutant_nucleotide):
-                        raise ValueError("Isovar edit lies outside mutant nucleotide sequence")
-                    if (reference is not None
-                            and not (reference_interval[0] <= edit["cdna_interval"][0]
-                                     <= edit["cdna_interval"][1]
-                                     <= reference_interval[1])):
-                        raise ValueError("Isovar edit lies outside reference cDNA interval")
-                if reference is None:
-                    if baseline is not None or removed or retained:
-                        raise ValueError(
-                            "Isovar baseline and positioned edits require a reference window")
-                else:
-                    cursor = reference_interval[0]
-                    replayed = ""
-                    positioned = sorted((*removed, *retained),
-                                        key=lambda edit: edit["cdna_interval"])
-                    for edit in positioned:
-                        begin, end = edit["cdna_interval"]
-                        if begin < cursor:
-                            raise ValueError("Overlapping Isovar transcript edits")
-                        replayed += reference_nucleotide[
-                            cursor - reference_interval[0]:begin - reference_interval[0]]
-                        replayed += edit["alt_bases"]
-                        cursor = end
-                    replayed += reference_nucleotide[cursor - reference_interval[0]:]
-                    if replayed != mutant_nucleotide:
-                        raise ValueError(
-                            "Isovar transcript edits do not reproduce mutant nucleotide sequence")
-                if baseline is not None:
-                    if sum(edit["origin"] == "nominated_variant" for edit in removed) != 1:
-                        raise ValueError("Isovar baseline must remove one nominated variant")
-                    removable = ({"nominated_variant"} if policy == "focal" else
-                                 {"nominated_variant", "co_somatic_variant"})
-                    if (any(edit["origin"] not in removable for edit in removed)
-                            or any(edit["origin"] in removable for edit in retained)):
-                        raise ValueError("Inconsistent Isovar removed and retained edits")
-                    reverted = mutant_nucleotide
-                    for edit in reversed(removed):
-                        begin, end = edit["observed_interval"]
-                        reverted = (reverted[:begin] + edit["reference_bases"]
-                                    + reverted[end:])
-                    if reverted != background_nucleotide:
-                        raise ValueError(
-                            "Isovar removed edits do not reproduce patient-background sequence")
-
-                if baseline is None:
-                    protein_comparison = "unavailable"
-                elif mutant["protein_sequence"] == baseline["protein_sequence"]:
-                    protein_comparison = "identical"
-                else:
-                    protein_comparison = "amino_acid_divergent"
-
-                rows.append(dict(
-                    sample_name=sample, event_id=event_id, pair_id=pair_id,
-                    hypothesis_id=_named(pair["hypothesis_id"], "hypothesis_id"),
-                    translation_id=_named(pair["translation_id"], "translation_id"),
-                    transcript_id=_named(pair["transcript_id"], "transcript_id"),
-                    baseline_policy=policy, pair_state=state, pair_reason=reason,
-                    patient_background_protein_comparison=protein_comparison,
-                    strand=strand, translation_table=table,
-                    protein_hypotheses_complete=complete, protein_sequence_limit=limit,
-                    phased_variants_in_supporting_reads=deepcopy(phased),
-                    isovar_variant=deepcopy(dict(variant)), isovar_source=source,
-                    nucleotide_sequence_id=_named(
-                        mutant["nucleotide_sequence_id"], "mutant nucleotide_sequence_id"),
-                    nucleotide_sequence=mutant_nucleotide,
-                    mutant_coding_interval=mutant_interval,
-                    protein_hypothesis_sequence=mutant["protein_sequence"],
-                    mutant_ends_with_stop_codon=mutant_stop,
-                    mutant_phase=phase["state"], mutant_phase_scope=phase["scope"],
-                    mutant_normal_tissue_observed=False,
-                    mutant_translation_observed=False,
-                    mutant_rna_support=mutant_support,
-                    mutant_coding_support=mutant_coding,
-                    removed_edits=removed, retained_edits=retained,
-                    **reference_values, **background_values,
-                    **_support_columns(mutant_support, "mutant", export),
-                ))
+            rows.extend(_parse_patient_background_event(
+                event,
+                sample=sample,
+                source=source,
+                policy=policy,
+                export=export,
+                event_ids=event_ids,
+                pair_ids=pair_ids,
+            ))
     except (KeyError, TypeError) as error:
         raise ValueError(f"Malformed Isovar patient-background export: {error}") from error
 

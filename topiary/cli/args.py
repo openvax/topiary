@@ -516,26 +516,58 @@ def _parse_regions(region_strings):
     return regions
 
 
+_DIRECT_FILE_SOURCES = (
+    ("peptide_csv", "read_peptide_csv", True),
+    ("peptide_fasta", "read_peptide_fasta", True),
+    ("sequence_csv", "read_sequence_csv", False),
+    ("fasta", "read_fasta", False),
+)
+
+_DIRECT_ENSEMBL_SOURCES = (
+    ("gene_names", "sequences_from_gene_names"),
+    ("gene_ids", "sequences_from_gene_ids"),
+    ("transcript_ids", "sequences_from_transcript_ids"),
+)
+
+
+def _load_direct_source(args, options):
+    """Load the single selected direct peptide/protein source, or ``(None, None)``."""
+    for attr, symbol, is_peptides in _DIRECT_FILE_SOURCES:
+        path = getattr(args, attr, None)
+        if path:
+            return resolve_runtime_symbol(symbol)(path), is_peptides
+
+    if getattr(args, "ensembl_proteome", False):
+        return resolve_runtime_symbol("ensembl_proteome")(**options), False
+
+    for attr, symbol in _DIRECT_ENSEMBL_SOURCES:
+        values = getattr(args, attr, None)
+        if values:
+            return resolve_runtime_symbol(symbol)(values, **options), False
+
+    if getattr(args, "cta", False):
+        return (
+            resolve_runtime_symbol("cta_sequences")(release=options["release"]),
+            False,
+        )
+    return None, None
+
+
 def _get_direct_input(args):
     """Check for direct peptide/sequence inputs. Returns (dict, is_peptides) or (None, None)."""
     options = source_options(args)
 
-    # File-based sources
-    peptide_csv = getattr(args, "peptide_csv", None)
-    sequence_csv = getattr(args, "sequence_csv", None)
-    fasta = getattr(args, "fasta", None)
-    peptide_fasta = getattr(args, "peptide_fasta", None)
-
-    # Built-in sources
-    use_ensembl = getattr(args, "ensembl_proteome", False)
-    gene_names = getattr(args, "gene_names", None)
-    gene_id_list = getattr(args, "gene_ids", None)
-    transcript_id_list = getattr(args, "transcript_ids", None)
+    file_sources = [
+        value for attr, _, _ in _DIRECT_FILE_SOURCES
+        if (value := getattr(args, attr, None))
+    ]
     use_cta = getattr(args, "cta", False)
-
-    file_sources = [s for s in [peptide_csv, sequence_csv, fasta, peptide_fasta] if s]
-    builtin_sources = [s for s in [use_ensembl, gene_names, gene_id_list,
-                                   transcript_id_list, use_cta] if s]
+    builtin_sources = [
+        value for attr in (
+            "ensembl_proteome", "gene_names", "gene_ids", "transcript_ids", "cta",
+        )
+        if (value := getattr(args, attr, None))
+    ]
 
     if len(file_sources) + len(builtin_sources) > 1:
         raise ValueError(
@@ -546,53 +578,21 @@ def _get_direct_input(args):
     elif builtin_sources:
         require_release(options, "--ensembl-release")
 
-    is_peptides = False
-    sequences = None
-
-    if peptide_csv:
-        sequences = resolve_runtime_symbol("read_peptide_csv")(peptide_csv)
-        is_peptides = True
-    elif peptide_fasta:
-        sequences = resolve_runtime_symbol("read_peptide_fasta")(peptide_fasta)
-        is_peptides = True
-    elif sequence_csv:
-        sequences = resolve_runtime_symbol("read_sequence_csv")(sequence_csv)
-    elif fasta:
-        sequences = resolve_runtime_symbol("read_fasta")(fasta)
-    elif use_ensembl:
-        sequences = resolve_runtime_symbol("ensembl_proteome")(**options)
-    elif gene_names:
-        sequences = resolve_runtime_symbol("sequences_from_gene_names")(
-            gene_names, **options
-        )
-    elif gene_id_list:
-        sequences = resolve_runtime_symbol("sequences_from_gene_ids")(
-            gene_id_list, **options
-        )
-    elif transcript_id_list:
-        sequences = resolve_runtime_symbol("sequences_from_transcript_ids")(
-            transcript_id_list, **options
-        )
-    elif use_cta:
-        sequences = resolve_runtime_symbol("cta_sequences")(
-            release=options["release"]
-        )
-
+    sequences, is_peptides = _load_direct_source(args, options)
     if sequences is None:
         return None, None
 
     # Apply region slicing (only meaningful for protein sequences, not peptides)
     region_strings = getattr(args, "regions", None)
-    if region_strings and is_peptides:
+    if not region_strings:
+        return sequences, is_peptides
+    if is_peptides:
         raise ValueError(
             "--regions cannot be used with peptide inputs "
             "(--peptide-csv, --peptide-fasta)"
         )
-    if region_strings:
-        regions = _parse_regions(region_strings)
-        sequences = resolve_runtime_symbol("slice_regions")(sequences, regions)
-
-    return sequences, is_peptides
+    regions = _parse_regions(region_strings)
+    return resolve_runtime_symbol("slice_regions")(sequences, regions), is_peptides
 
 
 def _validate_input_modes(args):
