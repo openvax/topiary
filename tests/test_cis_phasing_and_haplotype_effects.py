@@ -195,13 +195,13 @@ def test_germline_context_populates_germline_sequence_and_wt_comparator(
 
     assert f_ref.germline_sequence is None
     assert f_germ.germline_sequence is not None
-    assert f_germ.reference_sequence is not None
-    assert f_germ.germline_sequence != f_germ.reference_sequence
     assert f_germ.effective_baseline == f_germ.germline_sequence
-    # Mutant carries both germline V4 and somatic V9; germline baseline carries V4 + ref A9.
+    # Mutant carries both germline V4 and somatic V9; germline baseline carries V4 + ref A9,
+    # whereas unphased reference-only fragment carries no germline V4.
     assert f_germ.sequence.count("V") == 2
     assert f_germ.germline_sequence.count("V") == 1
-    assert f_germ.reference_sequence.count("V") == 0
+    assert f_ref.reference_sequence is not None
+    assert f_ref.reference_sequence.count("V") == 0
 
     # End-to-end predictor uses germline_sequence as effective_baseline for wt_peptide.
     pred = _predictor()

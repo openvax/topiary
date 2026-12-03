@@ -349,27 +349,25 @@ def fragment_from_effect(
         return None
 
     # Comparator baselines are populated only when pre- and post-mutation
-    # proteins align 1:1. On germline-aware effects, original_protein_sequence
-    # carries the patient's germline baseline while transcript.protein_sequence
-    # holds the canonical reference, so we preserve both cleanly.
+    # proteins align 1:1. Preserve effect.original_protein_sequence on
+    # reference_sequence (matching Topiary's existing patient-baseline contract)
+    # and also populate germline_sequence when the effect's baseline diverges
+    # from the canonical transcript translation.
     original_protein = getattr(effect, "original_protein_sequence", None)
-    baseline_subseq = _clip_aligned_window(
+    reference_subseq = _clip_aligned_window(
         original_protein, len(protein_seq), seq_start, seq_end
     )
     transcript = getattr(effect, "transcript", None)
     canonical_ref = getattr(transcript, "protein_sequence", None)
-    if (
-        isinstance(original_protein, str)
-        and isinstance(canonical_ref, str)
-        and original_protein != canonical_ref
-    ):
-        germline_subseq = baseline_subseq
-        reference_subseq = _clip_aligned_window(
-            canonical_ref, len(protein_seq), seq_start, seq_end
+    germline_subseq = (
+        reference_subseq
+        if (
+            isinstance(original_protein, str)
+            and isinstance(canonical_ref, str)
+            and original_protein != canonical_ref
         )
-    else:
-        germline_subseq = None
-        reference_subseq = baseline_subseq
+        else None
+    )
 
     raw_phased_variants = getattr(effect, "variants", None)
     phased_variants: tuple = (
@@ -381,10 +379,10 @@ def fragment_from_effect(
     target_intervals: list[tuple[int, int]] | None = None
     if (
         is_joint_haplotype
-        and baseline_subseq is not None
-        and len(baseline_subseq) == len(subsequence)
+        and reference_subseq is not None
+        and len(reference_subseq) == len(subsequence)
     ):
-        diff_intervals = _changed_subsequence_intervals(subsequence, baseline_subseq)
+        diff_intervals = _changed_subsequence_intervals(subsequence, reference_subseq)
         if diff_intervals:
             target_intervals = diff_intervals
 
