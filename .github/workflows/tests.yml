@@ -66,7 +66,7 @@ jobs:
       # Tests read Sid alignments from the shared openvax-v1 test data.
       OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # Test the declared pandas floor as well as current 3.x releases.
@@ -188,6 +188,10 @@ jobs:
           # after cache hits and new installs.
           python scripts/check_default_ensembl.py
       - name: Test with pytest
+        env:
+          # Two 3.12 workers were repeatedly shut down during the reference-data tests.
+          TEST_SH_MAX: ${{ matrix.python-version == '3.12' && '1' || '0' }}
+          PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && '-v' || '' }}
         run: |
           if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
             export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
