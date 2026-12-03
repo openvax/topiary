@@ -46,13 +46,9 @@ jobs:
           python-version: "3.12"
       - name: Install the coordinated downstream consumer
         run: |
-          # Install Topiary (with varcode>=13.0.2 and isovar>=1.97.0) first and
-          # validate its dependency graph with pip check, then layer vaxrank==3.83.0
-          # --no-deps until openvax/vaxrank#945 lifts its varcode<13 cap after this release.
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh pytest pyyaml jinja2 msgspec biopython dnachisel -e .
+          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.105,<4'
           python -m pip check
-          bash scripts/pip_install.sh --no-deps 'vaxrank==3.83.0'
           python scripts/check_cpu_torch.py
       - name: Verify table features through DSL scoring and vaccine construction
         run: python -m pytest scripts/check_vaxrank_candidates.py -q
