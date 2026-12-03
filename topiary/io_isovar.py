@@ -117,6 +117,8 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         "phased_germline_variants",
         "phased_co_somatic_variants",
         "unexplained_edit_count",
+        "nc_orf_status",
+        "nc_orf_candidate_count",
     ):
         if extracted[key] is not None:
             annotations[key] = extracted[key]
@@ -153,6 +155,166 @@ def fragments_from_isovar_results(isovar_results):
         fragment = fragment_from_isovar_result(result)
         if fragment is not None:
             fragments.append(fragment)
+    return fragments
+
+
+def _nc_orf_variant_descriptions(raw) -> Optional[list[str]]:
+    """Normalize phased variant entries from an Isovar ncORF candidate dict."""
+    if raw is None:
+        return None
+    descriptions: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            contig = item.get("contig")
+            start = item.get("start")
+            ref = item.get("ref")
+            alt = item.get("alt")
+            if contig is not None and start is not None and ref is not None and alt is not None:
+                descriptions.append(f"chr{contig} g.{start}{ref}>{alt}")
+            else:
+                descriptions.append(str(item.get("short_description", item)))
+        else:
+            descriptions.append(str(getattr(item, "short_description", item)))
+    return sorted(descriptions)
+
+
+def _nc_orf_protein_completeness(cand: dict) -> Optional[str]:
+    starts = cand.get("starts_at_reference_start")
+    stops = cand.get("ends_with_stop_codon")
+    if isinstance(starts, bool) and isinstance(stops, bool):
+        if starts and stops:
+            return "start_to_stop"
+        if starts:
+            return "start_only"
+        if stops:
+            return "stop_only"
+        return "internal"
+    return None
+
+
+def nc_orf_fragments_from_isovar_result(
+    isovar_result,
+    *,
+    gene_expression=None,
+    transcript_expression=None,
+) -> list[ProteinFragment]:
+    """Build :class:`ProteinFragment` objects from Isovar 1.106+ ncORF candidates.
+
+    Reads ``isovar_result.nc_orf_protein_candidates`` (amino-acid-changing
+    candidates produced by Isovar's bundled or supplied ``orfdata`` ncORF
+    screening in ``run_isovar``) and returns one ``variant:ncorf_rna_assembled``
+    fragment per candidate with a non-empty protein sequence.
+    """
+    candidates = getattr(isovar_result, "nc_orf_protein_candidates", None) or ()
+    if not candidates:
+        return []
+
+    extracted = _extract_isovar_result(isovar_result)
+    variant = getattr(isovar_result, "variant", None)
+    nc_orf_result = getattr(isovar_result, "nc_orf_result", None)
+    models_by_id: dict = {}
+    if isinstance(nc_orf_result, dict):
+        inner = nc_orf_result.get("result")
+        if isinstance(inner, dict):
+            for model in inner.get("models") or ():
+                if isinstance(model, dict) and model.get("model_id") is not None:
+                    models_by_id[model["model_id"]] = model
+
+    allele_counts = {
+        field: extracted[key]
+        for field, key in _FRAGMENT_COUNT_SOURCES.items()
+        if key not in ("protein_supporting_reads", "protein_supporting_fragments")
+    }
+
+    fragments: list[ProteinFragment] = []
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        amino_acids = cand.get("protein_sequence") or None
+        if not isinstance(amino_acids, str) or not amino_acids:
+            continue
+        interval = cand.get("mutation_interval")
+        target_intervals = None
+        if (
+            isinstance(interval, (list, tuple))
+            and len(interval) == 2
+            and interval[0] is not None
+            and interval[1] is not None
+        ):
+            start = max(0, min(int(interval[0]), len(amino_acids)))
+            end = max(start, min(int(interval[1]), len(amino_acids)))
+            target_intervals = [(start, end)]
+
+        support = cand.get("coding_support") or cand.get("rna_support") or {}
+        counts = dict(allele_counts)
+        counts["n_rna_alt_reads_supporting_protein_sequence"] = _as_count(
+            support.get("reads") if isinstance(support, dict) else None
+        )
+        counts["n_rna_alt_fragments_supporting_protein_sequence"] = _as_count(
+            support.get("fragments") if isinstance(support, dict) else None
+        )
+        provenance = {
+            name: "measured" for name, value in counts.items() if value is not None
+        }
+
+        orf_id = cand.get("orf_id")
+        model = models_by_id.get(cand.get("model_id")) or {}
+        phased_germline = _nc_orf_variant_descriptions(cand.get("phased_germline_variants"))
+        phased_co_somatic = _nc_orf_variant_descriptions(cand.get("phased_co_somatic_variants"))
+        unexplained_edits = _as_count(cand.get("unexplained_edit_count"))
+        completeness = _nc_orf_protein_completeness(cand)
+
+        counterfactual = cand.get("reference_allele_counterfactual_protein")
+        germline_sequence = (
+            counterfactual
+            if phased_germline
+            and isinstance(counterfactual, str)
+            and len(counterfactual) == len(amino_acids)
+            else None
+        )
+
+        annotations: dict = {
+            "sequence_source": ISOVAR_ASSEMBLY,
+            "rna_evidence_method": RNA_ALIGNMENT,
+        }
+        for ann_key, ann_val in (
+            ("orf_id", orf_id),
+            ("orf_candidate_id", cand.get("candidate_id")),
+            ("orf_class", model.get("orf_class") or cand.get("orf_class")),
+            ("orf_source_ids", list(model["source_ids"]) if model.get("source_ids") else None),
+            ("evidence_state", cand.get("evidence_state")),
+            ("sequence_extent", cand.get("sequence_extent")),
+            ("frameshift", cand.get("frameshift")),
+            ("protein_completeness", completeness),
+            ("phased_germline_variants", phased_germline),
+            ("phased_co_somatic_variants", phased_co_somatic),
+            ("unexplained_edit_count", unexplained_edits),
+        ):
+            if ann_val is not None:
+                annotations[ann_key] = normalize_python_types(ann_val)
+
+        prefix_parts = [str(variant)] if variant is not None else []
+        if orf_id:
+            prefix_parts.append(str(orf_id))
+        id_prefix = ":".join(prefix_parts) if prefix_parts else "isovar-ncorf"
+
+        fragments.append(
+            ProteinFragment(
+                fragment_id=_fragment_id(id_prefix, amino_acids),
+                source_type="variant:ncorf_rna_assembled",
+                sequence=amino_acids,
+                germline_sequence=germline_sequence,
+                target_intervals=target_intervals,
+                variant=str(variant) if variant is not None else None,
+                gene=cand.get("gene_name"),
+                transcript_id=cand.get("transcript_id"),
+                gene_expression=gene_expression,
+                transcript_expression=transcript_expression,
+                field_provenance=provenance,
+                annotations=annotations,
+                **counts,
+            )
+        )
     return fragments
 
 
@@ -245,6 +407,8 @@ def describe_isovar_result(isovar_result):
         phased_germline_variants=extracted["phased_germline_variants"],
         phased_co_somatic_variants=extracted["phased_co_somatic_variants"],
         unexplained_edit_count=extracted["unexplained_edit_count"],
+        nc_orf_status=extracted["nc_orf_status"],
+        nc_orf_candidate_count=extracted["nc_orf_candidate_count"],
     ))
 
 
@@ -388,6 +552,18 @@ def _extract_isovar_result(result):
     )
     protein_completeness = _extract_protein_completeness(protein)
     germline_sequence = _extract_germline_sequence(result, sequence, effect, phased_germline)
+    nc_orf_result = getattr(result, "nc_orf_result", None)
+    nc_orf_status = (
+        str(nc_orf_result.get("status"))
+        if isinstance(nc_orf_result, dict) and nc_orf_result.get("status") is not None
+        else None
+    )
+    nc_orf_candidates = getattr(result, "nc_orf_protein_candidates", None)
+    nc_orf_candidate_count = (
+        len(nc_orf_candidates)
+        if isinstance(nc_orf_result, dict) and nc_orf_candidates is not None
+        else None
+    )
     return dict(
         {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
         protein_sequence=sequence,
@@ -409,6 +585,8 @@ def _extract_isovar_result(result):
         phased_germline_variants=phased_germline,
         phased_co_somatic_variants=phased_co_somatic,
         unexplained_edit_count=unexplained_edits,
+        nc_orf_status=nc_orf_status,
+        nc_orf_candidate_count=nc_orf_candidate_count,
         filter_values=filters,
         passes_all_filters=passing,
     )
@@ -618,6 +796,7 @@ def fragments_from_variants(
     sample_name: Optional[str] = None,
     germline=None,
     phase_resolver=None,
+    include_nc_orf_candidates: bool = False,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -773,6 +952,7 @@ def fragments_from_variants(
                 ("transcript_id_whitelist", transcript_id_whitelist),
                 ("filter_thresholds", filter_thresholds),
                 ("protein_sequence_creator", protein_sequence_creator),
+                ("include_nc_orf_candidates", include_nc_orf_candidates or None),
             ) if v is not None}
         )
         if rejected:
@@ -847,22 +1027,32 @@ def fragments_from_variants(
     unsupported = []
     for result in results:
         extracted = _extract_isovar_result(result)
-        # A result whose filter disposition is unknown is not shown to pass.
-        if require_passing_filters and extracted["passes_all_filters"] is not True:
-            unsupported.append(getattr(result, "variant", None))
-            continue
-        fragment = _fragment_from_extracted(
-            result, extracted,
-            gene_expression=(
-                gene_expression.get(getattr(result, "gene_id", None))
-                if gene_expression else None
-            ),
-            transcript_expression=None,
+        gene_expr = (
+            gene_expression.get(getattr(result, "gene_id", None))
+            if gene_expression else None
         )
-        if fragment is not None:
-            fragment.annotations.update(reconstruction_annotations)
-            fragments.append(fragment)
-        else:
+        emitted_any = False
+        # A result whose filter disposition is unknown is not shown to pass.
+        if not require_passing_filters or extracted["passes_all_filters"] is True:
+            fragment = _fragment_from_extracted(
+                result, extracted,
+                gene_expression=gene_expr,
+                transcript_expression=None,
+            )
+            if fragment is not None:
+                fragment.annotations.update(reconstruction_annotations)
+                fragments.append(fragment)
+                emitted_any = True
+        if include_nc_orf_candidates:
+            for nc_fragment in nc_orf_fragments_from_isovar_result(
+                result,
+                gene_expression=gene_expr,
+                transcript_expression=None,
+            ):
+                nc_fragment.annotations.update(reconstruction_annotations)
+                fragments.append(nc_fragment)
+                emitted_any = True
+        if not emitted_any:
             unsupported.append(getattr(result, "variant", None))
 
     if unsupported and allow_reference_fallback:

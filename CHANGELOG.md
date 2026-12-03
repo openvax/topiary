@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.126.0
+
+- Expose Isovar 1.106+ bundled ORFdata ncORF screening via `nc_orf_fragments_from_isovar_result`, opt-in `fragments_from_variants(..., include_nc_orf_candidates=True)`, and `nc_orf_status` / `nc_orf_candidate_count` provenance.
+
 ## 5.125.1
 
 - Support Varcode 14 and its unified effect candidates, allowing Topiary to install alongside Isovar 1.106.
