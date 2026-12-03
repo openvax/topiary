@@ -71,10 +71,6 @@ class TestLoadAggregated:
         assert "pvacseq_affinity_value" in r.wide_df.columns
         assert len(r.wide_df) == len(r.df)
 
-    def test_one_row_per_variant(self):
-        r = read_pvacseq(MHC_I_AGG)
-        assert len(r) == _data_row_count(MHC_I_AGG)
-
     def test_legacy_affinity_only_file_gains_no_rows_or_kinds(self):
         r = read_pvacseq(MHC_I_AGG)
         assert len(r) == _data_row_count(MHC_I_AGG)
