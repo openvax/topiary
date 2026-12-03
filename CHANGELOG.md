@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.123.2
+## 5.125.1
 
 - Support Varcode 14 and its unified effect candidates, allowing Topiary to install alongside Isovar 1.106.
 

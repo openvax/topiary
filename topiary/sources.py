@@ -493,15 +493,16 @@ def _check_pirlygenes(*required_callables):
 
 
 # oncoref is the single authority for cancer-testis antigen membership.
-# pirlygenes and tsarina re-export its own functions -- ``is`` identity, not a
-# copy -- so every spelling below selects the same table. "tsarina" resolves
-# through oncoref rather than importing tsarina as well, since tsarina's CTA
-# API is oncoref's and defines no membership of its own (topiary#124).
+# ``"pirlygenes"`` and ``"tsarina"`` are retained as compatibility aliases
+# pointing to ``"oncoref"`` so every spelling resolves through the same
+# versioned ``oncoref.cta_selection`` policy without drift (topiary#124, #649).
 _CTA_SOURCES = {
-    "pirlygenes": ("pirlygenes.gene_sets_cancer", "CTA"),
     "oncoref": ("oncoref.cta", "cta"),
 }
-_CTA_SOURCE_ALIASES = {"tsarina": "oncoref"}
+_CTA_SOURCE_ALIASES = {
+    "pirlygenes": "oncoref",
+    "tsarina": "oncoref",
+}
 
 # Which genes count as cancer-testis antigens is a real decision with a wide
 # spread, so it belongs to the caller. These are the tiers that answer it.
@@ -509,12 +510,26 @@ _CTA_SOURCE_ALIASES = {"tsarina": "oncoref"}
 # clinical-target list are deliberately absent: passing one where a CTA
 # definition is expected would exclude the wrong genes from a self proteome.
 CTA_TIERS = {
-    "default": "gene_ids",                                    # 293 genes
-    "filtered": "filtered_gene_ids",                          # 302
-    "unfiltered": "unfiltered_gene_ids",                       # 390
-    "testis_restricted": "testis_restricted_gene_ids",         # 248
-    "placental_restricted": "placental_restricted_gene_ids",   # 11
+    "default": "cta_selection_default",                        # category == "CTA" & shared_sequence == "allow"
+    "filtered": "cta_selection_filtered",                      # shared_sequence == "allow" (CTA + allowed Other)
+    "unfiltered": "unfiltered_gene_ids",                       # non-Unsafe | oncoref.cta.cta_unfiltered_gene_ids
+    "testis_restricted": "testis_restricted_gene_ids",         # oncoref.cta.cta_testis_restricted_gene_ids
+    "placental_restricted": "placental_restricted_gene_ids",   # oncoref.cta.cta_placental_restricted_gene_ids
+    "legacy": "legacy_antigen_set",                            # opt-in historical oncoref.antigen_sets CTA set
 }
+
+
+def _extract_gene_ids(series):
+    """Extract normalized string gene IDs from an OncoRef gene_ids column."""
+    import json
+
+    out: set[str] = set()
+    for members in series:
+        if isinstance(members, str):
+            members = json.loads(members)
+        for gene_id in members:
+            out.add(str(gene_id))
+    return out
 
 
 def cta_gene_ids(source=None, tier="default", species="human"):
@@ -528,14 +543,25 @@ def cta_gene_ids(source=None, tier="default", species="human"):
     Parameters
     ----------
     source : str, optional
-        ``"oncoref"``, the authority, or its shims ``"pirlygenes"`` (the
-        human default) and ``"tsarina"``, which is read through oncoref
-        because tsarina re-exports it. All three select the same table.
+        ``"oncoref"`` (the human default and single authority), or its
+        compatibility aliases ``"pirlygenes"`` and ``"tsarina"``. All three
+        select the same table.
     tier : str
-        Which membership counts as a CTA. ``"default"`` is oncoref's
-        canonical set; ``"filtered"`` and ``"unfiltered"`` widen it, and
-        ``"testis_restricted"`` / ``"placental_restricted"`` are its
-        restriction subsets. See :data:`CTA_TIERS`.
+        Which membership counts as a CTA:
+
+        - ``"default"``: OncoRef's current ``cta_selection`` direct CTA set
+          (``category == "CTA"`` and ``shared_sequence == "allow"``; never
+          includes ``Unsafe`` genes).
+        - ``"filtered"``: OncoRef's current ``cta_selection`` shared-sequence
+          allowlist (``shared_sequence == "allow"``, covering ``CTA`` and
+          allowed ``Other`` entities; never includes ``Unsafe`` genes).
+        - ``"unfiltered"``: Non-``Unsafe`` ``cta_selection`` genes unioned
+          with ``oncoref.cta.cta_unfiltered_gene_ids()``.
+        - ``"testis_restricted"`` / ``"placental_restricted"``: OncoRef's
+          tissue-restriction subsets.
+        - ``"legacy"``: Opt-in historical ``oncoref.antigen_sets.gene_ids("CTA")``.
+
+        See :data:`CTA_TIERS`.
     species : str
         Only ``"human"`` has a table today; anything else raises rather than
         returning a human list for another species.
@@ -557,7 +583,7 @@ def cta_gene_ids(source=None, tier="default", species="human"):
             f"cancer-testis antigen lists are human-only; got "
             f"species={species!r}. Pass a species-appropriate set or callable."
         )
-    source = _CTA_SOURCE_ALIASES.get(source, source or "pirlygenes")
+    source = _CTA_SOURCE_ALIASES.get(source, source or "oncoref")
     if source not in _CTA_SOURCES:
         raise ValueError(
             f"Unsupported CTA source: {source!r}. Use "
@@ -569,27 +595,38 @@ def cta_gene_ids(source=None, tier="default", species="human"):
             f"{', '.join(map(repr, sorted(CTA_TIERS)))}."
         )
     if source == "oncoref":
-        if tier in ("default", "filtered"):
+        if tier in ("default", "filtered", "unfiltered"):
+            cta_selection = require_dependency(
+                "oncoref.cta_selection",
+                feature="cancer-testis antigen gene lists",
+                required_callables=("sequence_dispositions",),
+            )
+            dispositions = cta_selection.sequence_dispositions()
+            if tier == "default":
+                selected = dispositions[
+                    (dispositions["category"] == "CTA")
+                    & (dispositions["shared_sequence"] == "allow")
+                ]
+                return _extract_gene_ids(selected["gene_ids"])
+            if tier == "filtered":
+                selected = dispositions[dispositions["shared_sequence"] == "allow"]
+                return _extract_gene_ids(selected["gene_ids"])
+            non_unsafe = _extract_gene_ids(
+                dispositions[dispositions["category"] != "Unsafe"]["gene_ids"]
+            )
+            cta_module = require_dependency(
+                "oncoref.cta",
+                feature="cancer-testis antigen gene lists",
+                required_callables=("cta_unfiltered_gene_ids",),
+            )
+            return non_unsafe | {str(g) for g in cta_module.cta_unfiltered_gene_ids()}
+        if tier == "legacy":
             antigen_sets = require_dependency(
                 "oncoref.antigen_sets",
                 feature="cancer-testis antigen gene lists",
                 required_callables=("gene_ids",),
             )
-            return set(antigen_sets.gene_ids("CTA"))
-        if tier == "unfiltered":
-            import json
-
-            target_selection = require_dependency(
-                "oncoref.target_selection",
-                feature="cancer-testis antigen gene lists",
-                required_callables=("results",),
-            )
-            results = target_selection.results()
-            return {
-                str(gene_id)
-                for members in results["member_gene_ids"]
-                for gene_id in (json.loads(members) if isinstance(members, str) else members)
-            }
+            return {str(g) for g in antigen_sets.gene_ids("CTA")}
     module_name, prefix = _CTA_SOURCES[source]
     attribute = f"{prefix}_{CTA_TIERS[tier]}"
     module = require_dependency(
@@ -597,4 +634,4 @@ def cta_gene_ids(source=None, tier="default", species="human"):
         feature="cancer-testis antigen gene lists",
         required_callables=(attribute,),
     )
-    return set(getattr(module, attribute)())
+    return {str(g) for g in getattr(module, attribute)()}
