@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.125.1
+
+- Support Varcode 14 and its unified effect candidates, allowing Topiary to install alongside Isovar 1.106.
+
 ## 5.123.1
 
 - Remove six tests whose assertions are repeated by existing pVACseq reader, ranking, expression-column and wide-format tests.
