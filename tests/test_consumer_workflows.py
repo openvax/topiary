@@ -3471,11 +3471,29 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
             upstream, = isovar.run_isovar(
                 native, bam, read_collector=isovar.ReadCollector(**translated["read_collector"]),
                 protein_sequence_creator=isovar.ProteinSequenceCreator(**translated["protein_sequence_creator"]))
-        from .osteosarc_all_helpers import expected_current_rna_outcome
-        assert describe_isovar_result(upstream) == expected_current_rna_outcome(translated["description"])
+        from .osteosarc_all_helpers import (
+            ISOVAR_1105_PROVENANCE_KEYS,
+            expected_current_rna_outcome,
+            strip_isovar_1105_provenance,
+        )
+        observed_desc = describe_isovar_result(upstream)
+        assert strip_isovar_1105_provenance(observed_desc) == expected_current_rna_outcome(translated["description"])
+        assert observed_desc["protein_completeness"] in (
+            "start_to_stop", "partial_start", "partial_end", "partial_both", "unknown",
+        )
+        assert observed_desc["phased_germline_variants"] == []
+        assert observed_desc["phased_co_somatic_variants"] == []
+        assert observed_desc["unexplained_edit_count"] >= 1
         validate_rna_protein(upstream, models)
         fragment = fragment_from_isovar_result(upstream)
-        assert fragment.to_dict() == translated["fragment"]
+        frag_dict = fragment.to_dict()
+        frag_dict["annotations"] = {
+            k: v for k, v in frag_dict["annotations"].items()
+            if k not in ISOVAR_1105_PROVENANCE_KEYS
+        }
+        assert frag_dict == translated["fragment"]
+        assert fragment.annotations["protein_completeness"] == observed_desc["protein_completeness"]
+        assert fragment.annotations["unexplained_edit_count"] == observed_desc["unexplained_edit_count"]
         # Original RNA resolves the adjacent substitution too: this is not
         # the protein obtained from applying only the nominated A>G to cDNA.
         assert fragment.sequence == "NKLSKQMVDVSENYQSTLPK"
@@ -3550,8 +3568,8 @@ def test_malformed_osteosarc_catalogue_row_survives_audit_and_report(tmp_path):
     expected = next(r for r in json.loads((data / "expected.json").read_text())
                     if r["input"]["variant_id"] == good["variant_id"])
     assert result["status"] == expected["status"]
-    from .osteosarc_all_helpers import expected_current_rna_outcome
-    assert result["rna"] == expected_current_rna_outcome(expected["rna"])
+    from .osteosarc_all_helpers import expected_current_rna_outcome, strip_isovar_1105_provenance
+    assert strip_isovar_1105_provenance(result["rna"]) == expected_current_rna_outcome(expected["rna"])
     assert "malformed_source_row | unavailable" in (tmp_path / "README.md").read_text()
 
 
