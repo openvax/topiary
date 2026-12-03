@@ -192,3 +192,126 @@ def test_fragments_from_variants_forwards_germline_on_rna_arm_and_rejects_duplic
                 germline=germline_ctx,
                 germline_variants=germline_ctx.variants,
             )
+
+
+def test_nc_orf_fragments_and_describe_from_isovar_result(monkeypatch):
+    """Isovar 1.106+ ncORF candidates become variant:ncorf_rna_assembled fragments."""
+    from types import SimpleNamespace
+    import topiary
+    from topiary import (
+        describe_isovar_result,
+        fragments_from_variants,
+        nc_orf_fragments_from_isovar_result,
+    )
+
+    cand = {
+        "candidate_id": "orf_candidate:abc123",
+        "model_id": "model:uorf1",
+        "orf_id": "uORF:ENST000001:10-70",
+        "transcript_id": "ENST000001",
+        "gene_name": "TESTGENE",
+        "protein_sequence": "MKLVAQRTPW",
+        "mutation_interval": [3, 4],
+        "frameshift": False,
+        "starts_at_reference_start": True,
+        "ends_with_stop_codon": True,
+        "sequence_extent": "complete_coding_candidate",
+        "reference_allele_counterfactual_protein": "MKLAAQRTPW",
+        "focal_amino_acid_change": True,
+        "phased_germline_variants": [
+            {"contig": "1", "start": 100, "ref": "A", "alt": "G"}
+        ],
+        "phased_co_somatic_variants": [],
+        "unexplained_edit_count": 0,
+        "coding_support": {"reads": 7, "fragments": 5},
+        "evidence_state": "reference_orf_frame_on_mutation_supporting_rna",
+    }
+    nc_orf_result = {
+        "status": "assessed",
+        "overlapping_models": 1,
+        "bound_models": 1,
+        "unresolved_models": [],
+        "result": {
+            "models": [
+                {
+                    "model_id": "model:uorf1",
+                    "orf_class": "uORF",
+                    "source_ids": ["ribo_orf_v1"],
+                }
+            ],
+            "protein_candidates": [cand],
+        },
+    }
+    fake_result = SimpleNamespace(
+        variant="chr1 g.110C>T",
+        top_protein_sequence=None,
+        predicted_effect=None,
+        passes_all_filters=False,
+        filter_values={"has_protein_changing_predicted_effect": False},
+        has_protein_changing_predicted_effect=False,
+        num_total_reads=12,
+        num_alt_reads=7,
+        num_ref_reads=5,
+        num_other_reads=0,
+        num_total_fragments=9,
+        num_alt_fragments=5,
+        num_ref_fragments=4,
+        num_other_fragments=0,
+        nc_orf_result=nc_orf_result,
+        nc_orf_protein_candidates=(cand,),
+    )
+
+    described = describe_isovar_result(fake_result)
+    assert described["nc_orf_status"] == "assessed"
+    assert described["nc_orf_candidate_count"] == 1
+
+    nc_frags = nc_orf_fragments_from_isovar_result(fake_result)
+    assert len(nc_frags) == 1
+    frag = nc_frags[0]
+    assert frag.source_type == "variant:ncorf_rna_assembled"
+    assert frag.sequence == "MKLVAQRTPW"
+    assert frag.germline_sequence == "MKLAAQRTPW"
+    assert frag.target_intervals == [(3, 4)]
+    assert frag.gene == "TESTGENE"
+    assert frag.transcript_id == "ENST000001"
+    assert frag.n_rna_alt_reads == 7
+    assert frag.n_rna_alt_reads_supporting_protein_sequence == 7
+    assert frag.n_rna_alt_fragments_supporting_protein_sequence == 5
+    assert frag.annotations["orf_id"] == "uORF:ENST000001:10-70"
+    assert frag.annotations["orf_class"] == "uORF"
+    assert frag.annotations["orf_source_ids"] == ["ribo_orf_v1"]
+    assert frag.annotations["protein_completeness"] == "start_to_stop"
+    assert frag.annotations["phased_germline_variants"] == ["chr1 g.100A>G"]
+    assert frag.annotations["unexplained_edit_count"] == 0
+
+    captured = {}
+
+    class FakeCreator:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_isovar = SimpleNamespace(
+        __version__="1.106.0",
+        ProteinSequenceCreator=FakeCreator,
+        run_isovar=lambda **kwargs: (captured.update(kwargs) or [fake_result]),
+    )
+    monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
+
+    # Default (include_nc_orf_candidates=False) preserves canonical-only behavior.
+    assert fragments_from_variants(["v"], alignment_file=object()) == []
+
+    # Opt-in emits ncORF fragments even for canonical non-coding (e.g. 5' UTR uORF)
+    # variants and forwards nc_orf_catalog through to isovar.run_isovar.
+    emitted = fragments_from_variants(
+        ["v"],
+        alignment_file=object(),
+        include_nc_orf_candidates=True,
+        nc_orf_catalog="bundled",
+    )
+    assert len(emitted) == 1
+    assert emitted[0].source_type == "variant:ncorf_rna_assembled"
+    assert emitted[0].annotations["isovar_version"] == "1.106.0"
+    assert captured["nc_orf_catalog"] == "bundled"
+
+    with pytest.raises(TypeError, match="include_nc_orf_candidates"):
+        fragments_from_variants(["v"], alignment_file=None, include_nc_orf_candidates=True)

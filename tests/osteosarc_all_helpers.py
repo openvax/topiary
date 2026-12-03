@@ -14,6 +14,8 @@ ISOVAR_1105_PROVENANCE_KEYS = frozenset({
     "phased_germline_variants",
     "phased_co_somatic_variants",
     "unexplained_edit_count",
+    "nc_orf_status",
+    "nc_orf_candidate_count",
 })
 
 
