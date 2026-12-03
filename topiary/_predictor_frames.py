@@ -50,6 +50,7 @@ _MUTATION_END_KEY = "_mutation_end_in_protein"
 _EFFECT_SOURCE_TYPES = {
     "Substitution": "variant:snv",       # collapses to indel if span > 1
     "ComplexSubstitution": "variant:indel",
+    "HaplotypeEffect": "variant:haplotype",
     "Insertion": "variant:indel",
     "Deletion": "variant:indel",
     "FrameShift": "variant:frameshift",
@@ -60,6 +61,91 @@ _EFFECT_SOURCE_TYPES = {
     "ExonLoss": "variant:exon_loss",
     "AlternateStartCodon": "variant:alternate_start",
 }
+
+
+def _effect_modifies_protein(effect) -> bool | None:
+    """Whether *effect* changes protein sequence, working around varcode#821 on HaplotypeEffect."""
+    from varcode.effects.effect_classes import HaplotypeEffect
+
+    if isinstance(effect, HaplotypeEffect):
+        mutant = getattr(effect, "mutant_protein_sequence", None)
+        original = getattr(effect, "original_protein_sequence", None)
+        if mutant is not None and original is not None:
+            return bool(mutant != original)
+        return None
+    return getattr(effect, "modifies_protein_sequence", None)
+
+
+def _effect_protein_interval(effect) -> tuple[int, int] | None:
+    """Return ``(start, end)`` mutated protein offsets, supporting HaplotypeEffect."""
+    mut_start = getattr(effect, "aa_mutation_start_offset", None)
+    mut_end = getattr(effect, "aa_mutation_end_offset", None)
+    if mut_start is not None and mut_end is not None:
+        return int(mut_start), int(mut_end)
+    interval = getattr(effect, "altered_protein_interval", None)
+    if (
+        isinstance(interval, tuple)
+        and len(interval) == 2
+        and interval[0] is not None
+        and interval[1] is not None
+    ):
+        return int(interval[0]), int(interval[1])
+    # Workaround for openvax/varcode#821: HaplotypeEffect leaves
+    # modifies_protein_sequence=False so altered_protein_interval returns None
+    # even when mutant_protein_sequence differs from original_protein_sequence.
+    from varcode.effects.effect_classes import HaplotypeEffect
+
+    if isinstance(effect, HaplotypeEffect):
+        mutant = getattr(effect, "mutant_protein_sequence", None)
+        original = getattr(effect, "original_protein_sequence", None)
+        if isinstance(mutant, str) and isinstance(original, str) and mutant != original:
+            prefix = 0
+            limit = min(len(mutant), len(original))
+            while prefix < limit and mutant[prefix] == original[prefix]:
+                prefix += 1
+            suffix = 0
+            while (
+                suffix < limit - prefix
+                and mutant[len(mutant) - 1 - suffix] == original[len(original) - 1 - suffix]
+            ):
+                suffix += 1
+            return prefix, len(mutant) - suffix
+    return None
+
+
+def _clip_aligned_window(
+    protein: str | None,
+    expected_length: int,
+    seq_start: int,
+    seq_end: int,
+) -> str | None:
+    """Slice a 1:1 aligned comparator window, clipping at its own stop codon."""
+    if not protein or len(protein) != expected_length:
+        return None
+    subseq = protein[seq_start:seq_end]
+    stop = subseq.find("*")
+    if stop >= 0:
+        return subseq[:stop] or None
+    return subseq
+
+
+def _changed_subsequence_intervals(
+    subsequence: str,
+    baseline: str,
+) -> list[tuple[int, int]]:
+    """Maximal half-open intervals where equal-length *subsequence* differs from *baseline*."""
+    intervals: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, (aa_mut, aa_ref) in enumerate(zip(subsequence, baseline)):
+        if aa_mut != aa_ref:
+            if start is None:
+                start = idx
+        elif start is not None:
+            intervals.append((start, idx))
+            start = None
+    if start is not None:
+        intervals.append((start, len(subsequence)))
+    return intervals
 
 #: mhctools' own row vocabulary, so an empty result still has the
 #: right shape without topiary restating the columns.
@@ -224,15 +310,12 @@ def fragment_from_effect(
     if not protein_seq:
         return None
 
-    mut_start = effect.aa_mutation_start_offset
-    mut_end = effect.aa_mutation_end_offset
-    if mut_start is None or mut_end is None:
+    interval = _effect_protein_interval(effect)
+    if interval is None:
         # Several varcode classes expose a mutant protein while leaving
-        # the offsets at their class-level None (HaplotypeEffect,
-        # ExonicSpliceSite). The internal caller never sees these, but a
-        # consumer doing its own annotation would, and an unguarded
-        # subtraction gives them a TypeError naming neither the effect
-        # nor the attribute.
+        # the offsets at their class-level None (e.g. ExonicSpliceSite or
+        # unresolved haplotypes). An unguarded subtraction gives a TypeError
+        # naming neither the effect nor the attribute.
         raise ValueError(
             f"{type(effect).__name__} has a mutant protein sequence but "
             f"no aa_mutation_start_offset/aa_mutation_end_offset, so the "
@@ -240,6 +323,7 @@ def fragment_from_effect(
             f"fragment directly with ProteinFragment.from_variant if you "
             f"know the offsets."
         )
+    mut_start, mut_end = interval
 
     first_stop = protein_seq.find("*")
     if first_stop < 0:
@@ -264,25 +348,92 @@ def fragment_from_effect(
         # Nothing survives the stop clip; there is no fragment to make.
         return None
 
-    # reference_sequence only meaningful when pre- and post-mutation
-    # proteins align 1:1.  Indels / frameshifts need coordinate
-    # remapping — leave None, matching the wt_peptide restriction.
+    # Comparator baselines are populated only when pre- and post-mutation
+    # proteins align 1:1. On germline-aware effects, original_protein_sequence
+    # carries the patient's germline baseline while transcript.protein_sequence
+    # holds the canonical reference, so we preserve both cleanly.
     original_protein = getattr(effect, "original_protein_sequence", None)
-    reference_subseq = None
-    if original_protein and len(original_protein) == len(protein_seq):
-        # Clip the comparator at its own stop as well: a reference
-        # window carrying a "*" the fragment's sequence does not is not
-        # a comparator, and wt_peptide would diff against it.
-        reference_subseq = original_protein[seq_start:seq_end]
-        ref_stop = reference_subseq.find("*")
-        if ref_stop >= 0:
-            reference_subseq = reference_subseq[:ref_stop] or None
+    baseline_subseq = _clip_aligned_window(
+        original_protein, len(protein_seq), seq_start, seq_end
+    )
+    transcript = getattr(effect, "transcript", None)
+    canonical_ref = getattr(transcript, "protein_sequence", None)
+    if (
+        isinstance(original_protein, str)
+        and isinstance(canonical_ref, str)
+        and original_protein != canonical_ref
+    ):
+        germline_subseq = baseline_subseq
+        reference_subseq = _clip_aligned_window(
+            canonical_ref, len(protein_seq), seq_start, seq_end
+        )
+    else:
+        germline_subseq = None
+        reference_subseq = baseline_subseq
+
+    raw_phased_variants = getattr(effect, "variants", None)
+    phased_variants: tuple = (
+        tuple(raw_phased_variants)
+        if isinstance(raw_phased_variants, (tuple, list)) and len(raw_phased_variants) > 1
+        else ()
+    )
+    is_joint_haplotype = bool(phased_variants)
+    target_intervals: list[tuple[int, int]] | None = None
+    if (
+        is_joint_haplotype
+        and baseline_subseq is not None
+        and len(baseline_subseq) == len(subsequence)
+    ):
+        diff_intervals = _changed_subsequence_intervals(subsequence, baseline_subseq)
+        if diff_intervals:
+            target_intervals = diff_intervals
+
+    variant_label: str | None
+    if is_joint_haplotype:
+        variant_label = ";".join(
+            getattr(v, "short_description", str(v)) for v in phased_variants
+        )
+    else:
+        variant_label = getattr(effect.variant, "short_description", None)
+
+    annotations: dict = {
+        _SUBSEQ_OFFSET_KEY: seq_start,
+        _MUTATION_START_KEY: mut_start,
+        _MUTATION_END_KEY: mut_end,
+        # A genomic coordinate can carry variant-level expression and
+        # read evidence; a named protein change cannot. Keep that
+        # distinction on every output row and make it available to the
+        # ranking DSL before filtering.
+        "mutation_input": (
+            "genomic_variant" if (effect.variant is not None or is_joint_haplotype)
+            else "protein_change"
+        ),
+        # Translated from the reference, not assembled from reads:
+        # this sequence carries the reference everywhere except the
+        # variant itself, which is the difference a consumer
+        # auditing a ranking needs to see.
+        "sequence_source": VARCODE_TRANSLATION,
+    }
+    if is_joint_haplotype:
+        annotations["phased_variants"] = [
+            getattr(v, "short_description", str(v)) for v in phased_variants
+        ]
+        phase_source = getattr(effect, "phase_source", None)
+        if phase_source:
+            annotations["phase_source"] = str(phase_source)
+    source_variants = getattr(getattr(effect, "variant", None), "source_variants", None)
+    if source_variants:
+        annotations["source_variants"] = [
+            getattr(v, "short_description", str(v)) for v in source_variants
+        ]
 
     return ProteinFragment.from_variant(
         sequence=subsequence,
         reference_sequence=reference_subseq,
+        germline_sequence=germline_subseq,
         mutation_start=window_start - seq_start,
         mutation_end=min(window_end, seq_end) - seq_start,
+        target_intervals=target_intervals,
         # varcode FrameShift sets aa_mutation_end_offset == len(mutant_protein_sequence),
         # so inframe=True yields the correct target_intervals for frameshifts too.
         inframe=True,
@@ -290,7 +441,7 @@ def fragment_from_effect(
         # A protein change named directly (--protein-change EGFR T790M) has
         # no genomic variant behind it, so the column stays empty rather
         # than inventing a coordinate.
-        variant=getattr(effect.variant, "short_description", None),
+        variant=variant_label,
         effect=effect.short_description,
         effect_type=type(effect).__name__,
         gene=effect.gene_name,
@@ -299,24 +450,7 @@ def fragment_from_effect(
         transcript_name=effect.transcript_name,
         gene_expression=gene_expression,
         transcript_expression=transcript_expression,
-        annotations={
-            _SUBSEQ_OFFSET_KEY: seq_start,
-            _MUTATION_START_KEY: mut_start,
-            _MUTATION_END_KEY: mut_end,
-            # A genomic coordinate can carry variant-level expression and
-            # read evidence; a named protein change cannot. Keep that
-            # distinction on every output row and make it available to the
-            # ranking DSL before filtering.
-            "mutation_input": (
-                "genomic_variant" if effect.variant is not None
-                else "protein_change"
-            ),
-            # Translated from the reference, not assembled from reads:
-            # this sequence carries the reference everywhere except the
-            # variant itself, which is the difference a consumer
-            # auditing a ranking needs to see.
-            "sequence_source": VARCODE_TRANSLATION,
-        },
+        annotations=annotations,
     )
 
 

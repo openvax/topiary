@@ -372,32 +372,49 @@ def fragments_from_effects(
     from varcode.effects import StructuralVariantEffect
     from varcode.effects.sequence_change import structural_sequence_changes
 
+    from ._predictor_frames import _effect_modifies_protein, _effect_protein_interval
     from .filters import filter_silent_and_noncoding_effects
     from .predictor import fragment_from_effect
     from .varcode_evidence import varcode_candidate_provenance
 
     if not isinstance(effects, EffectCollection):
         effects = EffectCollection(list(effects))
+
+    def _joint_members(effect):
+        members = getattr(effect, "variants", None)
+        if isinstance(members, (tuple, list)) and len(members) > 1:
+            return tuple(members)
+        return ()
+
+    # If a resolved cis-haplotype explicitly yields no protein change on a
+    # transcript (e.g. compensating cis edits), suppress its superseded
+    # unphased per-variant effects on that transcript so they cannot leak
+    # false mutant peptides.
+    silent_superseded = set()
+    for effect in effects:
+        members = _joint_members(effect)
+        if members and _effect_modifies_protein(effect) is False:
+            tid = getattr(effect, "transcript_id", None)
+            for member in members:
+                silent_superseded.add((member, tid))
+    if silent_superseded:
+        effects = effects.clone_with_new_elements([
+            e for e in effects
+            if _joint_members(e) or (e.variant, getattr(e, "transcript_id", None)) not in silent_superseded
+        ])
+
     effects = filter_silent_and_noncoding_effects(effects)
     if len(effects) == 0:
         return []
 
-    groups = effects.groupby(key_fn=lambda effect: (
-        ("variant", effect.variant) if effect.variant is not None
-        else ("variantless_effect", id(effect))
-    ))
-    if transcript_expression:
-        top_effects = [
-            group.top_expression_effect(transcript_expression)
-            for group in groups.values()
-        ]
-    else:
-        top_effects = [group.top_priority_effect() for group in groups.values()]
+    def _select_top_effect(group):
+        if transcript_expression:
+            return group.top_expression_effect(transcript_expression)
+        return group.top_priority_effect()
 
-    fragments = []
-    for annotated_effect in top_effects:
+    def _build_fragment_from_annotated(annotated_effect):
         if annotated_effect is None:
-            continue
+            return None
         paths = list(iter_candidate_paths(annotated_effect))
         # A selected Intronic/Silent comparison can retain a protein-changing
         # alternative. Rank the concrete comparison, not its siblings' severity.
@@ -408,12 +425,11 @@ def fragments_from_effects(
                 continue
             changed = (structural_sequence_changes(effect)[1]
                        if isinstance(effect, StructuralVariantEffect)
-                       else effect.modifies_protein_sequence)
+                       else _effect_modifies_protein(effect))
             if changed is not True:
                 continue
             if (effect.mutant_protein_sequence is None
-                    or effect.aa_mutation_start_offset is None
-                    or effect.aa_mutation_end_offset is None):
+                    or _effect_protein_interval(effect) is None):
                 continue
             fragment = fragment_from_effect(
                 effect,
@@ -437,8 +453,52 @@ def fragments_from_effects(
                         path=[varcode_candidate_provenance(c) for c in path],
                     ) for candidate, path in paths],
                 )
-            fragments.append(fragment)
-            break
+            return fragment
+        return None
+
+    joint_effects = [e for e in effects if _joint_members(e)]
+    single_effects = [e for e in effects if not _joint_members(e)]
+
+    fragments = []
+    covered_variants = set()
+    if joint_effects:
+        joint_groups = effects.clone_with_new_elements(joint_effects).groupby(
+            key_fn=lambda effect: (
+                "haplotype",
+                tuple(sorted(
+                    (
+                        str(getattr(v, "contig", "")),
+                        int(getattr(v, "start", -1) or -1),
+                        str(getattr(v, "ref", "")),
+                        str(getattr(v, "alt", "")),
+                    )
+                    for v in _joint_members(effect)
+                )),
+            )
+        )
+        for group in joint_groups.values():
+            top_joint = _select_top_effect(group)
+            fragment = _build_fragment_from_annotated(top_joint)
+            if fragment is not None:
+                fragments.append(fragment)
+                covered_variants.update(_joint_members(top_joint))
+
+    if single_effects:
+        remaining = [
+            e for e in single_effects
+            if e.variant is None or e.variant not in covered_variants
+        ]
+        if remaining:
+            groups = effects.clone_with_new_elements(remaining).groupby(
+                key_fn=lambda effect: (
+                    ("variant", effect.variant) if effect.variant is not None
+                    else ("variantless_effect", id(effect))
+                )
+            )
+            for group in groups.values():
+                fragment = _build_fragment_from_annotated(_select_top_effect(group))
+                if fragment is not None:
+                    fragments.append(fragment)
     return fragments
 
 
@@ -461,6 +521,8 @@ def fragments_from_variants(
     transcript_id_whitelist=None,
     filter_thresholds=None,
     sample_name: Optional[str] = None,
+    germline=None,
+    phase_resolver=None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -550,6 +612,15 @@ def fragments_from_variants(
         prediction; unlabelled, the same candidate would appear twice with
         different evidence, which prediction refuses. Checked before any
         alignment is read.
+    germline : varcode.GermlineContext, optional
+        Patient-germline context forwarded to Varcode on the reference (no-RNA
+        or fallback) arm so somatic effects are computed against the germline
+        baseline and populate :attr:`ProteinFragment.germline_sequence`.
+    phase_resolver : object, optional
+        Varcode phase resolver forwarded on the reference (no-RNA or fallback)
+        arm to collapse cis in-codon SNVs with ``varcode.combine_cis_snvs``
+        and emit joint cis-haplotype fragments without duplicate unphased
+        member fragments.
     **isovar_kwargs
         Passed to ``run_isovar``, for example ``read_collector`` and
         ``filter_flags``. Creator options above are not passed here. Rejected when no
@@ -615,8 +686,13 @@ def fragments_from_variants(
                 f"without one there is no isovar run to configure. Drop "
                 f"them, or pass the alignment file."
             )
+        effects = (
+            _effects_for(variants, germline=germline, phase_resolver=phase_resolver)
+            if germline is not None or phase_resolver is not None
+            else _effects_for(variants)
+        )
         return _labelled(fragments_from_effects(
-            _effects_for(variants),
+            effects,
             padding_around_mutation,
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
@@ -686,8 +762,18 @@ def fragments_from_variants(
             unsupported.append(getattr(result, "variant", None))
 
     if unsupported and allow_reference_fallback:
+        fallback_variants = [v for v in unsupported if v is not None]
+        fallback_effects = (
+            _effects_for(
+                fallback_variants,
+                germline=germline,
+                phase_resolver=phase_resolver,
+            )
+            if germline is not None or phase_resolver is not None
+            else _effects_for(fallback_variants)
+        )
         fragments.extend(fragments_from_effects(
-            _effects_for([v for v in unsupported if v is not None]),
+            fallback_effects,
             padding_around_mutation,
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
@@ -700,16 +786,52 @@ def _labelled(fragments, sample_name):
     return fragments if sample_name is None else fragments_for_sample(fragments, sample_name)
 
 
-def _effects_for(variants):
-    """Variant effects, with the loading varcode already knows how to do."""
-    from varcode import EffectCollection, load_vcf
+def _effects_for(
+    variants,
+    *,
+    raise_on_error: Optional[bool] = None,
+    germline=None,
+    phase_resolver=None,
+):
+    """Variant effects with optional cis-MNV phasing and germline context."""
+    from pathlib import Path
+    from varcode import (
+        EffectCollection,
+        Variant,
+        VariantCollection,
+        combine_cis_snvs,
+        load_vcf,
+    )
 
-    if isinstance(variants, str):
-        variants = load_vcf(variants)
-    collected = []
-    for variant in variants:
-        collected.extend(variant.effects())
-    return EffectCollection(collected)
+    if isinstance(variants, (str, Path)):
+        variants = load_vcf(str(variants))
+
+    if isinstance(variants, VariantCollection):
+        collection = variants
+    elif hasattr(variants, "effects") and germline is None and phase_resolver is None:
+        return variants.effects(raise_on_error=raise_on_error)
+    else:
+        items = list(variants)
+        if (
+            germline is None
+            and phase_resolver is None
+            and not all(isinstance(v, Variant) for v in items)
+        ):
+            collected = []
+            for variant in items:
+                collected.extend(variant.effects())
+            return EffectCollection(collected)
+        collection = VariantCollection(items)
+
+    if phase_resolver is not None:
+        collection = combine_cis_snvs(collection, phase_resolver=phase_resolver)
+    if germline is None and phase_resolver is None:
+        return collection.effects(raise_on_error=raise_on_error)
+    return collection.effects(
+        raise_on_error=raise_on_error,
+        phase_resolver=phase_resolver,
+        germline=germline,
+    )
 
 
 def _disposition(value, name):

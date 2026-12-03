@@ -756,22 +756,33 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         gene_id: Optional[str] = None,
         transcript_id: Optional[str] = None,
         transcript_name: Optional[str] = None,
+        target_intervals: Optional[list] = None,
         **extra_kwargs,
     ) -> "ProteinFragment":
         """Build a fragment for a variant-derived antigen.
 
-        In-frame mutations: ``target_intervals = [(mutation_start, mutation_end)]``.
+        In-frame mutations: ``target_intervals = [(mutation_start, mutation_end)]``
+        unless explicit *target_intervals* (e.g. disjoint cis-haplotype edits)
+        are supplied.
         Frameshifts: ``target_intervals = [(mutation_start, len(sequence))]``
         — everything downstream is novel (caller is responsible for
         having truncated ``sequence`` at the new stop codon if desired).
         """
         if inframe:
-            intervals = [(mutation_start, mutation_end)]
+            intervals = (
+                list(target_intervals)
+                if target_intervals is not None
+                else [(mutation_start, mutation_end)]
+            )
             source_type = extra_kwargs.pop("source_type", None) or (
                 "variant:indel" if mutation_end - mutation_start != 1 else "variant:snv"
             )
         else:
-            intervals = [(mutation_start, len(sequence))]
+            intervals = (
+                list(target_intervals)
+                if target_intervals is not None
+                else [(mutation_start, len(sequence))]
+            )
             source_type = extra_kwargs.pop("source_type", None) or "variant:frameshift"
         prefix = extra_kwargs.pop("fragment_prefix", None)
         if prefix is None:
