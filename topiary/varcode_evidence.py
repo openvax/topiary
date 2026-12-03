@@ -112,8 +112,10 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
 
     # Varcode 14 represents enumerated transcript-model comparisons with
     # EffectCandidate. Keep the evidence shape used by existing fragment files.
+    legacy_type = getattr(effect_hypotheses, "RealizedEffectCandidate", ())
     enumerated = (
-        isinstance(candidate, EffectCandidate)
+        not legacy_type
+        and isinstance(candidate, EffectCandidate)
         and candidate.source == "varcode.transcript_model"
         and candidate.has_enumerated_outcomes
     )
@@ -156,7 +158,6 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         )
         return result
 
-    legacy_type = getattr(effect_hypotheses, "RealizedEffectCandidate", ())
     if not enumerated and not isinstance(candidate, legacy_type):
         raise TypeError(f"Unsupported Varcode candidate {type(candidate).__name__}")
     evidence = dict(
