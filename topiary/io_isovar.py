@@ -103,10 +103,29 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
     transcript_names = extracted["transcript_names"]
     variant = getattr(isovar_result, "variant", None)
 
+    annotations: dict = {
+        "sequence_source": ISOVAR_ASSEMBLY,
+        "rna_evidence_method": RNA_ALIGNMENT,
+        # Every transcript consistent with the assembled sequence,
+        # not just the one named above. A release mismatch that
+        # leaves these unresolvable downstream is visible rather
+        # than an empty list.
+        "supporting_reference_transcripts": transcript_ids,
+    }
+    for key in (
+        "protein_completeness",
+        "phased_germline_variants",
+        "phased_co_somatic_variants",
+        "unexplained_edit_count",
+    ):
+        if extracted[key] is not None:
+            annotations[key] = extracted[key]
+
     return ProteinFragment(
         fragment_id=_fragment_id(variant, amino_acids),
         source_type="variant:rna_assembled",
         sequence=amino_acids,
+        germline_sequence=extracted["germline_sequence"],
         target_intervals=None if start is None else [(start, end)],
         variant=str(variant) if variant is not None else None,
         gene=extracted["gene"],
@@ -117,15 +136,7 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         gene_expression=gene_expression,
         transcript_expression=transcript_expression,
         field_provenance=provenance,
-        annotations={
-            "sequence_source": ISOVAR_ASSEMBLY,
-            "rna_evidence_method": RNA_ALIGNMENT,
-            # Every transcript consistent with the assembled sequence,
-            # not just the one named above. A release mismatch that
-            # leaves these unresolvable downstream is visible rather
-            # than an empty list.
-            "supporting_reference_transcripts": transcript_ids,
-        },
+        annotations=annotations,
         **counts,
     )
 
@@ -229,6 +240,11 @@ def describe_isovar_result(isovar_result):
         transcript_ids=extracted["transcript_ids"],
         protein_supporting_reads=extracted["protein_supporting_reads"],
         protein_supporting_fragments=extracted["protein_supporting_fragments"],
+        protein_completeness=extracted["protein_completeness"],
+        germline_sequence=extracted["germline_sequence"],
+        phased_germline_variants=extracted["phased_germline_variants"],
+        phased_co_somatic_variants=extracted["phased_co_somatic_variants"],
+        unexplained_edit_count=extracted["unexplained_edit_count"],
     ))
 
 
@@ -252,6 +268,66 @@ _FRAGMENT_COUNT_SOURCES = {
     "n_rna_other_fragments": "num_other_fragments",
     "n_rna_alt_fragments_supporting_protein_sequence": "protein_supporting_fragments",
 }
+
+
+def _extract_protein_completeness(protein) -> Optional[str]:
+    """Read RNA protein start/stop completeness when Isovar exposes it."""
+    if protein is None:
+        return None
+    explicit = getattr(protein, "protein_completeness", None)
+    if explicit is not None:
+        val = getattr(explicit, "value", explicit)
+        text = str(val).strip()
+        return text or None
+    translations = getattr(protein, "translations", None)
+    if not translations:
+        return None
+    from importlib import import_module
+
+    translation_protein_completeness = import_module(
+        "isovar.translation_helpers"
+    ).translation_protein_completeness
+
+    labels = {translation_protein_completeness(t) for t in translations}
+    return next(iter(labels)) if len(labels) == 1 else "unknown"
+
+
+def _extract_variant_descriptions(raw) -> Optional[list[str]]:
+    """Return sorted short descriptions for an iterable of phased variants, or None."""
+    if raw is None:
+        return None
+    return sorted(getattr(v, "short_description", str(v)) for v in raw)
+
+
+def _extract_germline_sequence(
+    result,
+    sequence: Optional[str],
+    effect,
+    phased_germline: Optional[list[str]],
+) -> Optional[str]:
+    """Return a 1:1 aligned patient germline baseline window when present."""
+    if not sequence:
+        return None
+    for attr in ("germline_sequence", "germline_protein_sequence"):
+        explicit = getattr(result, attr, None)
+        if isinstance(explicit, str) and len(explicit) == len(sequence):
+            return explicit
+    original = getattr(effect, "original_protein_sequence", None)
+    canonical = getattr(getattr(effect, "transcript", None), "protein_sequence", None)
+    has_germline_baseline = bool(phased_germline) or (
+        isinstance(original, str)
+        and isinstance(canonical, str)
+        and original != canonical
+    )
+    if not has_germline_baseline:
+        return None
+    try:
+        trimmed = getattr(result, "trimmed_reference_protein_sequence", None)
+    except Exception:
+        return None
+    if isinstance(trimmed, str) and len(trimmed) == len(sequence):
+        return trimmed
+    return None
 
 
 def _extract_isovar_result(result):
@@ -298,6 +374,20 @@ def _extract_isovar_result(result):
         # Isovar's own rule: a result passes when every recorded filter did.
         outcomes = [_disposition(value, name) for name, value in filters.items()]
         passing = None if None in outcomes else all(outcomes)
+    phased_germline = _extract_variant_descriptions(
+        getattr(result, "germline_variants_in_top_protein_sequence", None)
+        if sequence is not None else None
+    )
+    phased_co_somatic = _extract_variant_descriptions(
+        getattr(result, "co_somatic_variants_in_top_protein_sequence", None)
+        if sequence is not None else None
+    )
+    unexplained_edits = (
+        _as_count(getattr(result, "num_unexplained_edits_in_top_protein_sequence", None))
+        if sequence is not None else None
+    )
+    protein_completeness = _extract_protein_completeness(protein)
+    germline_sequence = _extract_germline_sequence(result, sequence, effect, phased_germline)
     return dict(
         {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
         protein_sequence=sequence,
@@ -314,6 +404,11 @@ def _extract_isovar_result(result):
         transcript_names=[name for _, name in transcripts],
         protein_supporting_reads=_as_count(getattr(protein, "num_supporting_reads", None)),
         protein_supporting_fragments=_as_count(getattr(protein, "num_supporting_fragments", None)),
+        protein_completeness=protein_completeness,
+        germline_sequence=germline_sequence,
+        phased_germline_variants=phased_germline,
+        phased_co_somatic_variants=phased_co_somatic,
+        unexplained_edit_count=unexplained_edits,
         filter_values=filters,
         passes_all_filters=passing,
     )
@@ -730,13 +825,22 @@ def fragments_from_variants(
         if value is not None:
             reconstruction_annotations[f"isovar_{name}"] = normalize_python_types(value)
 
+    run_kwargs = dict(isovar_kwargs)
+    if germline is not None:
+        if "germline_variants" in run_kwargs:
+            raise ValueError(
+                "Pass either germline or germline_variants, not both."
+            )
+        run_kwargs["germline_variants"] = (
+            germline.variants if hasattr(germline, "variants") else germline
+        )
     results = isovar.run_isovar(
         variants=variants,
         alignment_file=alignment_file,
         transcript_id_whitelist=transcript_id_whitelist,
         protein_sequence_creator=creator,
         filter_thresholds=filter_thresholds,
-        **isovar_kwargs,
+        **run_kwargs,
     )
 
     fragments = []
