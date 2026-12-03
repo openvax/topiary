@@ -322,11 +322,6 @@ class TestToWide:
         assert len(wide) == 0
         assert "peptide" in wide.columns
 
-    def test_affinity_column_dropped(self):
-        df = _long_df_single_model()
-        wide = to_wide(df)
-        assert "affinity" not in wide.columns
-
     def test_extra_columns_preserved(self):
         df = _long_df_single_model()
         df["gene"] = "BRAF"

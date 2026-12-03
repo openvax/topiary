@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.123.1
+
+- Remove six tests whose assertions are repeated by existing pVACseq reader, ranking, expression-column and wide-format tests.
+
 ## 5.122.5
 
 - **Decompose `topiary/predictor.py` and `topiary/cached.py`, flatten helpers, and polish documentation**:
