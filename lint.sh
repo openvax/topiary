@@ -7,6 +7,6 @@ resolve_topiary_python
 unset SCRIPT_DIR
 
 "${PYTHON}" -m ruff check topiary/ tests/
-"${PYTHON}" -m mypy
+"${PYTHON}" -m ty check --python "${PYTHON}" --error-on-warning
 
-echo 'Passes ruff and package-wide mypy checks'
+echo 'Passes ruff and package-wide ty checks'

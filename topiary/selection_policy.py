@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from .selection_criteria import SelectionCriterion, RankingTerm, resolve_selection_expression
 
@@ -166,7 +167,7 @@ class SelectionPolicy:
             Complete definition with string keys, suitable for JSON or YAML.
         """
         versions = self.default_versions
-        definition = dict(
+        definition: dict[str, Any] = dict(
             schema_version=self._schema_version, name=self.name, score_by=self.score_by,
             filter_by=self.filter_by, ascending=self.ascending,
             duplicates=self.duplicates, strata=list(self.strata),

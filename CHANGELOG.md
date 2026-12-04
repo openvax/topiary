@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.126.2
+
+- Migrate package-wide static type checking from `mypy` to `ty` (`[tool.ty]` in `pyproject.toml`, `lint.sh`, `docs/typing.md`, and `[project.optional-dependencies].dev`).
+- Resolve package-wide `ty` diagnostics across `topiary/` (explicit kwargs in `alleles.py` `mhcgnomes.parse` calls plus `None` guard in `derive_mhc_class`, `Sequence[str | None]` flank lists and `df.to_dict("records")` in `cached.py` / `_cached_parsers.py`, explicit `dict[str, Any]` annotations in `candidates.py`, `selection_policy.py`, and `self_binding.py`, captured `cache_miss_handler` in `predictor.py`, `Iterable` check in `ranking/kinds.py`, and `pd.Series` return narrowing in `ranking/ops.py`).
+
 ## 5.126.1
 
 - Raise minimum floors to `varcode>=14.2.3,<15` and `isovar>=1.106.0,<2`, removing the downstream `HaplotypeEffect` (`varcode#821`) and legacy `RealizedEffectCandidate` workarounds.

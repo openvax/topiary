@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from difflib import get_close_matches
 from types import MappingProxyType
 
@@ -108,9 +109,9 @@ def known_kinds(kind_source=Kind):
         ``Enum``-based and plain string-constant ``Kind`` classes so callers
         do not need to inspect mhctools internals directly.
     """
-    try:
+    if isinstance(kind_source, Iterable):
         candidates = list(kind_source)
-    except TypeError:
+    else:
         candidates = [
             value
             for name, value in vars(kind_source).items()

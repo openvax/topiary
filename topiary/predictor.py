@@ -448,9 +448,10 @@ class TopiaryPredictor:
         from .peptide_occurrences import predict_peptide_occurrences
         occurrences = pd.DataFrame(occurrences)
         frames = []
+        cache_miss_handler = self.cache_miss_handler
         for model, model_key in zip(self.models, self._model_keys):
-            handler = None if self.cache_miss_handler is None else (
-                lambda report, key=model_key: self.cache_miss_handler(dict(report, model_key=key)))
+            handler = None if cache_miss_handler is None else (
+                lambda report, key=model_key, fn=cache_miss_handler: fn(dict(report, model_key=key)))
             frames.append(self._attach_model_key(predict_peptide_occurrences(
                 occurrences, model, use_flanks=use_flanks, predict_wt=self.predict_wt,
                 on_miss=handler), model_key))

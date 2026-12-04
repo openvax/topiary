@@ -460,10 +460,10 @@ def rescore_candidates(result, models, *, prefix, select=None, use_flanks=True):
             unit = prediction.get("value_unit")
             if not is_stated(unit):
                 unit = measurement.get("unit") if isinstance(measurement, Mapping) else value_unit(kind)
-            descriptor = dict(model=method, version=prediction.get("predictor_version"),
-                              kind=kind, field=field, mhc_dependence=dependence,
-                              unit=unit if field == "value" else ("percent" if field == "percentile_rank" else None))
-            descriptor = {k: str(v) if is_stated(v) else None for k, v in descriptor.items()}
+            raw_descriptor = dict(model=method, version=prediction.get("predictor_version"),
+                                  kind=kind, field=field, mhc_dependence=dependence,
+                                  unit=unit if field == "value" else ("percent" if field == "percentile_rank" else None))
+            descriptor: dict[str, Any] = {k: str(v) if is_stated(v) else None for k, v in raw_descriptor.items()}
             if dependence != "none" and not historical:
                 descriptor["configured_alleles"] = split_allele_set(
                     format_allele_set(getattr(model, "alleles", ())))

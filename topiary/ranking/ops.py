@@ -129,7 +129,9 @@ class UnaryOp(DSLNode):
             )
         with np.errstate(divide="ignore", invalid="ignore"):
             result = npfn(vals)
-        return result
+        if isinstance(result, pd.Series):
+            return result
+        return pd.Series(result, index=vals.index)
 
     def __repr__(self):
         name = _UNARY_NAMES.get(self.fn)

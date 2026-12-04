@@ -52,12 +52,12 @@ def table_workflow(path: Path) -> None:
     to_tsv(TopiaryResult(frame, extra={"nested": {"counts": [1, None]}}), path)
     cache.save(path)
 
-    read_tsv(123)  # type: ignore[arg-type]
-    TopiaryResult(["not a DataFrame"])  # type: ignore[arg-type]
-    result.df = []  # type: ignore[assignment]
-    result.head("five")  # type: ignore[arg-type]
-    Metadata(sources="not a list")  # type: ignore[arg-type]
-    cache.predict_proteins_dataframe(["not a mapping"])  # type: ignore[arg-type]
+    read_tsv(123)  # ty: ignore[invalid-argument-type]
+    TopiaryResult(["not a DataFrame"])  # ty: ignore[invalid-argument-type]
+    result.df = []  # ty: ignore[invalid-assignment]
+    result.head("five")  # ty: ignore[invalid-argument-type]
+    Metadata(sources="not a list")  # ty: ignore[invalid-argument-type]
+    cache.predict_proteins_dataframe(["not a mapping"])  # ty: ignore[invalid-argument-type]
     cache.predict_contextual_peptides_dataframe(
-        ["SIINFEKLA"], n_flanks=[None], c_flanks=[""])  # type: ignore[list-item]
-    cache.save(123)  # type: ignore[arg-type]
+        ["SIINFEKLA"], n_flanks=[None], c_flanks=[""])  # ty: ignore[invalid-argument-type]
+    cache.save(123)  # ty: ignore[invalid-argument-type]
