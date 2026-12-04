@@ -390,3 +390,17 @@ class TestDSLIntegration:
                 apply_filter(r.df, Column("lens_vaf") >= 0.0)
             except Exception as e:  # noqa: BLE001
                 pytest.fail(f"Column('lens_vaf') filter failed: {e}")
+
+
+def test_read_lens_gzipped_without_gz_suffix(tmp_path):
+    """read_lens sniffs gzip magic bytes even when filename lacks .gz suffix (#641)."""
+    import gzip
+
+    renamed = tmp_path / "lens_report.tsv"
+    with open(V1_4, "rb") as src, gzip.open(renamed, "wb") as dst:
+        dst.write(src.read())
+
+    expected = read_lens(V1_4)
+    actual = read_lens(renamed)
+    assert len(actual) == len(expected)
+    assert actual.metadata.extra["lens_version"] == expected.metadata.extra["lens_version"]

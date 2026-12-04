@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.126.3
+
+- Sniff the 2-byte gzip magic header (`\x1f\x8b`) in `read_tsv`, `read_csv`, `read_lens`, and `read_pvacseq` so gzip-compressed tabular files load cleanly regardless of filename suffix (#641).
+
 ## 5.126.2
 
 - Migrate package-wide static type checking from `mypy` to `ty` (`[tool.ty]` in `pyproject.toml`, `lint.sh`, `docs/typing.md`, and `[project.optional-dependencies].dev`).

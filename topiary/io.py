@@ -404,13 +404,23 @@ def _declared_columns(encoding, *, version, label):
     return columns
 
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _is_gzip_file(path: Path) -> bool:
+    """Return True if *path* begins with the 2-byte gzip magic header."""
+    with open(path, "rb") as f:
+        return f.read(2) == _GZIP_MAGIC
+
+
 def _read_delimited(path: str | PathLike[str], sep: str, tag: str | None = None) -> TopiaryResult:
     from .result import TopiaryResult
     from .wide import _parse_wide_column
 
     path = Path(path)
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt" if path.suffix == ".gz" else "r") as f:
+    is_gzip = _is_gzip_file(path)
+    opener = gzip.open if is_gzip else open
+    with opener(path, "rt" if is_gzip else "r") as f:
         all_lines = cast(TextIO, f).readlines()
 
     meta, n_comment = _parse_comment_block(all_lines)

@@ -828,9 +828,12 @@ def read_pvacseq(path, *, tag=None) -> TopiaryResult:
         Compose multiple files with :func:`topiary.stack_results`.
     """
     path = Path(path)
+    from .io import _is_gzip_file
+
     # "X" is pVACseq's sentinel for "this algorithm didn't score this
     # peptide × allele"; pandas already treats "NA" as NaN by default.
-    df = pd.read_csv(path, sep="\t", na_values=["X"])
+    compression = "gzip" if _is_gzip_file(path) else "infer"
+    df = pd.read_csv(path, sep="\t", na_values=["X"], compression=compression)
     fmt = detect_pvacseq_format(df.columns)
     if fmt is None:
         raise ValueError(
