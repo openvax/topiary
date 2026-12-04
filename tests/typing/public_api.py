@@ -76,10 +76,10 @@ def expanded_public_api_workflow(path: Path, df: pd.DataFrame) -> None:
     assert_type(cleavage_interval_coverage(cleavage_df, 0, 9), pd.DataFrame)
 
     # Negative checks: validated boundaries must reject invalid argument types.
-    ProteinFragment(fragment_id=123)  # type: ignore[arg-type]
-    source_columns(df, source=123)  # type: ignore[arg-type]
-    source_column(123, "priority_score")  # type: ignore[arg-type]
-    attach_rna_evidence("not a DataFrame")  # type: ignore[arg-type]
-    read_lens(path, tag=42)  # type: ignore[arg-type]
-    write_fragments([frag], path, sep=9)  # type: ignore[arg-type]
-    select_cleavage_sites(cleavage_df, "0", 9)  # type: ignore[arg-type]
+    ProteinFragment(fragment_id=123)  # ty: ignore[invalid-argument-type]
+    source_columns(df, source=123)  # ty: ignore[invalid-argument-type]
+    source_column(123, "priority_score")  # ty: ignore[invalid-argument-type]
+    attach_rna_evidence("not a DataFrame")  # ty: ignore[invalid-argument-type]
+    read_lens(path, tag=42)  # ty: ignore[invalid-argument-type]
+    write_fragments([frag], path, sep=9)  # ty: ignore[invalid-argument-type]
+    select_cleavage_sites(cleavage_df, "0", 9)  # ty: ignore[invalid-argument-type]

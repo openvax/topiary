@@ -118,7 +118,7 @@ def binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
             evidence, status = _measurement(
                 selected.get((row["self_peptide"], allele), []), binding_metric)
             # Structured facts are copied, including every origin and observation.
-            candidate = {key: value for key, value in row.items() if key.startswith("self_")}
+            candidate: dict[str, Any] = {key: value for key, value in row.items() if key.startswith("self_")}
             candidate.update(binding_status=status, binding_measurement=evidence)
             candidates.append(candidate)
         in_scope = [c for c in candidates if c["self_in_scope"] is True]

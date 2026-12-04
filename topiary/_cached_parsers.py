@@ -153,7 +153,7 @@ def _explode_mhcflurry_kinds(df: pd.DataFrame) -> pd.DataFrame:
     }
 
     rows = []
-    for _, r in df.iterrows():
+    for r in df.to_dict("records"):
         base = {
             target: r[source]
             for source, target in base_col_aliases.items()

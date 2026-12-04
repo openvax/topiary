@@ -226,7 +226,9 @@ def resolve_old_allele_name(value, species=None):
     if not isinstance(value, str):
         return None
     normalized = value.strip().replace(";", "/")
-    parse_kwargs = dict(
+    parsed = mhcgnomes.parse(
+        normalized,
+        use_allele_aliases=False,
         species=species,
         infer_class2_pairing=False,
         collapse_singleton_haplotypes=True,
@@ -234,10 +236,18 @@ def resolve_old_allele_name(value, species=None):
         max_allele_fields=None,
         raise_on_error=False,
     )
-    parsed = mhcgnomes.parse(normalized, use_allele_aliases=False, **parse_kwargs)
     if not isinstance(parsed, mhcgnomes.Allele) or not parsed.is_allele_group:
         return None
-    resolved = mhcgnomes.parse(normalized, use_allele_aliases=True, **parse_kwargs)
+    resolved = mhcgnomes.parse(
+        normalized,
+        use_allele_aliases=True,
+        species=species,
+        infer_class2_pairing=False,
+        collapse_singleton_haplotypes=True,
+        collapse_singleton_serotypes=False,
+        max_allele_fields=None,
+        raise_on_error=False,
+    )
     if resolved is None or allele_rejection_reason(resolved) is not None:
         return None
     return resolved.to_string()
@@ -357,7 +367,9 @@ def _invalid_allele_pair_parts(normalized, species=None):
     parts = [part.strip() for part in normalized.split("/")]
     if len(parts) < 2 or any(not part for part in parts):
         return None
-    parse_kwargs = dict(
+    first = mhcgnomes.parse(
+        parts[0],
+        species=species,
         use_allele_aliases=False,
         infer_class2_pairing=False,
         collapse_singleton_haplotypes=True,
@@ -365,13 +377,21 @@ def _invalid_allele_pair_parts(normalized, species=None):
         max_allele_fields=None,
         raise_on_error=False,
     )
-    first = mhcgnomes.parse(parts[0], species=species, **parse_kwargs)
     if first is None:
         return None
     part_species = species if species is not None else getattr(first, "species", None)
     parsed_parts = [first]
     for part in parts[1:]:
-        parsed_part = mhcgnomes.parse(part, species=part_species, **parse_kwargs)
+        parsed_part = mhcgnomes.parse(
+            part,
+            species=part_species,
+            use_allele_aliases=False,
+            infer_class2_pairing=False,
+            collapse_singleton_haplotypes=True,
+            collapse_singleton_serotypes=False,
+            max_allele_fields=None,
+            raise_on_error=False,
+        )
         if parsed_part is None:
             return None
         parsed_parts.append(parsed_part)
@@ -653,7 +673,7 @@ def _class_of_allele(allele):
         parsed = mhcgnomes.parse(allele)
     except Exception:  # noqa: BLE001 — mhcgnomes raises many types
         return pd.NA
-    if not getattr(parsed, "has_mhc_class", False):
+    if parsed is None or not getattr(parsed, "has_mhc_class", False):
         # Parsed as something without a class of its own — a bare
         # species, say.
         return pd.NA

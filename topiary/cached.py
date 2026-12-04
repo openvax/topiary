@@ -36,7 +36,7 @@ from itertools import repeat
 from numbers import Integral
 from pathlib import Path
 from os import PathLike
-from typing import Any, Callable, Iterable, List, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Union
 
 import pandas as pd
 from mhctools import PeptideInput
@@ -848,15 +848,16 @@ class CachedPredictor:
         if (n_flanks is None) != (c_flanks is None):
             raise ValueError("Supply both n_flanks and c_flanks or neither")
         supplied = n_flanks is not None
-        n_contexts: list[str | None]
-        c_contexts: list[str | None]
+        n_contexts: Sequence[str | None]
+        c_contexts: Sequence[str | None]
         if n_flanks is not None and c_flanks is not None:
             if isinstance(n_flanks, str) or isinstance(c_flanks, str):
                 raise ValueError("Flanks must be parallel sequences of strings")
-            n_contexts, c_contexts = list(n_flanks), list(c_flanks)
+            n_contexts = list(n_flanks)
+            c_contexts = list(c_flanks)
             if len(n_contexts) != len(peptides) or len(c_contexts) != len(peptides):
                 raise ValueError("Flanks must align positionally with peptides")
-            if not all(isinstance(v, str) for v in n_contexts + c_contexts):
+            if not all(isinstance(v, str) for v in (*n_contexts, *c_contexts)):
                 raise ValueError("Known flanks must be strings; empty strings mean termini")
         else:
             n_contexts = c_contexts = [None] * len(peptides)
@@ -1197,7 +1198,7 @@ class CachedPredictor:
         # while the coordinate and flanks still described the protein the
         # cache was built from.
         expanded = []
-        unmatched_context: dict[tuple, list[pd.Series]] = {}
+        unmatched_context: dict[tuple, list[dict[Any, Any]]] = {}
         # How many mismatched rows exist per key, independent of how
         # many :data:`_MAX_STORED_MISMATCHES_PER_KEY` actually keeps --
         # the cache's own uniqueness invariant makes every row under one
@@ -1207,7 +1208,7 @@ class CachedPredictor:
         # error can say "(and N more)" truthfully even once the cap
         # drops the rows themselves.
         unmatched_counts: Counter[tuple] = Counter()
-        for _, row in df.iterrows():
+        for row in df.to_dict("records"):
             positions = per_peptide_positions.get(row["peptide"], [])
             for (name, offset, length) in positions:
                 if int(row["peptide_length"]) != length:
@@ -1236,7 +1237,7 @@ class CachedPredictor:
                     if len(bucket) < _MAX_STORED_MISMATCHES_PER_KEY:
                         bucket.append(row)
                     continue
-                r = row.to_dict()
+                r = dict(row)
                 r.pop("peptide_offset", None)
                 r["source_sequence_name"] = name
                 r["offset"] = offset
