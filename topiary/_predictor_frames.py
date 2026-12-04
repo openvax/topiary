@@ -63,19 +63,6 @@ _EFFECT_SOURCE_TYPES = {
 }
 
 
-def _effect_modifies_protein(effect) -> bool | None:
-    """Whether *effect* changes protein sequence, working around varcode#821 on HaplotypeEffect."""
-    from varcode.effects.effect_classes import HaplotypeEffect
-
-    if isinstance(effect, HaplotypeEffect):
-        mutant = getattr(effect, "mutant_protein_sequence", None)
-        original = getattr(effect, "original_protein_sequence", None)
-        if mutant is not None and original is not None:
-            return bool(mutant != original)
-        return None
-    return getattr(effect, "modifies_protein_sequence", None)
-
-
 def _effect_protein_interval(effect) -> tuple[int, int] | None:
     """Return ``(start, end)`` mutated protein offsets, supporting HaplotypeEffect."""
     mut_start = getattr(effect, "aa_mutation_start_offset", None)
@@ -90,26 +77,6 @@ def _effect_protein_interval(effect) -> tuple[int, int] | None:
         and interval[1] is not None
     ):
         return int(interval[0]), int(interval[1])
-    # Workaround for openvax/varcode#821: HaplotypeEffect leaves
-    # modifies_protein_sequence=False so altered_protein_interval returns None
-    # even when mutant_protein_sequence differs from original_protein_sequence.
-    from varcode.effects.effect_classes import HaplotypeEffect
-
-    if isinstance(effect, HaplotypeEffect):
-        mutant = getattr(effect, "mutant_protein_sequence", None)
-        original = getattr(effect, "original_protein_sequence", None)
-        if isinstance(mutant, str) and isinstance(original, str) and mutant != original:
-            prefix = 0
-            limit = min(len(mutant), len(original))
-            while prefix < limit and mutant[prefix] == original[prefix]:
-                prefix += 1
-            suffix = 0
-            while (
-                suffix < limit - prefix
-                and mutant[len(mutant) - 1 - suffix] == original[len(original) - 1 - suffix]
-            ):
-                suffix += 1
-            return prefix, len(mutant) - suffix
     return None
 
 

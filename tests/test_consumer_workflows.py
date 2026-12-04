@@ -4721,7 +4721,7 @@ def test_varcode11_alternatives_flow_through_both_prediction_doors(
 
 
 def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path):
-    """Explicit annotator='transcript_model' preserves RealizedEffectCandidate provenance."""
+    """Explicit annotator='transcript_model' preserves enumerated EffectCandidate provenance."""
     from pyensembl import EnsemblRelease
     from varcode import EffectCollection, Variant
     from topiary import fragments_from_effects, read_fragments, write_fragments

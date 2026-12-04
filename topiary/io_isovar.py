@@ -645,7 +645,7 @@ def fragments_from_effects(
     from varcode.effects import StructuralVariantEffect
     from varcode.effects.sequence_change import structural_sequence_changes
 
-    from ._predictor_frames import _effect_modifies_protein, _effect_protein_interval
+    from ._predictor_frames import _effect_protein_interval
     from .filters import filter_silent_and_noncoding_effects
     from .predictor import fragment_from_effect
     from .varcode_evidence import varcode_candidate_provenance
@@ -666,7 +666,7 @@ def fragments_from_effects(
     silent_superseded = set()
     for effect in effects:
         members = _joint_members(effect)
-        if members and _effect_modifies_protein(effect) is False:
+        if members and getattr(effect, "modifies_protein_sequence", None) is False:
             tid = getattr(effect, "transcript_id", None)
             for member in members:
                 silent_superseded.add((member, tid))
@@ -698,7 +698,7 @@ def fragments_from_effects(
                 continue
             changed = (structural_sequence_changes(effect)[1]
                        if isinstance(effect, StructuralVariantEffect)
-                       else _effect_modifies_protein(effect))
+                       else getattr(effect, "modifies_protein_sequence", None))
             if changed is not True:
                 continue
             if (effect.mutant_protein_sequence is None

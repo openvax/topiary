@@ -83,13 +83,13 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
 
     Parameters
     ----------
-    candidate : varcode.EffectCandidate or varcode.RealizedEffectCandidate
+    candidate : varcode.EffectCandidate
         An original wrapper from ``varcode.iter_candidate_paths``.
 
     Returns
     -------
     dict
-        JSON-compatible provenance for one candidate. For Varcode 13+
+        JSON-compatible provenance for one candidate. For non-enumerated
         ``EffectCandidate`` wrappers (default ``"dna"`` annotator and external
         candidates), this retains ``source``, ``mechanisms``, ``phase``,
         ``uncertainty``, optional ``ordinal_key`` / ``probability``,
@@ -97,8 +97,8 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         junction/template metadata (``is_complete``, ``novel_junctions``,
         ``back_junctions``, ``wildtype_junctions``, ``mate_region``,
         ``exit_frame``, and compacted evidence), plus ``evidence``. For
-        enumerated transcript-model candidates from either Varcode version,
-        this retains every hypothesis, full baseline/mutant product,
+        enumerated ``annotator="transcript_model"`` ``EffectCandidate``
+        wrappers, this retains every hypothesis, full baseline/mutant product,
         ordinal preference, phase mass, and probability. The ``effect`` itself
         is omitted because it can point back to all alternatives.
 
@@ -108,18 +108,17 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         If the input is not a supported native candidate wrapper.
     """
     from varcode.effect_candidates import EffectCandidate
-    from varcode import effect_hypotheses
+
+    if not isinstance(candidate, EffectCandidate):
+        raise TypeError(f"Unsupported Varcode candidate {type(candidate).__name__}")
 
     # Varcode 14 represents enumerated transcript-model comparisons with
     # EffectCandidate. Keep the evidence shape used by existing fragment files.
-    legacy_type = getattr(effect_hypotheses, "RealizedEffectCandidate", ())
     enumerated = (
-        not legacy_type
-        and isinstance(candidate, EffectCandidate)
-        and candidate.source == "varcode.transcript_model"
+        candidate.source == "varcode.transcript_model"
         and candidate.has_enumerated_outcomes
     )
-    if isinstance(candidate, EffectCandidate) and not enumerated:
+    if not enumerated:
         effect = candidate.effect
         baseline_model = _safe_effect_attr(effect, "baseline_transcript")
         mutant_model = _safe_effect_attr(effect, "mutant_transcript")
@@ -158,8 +157,6 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         )
         return result
 
-    if not enumerated and not isinstance(candidate, legacy_type):
-        raise TypeError(f"Unsupported Varcode candidate {type(candidate).__name__}")
     evidence = dict(
         ordinal_key=candidate.ordinal_key,
         probability=candidate.probability,
