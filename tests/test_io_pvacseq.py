@@ -845,3 +845,16 @@ class TestErrors:
         bad.write_text("foo\tbar\n1\t2\n")
         with pytest.raises(ValueError, match="Could not detect pVACseq format"):
             read_pvacseq(bad)
+
+    def test_read_pvacseq_gzipped_without_gz_suffix(self, tmp_path):
+        """read_pvacseq sniffs gzip magic bytes even when filename lacks .gz suffix (#641)."""
+        import gzip
+
+        renamed = tmp_path / "pvacseq_report.tsv"
+        with open(MHC_I_AGG, "rb") as src, gzip.open(renamed, "wb") as dst:
+            dst.write(src.read())
+
+        expected = read_pvacseq(MHC_I_AGG)
+        actual = read_pvacseq(renamed)
+        assert len(actual) == len(expected)
+        assert actual.metadata.extra["pvacseq_format"] == expected.metadata.extra["pvacseq_format"]

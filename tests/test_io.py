@@ -1180,3 +1180,20 @@ class TestRoundTripIntegration:
         to_tsv(df, path)
         meta = read_tsv(path).metadata
         assert len(meta.models) > 0
+
+    @pytest.mark.parametrize(
+        "writer,reader,ext",
+        [(to_tsv, read_tsv, ".tsv"), (to_csv, read_csv, ".csv")],
+    )
+    def test_gzipped_delimited_file_without_gz_suffix(self, tmp_path, writer, reader, ext):
+        """Gzipped TSV/CSV files are detected by magic bytes even without .gz suffix (#641)."""
+        df = _sample_long_df()
+        gz_path = tmp_path / f"source{ext}.gz"
+        writer(df, gz_path)
+        renamed = tmp_path / f"renamed_without_gz{ext}"
+        renamed.write_bytes(gz_path.read_bytes())
+
+        result = reader(renamed)
+        assert len(result.df) == len(df)
+        assert result.metadata.form == "long"
+        assert result.df.iloc[0]["value"] == pytest.approx(120.0)

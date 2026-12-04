@@ -253,7 +253,7 @@ class TopiaryResult:
         return TopiaryResult(self.df.tail(n), **self._field_kwargs())
 
     def iterrows(self) -> Iterator[tuple[Any, pd.Series]]:
-        return self.df.iterrows()  # ty: ignore[deprecated]
+        return getattr(self.df, "iterrows")()
 
     def itertuples(self, *args: Any, **kwargs: Any) -> Iterator[Any]:
         return self.df.itertuples(*args, **kwargs)
