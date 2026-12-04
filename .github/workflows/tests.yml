@@ -189,8 +189,8 @@ jobs:
           python scripts/check_default_ensembl.py
       - name: Test with pytest
         env:
-          # Two 3.12 workers were repeatedly shut down during the reference-data tests.
-          TEST_SH_MAX: ${{ matrix.python-version == '3.12' && '1' || '0' }}
+          # Two 3.12/3.13 workers are repeatedly OOM-shut down during the reference-data tests.
+          TEST_SH_MAX: ${{ (matrix.python-version == '3.12' || matrix.python-version == '3.13') && '1' || '0' }}
           PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && '-v' || '' }}
         run: |
           if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
