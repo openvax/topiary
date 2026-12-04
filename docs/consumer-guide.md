@@ -215,7 +215,7 @@ an older release can import cleanly and still return wrong evidence (1.17.x
 miscounts reads at insertion boundaries), so Topiary refuses it with an
 upgrade instruction. Upgrade with `pip install --upgrade topiary`.
 
-Topiary supports `varcode>=13.8.0,<15`. Its default `"dna"` annotator
+Topiary supports `varcode>=14.2.3,<15`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.

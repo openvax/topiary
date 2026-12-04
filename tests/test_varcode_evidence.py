@@ -255,7 +255,7 @@ def test_effect_candidate_provenance_handles_open_template_and_fast_path():
 
 
 def test_realized_effect_candidate_provenance_and_unsupported_candidate_type():
-    from varcode import EffectCandidate, effect_hypotheses
+    from varcode import EffectCandidate
     from varcode.effect_hypotheses import (
         ClassifiedOutcome,
         EffectHypothesis,
@@ -282,19 +282,15 @@ def test_realized_effect_candidate_provenance_and_unsupported_candidate_type():
         change_aa_offset=1,
         change_cdna_offset=4,
     )
-    fields = dict(
+    realized = EffectCandidate(
         effect=outcome.effect,
+        source="varcode.transcript_model",
         outcomes=(outcome,),
         ordinal_key=(0,),
         probability=None,
         phase_mass=1.0,
         first_enumeration_index=0,
     )
-
-    if hasattr(effect_hypotheses, "RealizedEffectCandidate"):
-        realized = effect_hypotheses.RealizedEffectCandidate(**fields)
-    else:
-        realized = EffectCandidate(source="varcode.transcript_model", **fields)
     provenance = varcode_candidate_provenance(realized)
     assert provenance["source"] == "varcode.transcript_model"
     assert "effect" not in provenance

@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.126.1
+
+- Raise minimum floors to `varcode>=14.2.3,<15` and `isovar>=1.106.0,<2`, removing the downstream `HaplotypeEffect` (`varcode#821`) and legacy `RealizedEffectCandidate` workarounds.
+
 ## 5.126.0
 
 - Expose Isovar 1.106+ bundled ORFdata ncORF screening via `nc_orf_fragments_from_isovar_result`, opt-in `fragments_from_variants(..., include_nc_orf_candidates=True)`, and `nc_orf_status` / `nc_orf_candidate_count` provenance.

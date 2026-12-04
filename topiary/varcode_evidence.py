@@ -108,18 +108,17 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         If the input is not a supported native candidate wrapper.
     """
     from varcode.effect_candidates import EffectCandidate
-    from varcode import effect_hypotheses
+
+    if not isinstance(candidate, EffectCandidate):
+        raise TypeError(f"Unsupported Varcode candidate {type(candidate).__name__}")
 
     # Varcode 14 represents enumerated transcript-model comparisons with
     # EffectCandidate. Keep the evidence shape used by existing fragment files.
-    legacy_type = getattr(effect_hypotheses, "RealizedEffectCandidate", ())
     enumerated = (
-        not legacy_type
-        and isinstance(candidate, EffectCandidate)
-        and candidate.source == "varcode.transcript_model"
+        candidate.source == "varcode.transcript_model"
         and candidate.has_enumerated_outcomes
     )
-    if isinstance(candidate, EffectCandidate) and not enumerated:
+    if not enumerated:
         effect = candidate.effect
         baseline_model = _safe_effect_attr(effect, "baseline_transcript")
         mutant_model = _safe_effect_attr(effect, "mutant_transcript")
@@ -158,8 +157,6 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         )
         return result
 
-    if not enumerated and not isinstance(candidate, legacy_type):
-        raise TypeError(f"Unsupported Varcode candidate {type(candidate).__name__}")
     evidence = dict(
         ordinal_key=candidate.ordinal_key,
         probability=candidate.probability,

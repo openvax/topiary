@@ -50,11 +50,10 @@ def filter_silent_and_noncoding_effects(effects):
     effects : varcode.EffectCollection
     """
     from varcode import iter_candidate_effects
-    from ._predictor_frames import _effect_modifies_protein
 
     return apply_filter(
         filter_fn=lambda effect: any(
-            candidate is not None and _effect_modifies_protein(candidate) is True
+            candidate is not None and candidate.modifies_protein_sequence is True
             for candidate in iter_candidate_effects(effect)
         ),
         collection=effects,

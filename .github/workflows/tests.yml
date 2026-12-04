@@ -47,7 +47,7 @@ jobs:
       - name: Install the coordinated downstream consumer
         run: |
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.105,<4'
+          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.106,<4'
           python -m pip check
           python scripts/check_cpu_torch.py
       - name: Verify table features through DSL scoring and vaccine construction
@@ -235,9 +235,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the Varcode 13 / Isovar 1.105 floor and the latest compatible
+        # Exercise the Varcode 14 / Isovar 1.106 floor and the latest compatible
         # release with the same original-read consumer regressions.
-        isovar: ["isovar==1.105.0", "isovar<2"]
+        isovar: ["isovar==1.106.0", "isovar<2"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
