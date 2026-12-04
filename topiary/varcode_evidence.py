@@ -83,13 +83,13 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
 
     Parameters
     ----------
-    candidate : varcode.EffectCandidate or varcode.RealizedEffectCandidate
+    candidate : varcode.EffectCandidate
         An original wrapper from ``varcode.iter_candidate_paths``.
 
     Returns
     -------
     dict
-        JSON-compatible provenance for one candidate. For Varcode 13+
+        JSON-compatible provenance for one candidate. For non-enumerated
         ``EffectCandidate`` wrappers (default ``"dna"`` annotator and external
         candidates), this retains ``source``, ``mechanisms``, ``phase``,
         ``uncertainty``, optional ``ordinal_key`` / ``probability``,
@@ -97,8 +97,8 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         junction/template metadata (``is_complete``, ``novel_junctions``,
         ``back_junctions``, ``wildtype_junctions``, ``mate_region``,
         ``exit_frame``, and compacted evidence), plus ``evidence``. For
-        enumerated transcript-model candidates from either Varcode version,
-        this retains every hypothesis, full baseline/mutant product,
+        enumerated ``annotator="transcript_model"`` ``EffectCandidate``
+        wrappers, this retains every hypothesis, full baseline/mutant product,
         ordinal preference, phase mass, and probability. The ``effect`` itself
         is omitted because it can point back to all alternatives.
 

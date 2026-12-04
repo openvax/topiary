@@ -155,6 +155,8 @@ def test_direct_haplotype_effect_builds_fragment_via_altered_protein_interval(
     hap = HaplotypeEffect([v1, v2], tx, mutant_tx, phase_source="vcf_ps")
 
     assert hap.aa_mutation_start_offset is None
+    assert hap.modifies_protein_sequence is True
+    assert hap.altered_protein_interval == (5, 16)
     assert hap.mutant_protein_sequence != hap.original_protein_sequence
 
     frag = fragment_from_effect(hap, padding_around_mutation=4)
