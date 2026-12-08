@@ -2231,3 +2231,47 @@ def test_selected_windows_match_native_scanner(flanked, cached):
     frames = [door(producer, sequences, windows).sort_values(columns[:2])[columns].reset_index(drop=True)
               for door in PROTEIN_WINDOW_PREDICTION_TWINS]
     pd.testing.assert_frame_equal(frames[0], frames[1], check_dtype=False)
+
+
+def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
+    """describe_isovar_result, fragment_from_isovar_result, and fragment_from_effect agree on effect metadata (#659)."""
+    from topiary import fragment_from_effect
+
+    class Substitution:
+        mutant_protein_sequence = "MKTVRQERLKSIVRILE"
+        original_protein_sequence = "MKTVAQERLKSIVRILE"
+        aa_mutation_start_offset = 4
+        aa_mutation_end_offset = 5
+        gene_name = "BRAF"
+        gene_id = "ENSG00000157764"
+        transcript_id = "ENST00000288602"
+        transcript_name = "BRAF-204"
+        short_description = "p.A5R"
+        variant = SimpleNamespace(short_description="chr7:140453136A>T")
+
+    effect = Substitution()
+    protein = SimpleNamespace(
+        amino_acids="MKTVRQERLKSIVRILE",
+        mutation_start_idx=4,
+        mutation_end_idx=5,
+        gene_name="BRAF",
+        transcript_ids=["ENST00000288602"],
+        transcript_names=["BRAF-204"],
+        num_supporting_reads=10,
+        num_supporting_fragments=8,
+    )
+    result = SimpleNamespace(
+        variant="chr7:140453136A>T",
+        top_protein_sequence=protein,
+        predicted_effect=effect,
+        passes_all_filters=True,
+        filter_values={"has_mutant_protein_sequence_from_rna": True},
+    )
+
+    desc, rna_frag = (door(result) for door in ISOVAR_RESULT_TWINS)
+    ref_frag = fragment_from_effect(effect, padding_around_mutation=4)
+
+    assert rna_frag is not None and ref_frag is not None
+    assert rna_frag.effect == desc["predicted_effect"] == ref_frag.effect == "p.A5R"
+    assert rna_frag.effect_type == desc["predicted_effect_class"] == ref_frag.effect_type == "Substitution"
+    assert rna_frag.gene_id == ref_frag.gene_id == "ENSG00000157764"
