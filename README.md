@@ -1,5 +1,6 @@
 [![Tests](https://github.com/openvax/topiary/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/openvax/topiary/actions/workflows/tests.yml)
 [![Coverage Status](https://coveralls.io/repos/openvax/topiary/badge.svg?branch=master&service=github)](https://coveralls.io/github/openvax/topiary?branch=master)
+[![Docs](https://github.com/openvax/topiary/actions/workflows/docs.yml/badge.svg)](https://openvax.github.io/topiary/)
 [![PyPI](https://img.shields.io/pypi/v/topiary.svg?maxAge=1000)](https://pypi.org/project/topiary/)
 
 # Topiary
