@@ -80,9 +80,16 @@ return fresh read-only int8 arrays, so callers never share mutable matrix state.
 
 ## Self-match evidence
 
+`SelfProteome.from_oncoref_bundle(bundle=None, *, peptide_lengths=(8, 9, 10, 11),
+include="all", expected_id=None, require_current=True)` loads a verified offline
+`oncoref.sequence_bundle.SequenceBundle` (or directory path) without network
+access, preserving valid segment offsets and per-origin `exclude` / `review` /
+`allow` roles.
+
 `match_self_peptides(reference, peptides, *, max_mismatches=0, alleles=None,
-excluded_gene_ids=(), observations=None, predictions=None)` returns every
-same-length Hamming match within the radius, with all source origins and
+excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None)` returns every
+same-length Hamming match within the radius, with all source origins, optional
+`oncoref` origin/record roles (`self_origin_role`, `self_record_role`), and
 supplied presentation/prediction records. `reference.match_candidates(...)`
 delegates to it. `self_matches_in_windows(windows, reference, *, peptide_lengths,
 ...)` searches exact peptides at every requested window position. Results use

@@ -992,3 +992,201 @@ class TestCtaLabel:
         first = self_proteome._cta_label("human", {"ENSG1"}, {"ENSG1"})
         second = self_proteome._cta_label("human", {"ENSG2"}, {"ENSG2"})
         assert first.startswith("non_cta+cta-sha256:") and first != second
+
+
+def _write_verified_oncoref_bundle(directory, records, *, reference_id="ensembl-human-115"):
+    """Write a minimal, verified oncoref.sequence_bundle directory and return its bundle_id."""
+    import gzip
+    import json
+    import re
+    from oncoref import sequence_bundle as sb
+
+    encoded_records = []
+    occ_count = 0
+    for rec in records:
+        seq = rec["sequence"]
+        segments = [
+            {
+                "start": m.start(),
+                "end": m.end(),
+                "sequence": m.group(0),
+                "sha256": sb.digest(m.group(0).encode()),
+            }
+            for m in re.finditer(r"[ACDEFGHIKLMNPQRSTVWY]+", seq)
+        ]
+        occs = rec["occurrences"]
+        occ_count += len(occs)
+        rec_role = max((o["shared_sequence"] for o in occs), key=sb.ROLE_ORDER.get)
+        encoded_records.append(
+            {
+                "record_id": rec["record_id"],
+                "reference_id": reference_id,
+                "sequence": seq,
+                "sequence_sha256": sb.digest(seq.encode()),
+                "shared_sequence": rec_role,
+                "valid_segments": segments,
+                "occurrences": occs,
+            }
+        )
+
+    payload_bytes = {
+        "records.jsonl.gz": gzip.compress(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in encoded_records).encode()
+        ),
+        "coverage.json": json.dumps(
+            {"reference_id": reference_id, "missing_translations": []}, sort_keys=True
+        ).encode(),
+        "decisions.csv.gz": gzip.compress(b"entity_id,shared_sequence\n"),
+        "orfdata-proteome.json.gz": gzip.compress(b"{}"),
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    payloads_manifest = {}
+    for name, raw in payload_bytes.items():
+        (directory / name).write_bytes(raw)
+        payloads_manifest[name] = {"bytes": len(raw), "sha256": sb.digest(raw)}
+
+    manifest = {
+        "schema": sb.SCHEMA,
+        "schema_version": 1,
+        "reference": {"reference_id": reference_id, "taxon_id": 9606, "species": "human"},
+        "selection_policy_id": "test-selection-v1",
+        "role_policy_id": sb.ROLE_POLICY_ID,
+        "record_count": len(encoded_records),
+        "occurrence_count": occ_count,
+        "package_dependencies": {},
+        "payloads": payloads_manifest,
+    }
+    manifest["bundle_id"] = sb.content_id(manifest)
+    (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    return manifest["bundle_id"]
+
+
+class TestOncorefSequenceBundle:
+    """SelfProteome.from_oncoref_bundle consumes verified oncoref bundles directly (#124)."""
+
+    @staticmethod
+    def _sample_records():
+        return [
+            {
+                "record_id": "REC_SHARED",
+                # Interrupted by X at index 4 so valid segments are [0:4] ("AAAA")
+                # and [5:13] ("SIINFEKL"); must never bridge across X and must keep
+                # offset=5 for SIINFEKL.
+                "sequence": "AAAAXSIINFEKL",
+                "occurrences": [
+                    {
+                        "occurrence_id": "occ-cta",
+                        "gene_id": "ENSG_CTA",
+                        "transcript_id": "ENST_CTA.1",
+                        "shared_sequence": "allow",
+                    },
+                    {
+                        "occurrence_id": "occ-unsafe",
+                        "gene_id": "ENSG_UNSAFE",
+                        "transcript_id": "ENST_UNSAFE.2",
+                        "shared_sequence": "exclude",
+                    },
+                ],
+            },
+            {
+                "record_id": "REC_REVIEW",
+                "sequence": "GILGFVFT",
+                "occurrences": [
+                    {
+                        "occurrence_id": "occ-review",
+                        "gene_id": "ENSG_REVIEW",
+                        "transcript_id": "ENST_REVIEW.3",
+                        "shared_sequence": "review",
+                    }
+                ],
+            },
+            {
+                "record_id": "REC_ALLOW_ONLY",
+                "sequence": "ELAGIGIL",
+                "occurrences": [
+                    {
+                        "occurrence_id": "occ-allow-only",
+                        "gene_id": "ENSG_ALLOW_ONLY",
+                        "transcript_id": "ENST_ALLOW_ONLY.1",
+                        "shared_sequence": "allow",
+                    }
+                ],
+            },
+        ]
+
+    def test_from_oncoref_bundle_path_loads_segments_offsets_and_roles(self, tmp_path):
+        bundle_dir = tmp_path / "bundle"
+        bundle_id = _write_verified_oncoref_bundle(bundle_dir, self._sample_records())
+
+        ref = SelfProteome.from_oncoref_bundle(
+            bundle_dir,
+            peptide_lengths=[8],
+            expected_id=bundle_id,
+            require_current=False,
+        )
+
+        assert ref.source == "oncoref_bundle"
+        assert ref.species == "human"
+        assert ref.release == "ensembl-human-115"
+        assert ref.bundle_metadata is not None
+        assert ref.bundle_metadata["bundle_id"] == bundle_id
+        assert ref.bundle_metadata["selection_policy_id"] == "test-selection-v1"
+        assert ref.reference_version.startswith("oncoref_bundle-human-ensembl-human-115+include-all+bundle-")
+
+        # Interruption X is never bridged: no 8-mer containing X or bridging across X.
+        assert "SIINFEKL" in ref._provenance
+        assert "AAAAXSIIN" not in ref._provenance
+        assert "AAAASIIN" not in ref._provenance
+        # Original zero-based offset after X (index 5) is preserved, version suffix stripped.
+        assert ref._provenance["SIINFEKL"] == [
+            ("ENSG_CTA", "ENST_CTA", 5),
+            ("ENSG_UNSAFE", "ENST_UNSAFE", 5),
+        ]
+        assert ref._origin_roles == {
+            ("ENSG_CTA", "ENST_CTA"): ("allow", "exclude"),
+            ("ENSG_UNSAFE", "ENST_UNSAFE"): ("exclude", "exclude"),
+            ("ENSG_REVIEW", "ENST_REVIEW"): ("review", "review"),
+            ("ENSG_ALLOW_ONLY", "ENST_ALLOW_ONLY"): ("allow", "allow"),
+        }
+
+    def test_from_oncoref_bundle_include_scopes_filter_origins_without_dropping_unsafe_peptides(self, tmp_path):
+        import oncoref.sequence_bundle as sb
+
+        bundle_dir = tmp_path / "bundle"
+        bundle_id = _write_verified_oncoref_bundle(bundle_dir, self._sample_records())
+        loaded = sb.load(bundle_dir, expected_id=bundle_id, require_current=False)
+
+        ref_excl_rev = SelfProteome.from_oncoref_bundle(
+            loaded, peptide_lengths=[8], include="exclude_and_review", expected_id=bundle_id,
+        )
+        assert "SIINFEKL" in ref_excl_rev._provenance
+        assert "GILGFVFT" in ref_excl_rev._provenance
+        assert "ELAGIGIL" not in ref_excl_rev._provenance
+        # nearest() sees ENSG_UNSAFE rather than ENSG_CTA on the shared peptide.
+        nearest = ref_excl_rev.nearest(["SIINFEKL"])
+        assert nearest.iloc[0]["self_nearest_gene_id"] == "ENSG_UNSAFE"
+        assert nearest.iloc[0]["self_nearest_reference_offset"] == 5
+
+        ref_excl = SelfProteome.from_oncoref_bundle(
+            loaded, peptide_lengths=[8], include="exclude",
+        )
+        assert "SIINFEKL" in ref_excl._provenance
+        assert "GILGFVFT" not in ref_excl._provenance
+        assert "ELAGIGIL" not in ref_excl._provenance
+        assert ref_excl.reference_version != ref_excl_rev.reference_version
+
+    def test_from_oncoref_bundle_validation_errors(self, tmp_path):
+        import oncoref.sequence_bundle as sb
+
+        bundle_dir = tmp_path / "bundle"
+        bundle_id = _write_verified_oncoref_bundle(bundle_dir, self._sample_records())
+        loaded = sb.load(bundle_dir, expected_id=bundle_id, require_current=False)
+
+        with pytest.raises(ValueError, match="include must be one of"):
+            SelfProteome.from_oncoref_bundle(loaded, include="non_cta")
+        with pytest.raises(ValueError, match="peptide_lengths"):
+            SelfProteome.from_oncoref_bundle(loaded, peptide_lengths=[])
+        with pytest.raises(ValueError, match="identity mismatch"):
+            SelfProteome.from_oncoref_bundle(loaded, expected_id="oncoref:sequence-bundle:v1:sha256:wrong")
+        with pytest.raises(TypeError, match="missing attributes"):
+            SelfProteome.from_oncoref_bundle(object())

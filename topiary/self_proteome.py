@@ -55,7 +55,8 @@ import json
 import logging
 from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, version as package_version
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -81,6 +82,18 @@ _SPECIES_DEFAULTS: Dict[str, Dict[str, str]] = {
     "human": {
         "cta_source": "oncoref",
     },
+}
+
+_ONCOREF_ROLE_ORDER: Dict[str, int] = {
+    "allow": 0,
+    "review": 1,
+    "exclude": 2,
+}
+
+_ONCOREF_BUNDLE_SCOPES: Dict[str, frozenset[str]] = {
+    "all": frozenset({"exclude", "review", "allow"}),
+    "exclude_and_review": frozenset({"exclude", "review"}),
+    "exclude": frozenset({"exclude"}),
 }
 
 
@@ -138,6 +151,8 @@ class SelfProteome:
         reference_arrays: Dict[int, np.ndarray],
         reference_peptides: Dict[int, List[str]],
         provenance: Dict[str, List[Tuple[str, str, int]]],
+        origin_roles: Optional[Dict[Tuple[str, str], Tuple[str, str]]] = None,
+        bundle_metadata: Optional[Dict[str, Any]] = None,
     ):
         self.source = source
         self.species = species
@@ -147,6 +162,8 @@ class SelfProteome:
         self._reference_arrays = reference_arrays
         self._reference_peptides = reference_peptides
         self._provenance = provenance
+        self._origin_roles = origin_roles
+        self.bundle_metadata = dict(bundle_metadata) if bundle_metadata is not None else None
 
     # --- metadata ---
 
@@ -184,7 +201,7 @@ class SelfProteome:
     # --- lookup ---
 
     def match_candidates(self, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
-                         excluded_gene_ids=(), observations=None, predictions=None):
+                         excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
         """Return all bounded self matches with origins and supplied evidence.
 
         Parameters
@@ -199,6 +216,10 @@ class SelfProteome:
             One explicit allele per query; missing remains unknown.
         excluded_gene_ids : iterable of str
             Caller-resolved exclusions; origins survive with an out-of-scope flag.
+        in_scope_roles : iterable of str or None, optional
+            For bundle-backed references carrying ``oncoref`` roles
+            (``"exclude"``, ``"review"``, ``"allow"``), which origin roles count
+            as ``self_in_scope=True``. Defaults to ``("exclude", "review")``.
         observations, predictions : DataFrame or iterable of mappings, optional
             Supplied evidence with the schema of :func:`topiary.match_self_peptides`.
 
@@ -213,7 +234,8 @@ class SelfProteome:
         from .self_evidence import match_self_peptides
         return match_self_peptides(
             self, peptides, max_mismatches=max_mismatches, max_edits=max_edits, alleles=alleles,
-            excluded_gene_ids=excluded_gene_ids, observations=observations, predictions=predictions)
+            excluded_gene_ids=excluded_gene_ids, in_scope_roles=in_scope_roles,
+            observations=observations, predictions=predictions)
 
     def binding_evidence(self, peptides, **options):
         """Return binding-conditioned self evidence through the shared API.
@@ -623,6 +645,131 @@ class SelfProteome:
             provenance=provenance,
         )
 
+    @classmethod
+    def from_oncoref_bundle(
+        cls,
+        bundle=None,
+        *,
+        peptide_lengths: Iterable[int] = (8, 9, 10, 11),
+        include: str = "all",
+        expected_id: Optional[str] = None,
+        require_current: bool = True,
+    ) -> "SelfProteome":
+        """Build from a verified ``oncoref.sequence_bundle.SequenceBundle``.
+
+        Consumes ``oncoref``'s offline verified proteome bundle directly rather
+        than maintaining a second Topiary-owned proteome artifact (#124). No
+        network access is performed; to acquire a bundle, call
+        ``oncoref.sequence_bundle.ensure(download=True)`` explicitly first.
+
+        Every valid AA20 segment from ``bundle.segments(...)`` is indexed with
+        its original zero-based protein coordinates (never concatenating across
+        ``X``/``U``/stop interruptions). Each ``(gene_id, transcript_id)``
+        origin retains its ``oncoref`` ``shared_sequence`` role
+        (``"exclude"``, ``"review"``, or ``"allow"``) and record-level role
+        (``exclude > review > allow`` precedence), so downstream
+        :func:`topiary.match_self_peptides` and
+        :func:`topiary.binding_aware_self_evidence` preserve both unsafe and
+        cleared origins without erasing provenance.
+
+        Parameters
+        ----------
+        bundle : oncoref.sequence_bundle.SequenceBundle, str, Path, or None
+            An already-loaded ``SequenceBundle`` (or compatible object exposing
+            ``identity``, ``manifest``, and ``segments``), a local directory
+            path to an unpacked verified bundle, or ``None`` to load the
+            current locally cached pin via ``oncoref.sequence_bundle.load()``.
+        peptide_lengths : iterable of int
+            Positive peptide lengths to index.
+        include : {"all", "exclude_and_review", "exclude"}
+            Which occurrence roles to index:
+
+            - ``"all"`` (default): index every role (``exclude``, ``review``,
+              and ``allow``) so all-origin queries retain full provenance and
+              flag ``self_in_scope`` from each origin's role.
+            - ``"exclude_and_review"``: index only ``Unsafe`` (``exclude``) and
+              ``Other:review`` (``review``) occurrences.
+            - ``"exclude"``: index only ``Unsafe`` (``exclude``) occurrences.
+        expected_id : str, optional
+            Expected ``bundle_id`` pin. Verified against the loaded bundle.
+        require_current : bool
+            Passed to ``oncoref.sequence_bundle.load`` when loading from disk
+            or cache (default ``True``).
+
+        Returns
+        -------
+        SelfProteome
+        """
+        if include not in _ONCOREF_BUNDLE_SCOPES:
+            raise ValueError(
+                f"include must be one of {sorted(_ONCOREF_BUNDLE_SCOPES)}; "
+                f"got {include!r}."
+            )
+        lengths = sorted(set(peptide_lengths))
+        if not lengths or any(
+            isinstance(length, bool) or not isinstance(length, int) or length < 1
+            for length in lengths
+        ):
+            raise ValueError(
+                f"peptide_lengths must contain positive integers; got {peptide_lengths!r}."
+            )
+
+        loaded = _load_oncoref_bundle(
+            bundle, expected_id=expected_id, require_current=require_current,
+        )
+        allowed_roles = _ONCOREF_BUNDLE_SCOPES[include]
+        manifest = loaded.manifest
+        ref = manifest.get("reference") or {}
+        species = str(
+            ref.get("species")
+            or ("human" if ref.get("taxon_id") == 9606 else "unknown")
+        )
+        reference_id = str(ref.get("reference_id") or "") or None
+        bundle_id = str(loaded.identity)
+        selection_policy_id = manifest.get("selection_policy_id")
+        role_policy_id = manifest.get("role_policy_id")
+
+        records, origin_roles = _extract_oncoref_bundle_records(
+            loaded, min_length=min(lengths), allowed_roles=allowed_roles,
+        )
+        metadata: Dict[str, Any] = {
+            "bundle_id": bundle_id,
+            "reference_id": reference_id,
+            "selection_policy_id": selection_policy_id,
+            "role_policy_id": role_policy_id,
+            "include": include,
+        }
+        reference_arrays, reference_peptides, provenance, digest = _build_index(
+            records,
+            lengths,
+            extra_digest_lines=(
+                json.dumps(
+                    {
+                        "bundle_metadata": metadata,
+                        "origin_roles": sorted(
+                            [g, t, o_role, r_role]
+                            for (g, t), (o_role, r_role) in origin_roles.items()
+                        ),
+                    },
+                    sort_keys=True,
+                ),
+            ),
+        )
+        bundle_short = bundle_id.rsplit(":", 1)[-1][:12]
+        include_label = f"{include}+bundle-{bundle_short}"
+        return cls(
+            source="oncoref_bundle",
+            species=species,
+            release=reference_id,
+            include_label=include_label,
+            content_digest=digest,
+            reference_arrays=reference_arrays,
+            reference_peptides=reference_peptides,
+            provenance=provenance,
+            origin_roles=origin_roles,
+            bundle_metadata=metadata,
+        )
+
 
 # ---------------------------------------------------------------------------
 # FASTA + Ensembl helpers
@@ -785,15 +932,95 @@ def _iter_ensembl_proteins(genome, gene_filter):
         yield gene_id, transcript_id, protein_id, seq
 
 
+def _load_oncoref_bundle(bundle, *, expected_id, require_current):
+    """Resolve an ``oncoref.sequence_bundle.SequenceBundle`` without network I/O."""
+    if bundle is not None and not isinstance(bundle, (str, Path)):
+        missing = [
+            attr for attr in ("identity", "manifest", "segments")
+            if not hasattr(bundle, attr)
+        ]
+        if missing:
+            raise TypeError(
+                f"bundle must be a SequenceBundle, path, or None; "
+                f"missing attributes {missing}."
+            )
+        if expected_id is not None and str(bundle.identity) != expected_id:
+            raise ValueError(
+                f"Sequence bundle identity mismatch: expected {expected_id!r}, "
+                f"got {bundle.identity!r}."
+            )
+        return bundle
+
+    from .dependencies import require_dependency
+
+    sb = require_dependency(
+        "oncoref.sequence_bundle",
+        feature="loading verified OncoRef sequence bundles",
+        required_callables=("load",),
+    )
+    return sb.load(bundle, expected_id=expected_id, require_current=require_current)
+
+
+def _extract_oncoref_bundle_records(bundle, *, min_length: int, allowed_roles: frozenset[str]):
+    """Extract segment index records and per-origin role provenance from a bundle.
+
+    Returns ``(records, origin_roles)`` where each record is a 5-tuple
+    ``(gene_id, transcript_id, record_id, segment_sequence, base_offset)`` and
+    ``origin_roles[(gene_id, transcript_id)] = (origin_role, record_role)``
+    with ``exclude > review > allow`` precedence.
+    """
+    records: List[Tuple[str, str, str, str, int]] = []
+    origin_roles: Dict[Tuple[str, str], Tuple[str, str]] = {}
+
+    for segment in bundle.segments(min_length=min_length):
+        seq = segment.get("sequence")
+        if not seq:
+            continue
+        base_offset = int(segment["start"])
+        rec_id = str(segment["record_id"])
+        rec_role = str(segment["shared_sequence"])
+        if rec_role not in _ONCOREF_ROLE_ORDER:
+            raise ValueError(f"Unknown sequence bundle record role: {rec_role!r}")
+        for occ in segment.get("occurrences") or ():
+            occ_role = str(occ.get("shared_sequence", rec_role))
+            if occ_role not in _ONCOREF_ROLE_ORDER:
+                raise ValueError(
+                    f"Unknown sequence bundle occurrence role: {occ_role!r}"
+                )
+            if occ_role not in allowed_roles:
+                continue
+            gene_id = str(occ.get("gene_id") or "")
+            if not gene_id:
+                raise ValueError(
+                    f"Sequence bundle occurrence in record {rec_id!r} is missing gene_id."
+                )
+            raw_tid = str(occ.get("transcript_id") or rec_id)
+            transcript_id = raw_tid.split(".", 1)[0]
+            records.append((gene_id, transcript_id, rec_id, seq, base_offset))
+
+            key = (gene_id, transcript_id)
+            prev = origin_roles.get(key)
+            if prev is None:
+                origin_roles[key] = (occ_role, rec_role)
+            else:
+                prev_occ, prev_rec = prev
+                origin_roles[key] = (
+                    max((prev_occ, occ_role), key=_ONCOREF_ROLE_ORDER.__getitem__),
+                    max((prev_rec, rec_role), key=_ONCOREF_ROLE_ORDER.__getitem__),
+                )
+    return records, origin_roles
+
+
 # ---------------------------------------------------------------------------
 # Index construction
 # ---------------------------------------------------------------------------
 
 
-def _build_index(records, peptide_lengths):
+def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
     """Build per-length reference arrays and a provenance index.
 
-    ``records`` yields ``(gene_id, transcript_id, protein_id, sequence)``.
+    ``records`` yields ``(gene_id, transcript_id, protein_id, sequence)`` or
+    ``(gene_id, transcript_id, protein_id, sequence, base_offset)``.
 
     Returns (reference_arrays, reference_peptides, provenance, digest) where:
     - ``reference_arrays[L]`` is an ``(M_L, L)`` int8 NumPy array.
@@ -804,8 +1031,9 @@ def _build_index(records, peptide_lengths):
       occurrence, so paralogs / repeats all contribute.
     - ``digest`` is 12 hex characters of SHA-256 over exactly what the
       index is built from: each record's gene id, transcript id and
-      sequence, in order (order decides ties between equally near
-      peptides), then the lengths actually indexed.
+      sequence (plus base offset when nonzero), in order (order decides
+      ties between equally near peptides), then any extra metadata lines
+      and the lengths actually indexed.
     """
     content = hashlib.sha256()
     peptide_lengths = sorted(set(peptide_lengths))
@@ -815,9 +1043,19 @@ def _build_index(records, peptide_lengths):
     }
     provenance: Dict[str, List[Tuple[str, str, int]]] = defaultdict(list)
 
-    for gene_id, transcript_id, _protein_id, seq in records:
+    for record in records:
+        if len(record) == 5:
+            gene_id, transcript_id, _protein_id, seq, base_offset = record
+        else:
+            gene_id, transcript_id, _protein_id, seq = record
+            base_offset = 0
+        digest_item = (
+            [gene_id, transcript_id, seq]
+            if base_offset == 0
+            else [gene_id, transcript_id, seq, base_offset]
+        )
         content.update(
-            (json.dumps([gene_id, transcript_id, seq], default=repr) + "\n").encode()
+            (json.dumps(digest_item, default=repr) + "\n").encode()
         )
         for L in peptide_lengths:
             if L > len(seq):
@@ -825,7 +1063,10 @@ def _build_index(records, peptide_lengths):
             for offset in range(len(seq) - L + 1):
                 pep = seq[offset:offset + L]
                 peptides_by_length[L][pep] = None
-                provenance[pep].append((gene_id, transcript_id, offset))
+                provenance[pep].append((gene_id, transcript_id, base_offset + offset))
+
+    for line in extra_digest_lines:
+        content.update((line + "\n").encode())
 
     reference_peptides: Dict[int, List[str]] = {}
     reference_arrays: Dict[int, np.ndarray] = {}
