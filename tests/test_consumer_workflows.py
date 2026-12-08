@@ -4880,3 +4880,59 @@ def test_isovar_fragments_preserve_structured_effect_metadata_through_tsv_io(tmp
         ("p.G12fs", "FrameShift", "ENSG00000133703"),
         ("p.Y772_A775dup", "Insertion", "ENSG00000146648"),
     ]
+
+
+def test_oncoref_bundle_role_policy_changes_binding_aware_self_evidence_and_survives_io(tmp_path):
+    """End-to-end #124 workflow: verified oncoref bundle -> binding_aware_self_evidence -> TSV round-trip.
+
+    Conservative (exclude + review) vs strict (exclude only) role policy must change
+    self_mimic / self_strongest_nearby outcomes on a review-only self match while
+    preserving every origin and its role through TSV IO.
+    """
+    from topiary import SelfProteome, binding_aware_self_evidence, read_tsv
+    from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_id = _write_verified_oncoref_bundle(bundle_dir, TestOncorefSequenceBundle._sample_records())
+    ref = SelfProteome.from_oncoref_bundle(
+        bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
+    )
+    preds = [
+        dict(peptide=p, allele="HLA-A*02:01", kind="pMHC_affinity", value=10.0,
+             percentile_rank=0.4, prediction_method_name="synthetic", predictor_version="1")
+        for p in ("SIINFEKL", "GILGFVFT", "ELAGIGIL")
+    ]
+    conservative = binding_aware_self_evidence(
+        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+        alleles=["HLA-A*02:01"] * 3, predictions=preds,
+        prediction_method_name="synthetic", predictor_version="1",
+    )
+    strict = binding_aware_self_evidence(
+        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+        alleles=["HLA-A*02:01"] * 3, predictions=preds,
+        prediction_method_name="synthetic", predictor_version="1",
+        in_scope_roles=("exclude",),
+    )
+
+    # SIINFEKL hits Unsafe (exclude) under both; ELAGIGIL is allow-only under both;
+    # GILGFVFT is review-only, so the two policies MUST disagree on GILGFVFT.
+    assert conservative.df["self_mimic_status"].tolist() == [
+        "matched", "matched", "no_match_within_scope",
+    ]
+    assert strict.df["self_mimic_status"].tolist() == [
+        "matched", "no_match_within_scope", "no_match_within_scope",
+    ]
+    # All origins (including out-of-scope allow and review) remain visible in self_nearest_candidates.
+    assert [c["self_origin_role"] for c in conservative.df["self_nearest_candidates"].iloc[0]] == [
+        "allow", "exclude",
+    ]
+    assert [c["self_origin_role"] for c in strict.df["self_nearest_candidates"].iloc[1]] == [
+        "review",
+    ]
+
+    out_path = tmp_path / "bundle_binding.tsv"
+    conservative.to_tsv(out_path)
+    restored = read_tsv(out_path)
+    assert restored.df["self_mimic_status"].tolist() == conservative.df["self_mimic_status"].tolist()
+    assert restored.df["self_nearest_candidates"].tolist() == conservative.df["self_nearest_candidates"].tolist()
+    assert restored.extra["self_search"]["bundle_metadata"]["bundle_id"] == bundle_id

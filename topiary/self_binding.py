@@ -16,7 +16,7 @@ def binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
                                 kind="pMHC_affinity", binding_metric="percentile_rank",
                                 lower_is_better=None, measurement_context=None,
                                 value_unit=None, max_mismatches=0, max_edits=None,
-                                excluded_gene_ids=(), observations=None):
+                                excluded_gene_ids=(), in_scope_roles=None, observations=None):
     """Summarize nearby self predictions without inferring tissue or TCR effects.
 
     Parameters
@@ -91,7 +91,8 @@ def binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
     matches = match_self_peptides(
         reference, peptides, alleles=alleles, predictions=records,
         max_mismatches=max_mismatches, max_edits=max_edits,
-        excluded_gene_ids=excluded_gene_ids, observations=observations)
+        excluded_gene_ids=excluded_gene_ids, in_scope_roles=in_scope_roles,
+        observations=observations)
     selected: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     for record in records:
         if (record["prediction_method_name"] == prediction_method_name

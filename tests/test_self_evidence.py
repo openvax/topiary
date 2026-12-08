@@ -152,7 +152,61 @@ def test_search_evidence_roundtrip_and_identity(tmp_path):
     ({"observations": observations() * 2}, "unique"),
     ({"observations": [dict(observations()[0], allele=None)]}, "assigned"),
     ({"observations": [dict(observations()[0], allele_assignment="certain") ]}, "Unknown"),
+    ({"in_scope_roles": ("exclude",)}, "origin roles"),
 ])
 def test_invalid_evidence_and_search_settings_fail(options, match):
     with pytest.raises(ValueError, match=match):
         match_self_peptides(reference(), ["SIINFEKL"], **options)
+
+
+def test_bundle_origin_roles_drive_self_in_scope_and_roundtrip(tmp_path):
+    from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_id = _write_verified_oncoref_bundle(bundle_dir, TestOncorefSequenceBundle._sample_records())
+    ref = SelfProteome.from_oncoref_bundle(
+        bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
+    )
+
+    # Default precautionary scope: exclude + review are in scope; allow stays visible with self_in_scope=False.
+    default_res = match_self_peptides(ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"])
+    by_gene = default_res.df.set_index("self_gene_id")
+    assert by_gene.loc["ENSG_CTA", "self_origin_role"] == "allow"
+    assert by_gene.loc["ENSG_CTA", "self_record_role"] == "exclude"
+    assert bool(by_gene.loc["ENSG_CTA", "self_in_scope"]) is False
+    assert by_gene.loc["ENSG_UNSAFE", "self_origin_role"] == "exclude"
+    assert bool(by_gene.loc["ENSG_UNSAFE", "self_in_scope"]) is True
+    assert by_gene.loc["ENSG_REVIEW", "self_origin_role"] == "review"
+    assert bool(by_gene.loc["ENSG_REVIEW", "self_in_scope"]) is True
+    assert by_gene.loc["ENSG_ALLOW_ONLY", "self_origin_role"] == "allow"
+    assert bool(by_gene.loc["ENSG_ALLOW_ONLY", "self_in_scope"]) is False
+    assert default_res.extra["self_search"]["in_scope_roles"] == ["exclude", "review"]
+    assert default_res.extra["self_search"]["bundle_metadata"]["bundle_id"] == bundle_id
+
+    # Strict Unsafe-only scope flips review to out-of-scope while retaining its origin and role.
+    strict_res = match_self_peptides(ref, ["GILGFVFT"], in_scope_roles=("exclude",))
+    assert strict_res.df.self_origin_role.tolist() == ["review"]
+    assert strict_res.df.self_in_scope.tolist() == [False]
+
+    # Central-tolerance scope puts allow origins in scope too.
+    all_res = match_self_peptides(ref, ["ELAGIGIL"], in_scope_roles=("exclude", "review", "allow"))
+    assert all_res.df.self_in_scope.tolist() == [True]
+
+    # Explicit excluded_gene_ids overrides role-based inclusion.
+    overridden = match_self_peptides(ref, ["SIINFEKL"], excluded_gene_ids={"ENSG_UNSAFE"})
+    assert overridden.df.self_in_scope.tolist() == [False, False]
+
+    with pytest.raises(ValueError, match="Unknown origin roles"):
+        match_self_peptides(ref, ["SIINFEKL"], in_scope_roles=("unsafe",))
+    with pytest.raises(TypeError, match="iterable of role names"):
+        match_self_peptides(ref, ["SIINFEKL"], in_scope_roles="exclude")
+
+    path = tmp_path / "bundle_self.tsv"
+    default_res.to_tsv(path)
+    restored = read_tsv(path)
+    pd.testing.assert_frame_equal(
+        restored.df[default_res.df.columns].convert_dtypes(),
+        default_res.df.convert_dtypes(),
+        check_dtype=False,
+    )
+    assert restored.extra == default_res.extra

@@ -2275,3 +2275,45 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
     assert rna_frag.effect == desc["predicted_effect"] == ref_frag.effect == "p.A5R"
     assert rna_frag.effect_type == desc["predicted_effect_class"] == ref_frag.effect_type == "Substitution"
     assert rna_frag.gene_id == ref_frag.gene_id == "ENSG00000157764"
+
+
+@pytest.mark.parametrize("in_scope_roles", [None, ("exclude",), ("exclude", "review", "allow")])
+def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scope_roles):
+    """match_self_peptides, match_candidates, self_matches_in_windows, and binding_aware_self_evidence agree on roles (#124)."""
+    from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_id = _write_verified_oncoref_bundle(bundle_dir, TestOncorefSequenceBundle._sample_records())
+    ref = SelfProteome.from_oncoref_bundle(
+        bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
+    )
+    peptides = ["SIINFEKL", "GILGFVFT", "ELAGIGIL"]
+    match_results = [
+        door(ref, peptides, in_scope_roles=in_scope_roles)
+        for door in SELF_MATCH_TWINS
+    ]
+    pd.testing.assert_frame_equal(match_results[0].df, match_results[1].df)
+    assert match_results[0].extra == match_results[1].extra
+
+    window_results = [
+        door(ref, peptides, in_scope_roles=in_scope_roles)
+        for door in SELF_WINDOW_TWINS
+    ]
+    shared_cols = list(match_results[0].df.columns)
+    pd.testing.assert_frame_equal(window_results[0].df[shared_cols], window_results[1].df[shared_cols])
+
+    preds = [
+        dict(peptide=p, allele="HLA-A*02:01", kind="pMHC_affinity", value=25.0,
+             percentile_rank=0.5, prediction_method_name="synthetic", predictor_version="1")
+        for p in peptides
+    ]
+    binding_results = [
+        door(
+            ref, peptides, alleles=["HLA-A*02:01"] * 3, predictions=preds,
+            prediction_method_name="synthetic", predictor_version="1",
+            in_scope_roles=in_scope_roles,
+        )
+        for door in SELF_BINDING_TWINS
+    ]
+    pd.testing.assert_frame_equal(binding_results[0].df, binding_results[1].df)
+    assert binding_results[0].extra == binding_results[1].extra

@@ -14,8 +14,12 @@ from .result import TopiaryResult
 from .serialization import normalize_python_types
 
 
+_VALID_ORIGIN_ROLES = frozenset({"exclude", "review", "allow"})
+_DEFAULT_IN_SCOPE_ROLES = frozenset({"exclude", "review"})
+
+
 def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
-                        excluded_gene_ids=(), observations=None, predictions=None):
+                        excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
     """Return every bounded self match, its origins and supplied evidence.
 
     Parameters
@@ -43,6 +47,14 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
         Caller-resolved reference exclusions, for example from oncoref. These
         mark origins out of scope but never discard them. Topiary owns no CTA
         membership or tissue-reference catalog.
+    in_scope_roles : iterable of str or None, optional
+        For references carrying per-origin ``oncoref`` roles (such as
+        :meth:`SelfProteome.from_oncoref_bundle`), which origin roles count as
+        ``self_in_scope=True``. Defaults to ``("exclude", "review")`` so both
+        ``Unsafe`` (``exclude``) and ``Other:review`` holds remain in scope
+        while cleared ``allow`` origins stay visible with
+        ``self_in_scope=False``. Passing ``in_scope_roles`` for a reference
+        without origin roles raises ``ValueError``.
     observations : DataFrame or iterable of mappings, optional
         Supplied records with unique ``evidence_id``, ``peptide``, ``source``,
         ``evidence_kind`` (observed/predicted), and ``allele_assignment``
@@ -96,6 +108,26 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
     excluded_list = sorted(set(excluded_gene_ids))
     if any(not isinstance(gene, str) or not gene for gene in excluded_list):
         raise ValueError("Excluded gene IDs must be nonempty strings")
+    origin_roles = getattr(reference, "_origin_roles", None)
+    if origin_roles is None:
+        if in_scope_roles is not None:
+            raise ValueError(
+                "in_scope_roles requires a SelfProteome carrying origin roles "
+                "(such as SelfProteome.from_oncoref_bundle)"
+            )
+        allowed_roles = None
+    elif in_scope_roles is None:
+        allowed_roles = _DEFAULT_IN_SCOPE_ROLES
+    else:
+        if isinstance(in_scope_roles, str):
+            raise TypeError("in_scope_roles must be an iterable of role names, not one string")
+        allowed_roles = frozenset(in_scope_roles)
+        unknown_roles = allowed_roles - _VALID_ORIGIN_ROLES
+        if unknown_roles:
+            raise ValueError(
+                f"Unknown origin roles {sorted(unknown_roles)}; "
+                f"choose from {sorted(_VALID_ORIGIN_ROLES)}"
+            )
     observation_records = _evidence_records(observations, observation=True)
     prediction_records = _evidence_records(predictions, observation=False)
     by_observation, by_prediction = defaultdict(list), defaultdict(list)
@@ -134,6 +166,18 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
                            and isinstance(record["value"], (int, float)) and not isinstance(record["value"], bool)]
             measured = [record for record in observed if record["evidence_kind"] == "observed"]
             identity = None if match is None else _digest([reference.reference_version, match, gene, transcript, offset])
+            if origin_roles is not None and gene is not None:
+                origin_role, record_role = origin_roles.get((gene, transcript), (None, None))
+            else:
+                origin_role, record_role = None, None
+            if gene is None:
+                in_scope = None
+            elif gene in excluded:
+                in_scope = False
+            elif allowed_roles is not None:
+                in_scope = None if origin_role is None else origin_role in allowed_roles
+            else:
+                in_scope = True
             rows.append(dict(
                 query_index=query_index, peptide=peptide, peptide_length=len(peptide), allele=allele,
                 self_match_id=identity, self_peptide=match,
@@ -141,7 +185,8 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
                 self_mismatches=(sum(a != b for a, b in zip(peptide, match))
                                  if match is not None and len(peptide) == len(match) else None),
                 self_gene_id=gene, self_transcript_id=transcript, self_reference_offset=offset,
-                self_in_scope=None if gene is None else gene not in excluded,
+                self_origin_role=origin_role, self_record_role=record_role,
+                self_in_scope=in_scope,
                 self_reference_version=reference.reference_version,
                 self_search_status=status, self_search_complete=complete, self_search_reason=reason,
                 self_observation_status="not_supplied" if observations is None else "reported" if observed else "not_reported",
@@ -156,7 +201,8 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
             ))
     columns = ["query_index", "peptide", "peptide_length", "allele", "self_match_id", "self_peptide", "self_mismatches",
                "self_edit_distance",
-               "self_gene_id", "self_transcript_id", "self_reference_offset", "self_in_scope",
+               "self_gene_id", "self_transcript_id", "self_reference_offset",
+               "self_origin_role", "self_record_role", "self_in_scope",
                "self_reference_version", "self_search_status", "self_search_complete", "self_search_reason",
                "self_observation_status", "self_observed", "self_observed_confirmed_same_allele",
                "self_observed_predicted_same_allele", "self_prediction_status", "self_observations",
@@ -166,6 +212,8 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
                  reference_coverage=reference_coverage,
                  max_mismatches=max_mismatches if max_edits is None else None,
                  max_edits=max_edits, include_indels=max_edits is not None, excluded_gene_ids=sorted(excluded),
+                 in_scope_roles=None if allowed_roles is None else sorted(allowed_roles),
+                 bundle_metadata=getattr(reference, "bundle_metadata", None),
                  observation_input="not_supplied" if observations is None else "supplied",
                  observation_sha256=_digest(observation_records), prediction_input="not_supplied"
                  if predictions is None else "supplied", prediction_sha256=_digest(prediction_records))
@@ -173,7 +221,7 @@ def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None
 
 
 def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None,
-                            excluded_gene_ids=(), observations=None, predictions=None):
+                            excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
     """Find exact reference peptides at every requested position in windows.
 
     Parameters
@@ -228,7 +276,7 @@ def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None
                                         peptide=sequence[offset:offset + length], allele=allele))
     result = match_self_peptides(reference, [row["peptide"] for row in queries],
                                  alleles=[row["allele"] for row in queries], excluded_gene_ids=excluded_gene_ids,
-                                 observations=observations, predictions=predictions)
+                                 in_scope_roles=in_scope_roles, observations=observations, predictions=predictions)
     frame = result.df.copy()
     for column in ("window_id", "window_sequence", "peptide_offset"):
         frame[column] = [queries[index][column] for index in frame.query_index]

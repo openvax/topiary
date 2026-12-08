@@ -156,6 +156,40 @@ choice while retaining both intended epitopes and their alleles. That synthetic
 fixture uses 100% target-score retention and checks every required target; it
 does not establish that a general aggregate-score threshold protects each target.
 
+## OncoRef verified sequence bundles
+
+For human safety/cross-reactivity workflows, Topiary consumes
+`oncoref.sequence_bundle` directly rather than shipping a second Topiary-owned
+proteome artifact:
+
+```python
+import oncoref.sequence_bundle
+from topiary import SelfProteome, match_self_peptides
+
+# Opt-in offline download/verification (performed explicitly by the caller):
+# oncoref.sequence_bundle.ensure(download=True)
+
+ref = SelfProteome.from_oncoref_bundle(peptide_lengths=(8, 9, 10, 11))
+matches = match_self_peptides(ref, ["SIINFEKL"], max_mismatches=1, alleles=["HLA-A*02:01"])
+```
+
+`SelfProteome.from_oncoref_bundle(...)` never performs network access. It indexes
+`bundle.segments(...)` with each segment's original zero-based protein offset
+(never concatenating across `X`/`U`/stop interruptions) and preserves every
+origin's `oncoref` `shared_sequence` role (`"exclude"` for `Unsafe`, `"review"`
+for `Other:review` holds, `"allow"` for cleared CTAs and allowed `Other` genes)
+plus record-level precedence (`exclude > review > allow`).
+
+- `include="all"` (default) retains every origin and lets `match_self_peptides`
+  / `binding_aware_self_evidence` set `self_in_scope` from `in_scope_roles`
+  (defaulting to `("exclude", "review")` so unreviewed holds are never silently
+  treated as safe, while cleared `"allow"` origins remain visible with
+  `self_in_scope=False`).
+- `include="exclude_and_review"` or `include="exclude"` pre-filter occurrences
+  for fast single-nearest screening via `nearest()`.
+- `reference_version` and `extra["self_search"]["bundle_metadata"]` record the
+  verified `bundle_id`, `selection_policy_id`, and `role_policy_id`.
+
 ## Basic usage
 
 ```python
@@ -271,7 +305,7 @@ fasta-fasta+include-callable-keep_named+sha256:0be51d2c9f63
 peptides-synthetic+include-all+sha256:bd8a4e854d1c
 ```
 
-`source` is the constructor: `ensembl`, `fasta` or `peptides`. When
+`source` is the constructor: `oncoref_bundle`, `ensembl`, `fasta` or `peptides`. When
 `from_ensembl` is called without a release, the string records the release
 pyensembl selected. The leading parts describe the proteome for a reader;
 the digest identifies it. It covers every record the index was built from
