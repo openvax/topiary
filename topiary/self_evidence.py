@@ -1,5 +1,6 @@
 """Bounded self-sequence searches and supplied presentation evidence."""
 
+from copy import deepcopy
 import hashlib
 import json
 from collections import defaultdict
@@ -9,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .amino_acids import AMINO_ACIDS, encode_amino_acids
-from .ranking import mhc_dependence
+from .ranking import is_stated, mhc_dependence
 from .result import TopiaryResult
 from .serialization import normalize_python_types
 
@@ -281,6 +282,279 @@ def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None
     for column in ("window_id", "window_sequence", "peptide_offset"):
         frame[column] = [queries[index][column] for index in frame.query_index]
     return TopiaryResult(frame, extra={**result.extra, "self_window_coverage": coverage})
+
+
+_BINDING_ATTACH_COLUMNS = (
+    "self_query_prediction_status",
+    "self_prediction_complete",
+    *(
+        f"{prefix}_{suffix}"
+        for prefix in ("self_mimic", "self_strongest_nearby")
+        for suffix in (
+            "candidates", "complete", "status", "peptide", "edit_distance",
+            "value", "score", "percentile_rank", "value_unit",
+        )
+    ),
+)
+
+_ATTACH_BASE_COLUMNS = (
+    "self_reference_version",
+    "self_search_status",
+    "self_search_complete",
+    "self_search_reason",
+    "self_in_scope_match_count",
+    "self_nearest_in_scope_edit_distance",
+    "self_in_scope_roles",
+    "self_has_unsafe_match",
+    "self_has_review_match",
+    "self_observation_status",
+    "self_has_observed_match",
+    "self_has_observed_confirmed_same_allele",
+    "self_has_observed_predicted_same_allele",
+    "self_nearest_candidates",
+)
+
+
+def _clean_scalar(value):
+    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
+def _summarize_self_evidence(self_evidence):
+    """Aggregate match-level or binding-aware self evidence per (peptide, allele)."""
+    ev_df = self_evidence.df
+    if not ev_df.columns.is_unique:
+        raise ValueError("self_evidence has duplicate column names")
+    if "self_search" not in self_evidence.extra or not isinstance(self_evidence.extra["self_search"], dict):
+        raise ValueError(
+            "self_evidence must be a TopiaryResult produced by match_self_peptides, "
+            "self_matches_in_windows, or binding_aware_self_evidence"
+        )
+    is_binding = "self_nearest_candidates" in ev_df.columns
+    if is_binding:
+        required = {"query_index", "peptide", "allele", "self_reference_version",
+                    "self_search_complete", "self_search_reason", "self_nearest_candidates",
+                    *_BINDING_ATTACH_COLUMNS}
+    else:
+        required = {"query_index", "peptide", "allele", "self_reference_version",
+                    "self_peptide", "self_edit_distance", "self_in_scope",
+                    "self_search_status", "self_search_complete", "self_search_reason",
+                    "self_observation_status", "self_observed",
+                    "self_observed_confirmed_same_allele", "self_observed_predicted_same_allele"}
+    missing = required - set(ev_df.columns)
+    if missing:
+        raise ValueError(f"self_evidence is missing required columns: {sorted(missing)}")
+
+    search_meta = self_evidence.extra["self_search"]
+    obs_supplied = search_meta.get("observation_input") == "supplied"
+    has_origin_roles = search_meta.get("in_scope_roles") is not None
+    out_columns = (
+        (*_ATTACH_BASE_COLUMNS, *_BINDING_ATTACH_COLUMNS)
+        if is_binding
+        else _ATTACH_BASE_COLUMNS
+    )
+
+    by_key = {}
+    digests = {}
+    if not ev_df.empty:
+        for _qidx, group in ev_df.groupby("query_index", sort=False):
+            first = group.iloc[0]
+            peptide = _clean_scalar(first["peptide"])
+            if not isinstance(peptide, str) or not peptide:
+                raise ValueError("self_evidence contains a missing peptide key")
+            allele = _canonical_allele_or_missing(_clean_scalar(first["allele"]))
+            if is_binding:
+                candidates = list(first["self_nearest_candidates"] or ())
+            else:
+                candidates = []
+                for row in group.to_dict("records"):
+                    if not is_stated(row["self_peptide"]):
+                        continue
+                    candidates.append(
+                        {
+                            key: _clean_scalar(value)
+                            for key, value in row.items()
+                            if key.startswith("self_")
+                        }
+                    )
+            search_complete = bool(first["self_search_complete"])
+            search_reason = _clean_scalar(first["self_search_reason"])
+            search_status = (
+                ("matched" if candidates else "no_match_in_scope" if search_complete else "unassessed")
+                if is_binding
+                else _clean_scalar(first["self_search_status"])
+            )
+            in_scope = [c for c in candidates if c.get("self_in_scope") is True]
+            distances = [
+                c["self_edit_distance"]
+                for c in in_scope
+                if c.get("self_edit_distance") is not None
+            ]
+            roles = sorted({
+                c["self_origin_role"]
+                for c in in_scope
+                if c.get("self_origin_role") is not None
+            })
+            has_unsafe = (
+                True if "exclude" in roles
+                else (False if has_origin_roles and search_complete else None)
+            )
+            has_review = (
+                True if "review" in roles
+                else (False if has_origin_roles and search_complete else None)
+            )
+            reported = [
+                c for c in in_scope
+                if c.get("self_observation_status") == "reported"
+            ]
+            obs_status = (
+                "not_supplied" if not obs_supplied
+                else ("reported" if reported else "not_reported")
+            )
+            has_observed = (
+                True if any(c.get("self_observed") is True for c in reported)
+                else (False if reported else None)
+            )
+            has_confirmed_same = (
+                None if allele is None
+                else (
+                    True if any(c.get("self_observed_confirmed_same_allele") is True for c in reported)
+                    else (False if reported else None)
+                )
+            )
+            has_predicted_same = (
+                None if allele is None
+                else (
+                    True if any(c.get("self_observed_predicted_same_allele") is True for c in reported)
+                    else (False if reported else None)
+                )
+            )
+            summary = {
+                "self_reference_version": _clean_scalar(first["self_reference_version"]),
+                "self_search_status": search_status,
+                "self_search_complete": search_complete,
+                "self_search_reason": search_reason,
+                "self_in_scope_match_count": len(in_scope),
+                "self_nearest_in_scope_edit_distance": min(distances) if distances else None,
+                "self_in_scope_roles": roles,
+                "self_has_unsafe_match": has_unsafe,
+                "self_has_review_match": has_review,
+                "self_observation_status": obs_status,
+                "self_has_observed_match": has_observed,
+                "self_has_observed_confirmed_same_allele": has_confirmed_same,
+                "self_has_observed_predicted_same_allele": has_predicted_same,
+                "self_nearest_candidates": candidates,
+            }
+            if is_binding:
+                for col in _BINDING_ATTACH_COLUMNS:
+                    summary[col] = _clean_scalar(first[col])
+
+            key = (peptide, allele)
+            summary_digest = _digest(normalize_python_types(summary))
+            if key in digests:
+                if digests[key] != summary_digest:
+                    raise ValueError(
+                        f"Conflicting self_evidence entries for key {key!r}"
+                    )
+            else:
+                digests[key] = summary_digest
+                by_key[key] = summary
+
+    return by_key, out_columns, is_binding
+
+
+def attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
+    """Attach bounded all-origin self evidence onto a prediction result.
+
+    Joins per-``(peptide, allele)`` summaries from :func:`match_self_peptides`,
+    :func:`self_matches_in_windows`, or :func:`binding_aware_self_evidence`
+    onto ``result`` without altering row order, existing predictions, or
+    legacy ``self_nearest_*`` columns (#224).
+
+    Unmatched prediction rows (including alleles not evaluated in
+    ``self_evidence``) receive missing values, never fabricated zeros or
+    borrowed measurements from another allele. When ``self_evidence`` is
+    purely allele-agnostic (every query had ``allele=None``), sequence-level
+    summaries join by ``peptide`` while allele-specific presentation flags
+    remain ``None`` (unknown).
+
+    Independent presentation-tier flags
+    (``self_has_observed_confirmed_same_allele``,
+    ``self_has_observed_predicted_same_allele``, ``self_has_observed_match``)
+    and ``oncoref`` role flags (``self_has_unsafe_match``,
+    ``self_has_review_match``, ``self_in_scope_roles``) preserve unreported
+    observations and incomplete searches as ``None`` (unknown) rather than
+    fabricating absence of risk. Every candidate origin and observation record
+    remains accessible in ``self_nearest_candidates``.
+
+    Parameters
+    ----------
+    result : TopiaryResult
+        Prediction table in long or wide form with a ``peptide`` column.
+    self_evidence : TopiaryResult
+        Output of :func:`match_self_peptides`, :func:`self_matches_in_windows`,
+        or :func:`binding_aware_self_evidence`.
+
+    Returns
+    -------
+    TopiaryResult
+        New result with summary columns attached and ``self_search`` (plus
+        ``self_binding`` when present) recorded in ``result.extra``.
+    """
+    if not isinstance(result, TopiaryResult):
+        raise TypeError("result must be a TopiaryResult")
+    if not isinstance(self_evidence, TopiaryResult):
+        raise TypeError("self_evidence must be a TopiaryResult")
+    frame = result.df
+    if not frame.columns.is_unique:
+        raise ValueError("result has duplicate column names")
+    if "peptide" not in frame.columns:
+        raise ValueError("result lacks required join column 'peptide'")
+
+    by_key, out_columns, is_binding = _summarize_self_evidence(self_evidence)
+    collisions = set(out_columns) & set(frame.columns)
+    if collisions:
+        raise ValueError(f"Self-evidence columns already exist on result: {sorted(collisions)}")
+
+    allele_agnostic = bool(by_key) and all(allele is None for _pep, allele in by_key)
+    has_allele = "allele" in frame.columns
+    peptides = frame["peptide"].tolist()
+    alleles = (
+        [_canonical_allele_or_missing(_clean_scalar(a)) for a in frame["allele"].tolist()]
+        if has_allele
+        else [None] * len(frame)
+    )
+
+    attached_rows = []
+    for pep, allele in zip(peptides, alleles):
+        pep_clean = _clean_scalar(pep)
+        matched = by_key.get((pep_clean, allele))
+        if matched is None and allele_agnostic:
+            matched = by_key.get((pep_clean, None))
+        if matched is None:
+            attached_rows.append({col: None for col in out_columns})
+        else:
+            attached_rows.append(deepcopy(matched))
+
+    merged = frame.copy()
+    if frame.empty:
+        for col in out_columns:
+            merged[col] = pd.Series(dtype=object, index=frame.index)
+    else:
+        added = pd.DataFrame(attached_rows, columns=list(out_columns), index=frame.index)
+        for col in out_columns:
+            merged[col] = added[col]
+    merged.attrs = deepcopy(frame.attrs)
+
+    metadata = deepcopy(result.metadata)
+    metadata.extra["self_search"] = deepcopy(self_evidence.extra["self_search"])
+    if is_binding and "self_binding" in self_evidence.extra:
+        metadata.extra["self_binding"] = deepcopy(self_evidence.extra["self_binding"])
+    return TopiaryResult(
+        merged,
+        metadata=metadata,
+        filter_by_ast=result.filter_by_ast,
+        sort_by_ast=result.sort_by_ast,
+    )
 
 
 def _digest(value):

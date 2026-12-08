@@ -59,6 +59,7 @@ from topiary import (
     EvalContext, evaluate_filter, policy_coverage, compare_policy_evaluations,
     predict_peptide_occurrences,
     match_self_peptides, self_matches_in_windows,
+    attach_self_evidence,
     binding_aware_self_evidence,
     Affinity, Column, apply_filter, apply_sort,
     Foreignness, peptide_view,
@@ -91,6 +92,10 @@ SELF_MATCH_TWINS = (
 SELF_BINDING_TWINS = (
     binding_aware_self_evidence,
     lambda reference, peptides, **options: reference.binding_evidence(peptides, **options),
+)
+ATTACH_SELF_EVIDENCE_TWINS = (
+    attach_self_evidence,
+    lambda result, self_evidence: result.attach_self_evidence(self_evidence),
 )
 SELF_WINDOW_TWINS = (
     lambda reference, peptides, **options: match_self_peptides(reference, peptides, **options),
@@ -2317,3 +2322,9 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scop
     ]
     pd.testing.assert_frame_equal(binding_results[0].df, binding_results[1].df)
     assert binding_results[0].extra == binding_results[1].extra
+
+    pred_result = TopiaryResult(pd.DataFrame(preds))
+    for ev in (match_results[0], binding_results[0]):
+        attached = [door(pred_result, ev) for door in ATTACH_SELF_EVIDENCE_TWINS]
+        pd.testing.assert_frame_equal(attached[0].df, attached[1].df)
+        assert attached[0].extra == attached[1].extra
