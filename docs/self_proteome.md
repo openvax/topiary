@@ -6,8 +6,11 @@ TCR recognition. Peptide-loaded or minigene recognition can also differ from
 recognition of native protein processing and presentation ([primary study](https://www.nature.com/articles/s41541-023-00713-y)).
 
 Use [all-match evidence](#all-match-evidence) for complete vaccine-window searches
-or multiple similar candidates. The existing `nearest()` and `self_nearest_*`
-predictor columns remain a single-nearest-sequence view.
+or multiple similar candidates, and [`attach_self_evidence`](#attaching-self-evidence-to-predictions)
+to join those summaries onto prediction tables for DSL filtering and ranking. The
+legacy `nearest()` and `self_nearest_*` predictor columns remain a fast
+single-representative sequence-novelty view (one tie-broken origin, no MS
+presentation-tier synthesis).
 
 Use [`binding_aware_self_evidence`](#binding-conditioned-evidence) to compare
 supplied query and self measurements from one explicitly selected model,
@@ -155,6 +158,38 @@ released `builtin:openvax-v1` bundle and shows that self evidence changes a wind
 choice while retaining both intended epitopes and their alleles. That synthetic
 fixture uses 100% target-score retention and checks every required target; it
 does not establish that a general aggregate-score threshold protects each target.
+
+## Attaching self evidence to predictions
+
+Use `attach_self_evidence(result, self_evidence)` (or
+`result.attach_self_evidence(self_evidence)`) to join per-`(peptide, allele)`
+all-origin summaries from `match_self_peptides`, `self_matches_in_windows`, or
+`binding_aware_self_evidence` onto a prediction `TopiaryResult`:
+
+```python
+enriched = predictions.attach_self_evidence(binding_ev)
+
+# Filter on independent MS presentation tiers, OncoRef roles, or mimic ranks:
+confirmed_self = enriched.filter_by(
+    Column("self_has_observed_confirmed_same_allele").eq(True)
+)
+# String DSL form uses == 1 for boolean flags:
+unsafe_mimics = enriched.filter_by("self_mimic.affinity.rank < 1.0 & self_has_unsafe_match == 1")
+safe_binders = enriched.filter_by(
+    "affinity <= 500 & self_mimic_status == 'no_match_within_scope'"
+)
+```
+
+- Joins strictly by `(peptide, canonical_allele)` without borrowing another
+  allele's evidence. Purely allele-agnostic self evidence joins sequence-level
+  fields by `peptide` while leaving allele-specific flags `None` (unknown).
+- Preserves independent presentation-tier flags
+  (`self_has_observed_confirmed_same_allele`,
+  `self_has_observed_predicted_same_allele`, `self_has_observed_match`) and
+  `oncoref` role exposure (`self_has_unsafe_match`, `self_has_review_match`,
+  `self_in_scope_roles`) alongside full structured `self_nearest_candidates`.
+- Unreported observations and incomplete searches remain `None` (unknown) rather
+  than fabricating absence of healthy-tissue presentation.
 
 ## OncoRef verified sequence bundles
 

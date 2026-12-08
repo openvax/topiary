@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "5.126.6"
+__version__ = "5.126.7"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     )
     from .self_proteome import SelfProteome as SelfProteome
     from .self_evidence import (
+        attach_self_evidence as attach_self_evidence,
         match_self_peptides as match_self_peptides,
         self_matches_in_windows as self_matches_in_windows,
     )
@@ -440,6 +441,7 @@ LAZY_EXPORTS = {
     'PredictorSetupError': ('.cached', 'PredictorSetupError'),
     'mhcflurry_composite_version': ('.cached', 'mhcflurry_composite_version'),
     'SelfProteome': ('.self_proteome', 'SelfProteome'),
+    'attach_self_evidence': ('.self_evidence', 'attach_self_evidence'),
     'match_self_peptides': ('.self_evidence', 'match_self_peptides'),
     'self_matches_in_windows': ('.self_evidence', 'self_matches_in_windows'),
     'Affinity': ('.ranking', 'Affinity'),

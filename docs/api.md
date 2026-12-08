@@ -92,7 +92,13 @@ same-length Hamming match within the radius, with all source origins, optional
 `oncoref` origin/record roles (`self_origin_role`, `self_record_role`), and
 supplied presentation/prediction records. `reference.match_candidates(...)`
 delegates to it. `self_matches_in_windows(windows, reference, *, peptide_lengths,
-...)` searches exact peptides at every requested window position. Results use
+...)` searches exact peptides at every requested window position.
+`attach_self_evidence(result, self_evidence)` (and
+`TopiaryResult.attach_self_evidence(self_evidence)`) joins per-`(peptide, allele)`
+summaries — including independent MS presentation-tier flags, `oncoref` role
+flags, structured `self_nearest_candidates`, and any binding-conditioned
+`self_mimic_*` / `self_strongest_nearby_*` columns — onto a prediction
+`TopiaryResult` for DSL filtering and ranking. Results use
 ordinary typed CSV/TSV, with explicit coverage and evidence identity.
 See [self evidence](self_proteome.md#all-match-evidence) for the input schemas,
 policy composition and interpretation of missing results.

@@ -4,8 +4,16 @@ import pandas as pd
 import pytest
 import numpy as np
 
-from topiary import SelfProteome, match_self_peptides, self_matches_in_windows, read_tsv
-from .test_twin_conformance import SELF_MATCH_TWINS, SELF_WINDOW_TWINS
+from topiary import (
+    SelfProteome,
+    TopiaryResult,
+    attach_self_evidence,
+    binding_aware_self_evidence,
+    match_self_peptides,
+    read_tsv,
+    self_matches_in_windows,
+)
+from .test_twin_conformance import ATTACH_SELF_EVIDENCE_TWINS, SELF_MATCH_TWINS, SELF_WINDOW_TWINS
 
 
 def reference():
@@ -210,3 +218,109 @@ def test_bundle_origin_roles_drive_self_in_scope_and_roundtrip(tmp_path):
         check_dtype=False,
     )
     assert restored.extra == default_res.extra
+
+
+@pytest.mark.parametrize("attach", ATTACH_SELF_EVIDENCE_TWINS)
+def test_attach_self_evidence_preserves_tiers_roles_and_strict_allele_matching(tmp_path, attach):
+    from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_id = _write_verified_oncoref_bundle(bundle_dir, TestOncorefSequenceBundle._sample_records())
+    ref = SelfProteome.from_oncoref_bundle(
+        bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
+    )
+    obs = [
+        dict(evidence_id="obs-confirmed", peptide="SIINFEKL", source="ms-atlas", tissue="heart",
+             evidence_kind="observed", allele_assignment="confirmed", allele="A0201"),
+        dict(evidence_id="obs-predicted", peptide="GILGFVFT", source="ms-atlas", tissue="liver",
+             evidence_kind="observed", allele_assignment="predicted", allele="A0201"),
+    ]
+    self_ev = match_self_peptides(
+        ref,
+        ["SIINFEKL", "GILGFVFT", "ELAGIGIL", "AAAAAAAA"],
+        alleles=["A0201", "A0201", "A0201", "A0201"],
+        observations=obs,
+    )
+    pred_df = pd.DataFrame([
+        dict(peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity", value=20.0,
+             score=0.8, percentile_rank=0.3, prediction_method_name="m", predictor_version="1"),
+        # Same peptide, different allele NOT evaluated in self_ev -> must NOT borrow A*02:01!
+        dict(peptide="SIINFEKL", allele="HLA-B*07:02", kind="pMHC_affinity", value=30.0,
+             score=0.7, percentile_rank=0.5, prediction_method_name="m", predictor_version="1"),
+        dict(peptide="GILGFVFT", allele="HLA-A*02:01", kind="pMHC_affinity", value=25.0,
+             score=0.75, percentile_rank=0.4, prediction_method_name="m", predictor_version="1"),
+        dict(peptide="ELAGIGIL", allele="HLA-A*02:01", kind="pMHC_affinity", value=15.0,
+             score=0.85, percentile_rank=0.2, prediction_method_name="m", predictor_version="1"),
+        dict(peptide="AAAAAAAA", allele="HLA-A*02:01", kind="pMHC_affinity", value=40.0,
+             score=0.6, percentile_rank=0.8, prediction_method_name="m", predictor_version="1"),
+    ])
+    attached = attach(TopiaryResult(pred_df), self_ev)
+    df = attached.df
+
+    # Row 0: SIINFEKL/A*02:01 -> Unsafe (exclude) + confirmed same-allele MS observation.
+    assert df.loc[0, "self_in_scope_match_count"] == 1
+    assert df.loc[0, "self_in_scope_roles"] == ["exclude"]
+    assert df.loc[0, "self_has_unsafe_match"] is True
+    assert df.loc[0, "self_has_review_match"] is False
+    assert df.loc[0, "self_observation_status"] == "reported"
+    assert df.loc[0, "self_has_observed_match"] is True
+    assert df.loc[0, "self_has_observed_confirmed_same_allele"] is True
+    assert df.loc[0, "self_has_observed_predicted_same_allele"] is False
+    # Out-of-scope CTA origin still survives inside self_nearest_candidates.
+    assert [c["self_gene_id"] for c in df.loc[0, "self_nearest_candidates"]] == ["ENSG_CTA", "ENSG_UNSAFE"]
+
+    # Row 1: SIINFEKL/B*07:02 -> unmatched allele gets nulls, never borrowed from A*02:01.
+    assert pd.isna(df.loc[1, "self_search_status"])
+    assert pd.isna(df.loc[1, "self_has_observed_confirmed_same_allele"])
+    assert pd.isna(df.loc[1, "self_has_unsafe_match"])
+
+    # Row 2: GILGFVFT/A*02:01 -> review hold + predicted same-allele MS observation.
+    assert df.loc[2, "self_has_unsafe_match"] is False
+    assert df.loc[2, "self_has_review_match"] is True
+    assert df.loc[2, "self_has_observed_confirmed_same_allele"] is False
+    assert df.loc[2, "self_has_observed_predicted_same_allele"] is True
+
+    # Row 3: ELAGIGIL/A*02:01 -> allow-only CTA (0 in-scope matches, unreported MS -> None, not False).
+    assert df.loc[3, "self_in_scope_match_count"] == 0
+    assert df.loc[3, "self_has_unsafe_match"] is False
+    assert df.loc[3, "self_observation_status"] == "not_reported"
+    assert pd.isna(df.loc[3, "self_has_observed_match"])
+    assert pd.isna(df.loc[3, "self_has_observed_confirmed_same_allele"])
+
+    # Row 4: AAAAAAAA/A*02:01 -> no match in complete search.
+    assert df.loc[4, "self_search_status"] == "no_match_in_scope"
+    assert df.loc[4, "self_has_unsafe_match"] is False
+    assert df.loc[4, "self_has_review_match"] is False
+    assert pd.isna(df.loc[4, "self_has_observed_match"])
+    assert attached.extra["self_search"]["bundle_metadata"]["bundle_id"] == bundle_id
+
+
+def test_attach_self_evidence_allele_agnostic_and_validation_errors():
+    ev = match_self_peptides(reference(), ["SIINFEKL"], excluded_gene_ids={"CTA"})
+    pred_df = pd.DataFrame([
+        dict(peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity", value=10.0,
+             prediction_method_name="m", predictor_version="1"),
+    ])
+    attached = attach_self_evidence(TopiaryResult(pred_df), ev)
+    # Sequence-level fields attach; allele-specific observation flags stay unknown (None).
+    assert attached.df.loc[0, "self_in_scope_match_count"] == 1
+    assert pd.isna(attached.df.loc[0, "self_has_observed_confirmed_same_allele"])
+    assert pd.isna(attached.df.loc[0, "self_has_unsafe_match"])  # non-bundle reference has no roles
+
+    # Re-attaching refuses column collision.
+    with pytest.raises(ValueError, match="already exist"):
+        attached.attach_self_evidence(ev)
+    # Non-self-evidence TopiaryResult refused.
+    with pytest.raises(ValueError, match="match_self_peptides"):
+        attach_self_evidence(TopiaryResult(pred_df), TopiaryResult(pred_df))
+    # Empty predictions remain empty with schema columns attached.
+    empty = attach_self_evidence(TopiaryResult(pred_df.iloc[:0]), ev)
+    assert empty.df.empty
+    assert "self_has_observed_confirmed_same_allele" in empty.df.columns
+
+    # Conflicting duplicate keys in self_evidence are rejected.
+    ev1 = match_self_peptides(reference(), ["SIINFEKL"], alleles=["A0201"])
+    ev2 = match_self_peptides(reference(), ["SIINFEKL"], alleles=["A0201"], excluded_gene_ids={"CTA"})
+    combined_df = pd.concat([ev1.df, ev2.df.assign(query_index=1)], ignore_index=True)
+    with pytest.raises(ValueError, match="Conflicting self_evidence"):
+        attach_self_evidence(TopiaryResult(pred_df), TopiaryResult(combined_df, extra=ev1.extra))

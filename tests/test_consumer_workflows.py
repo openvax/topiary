@@ -4936,3 +4936,80 @@ def test_oncoref_bundle_role_policy_changes_binding_aware_self_evidence_and_surv
     assert restored.df["self_mimic_status"].tolist() == conservative.df["self_mimic_status"].tolist()
     assert restored.df["self_nearest_candidates"].tolist() == conservative.df["self_nearest_candidates"].tolist()
     assert restored.extra["self_search"]["bundle_metadata"]["bundle_id"] == bundle_id
+
+
+def test_attached_self_presentation_tiers_drive_dsl_and_survive_tsv_roundtrip(tmp_path):
+    """End-to-end #224 workflow: bundle + MS observation tiers -> binding_aware_self_evidence -> attach -> TSV -> DSL.
+
+    Policies targeting confirmed mono-allelic MS presentation vs predicted/inferred allele
+    presentation produce distinct candidate sets on the same prediction table and replay
+    identically after TSV serialization.
+    """
+    from topiary import (
+        Affinity,
+        Column,
+        SelfProteome,
+        TopiaryResult,
+        binding_aware_self_evidence,
+        read_tsv,
+    )
+    from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_id = _write_verified_oncoref_bundle(bundle_dir, TestOncorefSequenceBundle._sample_records())
+    ref = SelfProteome.from_oncoref_bundle(
+        bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
+    )
+    obs = [
+        dict(evidence_id="ms-confirmed-heart", peptide="SIINFEKL", source="ms-atlas", tissue="heart",
+             evidence_kind="observed", allele_assignment="confirmed", allele="HLA-A*02:01"),
+        dict(evidence_id="ms-predicted-liver", peptide="GILGFVFT", source="ms-atlas", tissue="liver",
+             evidence_kind="observed", allele_assignment="predicted", allele="HLA-A*02:01"),
+    ]
+    preds = [
+        dict(source_sequence_name="cand1", peptide_offset=0, peptide="SIINFEKL", allele="HLA-A*02:01",
+             kind="pMHC_affinity", value=20.0, score=0.8, percentile_rank=0.3,
+             prediction_method_name="synthetic", predictor_version="1"),
+        dict(source_sequence_name="cand2", peptide_offset=0, peptide="GILGFVFT", allele="HLA-A*02:01",
+             kind="pMHC_affinity", value=30.0, score=0.75, percentile_rank=0.5,
+             prediction_method_name="synthetic", predictor_version="1"),
+        dict(source_sequence_name="cand3", peptide_offset=0, peptide="ELAGIGIL", allele="HLA-A*02:01",
+             kind="pMHC_affinity", value=15.0, score=0.85, percentile_rank=0.2,
+             prediction_method_name="synthetic", predictor_version="1"),
+    ]
+    binding_ev = binding_aware_self_evidence(
+        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+        alleles=["HLA-A*02:01"] * 3, predictions=preds,
+        prediction_method_name="synthetic", predictor_version="1",
+        observations=obs,
+    )
+    predictions = TopiaryResult(pd.DataFrame(preds))
+    enriched = predictions.attach_self_evidence(binding_ev)
+
+    out_path = tmp_path / "enriched_predictions.tsv"
+    enriched.to_tsv(out_path)
+    reloaded = read_tsv(out_path)
+
+    for table in (enriched, reloaded):
+        # Policy A: flag/exclude only confirmed mono-allelic MS-presented self matches.
+        confirmed_hits = table.filter_by(
+            (Affinity <= 500) & Column("self_has_observed_confirmed_same_allele").eq(True)
+        )
+        assert confirmed_hits.df["peptide"].tolist() == ["SIINFEKL"]
+        assert table.filter_by(
+            "affinity <= 500 & self_has_observed_confirmed_same_allele == 1"
+        ).df["peptide"].tolist() == ["SIINFEKL"]
+
+        # Policy B: flag/exclude predicted-allele MS-presented self matches.
+        predicted_hits = table.filter_by(
+            (Affinity <= 500) & Column("self_has_observed_predicted_same_allele").eq(True)
+        )
+        assert predicted_hits.df["peptide"].tolist() == ["GILGFVFT"]
+
+        # Policy C: combine binding-conditioned mimic rank with Unsafe role exposure.
+        unsafe_mimics = table.filter_by("self_mimic.affinity.rank < 1.0 & self_has_unsafe_match == 1")
+        assert unsafe_mimics.df["peptide"].tolist() == ["SIINFEKL"]
+
+        # Policy D: keep strong binders without any in-scope self mimic (ELAGIGIL is allow-only CTA).
+        cleared = table.filter_by("affinity <= 500 & self_mimic_status == 'no_match_within_scope'")
+        assert cleared.df["peptide"].tolist() == ["ELAGIGIL"]
