@@ -20,7 +20,7 @@
    `.dist-info` metadata, verifies the selected distribution version matches
    `topiary/__init__.py`, and verifies the complete runtime dependency contract
    matches `pyproject.toml` before lint or tests run
-5. Runs `./lint.sh` (ruff and the declared mypy scope)
+5. Runs `./lint.sh` (ruff and package-wide ty checks)
 6. Runs `./test.sh` (pytest with coverage)
 7. Builds sdist and wheel via `python -m build`
 8. Uploads to PyPI via twine

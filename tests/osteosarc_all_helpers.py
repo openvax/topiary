@@ -8,6 +8,22 @@ import re
 from .osteosarc_helpers import transcript_offset
 
 
+ISOVAR_1105_PROVENANCE_KEYS = frozenset({
+    "protein_completeness",
+    "germline_sequence",
+    "phased_germline_variants",
+    "phased_co_somatic_variants",
+    "unexplained_edit_count",
+    "nc_orf_status",
+    "nc_orf_candidate_count",
+})
+
+
+def strip_isovar_1105_provenance(record):
+    """Drop additive Isovar 1.104/1.105 provenance keys when comparing against historical pinned fixtures."""
+    return {k: v for k, v in record.items() if k not in ISOVAR_1105_PROVENANCE_KEYS}
+
+
 def expected_current_rna_outcome(historical):
     """Retain pinned biology while checking Isovar 1.78's aggregate filter name.
 

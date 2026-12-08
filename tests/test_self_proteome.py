@@ -838,11 +838,23 @@ class TestReferenceVersionIdentity:
 
 
 class TestCtaSourcesAndTiers:
-    """oncoref is the single CTA authority; the shims re-export it (#124).
+    """oncoref.cta_selection is the single CTA authority; aliases resolve to it (#124, #649).
 
     The sources are a conformance pair: a divergence between them would mean
     one install path silently removed different genes from self.
     """
+
+    @staticmethod
+    def _disposition_gene_ids(dispositions):
+        import json
+
+        out = set()
+        for members in dispositions["gene_ids"]:
+            if isinstance(members, str):
+                members = json.loads(members)
+            for gene_id in members:
+                out.add(str(gene_id))
+        return out
 
     @pytest.mark.pirlygenes
     @pytest.mark.parametrize("cta_source", [None, "pirlygenes", "tsarina", "oncoref"])
@@ -851,10 +863,24 @@ class TestCtaSourcesAndTiers:
 
         canonical = _resolve_cta_gene_ids("human", "oncoref")
         assert _resolve_cta_gene_ids("human", cta_source) == canonical
-        # The canonical set is oncoref's active target_selection CTA set.
-        import oncoref.antigen_sets
+        # The canonical set is oncoref's current cta_selection direct CTA set
+        # (category == "CTA" and shared_sequence == "allow"), matching Vaxrank.
+        import oncoref.cta_selection
 
-        assert canonical == set(oncoref.antigen_sets.gene_ids("CTA"))
+        dispositions = oncoref.cta_selection.sequence_dispositions()
+        expected = self._disposition_gene_ids(
+            dispositions[
+                (dispositions["category"] == "CTA")
+                & (dispositions["shared_sequence"] == "allow")
+            ]
+        )
+        unsafe = self._disposition_gene_ids(
+            dispositions[dispositions["category"] == "Unsafe"]
+        )
+        assert canonical == expected
+        assert "ENSG00000185686" in canonical  # PRAME
+        assert "ENSG00000187545" in canonical  # PRAMEF10
+        assert canonical.isdisjoint(unsafe)
 
     @pytest.mark.pirlygenes
     def test_tsarina_no_longer_raises_not_implemented(self):
@@ -866,27 +892,43 @@ class TestCtaSourcesAndTiers:
     @pytest.mark.pirlygenes
     @pytest.mark.parametrize("tier", [
         "default", "filtered", "unfiltered",
-        "testis_restricted", "placental_restricted",
+        "testis_restricted", "placental_restricted", "legacy",
     ])
     def test_each_tier_is_a_distinct_membership(self, tier):
         from topiary.self_proteome import _resolve_cta_gene_ids
 
         selected = _resolve_cta_gene_ids("human", "oncoref", tier)
         assert selected == _resolve_cta_gene_ids("human", "pirlygenes", tier)
+        assert selected == _resolve_cta_gene_ids("human", "tsarina", tier)
         assert len(selected) > 0
-        if tier not in ("default", "filtered"):
+        if tier != "default":
             assert selected != _resolve_cta_gene_ids("human", "oncoref")
 
     @pytest.mark.pirlygenes
     def test_the_tiers_nest_the_way_their_names_claim(self):
         """A wider tier cannot drop a gene a narrower one counted."""
+        import oncoref.antigen_sets
+        import oncoref.cta_selection
         from topiary.self_proteome import _resolve_cta_gene_ids
 
         def tier(name):
             return _resolve_cta_gene_ids("human", "oncoref", name)
 
-        assert tier("default") <= tier("filtered") <= tier("unfiltered")
+        dispositions = oncoref.cta_selection.sequence_dispositions()
+        unsafe = self._disposition_gene_ids(
+            dispositions[dispositions["category"] == "Unsafe"]
+        )
+        all_screened = self._disposition_gene_ids(dispositions)
+
+        assert tier("default") < tier("filtered") < tier("unfiltered")
         assert tier("testis_restricted") <= tier("unfiltered")
+        assert tier("placental_restricted") <= tier("unfiltered")
+        assert tier("default").isdisjoint(unsafe)
+        assert tier("filtered").isdisjoint(unsafe)
+        # Unfiltered must not dump the entire ~20k screened proteome (#649).
+        assert len(tier("unfiltered")) < len(all_screened) / 2
+        # Legacy tier stays available as an explicit opt-in.
+        assert tier("legacy") == set(oncoref.antigen_sets.gene_ids("CTA"))
 
     @pytest.mark.parametrize("tier", ["excluded", "never_expressed", "bananas"])
     def test_a_tier_that_is_not_a_cta_definition_is_refused(self, tier):

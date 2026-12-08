@@ -214,7 +214,7 @@ def test_every_literal_allele_has_a_checked_rna_and_consumer_outcome(entry, all_
         TopiaryPredictor, fragments_from_variants,
         read_fragments, read_tsv, write_fragments, TopiaryResult,
     )
-    from .osteosarc_all_helpers import validate_rna_protein
+    from .osteosarc_all_helpers import strip_isovar_1105_provenance, validate_rna_protein
     from .test_twin_conformance import ISOVAR_RESULT_TWINS
 
     genome, models = all_variant_reference
@@ -240,7 +240,7 @@ def test_every_literal_allele_has_a_checked_rna_and_consumer_outcome(entry, all_
     # letting an upstream change read as a Topiary regression.
     run = json.loads((ROOT / "run.json").read_text())
     pinned = pinned_rna_outcome(entry["variant_id"], version("varcode"))
-    assert observed == pinned, (
+    assert strip_isovar_1105_provenance(observed) == pinned, (
         f"Differs from the outcome pinned with Isovar {run['isovar_version']} (installed "
         f"{isovar.__version__}, Varcode {version('varcode')}). If the installed release changed this evidence, re-run the "
         "audit and re-pin; otherwise Topiary regressed.")

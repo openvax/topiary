@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.126.3
+
+- Sniff the 2-byte gzip magic header (`\x1f\x8b`) in `read_tsv`, `read_csv`, `read_lens`, and `read_pvacseq` so gzip-compressed tabular files load cleanly regardless of filename suffix (#641).
+
+## 5.126.2
+
+- Migrate package-wide static type checking from `mypy` to `ty` (`[tool.ty]` in `pyproject.toml`, `lint.sh`, `docs/typing.md`, and `[project.optional-dependencies].dev`).
+- Resolve package-wide `ty` diagnostics across `topiary/` (explicit kwargs in `alleles.py` `mhcgnomes.parse` calls plus `None` guard in `derive_mhc_class`, `Sequence[str | None]` flank lists and `df.to_dict("records")` in `cached.py` / `_cached_parsers.py`, explicit `dict[str, Any]` annotations in `candidates.py`, `selection_policy.py`, and `self_binding.py`, captured `cache_miss_handler` in `predictor.py`, `Iterable` check in `ranking/kinds.py`, and `pd.Series` return narrowing in `ranking/ops.py`).
+
+## 5.126.1
+
+- Raise minimum floors to `varcode>=14.2.3,<15` and `isovar>=1.106.0,<2`, removing the downstream `HaplotypeEffect` (`varcode#821`) and legacy `RealizedEffectCandidate` workarounds.
+
+## 5.126.0
+
+- Expose Isovar 1.106+ bundled ORFdata ncORF screening via `nc_orf_fragments_from_isovar_result`, opt-in `fragments_from_variants(..., include_nc_orf_candidates=True)`, and `nc_orf_status` / `nc_orf_candidate_count` provenance.
+
+## 5.125.1
+
+- Support Varcode 14 and its unified effect candidates, allowing Topiary to install alongside Isovar 1.106.
+
+## 5.123.1
+
+- Remove six tests whose assertions are repeated by existing pVACseq reader, ranking, expression-column and wide-format tests.
+
 ## 5.122.5
 
 - **Decompose `topiary/predictor.py` and `topiary/cached.py`, flatten helpers, and polish documentation**:

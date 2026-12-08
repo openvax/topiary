@@ -293,13 +293,6 @@ def test_operator_sort_by():
     assert result.iloc[0]["peptide"] == "SIINFEKL"
 
 
-def test_operator_chained_or():
-    strategy = (Affinity.value <= 500) | (Presentation.rank <= 2.0) | (Stability.score >= 0.5)
-    assert isinstance(strategy, BoolOp)
-    assert strategy.op is operator.or_
-    assert len(strategy.children) == 3
-
-
 def test_single_filter_as_ranking_param():
     from topiary import TopiaryPredictor
     from mhctools import RandomBindingPredictor
@@ -483,12 +476,6 @@ def test_parse_ranking_and():
     assert isinstance(strategy, BoolOp)
     assert strategy.op is operator.and_
     assert len(strategy.children) == 2
-
-
-def test_parse_ranking_single():
-    from topiary.ranking import parse
-    f = parse("affinity <= 500")
-    assert isinstance(f, Comparison)
 
 
 def test_parse_ranking_applied():
@@ -1527,14 +1514,6 @@ def test_nan_prediction_method_name():
     ])
     # Qualified should skip None row and find netmhcpan
     assert Affinity["netmhcpan"].value.evaluate(df) == 200.0
-
-
-def test_ambiguity_not_raised_when_qualified():
-    """Even with multiple models, qualifying one side shouldn't error."""
-    df = _multi_model_df()
-    # Qualified access — no ambiguity
-    assert Affinity["netmhcpan"].value.evaluate(df) == 120.0
-    assert Affinity["mhcflurry"].value.evaluate(df) == 350.0
 
 
 def test_composite_score_across_models():

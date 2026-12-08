@@ -6,26 +6,21 @@ type checking as part of `./lint.sh` and CI.
 ## Supported checker and stubs
 
 Install the development tools with `pip install -e ".[dev]"`, then
-run `./lint.sh`. The supported checker baseline is mypy 2.4.0 with
-pandas-stubs 3.0.5.260914 (`mypy>=2.4,<3` and `pandas-stubs>=3,<4` in
-`pyproject.toml`), pinned together for reproducible pandas 3 signatures.
+run `./lint.sh`. The supported checker baseline is `ty>=1.1,<2` with
+`pandas-stubs>=3,<4` in `pyproject.toml`, keeping pandas 3 signatures and
+static checks fast and reproducible.
 
 ## Checked scope
 
-`[tool.mypy]` in `pyproject.toml` checks the entire `topiary` package and
-`tests/typing` (`files = ["topiary", "tests/typing"]`) with:
+`[tool.ty]` in `pyproject.toml` checks the entire `topiary` package and
+`tests/typing` (`include = ["topiary", "tests/typing"]`) with:
 
-- `python_version = "3.11"` (matching `requires-python`);
-- `check_untyped_defs = true` (function bodies across all package modules are
-  checked even where annotations are partial);
-- `no_implicit_optional = true`;
-- `warn_unused_ignores = true` and `warn_redundant_casts = true`.
+- `python-version = "3.11"` (matching `requires-python`);
+- `unused-ignore-comment = "error"` and `unused-type-ignore-comment = "error"`
+  (plus `--error-on-warning` in `./lint.sh`), so negative consumer assertions
+  in `tests/typing/` stay enforced and cannot silently become stale.
 
-There is no global `ignore_missing_imports`, no `follow_imports = "silent"`,
-and no per-module error suppression. Only the four upstream dependencies that
-do not yet publish type information or a `py.typed` marker (`gtfparse`,
-`mhcgnomes`, `mhctools`, and `osteosarc`) are listed in the narrow
-`[[tool.mypy.overrides]]` entry in `pyproject.toml`.
+There are no per-module suppressions or global ignores.
 
 ## Consumer verification and packaging
 

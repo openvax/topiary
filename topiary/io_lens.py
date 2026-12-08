@@ -363,7 +363,10 @@ def read_lens(
     # TSV first.
     resolved_metrics = _resolve_binding_metrics(binding_metrics)
 
-    df = pd.read_csv(path, sep="\t", na_values=["NA"])
+    from .io import _is_gzip_file
+
+    compression = "gzip" if _is_gzip_file(path) else "infer"
+    df = pd.read_csv(path, sep="\t", na_values=["NA"], compression=compression)
 
     version = detect_lens_version(df.columns)
     if version is None:

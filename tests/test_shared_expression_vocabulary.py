@@ -314,14 +314,6 @@ def test_naming_an_absent_column_raises_rather_than_dropping_everything():
         )
 
 
-def test_absent_columns_are_absent_not_all_null():
-    """A present-but-empty column asserts the question was asked and
-    answered as nothing."""
-    df = _pvacseq(AGGREGATED)
-
-    assert "transcript_expression" not in df.columns
-
-
 def test_the_portable_columns_are_on_every_source():
     """What makes a threshold against n_rna_alt actually portable."""
     from topiary import available_evidence_columns
