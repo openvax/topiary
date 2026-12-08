@@ -130,7 +130,10 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         germline_sequence=extracted["germline_sequence"],
         target_intervals=None if start is None else [(start, end)],
         variant=str(variant) if variant is not None else None,
+        effect=extracted["effect"],
+        effect_type=extracted["effect_type"],
         gene=extracted["gene"],
+        gene_id=extracted["gene_id"],
         # Isovar's supporting transcripts are an unordered set; the
         # first after sorting is a reproducible choice, not a ranking.
         transcript_id=transcript_ids[0] if transcript_ids else None,
@@ -359,7 +362,6 @@ def describe_isovar_result(isovar_result):
     variant = getattr(result, "variant", None)
     counts = {key: extracted[key] for key in _ISOVAR_COUNT_KEYS}
     passing = extracted["passes_all_filters"]
-    effect = getattr(result, "predicted_effect", None)
     if extracted["protein_sequence"]:
         status = ("filter_status_unavailable" if passing is None else
                   "passing" if passing else "filtered")
@@ -388,8 +390,8 @@ def describe_isovar_result(isovar_result):
         passes_all_filters=passing,
         filter_values=filters,
         failed_filters=sorted(name for name, passed in filters.items() if not passed),
-        predicted_effect_class=type(effect).__name__ if effect is not None else None,
-        predicted_effect=getattr(effect, "short_description", None),
+        predicted_effect_class=extracted["effect_type"],
+        predicted_effect=extracted["effect"],
         protein_sequence=extracted["protein_sequence"],
         protein_sequence_mutation_start_idx=rna_start,
         protein_sequence_mutation_end_idx=rna_end,
@@ -564,10 +566,16 @@ def _extract_isovar_result(result):
         if isinstance(nc_orf_result, dict) and nc_orf_candidates is not None
         else None
     )
+    gene_id = getattr(effect, "gene_id", None)
+    if gene_id is None:
+        gene_id = getattr(result, "gene_id", None)
     return dict(
         {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
         protein_sequence=sequence,
+        effect=getattr(effect, "short_description", None),
+        effect_type=type(effect).__name__ if effect is not None else None,
         gene=getattr(protein, "gene_name", None),
+        gene_id=gene_id,
         protein_sequence_mutation_start_idx=start,
         protein_sequence_mutation_end_idx=end,
         predicted_effect_aa_mutation_start_offset=(
@@ -1028,7 +1036,7 @@ def fragments_from_variants(
     for result in results:
         extracted = _extract_isovar_result(result)
         gene_expr = (
-            gene_expression.get(getattr(result, "gene_id", None))
+            gene_expression.get(extracted["gene_id"])
             if gene_expression else None
         )
         emitted_any = False

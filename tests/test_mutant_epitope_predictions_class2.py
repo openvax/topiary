@@ -20,8 +20,8 @@ from .common import eq_
 
 pytestmark = pytest.mark.netmhc
 
-# TODO: find out about these variants,
-# what do we expect from them? Are they SNVs?
+# GRCh37 missense SNVs: LOXL4 p.V263M (chr10:100018900 C>T) and
+# PRRG4 p.G116S (chr11:32861682 G>A).
 variants = VariantCollection(
     [
         Variant(contig=10, start=100018900, ref="C", alt="T", genome=ensembl_grch37),

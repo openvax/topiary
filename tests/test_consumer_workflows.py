@@ -3486,12 +3486,23 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
         assert observed_desc["unexplained_edit_count"] >= 1
         validate_rna_protein(upstream, models)
         fragment = fragment_from_isovar_result(upstream)
+        assert fragment.effect == observed_desc["predicted_effect"] == "p.K69R"
+        assert fragment.effect_type == observed_desc["predicted_effect_class"] == "Substitution"
+        assert fragment.gene_id == upstream.predicted_effect.gene_id
+        assert fragment.gene_id is not None
         frag_dict = fragment.to_dict()
         frag_dict["annotations"] = {
             k: v for k, v in frag_dict["annotations"].items()
             if k not in ISOVAR_1105_PROVENANCE_KEYS
         }
-        assert frag_dict == translated["fragment"]
+        # Historical translation-v1.json predates #659 (effect, effect_type, gene_id forwarded from predicted_effect).
+        expected_fragment = dict(
+            translated["fragment"],
+            effect=fragment.effect,
+            effect_type=fragment.effect_type,
+            gene_id=fragment.gene_id,
+        )
+        assert frag_dict == expected_fragment
         assert fragment.annotations["protein_completeness"] == observed_desc["protein_completeness"]
         assert fragment.annotations["unexplained_edit_count"] == observed_desc["unexplained_edit_count"]
         # Original RNA resolves the adjacent substitution too: this is not
@@ -3500,6 +3511,9 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
         path = tmp_path / (door.__name__ + ".tsv")
         write_fragments([fragment], path)
         restored, = read_fragments(path)
+        assert restored.effect == "p.K69R"
+        assert restored.effect_type == "Substitution"
+        assert restored.gene_id == fragment.gene_id
         predictor = CachedPredictor(pd.DataFrame(prediction["rows"]))
         frame = TopiaryPredictor(models=predictor, only_novel_epitopes=True).predict_from_fragments([restored])
         check_mutation_windows(frame, [restored])
@@ -4801,3 +4815,68 @@ def test_varcode11_patient_baseline_and_unavailable_comparisons():
         if not should_be_empty:
             columns = ["peptide", "allele", "affinity", "effect_type", "transcript_id"]
             pd.testing.assert_frame_equal(frames[0][columns], frames[1][columns])
+
+
+def test_isovar_fragments_preserve_structured_effect_metadata_through_tsv_io(tmp_path):
+    """Downstream structured classifiers (e.g. tsamerge) distinguish variant classes from written RNA fragments (#659)."""
+    from types import SimpleNamespace
+    from topiary import fragment_from_isovar_result, read_fragments, write_fragments
+
+    class Substitution:
+        short_description = "p.V600E"
+        gene_id = "ENSG00000157764"
+
+    class FrameShift:
+        short_description = "p.G12fs"
+        gene_id = "ENSG00000133703"
+
+    class Insertion:
+        short_description = "p.Y772_A775dup"
+        gene_id = "ENSG00000146648"
+
+    def _result(variant, gene, seq, effect_obj):
+        return SimpleNamespace(
+            variant=variant,
+            predicted_effect=effect_obj,
+            top_protein_sequence=SimpleNamespace(
+                amino_acids=seq,
+                mutation_start_idx=3,
+                mutation_end_idx=4,
+                gene_name=gene,
+                transcript_ids=["ENST000001"],
+                transcript_names=[f"{gene}-201"],
+                num_supporting_reads=10,
+                num_supporting_fragments=8,
+            ),
+            num_total_reads=20,
+            num_alt_reads=10,
+            num_ref_reads=10,
+            num_other_reads=0,
+            num_total_fragments=16,
+            num_alt_fragments=8,
+            num_ref_fragments=8,
+            num_other_fragments=0,
+            passes_all_filters=True,
+            filter_values={},
+        )
+
+    fragments = [
+        fragment_from_isovar_result(_result("chr7 g.140453136 A>T", "BRAF", "MKTVRQERLKSIVRILE", Substitution())),
+        fragment_from_isovar_result(_result("chr12 g.25398284 C>CA", "KRAS", "MTEYKLVVVGAVGVGKS", FrameShift())),
+        fragment_from_isovar_result(_result("chr7 g.55249005 G>GGT", "EGFR", "MASVDNPHVCRLLGICL", Insertion())),
+    ]
+    out_tsv = tmp_path / "rna_fragments.tsv"
+    write_fragments(fragments, out_tsv)
+
+    table = pd.read_csv(out_tsv, sep="\t")
+    assert list(table["source_type"]) == ["variant:rna_assembled"] * 3
+    assert list(table["effect"]) == ["p.V600E", "p.G12fs", "p.Y772_A775dup"]
+    assert list(table["effect_type"]) == ["Substitution", "FrameShift", "Insertion"]
+    assert list(table["gene_id"]) == ["ENSG00000157764", "ENSG00000133703", "ENSG00000146648"]
+
+    restored = read_fragments(out_tsv)
+    assert [(f.effect, f.effect_type, f.gene_id) for f in restored] == [
+        ("p.V600E", "Substitution", "ENSG00000157764"),
+        ("p.G12fs", "FrameShift", "ENSG00000133703"),
+        ("p.Y772_A775dup", "Insertion", "ENSG00000146648"),
+    ]

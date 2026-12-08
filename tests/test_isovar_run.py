@@ -521,3 +521,25 @@ def test_the_two_arms_are_read_the_same_way(isovar):
     assert support(rna) == 30                      # fragments, preferred
     assert rna.rna_evidence_subject() == "fragments"
     assert support(reference) is None
+
+
+def test_rna_arm_forwards_predicted_effect_metadata_and_gene_expression(monkeypatch):
+    """RNA-assembled fragments carry predicted_effect metadata and resolve gene_expression by gene_id (#659)."""
+    class FrameShift:
+        short_description = "p.A5fs"
+        gene_id = "ENSG00000157764"
+
+    class _ResultWithPredictedEffect(_Result):
+        predicted_effect = FrameShift()
+
+    _fake(monkeypatch, [_ResultWithPredictedEffect()])
+    fragment, = fragments_from_variants(
+        ["v"],
+        alignment_file=object(),
+        gene_expression={"ENSG00000157764": 42.5},
+    )
+
+    assert fragment.effect == "p.A5fs"
+    assert fragment.effect_type == "FrameShift"
+    assert fragment.gene_id == "ENSG00000157764"
+    assert fragment.gene_expression == 42.5

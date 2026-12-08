@@ -124,6 +124,10 @@ def test_isovar_rna_fragments_carry_completeness_germline_and_phasing_provenance
         desc = describe_isovar_result(res)
         frag = fragment_from_isovar_result(res)
         assert frag is not None
+        assert frag.effect is not None
+        assert frag.effect == desc["predicted_effect"]
+        assert frag.effect_type == desc["predicted_effect_class"] == type(res.predicted_effect).__name__
+        assert frag.gene_id == "G1"
         assert desc["protein_completeness"] == "start_to_stop"
         assert frag.annotations["protein_completeness"] == "start_to_stop"
         assert desc["phased_germline_variants"] == [fx["v_germline"].short_description]
@@ -140,11 +144,14 @@ def test_isovar_rna_fragments_carry_completeness_germline_and_phasing_provenance
         assert frag.sequence.count("V") == 3
         assert frag.germline_sequence.count("V") == 1
 
-        # Round-trip through JSON and TSV fragment IO preserves germline_sequence and provenance.
+        # Round-trip through JSON and TSV fragment IO preserves effect metadata, germline_sequence and provenance.
         for ext in ("json", "tsv"):
             out_path = tmp_path / f"roundtrip_{res.variant.start}.{ext}"
             write_fragments([frag], out_path)
             restored, = read_fragments(out_path)
+            assert restored.effect == frag.effect
+            assert restored.effect_type == frag.effect_type
+            assert restored.gene_id == frag.gene_id
             assert restored.germline_sequence == frag.germline_sequence
             assert restored.annotations["protein_completeness"] == "start_to_stop"
             assert restored.annotations["phased_germline_variants"] == frag.annotations["phased_germline_variants"]

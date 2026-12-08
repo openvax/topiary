@@ -96,6 +96,26 @@ def test_isovar_builds_a_fragment():
     assert isinstance(fragment, ProteinFragment)
     assert fragment.sequence == "MKTVRQERLKSIVRILE"
     assert fragment.gene == "BRAF"
+    assert fragment.effect is None
+    assert fragment.effect_type is None
+    assert fragment.gene_id is None
+
+
+def test_isovar_forwards_predicted_effect_metadata():
+    """fragment_from_isovar_result forwards effect, effect_type, and gene_id (#659)."""
+    class Substitution:
+        short_description = "p.V600E"
+        gene_id = "ENSG00000157764"
+
+    class _IsovarResultWithEffect(_IsovarResult):
+        predicted_effect = Substitution()
+
+    fragment = fragment_from_isovar_result(_IsovarResultWithEffect())
+
+    assert fragment is not None
+    assert fragment.effect == "p.V600E"
+    assert fragment.effect_type == "Substitution"
+    assert fragment.gene_id == "ENSG00000157764"
 
 
 def test_isovar_counts_are_measured_not_derived():
