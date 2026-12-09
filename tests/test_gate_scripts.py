@@ -114,7 +114,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
     if script_name == "test.sh":
         expected = [
             "-c import xdist",
-            "-m pytest -n 1 --cov=topiary/ --cov-report=term-missing tests",
+            "-m pytest -n 1 --max-worker-restart=0 --cov=topiary/ --cov-report=term-missing tests",
         ]
         assert f"python={selected}" in result.stderr
     assert invocations == expected
@@ -124,7 +124,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
 @pytest.mark.parametrize(
     "xdist_status, expected_pytest",
     (
-        ("0", "-m pytest -n 1 --cov=topiary/ --cov-report=term-missing tests selected-test"),
+        ("0", "-m pytest -n 1 --max-worker-restart=0 --cov=topiary/ --cov-report=term-missing tests selected-test"),
         ("1", "-m pytest --cov=topiary/ --cov-report=term-missing tests selected-test"),
     ),
 )
