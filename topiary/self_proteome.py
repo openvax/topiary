@@ -96,6 +96,12 @@ _ONCOREF_BUNDLE_SCOPES: Dict[str, frozenset[str]] = {
     "exclude": frozenset({"exclude"}),
 }
 
+_ONCOREF_TAXON_SPECIES: Dict[int, str] = {
+    9606: "human",
+    10090: "mouse",
+    9615: "dog",
+}
+
 
 def _resolve_cta_gene_ids(
     species: str, cta_source, cta_tier: str = "default",
@@ -720,9 +726,10 @@ class SelfProteome:
         allowed_roles = _ONCOREF_BUNDLE_SCOPES[include]
         manifest = loaded.manifest
         ref = manifest.get("reference") or {}
+        taxon_id = ref.get("taxon_id")
         species = str(
             ref.get("species")
-            or ("human" if ref.get("taxon_id") == 9606 else "unknown")
+            or _ONCOREF_TAXON_SPECIES.get(taxon_id, "unknown")
         )
         reference_id = str(ref.get("reference_id") or "") or None
         bundle_id = str(loaded.identity)

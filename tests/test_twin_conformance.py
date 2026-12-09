@@ -1153,7 +1153,7 @@ DEPENDENCY_TWINS = (
         ("run_isovar", "ProteinSequenceCreator"),
         _check_isovar,
         "assembling protein fragments from RNA alignments",
-        "<2,>=1.106.0",
+        "<2,>=1.107.4",
     ),
     (
         "pirlygenes",
