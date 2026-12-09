@@ -100,23 +100,39 @@ def _clip_aligned_window(
     return subseq
 
 
-def _changed_subsequence_intervals(
-    subsequence: str,
-    baseline: str,
-) -> list[tuple[int, int]]:
-    """Maximal half-open intervals where equal-length *subsequence* differs from *baseline*."""
-    intervals: list[tuple[int, int]] = []
-    start: int | None = None
-    for idx, (aa_mut, aa_ref) in enumerate(zip(subsequence, baseline)):
-        if aa_mut != aa_ref:
-            if start is None:
-                start = idx
-        elif start is not None:
-            intervals.append((start, idx))
-            start = None
-    if start is not None:
-        intervals.append((start, len(subsequence)))
-    return intervals
+def _effect_target_intervals(
+    effect,
+    seq_start: int,
+    seq_end: int,
+) -> list[tuple[int, int]] | None:
+    """Rebase varcode's disjoint ``altered_protein_intervals`` into ``[seq_start, seq_end]``.
+
+    Returns ``None`` when the effect reports at most one altered span (or does
+    not implement ``altered_protein_intervals``), letting
+    :meth:`ProteinFragment.from_variant` use the standard single-span interval.
+    """
+    raw = getattr(effect, "altered_protein_intervals", None)
+    if not isinstance(raw, (tuple, list)) or len(raw) < 2:
+        return None
+    rebased: list[tuple[int, int]] = []
+    for item in raw:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or item[0] is None
+            or item[1] is None
+        ):
+            return None
+        start, end = int(item[0]), int(item[1])
+        if start == end:
+            if seq_start <= start <= seq_end:
+                rebased.append((start - seq_start, start - seq_start))
+        else:
+            clipped_start = max(seq_start, start)
+            clipped_end = min(seq_end, end)
+            if clipped_start < clipped_end:
+                rebased.append((clipped_start - seq_start, clipped_end - seq_start))
+    return rebased or None
 
 #: mhctools' own row vocabulary, so an empty result still has the
 #: right shape without topiary restating the columns.
@@ -347,15 +363,7 @@ def fragment_from_effect(
         else ()
     )
     is_joint_haplotype = bool(phased_variants)
-    target_intervals: list[tuple[int, int]] | None = None
-    if (
-        is_joint_haplotype
-        and reference_subseq is not None
-        and len(reference_subseq) == len(subsequence)
-    ):
-        diff_intervals = _changed_subsequence_intervals(subsequence, reference_subseq)
-        if diff_intervals:
-            target_intervals = diff_intervals
+    target_intervals = _effect_target_intervals(effect, seq_start, seq_end)
 
     variant_label: str | None
     if is_joint_haplotype:

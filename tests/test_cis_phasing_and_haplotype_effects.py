@@ -288,3 +288,46 @@ def test_overlapping_mnv_and_constituent_snv_reconcile_under_collapse_cis(
     df_solo = pred.predict_from_variants(VariantCollection([mnv]))
     assert list(df_variants["peptide"]) == list(df_solo["peptide"])
     assert list(df_variants["wt_peptide"]) == list(df_solo["wt_peptide"])
+
+
+def test_distant_cis_missense_plus_indel_excludes_unchanged_interior(
+    synthetic_coding_genome,
+):
+    """Upstream missense + downstream in-frame insertion uses varcode>=14.7 altered_protein_intervals."""
+    # Codon 4 (0-based AA 3, genomic 118..120 = GCC -> GTC = Val)
+    # After codon 17 (genomic 157..159 = GCC): in-frame 3bp insertion of AAA (Lys) at 159
+    # 13 unchanged Ala residues separate AA 3 and AA 17, wide enough for 9-mer wild-type interior peptides.
+    v_missense = Variant("1", 119, "C", "T", synthetic_coding_genome)
+    v_ins = Variant("1", 159, "", "AAA", synthetic_coding_genome)
+    vc = VariantCollection([v_missense, v_ins])
+
+    phased = fragments_from_variants(
+        vc,
+        padding_around_mutation=8,
+        epitope_lengths=(9,),
+        phase_resolver=_AllCisResolver(),
+    )
+    assert len(phased) == 1
+    frag = phased[0]
+    # Length changed (+1 AA), so 1:1 reference alignment is unavailable — disjoint targets must
+    # come from varcode's native MutationEffect.altered_protein_intervals.
+    assert frag.reference_sequence is None
+    assert len(frag.target_intervals) == 2
+    first_interval, second_interval = frag.target_intervals
+    assert second_interval[0] - first_interval[1] >= 10
+
+    # End-to-end predictor with only_novel_epitopes=True excludes pure wild-type "AAAAAAAAA"
+    # interior peptides while keeping peptides overlapping the missense ("V") or insertion ("K").
+    novel_pred = TopiaryPredictor(
+        models=RandomBindingPredictor(
+            alleles=["HLA-A*02:01"],
+            default_peptide_lengths=[9],
+        ),
+        padding_around_mutation=8,
+        only_novel_epitopes=True,
+    )
+    df = novel_pred.predict_from_variants(vc, phase_resolver=_AllCisResolver())
+    peptides = set(df["peptide"])
+    assert "AAAAAAAAA" not in peptides
+    assert any("V" in pep for pep in peptides)
+    assert any("K" in pep for pep in peptides)
