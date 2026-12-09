@@ -939,6 +939,112 @@ def make_fragment_id(
     return f"{prefix}__{short}"
 
 
+def format_variant_label(variant: Any) -> Optional[str]:
+    """Return a canonical human-readable genomic label for *variant*.
+
+    Unifies how :func:`~topiary.fragment_from_effect`,
+    :func:`~topiary.fragment_from_isovar_result`, and
+    :func:`~topiary.nc_orf_fragments_from_isovar_result` populate
+    :attr:`ProteinFragment.variant` so RNA-assembled and reference-translated
+    fragments never emit Python debug ``repr`` strings such as
+    ``Variant(contig='1', ...)`` (#664).
+
+    Resolution order:
+
+    1. ``None`` → ``None``.
+    2. Plain ``str`` → returned unchanged (empty/whitespace becomes ``None``).
+    3. ``variant.short_description`` when present and non-empty (e.g.
+       ``"chr12 g.5494381A>G"``, ``"chr1 g.148105470_148105471insATCT"``).
+    4. Structured coordinates (preferring VCF-anchored ``original_start`` /
+       ``original_ref`` / ``original_alt`` when present, otherwise
+       ``start`` / ``ref`` / ``alt``) formatted as
+       ``"chr{contig}:{pos}:{ref}>{alt}"``.
+    5. Fallback ``str(variant)`` for custom objects with a string
+       representation.
+
+    Parameters
+    ----------
+    variant : varcode.Variant, str, or None
+        Variant object or string identifier.
+
+    Returns
+    -------
+    str or None
+    """
+    if variant is None:
+        return None
+    if isinstance(variant, str):
+        return variant if variant.strip() else None
+    short = getattr(variant, "short_description", None)
+    if isinstance(short, str) and short.strip():
+        return short
+    contig = getattr(variant, "contig", None)
+    start = getattr(variant, "start", None)
+    ref = getattr(variant, "ref", None)
+    alt = getattr(variant, "alt", None)
+    if contig is not None and start is not None and ref is not None and alt is not None:
+        orig_start = getattr(variant, "original_start", None)
+        orig_ref = getattr(variant, "original_ref", None)
+        orig_alt = getattr(variant, "original_alt", None)
+        if orig_start is not None and orig_ref is not None and orig_alt is not None:
+            pos, ref_str, alt_str = int(orig_start), str(orig_ref), str(orig_alt)
+        else:
+            pos, ref_str, alt_str = int(start), str(ref), str(alt)
+        contig_str = str(contig)
+        if not contig_str.lower().startswith("chr"):
+            contig_str = f"chr{contig_str}"
+        return f"{contig_str}:{pos}:{ref_str}>{alt_str}"
+    text = str(variant)
+    return text if text.strip() else None
+
+
+def variant_coordinate_annotations(variant: Any) -> dict[str, Any]:
+    """Extract structured genomic coordinate annotations from *variant*.
+
+    Returns a JSON-serializable dict carrying both minimally-trimmed
+    (``variant_contig``, ``variant_start``, ``variant_ref``, ``variant_alt``)
+    and VCF-anchored (``variant_original_start``, ``variant_original_ref``,
+    ``variant_original_alt``) coordinates plus ``variant_reference_name`` when
+    exposed by *variant* (such as any ``varcode.Variant``). Returns ``{}``
+    when *variant* is ``None``, a plain string, or lacks structured
+    coordinates.
+
+    Parameters
+    ----------
+    variant : varcode.Variant, str, or None
+        Variant object to inspect.
+
+    Returns
+    -------
+    dict of str to Any
+    """
+    if variant is None or isinstance(variant, str):
+        return {}
+    contig = getattr(variant, "contig", None)
+    start = getattr(variant, "start", None)
+    ref = getattr(variant, "ref", None)
+    alt = getattr(variant, "alt", None)
+    if contig is None or start is None or ref is None or alt is None:
+        return {}
+    coords: dict[str, Any] = {
+        "variant_contig": str(contig),
+        "variant_start": int(start),
+        "variant_ref": str(ref),
+        "variant_alt": str(alt),
+    }
+    orig_start = getattr(variant, "original_start", None)
+    orig_ref = getattr(variant, "original_ref", None)
+    orig_alt = getattr(variant, "original_alt", None)
+    if orig_start is not None and orig_ref is not None and orig_alt is not None:
+        coords["variant_original_start"] = int(orig_start)
+        coords["variant_original_ref"] = str(orig_ref)
+        coords["variant_original_alt"] = str(orig_alt)
+    reference_name = getattr(variant, "reference_name", None)
+    if isinstance(reference_name, str) and reference_name.strip():
+        coords["variant_reference_name"] = reference_name
+    return coords
+
+
 def fragments_for_sample(fragments: Iterable[ProteinFragment], sample_name: str) -> list:
     """Label fragments as one sample's observations.
 

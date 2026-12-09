@@ -3486,18 +3486,32 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
         assert observed_desc["unexplained_edit_count"] >= 1
         validate_rna_protein(upstream, models)
         fragment = fragment_from_isovar_result(upstream)
+        assert fragment.variant == "chr12 g.5494381A>G"
+        assert "Variant(" not in fragment.variant
+        assert "Variant_" not in fragment.fragment_id
+        assert fragment.annotations["variant_contig"] == "12"
+        assert fragment.annotations["variant_start"] == 5494381
+        assert fragment.annotations["variant_ref"] == "A"
+        assert fragment.annotations["variant_alt"] == "G"
         assert fragment.effect == observed_desc["predicted_effect"] == "p.K69R"
         assert fragment.effect_type == observed_desc["predicted_effect_class"] == "Substitution"
         assert fragment.gene_id == upstream.predicted_effect.gene_id
         assert fragment.gene_id is not None
         frag_dict = fragment.to_dict()
+        _variant_coord_keys = {
+            "variant_contig", "variant_start", "variant_ref", "variant_alt",
+            "variant_original_start", "variant_original_ref", "variant_original_alt",
+            "variant_reference_name",
+        }
         frag_dict["annotations"] = {
             k: v for k, v in frag_dict["annotations"].items()
-            if k not in ISOVAR_1105_PROVENANCE_KEYS
+            if k not in ISOVAR_1105_PROVENANCE_KEYS and k not in _variant_coord_keys
         }
-        # Historical translation-v1.json predates #659 (effect, effect_type, gene_id forwarded from predicted_effect).
+        # Historical translation-v1.json predates #659 (effect metadata) and #664 (canonical variant label).
         expected_fragment = dict(
             translated["fragment"],
+            fragment_id=fragment.fragment_id,
+            variant=fragment.variant,
             effect=fragment.effect,
             effect_type=fragment.effect_type,
             gene_id=fragment.gene_id,
@@ -4818,8 +4832,9 @@ def test_varcode11_patient_baseline_and_unavailable_comparisons():
 
 
 def test_isovar_fragments_preserve_structured_effect_metadata_through_tsv_io(tmp_path):
-    """Downstream structured classifiers (e.g. tsamerge) distinguish variant classes from written RNA fragments (#659)."""
+    """Downstream structured classifiers (e.g. tsamerge) get canonical variant labels, VCF coordinates, and effect classes (#659, #664)."""
     from types import SimpleNamespace
+    from varcode import Variant
     from topiary import fragment_from_isovar_result, read_fragments, write_fragments
 
     class Substitution:
@@ -4860,16 +4875,25 @@ def test_isovar_fragments_preserve_structured_effect_metadata_through_tsv_io(tmp
             filter_values={},
         )
 
+    v_snv = Variant("7", 140453136, "A", "T", "GRCh38")
+    v_ins = Variant("1", 148105470, "C", "CATCT", "GRCh38")
+    v_del = Variant("1", 148105470, "CATCT", "C", "GRCh38")
     fragments = [
-        fragment_from_isovar_result(_result("chr7 g.140453136 A>T", "BRAF", "MKTVRQERLKSIVRILE", Substitution())),
-        fragment_from_isovar_result(_result("chr12 g.25398284 C>CA", "KRAS", "MTEYKLVVVGAVGVGKS", FrameShift())),
-        fragment_from_isovar_result(_result("chr7 g.55249005 G>GGT", "EGFR", "MASVDNPHVCRLLGICL", Insertion())),
+        fragment_from_isovar_result(_result(v_snv, "BRAF", "MKTVRQERLKSIVRILE", Substitution())),
+        fragment_from_isovar_result(_result(v_ins, "KRAS", "MTEYKLVVVGAVGVGKS", FrameShift())),
+        fragment_from_isovar_result(_result(v_del, "EGFR", "MASVDNPHVCRLLGICL", Insertion())),
     ]
     out_tsv = tmp_path / "rna_fragments.tsv"
     write_fragments(fragments, out_tsv)
 
     table = pd.read_csv(out_tsv, sep="\t")
     assert list(table["source_type"]) == ["variant:rna_assembled"] * 3
+    assert list(table["variant"]) == [
+        "chr7 g.140453136A>T",
+        "chr1 g.148105470_148105471insATCT",
+        "chr1 g.148105471_148105474delATCT",
+    ]
+    assert all("Variant(" not in v for v in table["variant"])
     assert list(table["effect"]) == ["p.V600E", "p.G12fs", "p.Y772_A775dup"]
     assert list(table["effect_type"]) == ["Substitution", "FrameShift", "Insertion"]
     assert list(table["gene_id"]) == ["ENSG00000157764", "ENSG00000133703", "ENSG00000146648"]
@@ -4880,6 +4904,11 @@ def test_isovar_fragments_preserve_structured_effect_metadata_through_tsv_io(tmp
         ("p.G12fs", "FrameShift", "ENSG00000133703"),
         ("p.Y772_A775dup", "Insertion", "ENSG00000146648"),
     ]
+    # VCF-anchored insertion coordinates survive TSV round-trip for downstream VCF joins.
+    assert restored[1].annotations["variant_contig"] == "1"
+    assert restored[1].annotations["variant_original_start"] == 148105470
+    assert restored[1].annotations["variant_original_ref"] == "C"
+    assert restored[1].annotations["variant_original_alt"] == "CATCT"
 
 
 def test_oncoref_bundle_role_policy_changes_binding_aware_self_evidence_and_survives_io(tmp_path):

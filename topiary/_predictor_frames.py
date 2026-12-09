@@ -20,7 +20,11 @@ import pandas as pd
 from mhctools.pred import COLUMNS as _PRED_COLUMNS
 
 from .evidence import VARCODE_TRANSLATION
-from .protein_fragment import ProteinFragment
+from .protein_fragment import (
+    ProteinFragment,
+    format_variant_label,
+    variant_coordinate_annotations,
+)
 from .ranking import ALLELE_SET_COLUMN, format_allele_set, is_stated, kind_value
 from .sequence_helpers import peptide_mutation_interval
 
@@ -356,10 +360,10 @@ def fragment_from_effect(
     variant_label: str | None
     if is_joint_haplotype:
         variant_label = ";".join(
-            getattr(v, "short_description", str(v)) for v in phased_variants
+            format_variant_label(v) or str(v) for v in phased_variants
         )
     else:
-        variant_label = getattr(effect.variant, "short_description", None)
+        variant_label = format_variant_label(effect.variant)
 
     annotations: dict = {
         _SUBSEQ_OFFSET_KEY: seq_start,
@@ -379,6 +383,8 @@ def fragment_from_effect(
         # auditing a ranking needs to see.
         "sequence_source": VARCODE_TRANSLATION,
     }
+    if not is_joint_haplotype:
+        annotations.update(variant_coordinate_annotations(effect.variant))
     if is_joint_haplotype:
         annotations["phased_variants"] = [
             getattr(v, "short_description", str(v)) for v in phased_variants

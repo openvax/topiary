@@ -118,6 +118,73 @@ def test_isovar_forwards_predicted_effect_metadata():
     assert fragment.gene_id == "ENSG00000157764"
 
 
+def test_isovar_formats_varcode_variant_canonically_without_python_repr():
+    """fragment_from_isovar_result and nc_orf_fragments_from_isovar_result never emit Variant(...) repr (#664)."""
+    from types import SimpleNamespace
+    from varcode import Variant
+    from topiary import (
+        format_variant_label,
+        nc_orf_fragments_from_isovar_result,
+        variant_coordinate_annotations,
+    )
+
+    ins = Variant("1", 148105470, "C", "CATCT", "GRCh38")
+    assert format_variant_label(ins) == "chr1 g.148105470_148105471insATCT"
+    assert format_variant_label(None) is None
+    assert format_variant_label("  ") is None
+    assert format_variant_label("chr7:140453136 A>T") == "chr7:140453136 A>T"
+    # Duck-typed coordinate-only variant without short_description uses VCF-anchored coords.
+    duck = SimpleNamespace(
+        contig="1", start=148105470, ref="", alt="ATCT",
+        original_start=148105470, original_ref="C", original_alt="CATCT",
+    )
+    assert format_variant_label(duck) == "chr1:148105470:C>CATCT"
+    assert variant_coordinate_annotations(ins) == {
+        "variant_contig": "1",
+        "variant_start": 148105470,
+        "variant_ref": "",
+        "variant_alt": "ATCT",
+        "variant_original_start": 148105470,
+        "variant_original_ref": "C",
+        "variant_original_alt": "CATCT",
+        "variant_reference_name": "GRCh38",
+    }
+
+    class _IsovarResultWithRealVariant(_IsovarResult):
+        variant = ins
+
+    frag = fragment_from_isovar_result(_IsovarResultWithRealVariant())
+    assert frag is not None
+    assert frag.variant == "chr1 g.148105470_148105471insATCT"
+    assert "Variant(" not in frag.variant
+    assert "Variant_" not in frag.fragment_id
+    assert frag.annotations["variant_contig"] == "1"
+    assert frag.annotations["variant_original_start"] == 148105470
+    assert frag.annotations["variant_original_ref"] == "C"
+    assert frag.annotations["variant_original_alt"] == "CATCT"
+
+    nc_res = SimpleNamespace(
+        variant=ins,
+        top_protein_sequence=None,
+        predicted_effect=None,
+        nc_orf_result={"status": "assessed", "result": {"models": []}},
+        nc_orf_protein_candidates=(
+            {
+                "orf_id": "uORF:1",
+                "protein_sequence": "MKTVRQERLK",
+                "mutation_interval": [3, 5],
+                "gene_name": "TESTGENE",
+                "transcript_id": "ENST000001",
+            },
+        ),
+    )
+    nc_frag, = nc_orf_fragments_from_isovar_result(nc_res)
+    assert nc_frag.variant == "chr1 g.148105470_148105471insATCT"
+    assert "Variant(" not in nc_frag.variant
+    assert "Variant_" not in nc_frag.fragment_id
+    assert nc_frag.annotations["variant_original_alt"] == "CATCT"
+
+
 def test_isovar_counts_are_measured_not_derived():
     """The distinction the whole vocabulary exists for: isovar counted
     these, every other source estimates or counts something adjacent."""
