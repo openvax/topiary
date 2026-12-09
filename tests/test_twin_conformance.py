@@ -592,13 +592,20 @@ def test_variant_and_effect_prediction_doors_agree_on_shared_mutation():
         ).sort_values(["peptide", "allele"]).reset_index(drop=True)
         frames.append(frame)
 
+    genomic_coord_columns = {
+        "variant_contig", "variant_start", "variant_ref", "variant_alt",
+        "variant_original_start", "variant_original_ref", "variant_original_alt",
+        "variant_reference_name",
+    }
     legitimate_differences = {
         "fragment_id", "source_sequence_name", "variant", "mutation_input",
         "varcode_candidate_selection",
-    }
-    # A named protein edit has no genomic annotation/hypotheses to preserve.
+    } | genomic_coord_columns
+    # A named protein edit has no genomic annotation/coordinates/hypotheses to preserve.
     assert frames[0].varcode_candidate_selection.map(bool).all()
     assert "varcode_candidate_selection" not in frames[1]
+    assert genomic_coord_columns <= set(frames[0].columns)
+    assert genomic_coord_columns.isdisjoint(set(frames[1].columns))
     assert {
         column for column in set(frames[0]) | set(frames[1])
         if column not in frames[0] or column not in frames[1]
