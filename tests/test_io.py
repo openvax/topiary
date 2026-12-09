@@ -1197,3 +1197,113 @@ class TestRoundTripIntegration:
         assert len(result.df) == len(df)
         assert result.metadata.form == "long"
         assert result.df.iloc[0]["value"] == pytest.approx(120.0)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "score > 0.1\nand rank < 2",
+        "score > 0.1\r\n#source=injected\r\nfake_header",
+        "score > 0.1\r#sort_by=wrong",
+        "score > 0.1\u2028and rank < 2",
+        "  score > 0.1  ",
+        'json:"literal"',
+        "json:not-json",
+    ],
+)
+def test_builtin_multiline_and_ambiguous_metadata_roundtrips_cleanly(tmp_path, expr):
+    """Built-in string metadata fields preserve newlines and ambiguous text without corrupting tables (#668)."""
+    df = pd.DataFrame({"peptide": ["TEST"]})
+    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+        path = tmp_path / f"report.{suffix}"
+        meta = Metadata(
+            topiary_version=f"5.126.12\n{expr}",
+            form="long",
+            filter_by=expr,
+            sort_by=f"rank\n{expr}",
+            sources=[f"input\n{expr}"],
+            models={"netmhcpan": f"4.1b\n{expr}"},
+        )
+        writer(df, path, metadata=meta)
+        restored = reader(path, tag="output")
+
+        assert list(restored.df.columns) == ["peptide", "source"]
+        assert len(restored.df) == 1
+        assert restored.df.iloc[0]["peptide"] == "TEST"
+        assert restored.metadata.filter_by == expr
+        assert restored.filter_by_str == expr
+        assert restored.metadata.sort_by == f"rank\n{expr}"
+        assert restored.sort_by_str == f"rank\n{expr}"
+        assert restored.metadata.topiary_version == f"5.126.12\n{expr}"
+        assert restored.metadata.sources == [f"input\n{expr}", "output"]
+        assert restored.metadata.models == {"netmhcpan": f"4.1b\n{expr}"}
+
+        # Rewriting through TopiaryResult.to_tsv/to_csv must stay idempotent.
+        second = tmp_path / f"report2.{suffix}"
+        method(restored, second)
+        repeated = reader(second, tag="output")
+        assert repeated.metadata == restored.metadata
+        pd.testing.assert_frame_equal(repeated.df, restored.df)
+
+
+def test_multiline_filter_by_dsl_result_roundtrips_cleanly(tmp_path):
+    """TopiaryResult.filter_by with a multiline DSL string survives TSV and CSV round-trip (#668)."""
+    df = pd.DataFrame(
+        [
+            {
+                "source_sequence_name": "P1",
+                "peptide_offset": 0,
+                "peptide": "SIINFEKL",
+                "allele": "HLA-A*02:01",
+                "kind": "pMHC_affinity",
+                "value": 100.0,
+                "score": 0.9,
+                "percentile_rank": 0.5,
+                "prediction_method_name": "netmhcpan",
+                "predictor_version": "4.1b",
+            },
+            {
+                "source_sequence_name": "P2",
+                "peptide_offset": 0,
+                "peptide": "AAAAAAAA",
+                "allele": "HLA-A*02:01",
+                "kind": "pMHC_affinity",
+                "value": 5000.0,
+                "score": 0.1,
+                "percentile_rank": 20.0,
+                "prediction_method_name": "netmhcpan",
+                "predictor_version": "4.1b",
+            },
+        ]
+    )
+    multiline_expr = "affinity <= 500\n& affinity.rank <= 2"
+    filtered = TopiaryResult(df).filter_by(multiline_expr)
+    assert len(filtered) == 1
+
+    for suffix, _writer, method, reader in DELIMITED_IO_TWINS:
+        path = tmp_path / f"filtered.{suffix}"
+        method(filtered, path)
+        restored = reader(path, tag="filtered")
+        assert restored.filter_by_str == multiline_expr
+        assert len(restored.df) == 1
+        assert restored.df.iloc[0]["peptide"] == "SIINFEKL"
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    ["", " ", " netmhcpan", "netmhcpan\t", "net=mhc", "net\n#source=injected", "net\r#form=wide"],
+)
+def test_metadata_models_invalid_keys_fail_before_touching_output(tmp_path, bad_model):
+    """Invalid Metadata.models keys are rejected before opening or truncating output (#668)."""
+    df = pd.DataFrame({"peptide": ["TEST"]})
+    for suffix, writer, _method, _reader in DELIMITED_IO_TWINS:
+        path = tmp_path / f"models.{suffix}"
+        original = b"existing output must survive\n"
+        path.write_bytes(original)
+        with pytest.raises(ValueError, match="Metadata.models key"):
+            writer(df, path, metadata=Metadata(models={bad_model: "1.0"}))
+        assert path.read_bytes() == original
+        path.unlink()
+        with pytest.raises(ValueError, match="Metadata.models key"):
+            writer(df, path, metadata=Metadata(models={bad_model: "1.0"}))
+        assert not path.exists()

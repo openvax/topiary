@@ -87,10 +87,12 @@ class Metadata:
     ``topiary_text_encoding``, ``topiary_json_encoding``, and the ``model:``
     prefix). Nest such names under a custom key when they describe a dataset
     rather than this result.
-    Keys must be nonempty strings without surrounding whitespace, line breaks
-    or ``=``. Validation occurs before the output file is opened.
-    Extra strings that could be interpreted as comment syntax or lose
-    whitespace use the existing ``json:`` encoding with a JSON string value.
+    Keys in ``extra`` and ``models`` must be nonempty strings without
+    surrounding whitespace, line breaks or ``=``. Validation occurs before the
+    output file is opened.
+    Built-in and extra metadata strings that could be interpreted as comment
+    syntax or lose whitespace (including multiline expressions in ``filter_by``
+    or ``sort_by``) use the ``json:`` encoding with a JSON string value.
 
     ``topiary_flank_encoding`` records the file's representation of empty versus
     missing flank sequences. Writers derive it from the columns being written;
@@ -135,14 +137,14 @@ def _parse_comment_block(lines):
         value = value.strip()
 
         if key in _SCALAR_METADATA_KEYS:
-            setattr(meta, key, value)
+            setattr(meta, key, _parse_comment_text(value))
         elif key in _STRUCTURED_METADATA_KEYS:
             setattr(meta, key, _parse_extra_value(key, value))
         elif key == "source":
-            meta.sources.append(value)
+            meta.sources.append(_parse_comment_text(value))
         elif key.startswith("model:"):
             model_name = key[len("model:"):]
-            meta.models[model_name] = value
+            meta.models[model_name] = _parse_comment_text(value)
         else:
             meta.extra[key] = _parse_extra_value(key, value)
 
@@ -161,36 +163,63 @@ def _parse_comment_block(lines):
     return meta, n
 
 
+def _validate_comment_key(key: Any, *, label: str) -> None:
+    """Validate a comment-block key before writing any output."""
+    if (not isinstance(key, str) or not key or key != key.strip()
+            or any(c in key for c in "=\r\n") or len(key.splitlines()) > 1):
+        raise ValueError(
+            f"{label} {key!r} must be a nonempty string without "
+            "surrounding whitespace, line breaks or '='")
+
+
+def _format_comment_text(value: Any) -> str:
+    """Format a metadata string for one comment line."""
+    text = str(value)
+    if ("\n" in text or "\r" in text or len(text.splitlines()) > 1
+            or text != text.strip() or text.startswith(_JSON_EXTRA_PREFIX)):
+        return _JSON_EXTRA_PREFIX + json.dumps(text)
+    return text
+
+
+def _parse_comment_text(value: str) -> str:
+    """Decode a built-in metadata string, keeping legacy plain values intact."""
+    if value.startswith(_JSON_EXTRA_PREFIX):
+        try:
+            decoded = json.loads(value[len(_JSON_EXTRA_PREFIX):])
+        except json.JSONDecodeError:
+            return value
+        if isinstance(decoded, str):
+            return decoded
+    return value
+
+
 def _format_comment_block(meta):
     """Format a Metadata object as ``#key=value`` lines."""
     lines = []
     if meta.topiary_version:
-        lines.append(f"#topiary_version={meta.topiary_version}")
+        lines.append(f"#topiary_version={_format_comment_text(meta.topiary_version)}")
     if meta.form:
-        lines.append(f"#form={meta.form}")
+        lines.append(f"#form={_format_comment_text(meta.form)}")
     for source in meta.sources:
-        lines.append(f"#source={source}")
+        lines.append(f"#source={_format_comment_text(source)}")
     for model_name, version in meta.models.items():
+        _validate_comment_key(model_name, label="Metadata.models key")
         if version:
-            lines.append(f"#model:{model_name}={version}")
+            lines.append(f"#model:{model_name}={_format_comment_text(version)}")
         else:
             lines.append(f"#model:{model_name}")
     if meta.filter_by:
-        lines.append(f"#filter_by={meta.filter_by}")
+        lines.append(f"#filter_by={_format_comment_text(meta.filter_by)}")
     if meta.sort_by:
-        lines.append(f"#sort_by={meta.sort_by}")
+        lines.append(f"#sort_by={_format_comment_text(meta.sort_by)}")
     if meta.topiary_flank_encoding:
-        lines.append(f"#topiary_flank_encoding={meta.topiary_flank_encoding}")
+        lines.append(f"#topiary_flank_encoding={_format_comment_text(meta.topiary_flank_encoding)}")
     if meta.topiary_text_encoding:
         lines.append(f"#topiary_text_encoding={_format_extra_value(meta.topiary_text_encoding)}")
     if meta.topiary_json_encoding:
         lines.append(f"#topiary_json_encoding={_format_extra_value(meta.topiary_json_encoding)}")
     for key, value in meta.extra.items():
-        if (not isinstance(key, str) or not key or key != key.strip()
-                or any(c in key for c in "=\r\n")):
-            raise ValueError(
-                f"Metadata.extra key {key!r} must be a nonempty string without "
-                "surrounding whitespace, line breaks or '='")
+        _validate_comment_key(key, label="Metadata.extra key")
         if key in _SCALAR_METADATA_KEYS | _STRUCTURED_METADATA_KEYS or key == "source" or key.startswith("model:"):
             raise ValueError(
                 f"Metadata.extra key {key!r} is reserved for built-in metadata; "
@@ -237,10 +266,9 @@ def _format_extra_value(value, *, key=None):
     # Quote ambiguous text, including fallback representations of non-JSON
     # objects. kind_support also has an unmarked legacy dictionary decoder;
     # an explicit JSON string keeps that text out of the legacy branch.
-    if ("\n" in text or "\r" in text or text != text.strip()
-            or text.startswith(_JSON_EXTRA_PREFIX) or key == "kind_support"):
+    if key == "kind_support":
         return _JSON_EXTRA_PREFIX + json.dumps(text)
-    return text
+    return _format_comment_text(text)
 
 
 def _models_from_long_rows(df):
