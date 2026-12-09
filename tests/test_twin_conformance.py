@@ -2239,8 +2239,11 @@ def test_selected_windows_match_native_scanner(flanked, cached):
 
 
 def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
-    """describe_isovar_result, fragment_from_isovar_result, and fragment_from_effect agree on effect metadata (#659)."""
+    """describe_isovar_result, fragment_from_isovar_result, and fragment_from_effect agree on metadata (#659, #664)."""
+    from varcode import Variant
     from topiary import fragment_from_effect
+
+    real_variant = Variant("1", 148105470, "C", "CATCT", "GRCh38")
 
     class Substitution:
         mutant_protein_sequence = "MKTVRQERLKSIVRILE"
@@ -2252,7 +2255,7 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
         transcript_id = "ENST00000288602"
         transcript_name = "BRAF-204"
         short_description = "p.A5R"
-        variant = SimpleNamespace(short_description="chr7:140453136A>T")
+        variant = real_variant
 
     effect = Substitution()
     protein = SimpleNamespace(
@@ -2266,7 +2269,7 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
         num_supporting_fragments=8,
     )
     result = SimpleNamespace(
-        variant="chr7:140453136A>T",
+        variant=real_variant,
         top_protein_sequence=protein,
         predicted_effect=effect,
         passes_all_filters=True,
@@ -2277,9 +2280,16 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
     ref_frag = fragment_from_effect(effect, padding_around_mutation=4)
 
     assert rna_frag is not None and ref_frag is not None
+    assert rna_frag.variant == ref_frag.variant == "chr1 g.148105470_148105471insATCT"
     assert rna_frag.effect == desc["predicted_effect"] == ref_frag.effect == "p.A5R"
     assert rna_frag.effect_type == desc["predicted_effect_class"] == ref_frag.effect_type == "Substitution"
     assert rna_frag.gene_id == ref_frag.gene_id == "ENSG00000157764"
+    for key in (
+        "variant_contig", "variant_start", "variant_ref", "variant_alt",
+        "variant_original_start", "variant_original_ref", "variant_original_alt",
+        "variant_reference_name",
+    ):
+        assert rna_frag.annotations[key] == ref_frag.annotations[key]
 
 
 @pytest.mark.parametrize("in_scope_roles", [None, ("exclude",), ("exclude", "review", "allow")])

@@ -14,7 +14,13 @@ from __future__ import annotations
 from numbers import Integral
 from typing import Optional
 
-from .protein_fragment import ProteinFragment, fragments_for_sample, require_sample_name
+from .protein_fragment import (
+    ProteinFragment,
+    format_variant_label,
+    fragments_for_sample,
+    require_sample_name,
+    variant_coordinate_annotations,
+)
 from .evidence import ISOVAR_ASSEMBLY, RNA_ALIGNMENT
 from .dependencies import require_dependency
 from .serialization import normalize_python_types
@@ -102,6 +108,7 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
     transcript_ids = extracted["transcript_ids"]
     transcript_names = extracted["transcript_names"]
     variant = getattr(isovar_result, "variant", None)
+    variant_label = format_variant_label(variant)
 
     annotations: dict = {
         "sequence_source": ISOVAR_ASSEMBLY,
@@ -112,6 +119,7 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         # than an empty list.
         "supporting_reference_transcripts": transcript_ids,
     }
+    annotations.update(variant_coordinate_annotations(variant))
     for key in (
         "protein_completeness",
         "phased_germline_variants",
@@ -124,12 +132,12 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
             annotations[key] = extracted[key]
 
     return ProteinFragment(
-        fragment_id=_fragment_id(variant, amino_acids),
+        fragment_id=_fragment_id(variant_label, amino_acids),
         source_type="variant:rna_assembled",
         sequence=amino_acids,
         germline_sequence=extracted["germline_sequence"],
         target_intervals=None if start is None else [(start, end)],
-        variant=str(variant) if variant is not None else None,
+        variant=variant_label,
         effect=extracted["effect"],
         effect_type=extracted["effect_type"],
         gene=extracted["gene"],
@@ -214,6 +222,8 @@ def nc_orf_fragments_from_isovar_result(
 
     extracted = _extract_isovar_result(isovar_result)
     variant = getattr(isovar_result, "variant", None)
+    variant_label = format_variant_label(variant)
+    variant_coords = variant_coordinate_annotations(variant)
     nc_orf_result = getattr(isovar_result, "nc_orf_result", None)
     models_by_id: dict = {}
     if isinstance(nc_orf_result, dict):
@@ -280,6 +290,7 @@ def nc_orf_fragments_from_isovar_result(
             "sequence_source": ISOVAR_ASSEMBLY,
             "rna_evidence_method": RNA_ALIGNMENT,
         }
+        annotations.update(variant_coords)
         for ann_key, ann_val in (
             ("orf_id", orf_id),
             ("orf_candidate_id", cand.get("candidate_id")),
@@ -296,7 +307,7 @@ def nc_orf_fragments_from_isovar_result(
             if ann_val is not None:
                 annotations[ann_key] = normalize_python_types(ann_val)
 
-        prefix_parts = [str(variant)] if variant is not None else []
+        prefix_parts = [variant_label] if variant_label is not None else []
         if orf_id:
             prefix_parts.append(str(orf_id))
         id_prefix = ":".join(prefix_parts) if prefix_parts else "isovar-ncorf"
@@ -308,7 +319,7 @@ def nc_orf_fragments_from_isovar_result(
                 sequence=amino_acids,
                 germline_sequence=germline_sequence,
                 target_intervals=target_intervals,
-                variant=str(variant) if variant is not None else None,
+                variant=variant_label,
                 gene=cand.get("gene_name"),
                 transcript_id=cand.get("transcript_id"),
                 gene_expression=gene_expression,

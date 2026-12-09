@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "5.126.8"
+__version__ = "5.126.9"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -245,11 +245,13 @@ if TYPE_CHECKING:
         ProteinFragment as ProteinFragment,
         SEMANTIC_CORE as SEMANTIC_CORE,
         CANDIDATE_FIELDS as CANDIDATE_FIELDS,
+        format_variant_label as format_variant_label,
         fragments_for_sample as fragments_for_sample,
         fragments_from_dataframe as fragments_from_dataframe,
         make_fragment_id as make_fragment_id,
         require_sample_name as require_sample_name,
         unique_fragments as unique_fragments,
+        variant_coordinate_annotations as variant_coordinate_annotations,
     )
     from .self_proteome import SelfProteome as SelfProteome
     from .self_evidence import (
@@ -541,7 +543,9 @@ LAZY_EXPORTS = {
     'peptide_mutation_interval': ('.sequence_helpers', 'peptide_mutation_interval'),
     'protein_subsequences_around_mutations': ('.sequence_helpers', 'protein_subsequences_around_mutations'),
     'ProteinFragment': ('.protein_fragment', 'ProteinFragment'),
+    'format_variant_label': ('.protein_fragment', 'format_variant_label'),
     'make_fragment_id': ('.protein_fragment', 'make_fragment_id'),
+    'variant_coordinate_annotations': ('.protein_fragment', 'variant_coordinate_annotations'),
     'unique_fragments': ('.protein_fragment', 'unique_fragments'),
     'fragments_for_sample': ('.protein_fragment', 'fragments_for_sample'),
     'require_sample_name': ('.protein_fragment', 'require_sample_name'),
