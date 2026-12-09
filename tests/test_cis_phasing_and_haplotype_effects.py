@@ -246,3 +246,45 @@ def test_unresolved_joint_cis_haplotype_fails_closed_without_ghost_fragments(
     frags = fragments_from_effects(with_uninvolved, padding_around_mutation=4)
     assert len(frags) == 1
     assert frags[0].variant == v3.short_description
+
+
+def test_overlapping_mnv_and_constituent_snv_reconcile_under_collapse_cis(
+    synthetic_coding_genome,
+):
+    """Allele-consistent MNV + overlapping constituent SNV reconcile under collapse_cis (varcode>=14.6.2)."""
+    mnv = Variant("1", 124, "GC", "AT", synthetic_coding_genome)
+    v1 = Variant("1", 124, "G", "A", synthetic_coding_genome)
+
+    solo = fragments_from_variants(
+        VariantCollection([mnv]),
+        padding_around_mutation=8,
+        epitope_lengths=(9,),
+    )
+    assert len(solo) == 1
+
+    # Single constituent SNV + covering MNV cannot be merged by combine_cis_snvs, so
+    # this exercises varcode>=14.6.2 reconcile_consistent_substitutions() under collapse_cis=True.
+    phased = fragments_from_variants(
+        VariantCollection([mnv, v1]),
+        padding_around_mutation=8,
+        epitope_lengths=(9,),
+        phase_resolver=_AllCisResolver(),
+    )
+    assert len(phased) == 1
+    assert phased[0].effect == solo[0].effect == "p.A6I"
+    assert phased[0].sequence == solo[0].sequence
+    assert phased[0].reference_sequence == solo[0].reference_sequence
+    assert set(phased[0].annotations["phased_variants"]) == {
+        mnv.short_description,
+        v1.short_description,
+    }
+    assert phased[0].annotations["phase_source"] == "test_cis"
+
+    pred = _predictor()
+    df_variants = pred.predict_from_variants(
+        VariantCollection([mnv, v1]),
+        phase_resolver=_AllCisResolver(),
+    )
+    df_solo = pred.predict_from_variants(VariantCollection([mnv]))
+    assert list(df_variants["peptide"]) == list(df_solo["peptide"])
+    assert list(df_variants["wt_peptide"]) == list(df_solo["wt_peptide"])
