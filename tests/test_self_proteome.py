@@ -1190,3 +1190,73 @@ class TestOncorefSequenceBundle:
             SelfProteome.from_oncoref_bundle(loaded, expected_id="oncoref:sequence-bundle:v1:sha256:wrong")
         with pytest.raises(TypeError, match="missing attributes"):
             SelfProteome.from_oncoref_bundle(object())
+
+    @pytest.mark.parametrize("taxon_id,expected_species", [(10090, "mouse"), (9615, "dog")])
+    def test_from_oncoref_bundle_infers_mouse_and_dog_species_from_taxon_id(self, taxon_id, expected_species):
+        from types import SimpleNamespace
+
+        bundle = SimpleNamespace(
+            identity="oncoref:sequence-bundle:v1:sha256:abc123def456",
+            manifest={
+                "reference": {"reference_id": f"ensembl-{expected_species}-115", "taxon_id": taxon_id},
+                "selection_policy_id": "test-species-v1",
+                "role_policy_id": "test-role-v1",
+            },
+            segments=lambda *, min_length=1: [
+                {
+                    "start": 0,
+                    "end": 8,
+                    "sequence": "SIINFEKL",
+                    "record_id": "REC1",
+                    "shared_sequence": "exclude",
+                    "occurrences": [
+                        {
+                            "occurrence_id": "occ-1",
+                            "gene_id": "G_SPECIES",
+                            "transcript_id": "T_SPECIES.1",
+                            "shared_sequence": "exclude",
+                        }
+                    ],
+                }
+            ],
+        )
+        ref = SelfProteome.from_oncoref_bundle(bundle, peptide_lengths=[8])
+        assert ref.species == expected_species
+        assert ref.reference_version.startswith(f"oncoref_bundle-{expected_species}-")
+
+    def test_cta_gene_ids_supports_screened_non_human_dispositions_and_fails_closed_when_unassessed(self, monkeypatch):
+        from types import SimpleNamespace
+        import pandas as pd
+        from topiary.sources import cta_gene_ids
+
+        # Packaged oncoref wheel currently has unassessed mouse rows -> fail closed.
+        with pytest.raises(ValueError, match="human-only"):
+            cta_gene_ids("oncoref", tier="default", species="mouse")
+
+        # When screened non-human dispositions are provided, cta_gene_ids resolves them cleanly.
+        screened_mouse = pd.DataFrame([
+            {
+                "category": "CTA",
+                "shared_sequence": "allow",
+                "assessment_status": "screened",
+                "gene_ids": ["ENSMUSG00000000001"],
+            },
+            {
+                "category": "Other",
+                "shared_sequence": "allow",
+                "assessment_status": "screened",
+                "gene_ids": ["ENSMUSG00000000002"],
+            },
+            {
+                "category": "Unsafe",
+                "shared_sequence": "exclude",
+                "assessment_status": "screened",
+                "gene_ids": ["ENSMUSG00000000003"],
+            },
+        ])
+        fake_mod = SimpleNamespace(sequence_dispositions=lambda *, species="human": screened_mouse)
+        monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_mod)
+        assert cta_gene_ids("oncoref", tier="default", species="mouse") == {"ENSMUSG00000000001"}
+        assert cta_gene_ids("oncoref", tier="filtered", species="mouse") == {
+            "ENSMUSG00000000001", "ENSMUSG00000000002",
+        }

@@ -678,22 +678,10 @@ def fragments_from_effects(
             return tuple(members)
         return ()
 
-    # If a resolved cis-haplotype explicitly yields no protein change on a
-    # transcript (e.g. compensating cis edits), suppress its superseded
-    # unphased per-variant effects on that transcript so they cannot leak
-    # false mutant peptides.
-    silent_superseded = set()
-    for effect in effects:
-        members = _joint_members(effect)
-        if members and getattr(effect, "modifies_protein_sequence", None) is False:
-            tid = getattr(effect, "transcript_id", None)
-            for member in members:
-                silent_superseded.add((member, tid))
-    if silent_superseded:
-        effects = effects.clone_with_new_elements([
-            e for e in effects
-            if _joint_members(e) or (e.variant, getattr(e, "transcript_id", None)) not in silent_superseded
-        ])
+    # Fail closed on cis-phased clusters (varcode>=14.4): drop superseded
+    # per-variant ghost effects on transcripts covered by a joint haplotype,
+    # including silent, Unresolved, or Failure joint haplotypes.
+    effects = effects.collapse_cis_haplotypes()
 
     effects = filter_silent_and_noncoding_effects(effects)
     if len(effects) == 0:
@@ -1144,6 +1132,7 @@ def _effects_for(
         raise_on_error=raise_on_error,
         phase_resolver=phase_resolver,
         germline=germline,
+        collapse_cis=(phase_resolver is not None),
     )
 
 

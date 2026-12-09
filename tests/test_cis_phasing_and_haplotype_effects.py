@@ -213,3 +213,36 @@ def test_germline_context_populates_germline_sequence_and_wt_comparator(
     double_v = df.loc[df["peptide"].str.count("V") == 2]
     assert not double_v.empty
     assert (double_v["wt_peptide"].str.count("V") == 1).all()
+
+
+def test_unresolved_joint_cis_haplotype_fails_closed_without_ghost_fragments(
+    synthetic_coding_genome,
+):
+    """Unresolved cis-haplotype effects suppress absorbed single-variant ghost fragments (varcode>=14.5)."""
+    from varcode import EffectCollection
+    from varcode.effects import Unresolved
+
+    tx = synthetic_coding_genome.transcript_by_id("T1")
+    v1 = Variant("1", 125, "C", "T", synthetic_coding_genome)
+    v2 = Variant("1", 155, "C", "T", synthetic_coding_genome)
+    e1 = v1.effect_on_transcript(tx)
+    e2 = v2.effect_on_transcript(tx)
+
+    # Simulate an Unresolved joint haplotype covering both v1 and v2 on T1 alongside
+    # their uncollapsed single-variant effects.
+    unresolved_joint = Unresolved(
+        v1, tx, mechanism="germline_composition", reason="overlapping cis germline conflict",
+    )
+    unresolved_joint.variants = (v1, v2)
+
+    combined = EffectCollection([e1, e2, unresolved_joint])
+    # fragments_from_effects must collapse cis haplotypes and emit NO ghost fragments for v1 or v2.
+    assert fragments_from_effects(combined, padding_around_mutation=4) == []
+
+    # An uninvolved variant on the same transcript still emits normally.
+    v3 = Variant("1", 170, "C", "T", synthetic_coding_genome)
+    e3 = v3.effect_on_transcript(tx)
+    with_uninvolved = EffectCollection([e1, e2, unresolved_joint, e3])
+    frags = fragments_from_effects(with_uninvolved, padding_around_mutation=4)
+    assert len(frags) == 1
+    assert frags[0].variant == v3.short_description

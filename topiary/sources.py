@@ -578,11 +578,6 @@ def cta_gene_ids(source=None, tier="default", species="human"):
     ImportError
         The installed source is missing, broken or incompatible.
     """
-    if species != "human":
-        raise ValueError(
-            f"cancer-testis antigen lists are human-only; got "
-            f"species={species!r}. Pass a species-appropriate set or callable."
-        )
     source = _CTA_SOURCE_ALIASES.get(source, source or "oncoref")
     if source not in _CTA_SOURCES:
         raise ValueError(
@@ -601,7 +596,33 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 feature="cancer-testis antigen gene lists",
                 required_callables=("sequence_dispositions",),
             )
-            dispositions = cta_selection.sequence_dispositions()
+            if species == "human":
+                dispositions = cta_selection.sequence_dispositions()
+            elif tier in ("default", "filtered"):
+                try:
+                    dispositions = cta_selection.sequence_dispositions(species=species)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Packaged cancer-testis antigen lists are human-only or unavailable "
+                        f"for species={species!r}. Pass a species-appropriate set/callable "
+                        f"or use SelfProteome.from_oncoref_bundle(...)."
+                    ) from exc
+                has_screened = (
+                    "assessment_status" in dispositions.columns
+                    and bool((dispositions["assessment_status"] == "screened").any())
+                )
+                if not has_screened:
+                    raise ValueError(
+                        f"Packaged oncoref cancer-testis antigen lists are currently human-only "
+                        f"(species={species!r} rows are unassessed in the installed wheel). "
+                        f"Use SelfProteome.from_oncoref_bundle(...) with a verified species "
+                        f"bundle or pass an explicit cta_source set/callable."
+                    )
+            else:
+                raise ValueError(
+                    f"cancer-testis antigen tier {tier!r} is human-only; got "
+                    f"species={species!r}. Pass a species-appropriate set or callable."
+                )
             if tier == "default":
                 selected = dispositions[
                     (dispositions["category"] == "CTA")
@@ -620,6 +641,11 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 required_callables=("cta_unfiltered_gene_ids",),
             )
             return non_unsafe | {str(g) for g in cta_module.cta_unfiltered_gene_ids()}
+        if species != "human":
+            raise ValueError(
+                f"cancer-testis antigen lists for tier={tier!r} are human-only; got "
+                f"species={species!r}. Pass a species-appropriate set or callable."
+            )
         if tier == "legacy":
             antigen_sets = require_dependency(
                 "oncoref.antigen_sets",
@@ -627,6 +653,11 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 required_callables=("gene_ids",),
             )
             return {str(g) for g in antigen_sets.gene_ids("CTA")}
+    if species != "human":
+        raise ValueError(
+            f"cancer-testis antigen lists are human-only; got "
+            f"species={species!r}. Pass a species-appropriate set or callable."
+        )
     module_name, prefix = _CTA_SOURCES[source]
     attribute = f"{prefix}_{CTA_TIERS[tier]}"
     module = require_dependency(
