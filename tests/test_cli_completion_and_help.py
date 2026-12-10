@@ -544,3 +544,37 @@ def test_topiary_init_type_checking_aliases_match_lazy_exports():
     assert type_checking_map == topiary.LAZY_EXPORTS
     assert set(topiary.__all__) == set(topiary.LAZY_EXPORTS)
 
+
+def test_cold_import_every_lazy_export_module_has_no_circular_import():
+    """Every LAZY_EXPORTS target module and topiary.properties imports cleanly cold (#671)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import topiary
+
+    cases = [
+        "import topiary.properties",
+        "from topiary import add_peptide_properties, available_properties",
+        "from topiary import Aromaticity",
+    ]
+    by_mod = {}
+    for name, (mod, _attr) in topiary.LAZY_EXPORTS.items():
+        by_mod.setdefault(mod, name)
+    for _mod, name in sorted(by_mod.items()):
+        cases.append(f"from topiary import {name}")
+
+    def _check(code: str) -> tuple[str, int, str]:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return code, proc.returncode, proc.stderr or proc.stdout
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        failures = [
+            (code, out)
+            for code, rc, out in pool.map(_check, cases)
+            if rc != 0
+        ]
+    assert not failures, f"Cold import failures: {failures}"
+
