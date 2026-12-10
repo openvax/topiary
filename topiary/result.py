@@ -475,11 +475,8 @@ class TopiaryResult:
         _to_csv(self, path)
 
     def attach_self_evidence(self, self_evidence: TopiaryResult) -> TopiaryResult:
-        """Attach bounded all-origin self evidence onto this prediction result.
-
-        Delegates to :func:`topiary.attach_self_evidence`.
-        """
-        from .self_evidence import attach_self_evidence as _attach_self_evidence
+        """Attach bounded all-origin self evidence onto this prediction result."""
+        from .self_evidence import _attach_self_evidence
 
         return _attach_self_evidence(self, self_evidence)
 

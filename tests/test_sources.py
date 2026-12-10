@@ -5,10 +5,10 @@ import pytest
 from topiary import AMINO_ACIDS
 from topiary.sources import (
     available_tissues,
-    best_protein_transcript,
     cta_sequences,
     ensembl_proteome,
     non_cta_sequences,
+    representative_transcript,
     sequences_from_gene_names,
     sequences_from_gene_ids,
     sequences_from_transcript_ids,
@@ -151,7 +151,7 @@ def test_the_module_docstring_states_the_rule_it_follows():
 
 
 class FakeTranscript:
-    """The transcript attributes best_protein_transcript reads."""
+    """The transcript attributes representative_transcript reads."""
 
     def __init__(self, transcript_id, protein_sequence, complete=True,
                  biotype="protein_coding"):
@@ -161,51 +161,46 @@ class FakeTranscript:
         self.biotype = biotype
 
 
-class FakeGene:
-    def __init__(self, *transcripts):
-        self.transcripts = list(transcripts)
-
-
-def test_best_protein_transcript_prefers_a_complete_translation():
+def test_representative_transcript_prefers_a_complete_translation():
     incomplete = FakeTranscript("ENST2", "X" + "A" * 200, complete=False)
     complete = FakeTranscript("ENST1", "M" + "A" * 100)
 
-    assert best_protein_transcript(FakeGene(incomplete, complete)) is complete
+    assert representative_transcript([incomplete, complete]) is complete
 
 
-def test_best_protein_transcript_skips_nonsense_mediated_decay():
+def test_representative_transcript_skips_nonsense_mediated_decay():
     decay = FakeTranscript("ENST1", "M" + "A" * 200, biotype="nonsense_mediated_decay")
     coding = FakeTranscript("ENST2", "M" + "A" * 100)
 
-    assert best_protein_transcript(FakeGene(decay, coding)) is coding
+    assert representative_transcript([decay, coding]) is coding
 
 
-def test_best_protein_transcript_takes_the_longest_of_equally_good_ones():
+def test_representative_transcript_takes_the_longest_of_equally_good_ones():
     short = FakeTranscript("ENST1", "M" + "A" * 100)
     long = FakeTranscript("ENST2", "M" + "A" * 200)
 
-    assert best_protein_transcript(FakeGene(short, long)) is long
+    assert representative_transcript([short, long]) is long
 
 
-def test_best_protein_transcript_breaks_ties_by_id():
+def test_representative_transcript_breaks_ties_by_id():
     """Two transcripts of the same protein must not alternate between runs."""
     first = FakeTranscript("ENST1", "MAAA")
     second = FakeTranscript("ENST2", "MAAA")
 
-    assert best_protein_transcript(FakeGene(second, first)) is first
-    assert best_protein_transcript(FakeGene(first, second)) is first
+    assert representative_transcript([second, first]) is first
+    assert representative_transcript([first, second]) is first
 
 
-def test_best_protein_transcript_falls_back_when_nothing_is_complete():
+def test_representative_transcript_falls_back_when_nothing_is_complete():
     """A GTF annotating no start codons still gets a representative."""
     short = FakeTranscript("ENST1", "MAAA", complete=False)
     long = FakeTranscript("ENST2", "MAAAAAA", complete=False)
 
-    assert best_protein_transcript(FakeGene(short, long)) is long
+    assert representative_transcript([short, long]) is long
 
 
-def test_best_protein_transcript_without_any_translation():
-    assert best_protein_transcript(FakeGene(FakeTranscript("ENST1", None))) is None
+def test_representative_transcript_without_any_translation():
+    assert representative_transcript([FakeTranscript("ENST1", None)]) is None
 
 
 def test_reported_gene_sequences_use_standard_residues():

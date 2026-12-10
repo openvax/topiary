@@ -14,6 +14,7 @@
 """Load and filter Cufflinks FPKM tracking tables for genes and transcripts."""
 
 import logging
+import warnings
 
 import pandas as pd
 import numpy as np
@@ -244,6 +245,11 @@ def load_cufflinks_dataframe(
 
 def load_cufflinks_dict(*args, **kwargs):
     """
+    .. deprecated:: 5.129.0
+        Use :func:`topiary.rna.load_expression` or
+        :func:`load_cufflinks_dataframe` instead. Will be removed in
+        topiary 6.0.
+
     Returns dictionary mapping feature identifier (either transcript or gene ID)
     to a DataFrame row with fields:
         id : str
@@ -254,6 +260,12 @@ def load_cufflinks_dict(*args, **kwargs):
         end : int
         gene_names : str list
     """
+    warnings.warn(
+        "load_cufflinks_dict() is deprecated; use topiary.rna.load_expression() "
+        "or load_cufflinks_dataframe() instead. It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return {
         row.id: row for (_, row) in load_cufflinks_dataframe(*args, **kwargs).iterrows()
     }
@@ -261,9 +273,20 @@ def load_cufflinks_dict(*args, **kwargs):
 
 def load_cufflinks_fpkm_dict(*args, **kwargs):
     """
+    .. deprecated:: 5.129.0
+        Use :func:`topiary.rna.load_expression` or
+        :func:`load_cufflinks_dataframe` instead. Will be removed in
+        topiary 6.0.
+
     Returns dictionary mapping feature identifier (either transcript or gene ID)
     to FPKM expression value.
     """
+    warnings.warn(
+        "load_cufflinks_fpkm_dict() is deprecated; use topiary.rna.load_expression() "
+        "or load_cufflinks_dataframe() instead. It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return {
         row.id: row.fpkm
         for (_, row) in load_cufflinks_dataframe(*args, **kwargs).iterrows()

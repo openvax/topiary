@@ -5,14 +5,15 @@ predicted binding and observed presentation are separate facts; none establishes
 TCR recognition. Peptide-loaded or minigene recognition can also differ from
 recognition of native protein processing and presentation ([primary study](https://www.nature.com/articles/s41541-023-00713-y)).
 
-Use [all-match evidence](#all-match-evidence) for complete vaccine-window searches
-or multiple similar candidates, and [`attach_self_evidence`](#attaching-self-evidence-to-predictions)
+Use [all-match evidence](#all-match-evidence) (`reference.match_candidates(...)`)
+for complete vaccine-window searches or multiple similar candidates, and
+[`TopiaryResult.attach_self_evidence`](#attaching-self-evidence-to-predictions)
 to join those summaries onto prediction tables for DSL filtering and ranking. The
 legacy `nearest()` and `self_nearest_*` predictor columns remain a fast
 single-representative sequence-novelty view (one tie-broken origin, no MS
 presentation-tier synthesis).
 
-Use [`binding_aware_self_evidence`](#binding-conditioned-evidence) to compare
+Use [`reference.binding_evidence(...)`](#binding-conditioned-evidence) to compare
 supplied query and self measurements from one explicitly selected model,
 version, endpoint and measurement context. This produces the `self_mimic_*`
 and `self_strongest_nearby_*` axes while preserving every candidate and origin.
@@ -21,17 +22,15 @@ It does not run predictors or infer TCR recognition.
 ## Binding-conditioned evidence
 
 ```python
-from topiary import binding_aware_self_evidence
-
-evidence = binding_aware_self_evidence(
-    reference, query_peptides, alleles=query_alleles,
+evidence = reference.binding_evidence(
+    query_peptides, alleles=query_alleles,
     predictions=query_and_self_predictions,
     prediction_method_name="netmhcpan", predictor_version="4.2c",
     kind="pMHC_affinity", binding_metric="percentile_rank",
     max_mismatches=2, excluded_gene_ids=cta_gene_ids)
 ```
 
-`predictions` uses the long-form schema of `match_self_peptides`. Supply both
+`predictions` uses the long-form schema of `reference.match_candidates(...)`. Supply both
 query and nearby self measurements; this API never fills a missing measurement
 by borrowing another allele, model, version, endpoint or measurement context.
 `measurement_context=None` selects unstated contexts only. Raw `value`
@@ -76,7 +75,7 @@ cross-reactivity probability or a vaccine-safety declaration.
 ## All-match evidence
 
 ```python
-from topiary import SelfProteome, match_self_peptides, self_matches_in_windows
+from topiary import SelfProteome, self_matches_in_windows
 
 # Synthetic reference. In production, retain an unfiltered corpus so a shared
 # sequence keeps both CTA and non-CTA origins. oncoref owns CTA membership.
@@ -90,12 +89,11 @@ exact = self_matches_in_windows(
     alleles={name: ["A0201", "B0702"] for name in windows},
     excluded_gene_ids={"CTA"},  # illustrative caller-resolved exclusion
 )
-similar = match_self_peptides(reference, ["SIINFEKL"], max_mismatches=1, alleles=["A0201"])
+similar = reference.match_candidates(["SIINFEKL"], max_mismatches=1, alleles=["A0201"])
 exact.to_tsv("window-self-evidence.tsv")
 ```
 
-`reference.match_candidates(...)` delegates to `match_self_peptides`. Queries
-retain order and duplicates through `query_index`; every matched sequence and
+Queries retain order and duplicates through `query_index`; every matched sequence and
 gene/transcript/reference-offset origin has a row. `self_match_id` identifies the
 reference occurrence across queries. Window output also carries `window_id`,
 `window_sequence` and every zero-based `peptide_offset`. The exact adapter checks
@@ -161,10 +159,10 @@ does not establish that a general aggregate-score threshold protects each target
 
 ## Attaching self evidence to predictions
 
-Use `attach_self_evidence(result, self_evidence)` (or
-`result.attach_self_evidence(self_evidence)`) to join per-`(peptide, allele)`
-all-origin summaries from `match_self_peptides`, `self_matches_in_windows`, or
-`binding_aware_self_evidence` onto a prediction `TopiaryResult`:
+Use `result.attach_self_evidence(self_evidence)` to join per-`(peptide, allele)`
+all-origin summaries from `reference.match_candidates(...)`,
+`self_matches_in_windows(...)`, or `reference.binding_evidence(...)` onto a
+prediction `TopiaryResult`:
 
 ```python
 enriched = predictions.attach_self_evidence(binding_ev)
@@ -199,13 +197,13 @@ proteome artifact:
 
 ```python
 import oncoref.sequence_bundle
-from topiary import SelfProteome, match_self_peptides
+from topiary import SelfProteome
 
 # Opt-in offline download/verification (performed explicitly by the caller):
 # oncoref.sequence_bundle.ensure(download=True)
 
 ref = SelfProteome.from_oncoref_bundle(peptide_lengths=(8, 9, 10, 11))
-matches = match_self_peptides(ref, ["SIINFEKL"], max_mismatches=1, alleles=["HLA-A*02:01"])
+matches = ref.match_candidates(["SIINFEKL"], max_mismatches=1, alleles=["HLA-A*02:01"])
 ```
 
 `SelfProteome.from_oncoref_bundle(...)` never performs network access. It indexes
@@ -215,8 +213,8 @@ origin's `oncoref` `shared_sequence` role (`"exclude"` for `Unsafe`, `"review"`
 for `Other:review` holds, `"allow"` for cleared CTAs and allowed `Other` genes)
 plus record-level precedence (`exclude > review > allow`).
 
-- `include="all"` (default) retains every origin and lets `match_self_peptides`
-  / `binding_aware_self_evidence` set `self_in_scope` from `in_scope_roles`
+- `include="all"` (default) retains every origin and lets `match_candidates()`
+  / `binding_evidence()` set `self_in_scope` from `in_scope_roles`
   (defaulting to `("exclude", "review")` so unreviewed holds are never silently
   treated as safe, while cleared `"allow"` origins remain visible with
   `self_in_scope=False`).

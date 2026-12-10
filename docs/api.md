@@ -86,19 +86,21 @@ include="all", expected_id=None, require_current=True)` loads a verified offline
 access, preserving valid segment offsets and per-origin `exclude` / `review` /
 `allow` roles.
 
-`match_self_peptides(reference, peptides, *, max_mismatches=0, alleles=None,
-excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None)` returns every
-same-length Hamming match within the radius, with all source origins, optional
-`oncoref` origin/record roles (`self_origin_role`, `self_record_role`), and
-supplied presentation/prediction records. `reference.match_candidates(...)`
-delegates to it. `self_matches_in_windows(windows, reference, *, peptide_lengths,
-...)` searches exact peptides at every requested window position.
-`attach_self_evidence(result, self_evidence)` (and
-`TopiaryResult.attach_self_evidence(self_evidence)`) joins per-`(peptide, allele)`
-summaries — including independent MS presentation-tier flags, `oncoref` role
-flags, structured `self_nearest_candidates`, and any binding-conditioned
-`self_mimic_*` / `self_strongest_nearby_*` columns — onto a prediction
-`TopiaryResult` for DSL filtering and ranking. Results use
+`reference.match_candidates(peptides, *, max_mismatches=0, alleles=None,
+excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None)`
+returns every same-length Hamming match within the radius, with all source
+origins, optional `oncoref` origin/record roles (`self_origin_role`,
+`self_record_role`), and supplied presentation/prediction records.
+`reference.binding_evidence(...)` adds binding-conditioned `self_mimic_*` and
+`self_strongest_nearby_*` axes, and `self_matches_in_windows(windows,
+reference, *, peptide_lengths, ...)` searches exact peptides at every requested
+window position. `TopiaryResult.attach_self_evidence(self_evidence)` joins
+per-`(peptide, allele)` summaries — including independent MS presentation-tier
+flags, `oncoref` role flags, structured `self_nearest_candidates`, and any
+binding-conditioned `self_mimic_*` / `self_strongest_nearby_*` columns — onto a
+prediction `TopiaryResult` for DSL filtering and ranking. (The older free
+functions `match_self_peptides`, `binding_aware_self_evidence`, and
+`attach_self_evidence` are deprecated aliases scheduled for removal in 6.0.) Results use
 ordinary typed CSV/TSV, with explicit coverage and evidence identity.
 See [self evidence](self_proteome.md#all-match-evidence) for the input schemas,
 policy composition and interpretation of missing results.
@@ -718,17 +720,16 @@ MT value.
 | `non_cta_sequences()` | Non-CTA protein sequences |
 | `ensembl_proteome()` | All Ensembl proteins |
 | `available_tissues()` | List of tissue names |
-| `best_protein_transcript(gene)` | Selected transcript, or `None` if no protein is available |
-| `representative_transcript(transcripts)` | The same choice over any candidate transcripts |
+| `representative_transcript(transcripts)` | Selected representative protein transcript, or `None` if no protein is available |
 
 Gene-name, gene-ID, CTA (`cta_gene_ids` via OncoRef), and tissue sources pick
-one representative protein per gene via `best_protein_transcript(gene)` (or
-`representative_transcript(transcripts)` over a candidate subset, used by
-`--protein-change`): complete coding translations first, then standard amino
-acids only, then length, then transcript-ID order (genes without a protein
-return `None` / are omitted). Explicit transcript requests return the requested
-sequences, while `ensembl_proteome()` and `non_cta_sequences()` enumerate all
-proteins.
+one representative protein per gene via `representative_transcript(gene.transcripts)`
+(and over candidate subsets for `--protein-change`): complete coding translations
+first, then standard amino acids only, then length, then transcript-ID order
+(genes without a protein return `None` / are omitted). (`best_protein_transcript(gene)`
+is a deprecated wrapper scheduled for removal in 6.0.) Explicit transcript
+requests return the requested sequences, while `ensembl_proteome()` and
+`non_cta_sequences()` enumerate all proteins.
 
 ### Which genes count as cancer-testis antigens
 

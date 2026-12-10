@@ -10,7 +10,7 @@ from mhctools import Prediction
 
 from topiary import (
     Affinity, Column, SelectionPolicy, combine_sources, evaluate_scores, join_annotations, parse,
-    rank_with_policy, read_selection_policy, write_selection_policy, rescore_candidates,
+    rank_candidates, read_selection_policy, write_selection_policy, rescore_candidates,
 )
 from tests.test_candidate_tables import Model, source
 from vaxrank.candidate_epitope import candidate_epitopes_from_rows
@@ -189,8 +189,15 @@ def test_candidate_features_reach_vaxrank_scoring_and_vaccine_construction(antig
     write_selection_policy(saved_policy, policy_path)
     restored_policy = read_selection_policy(policy_path)
     assert restored_policy.sha256 == saved_policy.sha256
-    ranked = rank_with_policy(combined, restored_policy)
-    selected_ids = set(ranked.df.source_observation_id)
+    ranked = rank_candidates(
+        combined,
+        restored_policy.score_by,
+        filter_by=restored_policy.filter_by,
+        ascending=restored_policy.ascending,
+        duplicates=restored_policy.duplicates,
+        strata=restored_policy.strata,
+    )
+    selected_ids = set(ranked.source_observation_id)
     frame = combined.long_df[combined.long_df.source_observation_id.isin(selected_ids)].copy()
     # Vaxrank's current public scoring interface names its provenance key
     # prediction_id. Retain originals in the combined result; this is a

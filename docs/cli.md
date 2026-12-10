@@ -218,10 +218,10 @@ They now follow the actual input annotation. To request a different reference
 deliberately, use the exclusion-specific options instead of changing source flags.
 
 A gene usually has several Ensembl translations. All gene-derived inputs use
-`best_protein_transcript`: complete protein-coding translations first, then
+`representative_transcript`: complete protein-coding translations first, then
 standard amino-acid sequences, then length, with transcript-ID tie breaking.
-`--protein-change` applies that same ranking, through the shared
-`representative_transcript`, to the transcripts carrying its reference residue.
+`--protein-change` applies that same ranking to the transcripts carrying its
+reference residue.
 
 By default, Topiary skips protein scan inputs containing `X` (case-insensitive),
 including all their clean windows, and warns with a count and example source

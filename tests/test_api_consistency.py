@@ -83,20 +83,28 @@ MODEL_SPEC_PATHS = (
 )
 
 
+def _expect_deprecated(fn, match):
+    def wrapper(*args, **kwargs):
+        with pytest.warns(DeprecationWarning, match=match):
+            return fn(*args, **kwargs)
+    wrapper.__name__ = getattr(fn, "__name__", "deprecated")
+    return wrapper
+
+
 SELF_MATCH_PATHS = (
-    match_self_peptides,
+    _expect_deprecated(match_self_peptides, "match_self_peptides"),
     lambda reference, peptides, **options: reference.match_candidates(peptides, **options),
 )
 SELF_BINDING_PATHS = (
-    binding_aware_self_evidence,
+    _expect_deprecated(binding_aware_self_evidence, "binding_aware_self_evidence"),
     lambda reference, peptides, **options: reference.binding_evidence(peptides, **options),
 )
 ATTACH_SELF_EVIDENCE_PATHS = (
-    attach_self_evidence,
+    _expect_deprecated(attach_self_evidence, "attach_self_evidence"),
     lambda result, self_evidence: result.attach_self_evidence(self_evidence),
 )
 SELF_WINDOW_PATHS = (
-    lambda reference, peptides, **options: match_self_peptides(reference, peptides, **options),
+    lambda reference, peptides, **options: reference.match_candidates(peptides, **options),
     lambda reference, peptides, **options: self_matches_in_windows(
         {str(index): peptide for index, peptide in enumerate(peptides)}, reference,
         peptide_lengths=[len(peptides[0])], **options),
@@ -379,8 +387,8 @@ def test_human_reference_subsets_select_compartment_specific_genetic_codes(name,
 # All four public Cufflinks readers must expose the same expression values.
 CUFFLINKS_FPKM_PATHS = (
     ("dataframe", lambda *a, **kw: load_cufflinks_dataframe(*a, **kw).set_index("id").fpkm.to_dict()),
-    ("rows", lambda *a, **kw: {key: row.fpkm for key, row in load_cufflinks_dict(*a, **kw).items()}),
-    ("values", load_cufflinks_fpkm_dict),
+    ("rows", _expect_deprecated(lambda *a, **kw: {key: row.fpkm for key, row in load_cufflinks_dict(*a, **kw).items()}, "load_cufflinks_dict")),
+    ("values", _expect_deprecated(load_cufflinks_fpkm_dict, "load_cufflinks_fpkm_dict")),
     ("expression", lambda path: load_expression(path).set_index("tracking_id")["FPKM"].to_dict()),
 )
 
@@ -490,7 +498,7 @@ CANDIDATE_SCORE_PATHS = (rank_candidates, evaluate_scores)
 
 # Named policy replay must preserve the existing candidate ranker's decisions.
 # Both receive the same settings in test_selection_policy.py.
-SELECTION_POLICY_PATHS = (rank_candidates, rank_with_policy)
+SELECTION_POLICY_PATHS = (rank_candidates, _expect_deprecated(rank_with_policy, "rank_with_policy"))
 
 # Complete definitions resolve identically whether decoded from a saved file
 # or encountered in an already-composed authoring configuration.

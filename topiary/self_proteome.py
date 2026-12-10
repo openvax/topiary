@@ -237,8 +237,8 @@ class SelfProteome:
             Empty input returns an empty schema. A missing match never establishes
             absence of risk. Structured evidence survives ordinary CSV/TSV IO.
         """
-        from .self_evidence import match_self_peptides
-        return match_self_peptides(
+        from .self_evidence import _match_self_peptides
+        return _match_self_peptides(
             self, peptides, max_mismatches=max_mismatches, max_edits=max_edits, alleles=alleles,
             excluded_gene_ids=excluded_gene_ids, in_scope_roles=in_scope_roles,
             observations=observations, predictions=predictions)
@@ -262,8 +262,8 @@ class SelfProteome:
             separate search/prediction completeness. No model is run and no
             tissue presentation or TCR recognition is inferred.
         """
-        from .self_binding import binding_aware_self_evidence
-        return binding_aware_self_evidence(self, peptides, **options)
+        from .self_binding import _binding_aware_self_evidence
+        return _binding_aware_self_evidence(self, peptides, **options)
 
     def nearest(
         self,

@@ -15,17 +15,12 @@ Helper functions for filtering variants, effects, and epitope predictions
 """
 
 import logging
+import warnings
 
 
-def apply_filter(
+def _apply_collection_filter(
     filter_fn, collection, result_fn=None, filter_name="", collection_name=""
 ):
-    """
-    Apply filter to effect collection and print number of dropped elements
-
-    Parameters
-    ----------
-    """
     n_before = len(collection)
     filtered = [x for x in collection if filter_fn(x)]
     n_after = len(filtered)
@@ -41,6 +36,33 @@ def apply_filter(
     return result_fn(filtered) if result_fn else collection.__class__(filtered)
 
 
+def apply_filter(
+    filter_fn, collection, result_fn=None, filter_name="", collection_name=""
+):
+    """
+    Apply filter to effect collection and print number of dropped elements.
+
+    .. deprecated:: 5.129.0
+        Deprecated (and collides with :func:`topiary.apply_filter`). Filter
+        collections directly or use :func:`topiary.apply_filter` for
+        DataFrames. Will be removed in topiary 6.0.
+    """
+    warnings.warn(
+        "topiary.filters.apply_filter() is deprecated (and collides with "
+        "topiary.apply_filter); filter collections directly or use "
+        "topiary.apply_filter() for DataFrames. It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _apply_collection_filter(
+        filter_fn=filter_fn,
+        collection=collection,
+        result_fn=result_fn,
+        filter_name=filter_name,
+        collection_name=collection_name,
+    )
+
+
 def filter_silent_and_noncoding_effects(effects):
     """
     Keep only variant effects which result in modified proteins.
@@ -51,7 +73,7 @@ def filter_silent_and_noncoding_effects(effects):
     """
     from varcode import iter_candidate_effects
 
-    return apply_filter(
+    return _apply_collection_filter(
         filter_fn=lambda effect: any(
             candidate is not None and candidate.modifies_protein_sequence is True
             for candidate in iter_candidate_effects(effect)

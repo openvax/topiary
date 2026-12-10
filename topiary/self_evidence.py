@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import json
 from collections import defaultdict
+import warnings
 
 from .alleles import _canonical_allele_or_missing
 import numpy as np
@@ -19,9 +20,9 @@ _VALID_ORIGIN_ROLES = frozenset({"exclude", "review", "allow"})
 _DEFAULT_IN_SCOPE_ROLES = frozenset({"exclude", "review"})
 
 
-def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
-                        excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
-    """Return every bounded self match, its origins and supplied evidence.
+def _match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
+                         excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
+    """Internal implementation for :meth:`SelfProteome.match_candidates`.
 
     Parameters
     ----------
@@ -275,9 +276,9 @@ def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None
                 for allele in genotype:
                     queries.append(dict(window_id=name, window_sequence=sequence, peptide_offset=offset,
                                         peptide=sequence[offset:offset + length], allele=allele))
-    result = match_self_peptides(reference, [row["peptide"] for row in queries],
-                                 alleles=[row["allele"] for row in queries], excluded_gene_ids=excluded_gene_ids,
-                                 in_scope_roles=in_scope_roles, observations=observations, predictions=predictions)
+    result = _match_self_peptides(reference, [row["peptide"] for row in queries],
+                                  alleles=[row["allele"] for row in queries], excluded_gene_ids=excluded_gene_ids,
+                                  in_scope_roles=in_scope_roles, observations=observations, predictions=predictions)
     frame = result.df.copy()
     for column in ("window_id", "window_sequence", "peptide_offset"):
         frame[column] = [queries[index][column] for index in frame.query_index]
@@ -462,8 +463,35 @@ def _summarize_self_evidence(self_evidence):
     return by_key, out_columns, is_binding
 
 
-def attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
-    """Attach bounded all-origin self evidence onto a prediction result.
+def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
+                        excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
+    """Deprecated alias for :meth:`SelfProteome.match_candidates`.
+
+    .. deprecated:: 5.129.0
+        Use ``reference.match_candidates(...)`` instead. Will be removed in
+        topiary 6.0.
+    """
+    warnings.warn(
+        "match_self_peptides() is deprecated; use reference.match_candidates(...) "
+        "instead. It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _match_self_peptides(
+        reference,
+        peptides,
+        max_mismatches=max_mismatches,
+        max_edits=max_edits,
+        alleles=alleles,
+        excluded_gene_ids=excluded_gene_ids,
+        in_scope_roles=in_scope_roles,
+        observations=observations,
+        predictions=predictions,
+    )
+
+
+def _attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
+    """Internal implementation for :meth:`TopiaryResult.attach_self_evidence`.
 
     Joins per-``(peptide, allele)`` summaries from :func:`match_self_peptides`,
     :func:`self_matches_in_windows`, or :func:`binding_aware_self_evidence`
@@ -555,6 +583,23 @@ def attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) ->
         filter_by_ast=result.filter_by_ast,
         sort_by_ast=result.sort_by_ast,
     )
+
+
+def attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
+    """Deprecated alias for :meth:`TopiaryResult.attach_self_evidence`.
+
+    .. deprecated:: 5.129.0
+        Use ``result.attach_self_evidence(self_evidence)`` instead. Will be
+        removed in topiary 6.0.
+    """
+    warnings.warn(
+        "attach_self_evidence() is deprecated; use "
+        "result.attach_self_evidence(self_evidence) instead. "
+        "It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _attach_self_evidence(result, self_evidence)
 
 
 def _digest(value):
