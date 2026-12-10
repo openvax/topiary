@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "5.126.14"
+__version__ = "5.127.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -150,6 +150,20 @@ if TYPE_CHECKING:
         Presentation as Presentation,
         Processing as Processing,
         Foreignness as Foreignness,
+        TcrBinding as TcrBinding,
+        Immunogenicity as Immunogenicity,
+        ProteasomeCleavage as ProteasomeCleavage,
+        EndolysosomalCleavage as EndolysosomalCleavage,
+        SubstrateCleavage as SubstrateCleavage,
+        TapTransport as TapTransport,
+        ErapTrimming as ErapTrimming,
+        PeptideHalfLife as PeptideHalfLife,
+        SystemicClearance as SystemicClearance,
+        DistributionVolume as DistributionVolume,
+        SystemicExposure as SystemicExposure,
+        CppClassification as CppClassification,
+        CellularUptake as CellularUptake,
+        TissueConcentration as TissueConcentration,
         Scope as Scope,
         Stability as Stability,
         SurvivalExpr as SurvivalExpr,
@@ -500,6 +514,20 @@ LAZY_EXPORTS = {
     'Presentation': ('.ranking', 'Presentation'),
     'Processing': ('.ranking', 'Processing'),
     'Foreignness': ('.ranking', 'Foreignness'),
+    'TcrBinding': ('.ranking', 'TcrBinding'),
+    'Immunogenicity': ('.ranking', 'Immunogenicity'),
+    'ProteasomeCleavage': ('.ranking', 'ProteasomeCleavage'),
+    'EndolysosomalCleavage': ('.ranking', 'EndolysosomalCleavage'),
+    'SubstrateCleavage': ('.ranking', 'SubstrateCleavage'),
+    'TapTransport': ('.ranking', 'TapTransport'),
+    'ErapTrimming': ('.ranking', 'ErapTrimming'),
+    'PeptideHalfLife': ('.ranking', 'PeptideHalfLife'),
+    'SystemicClearance': ('.ranking', 'SystemicClearance'),
+    'DistributionVolume': ('.ranking', 'DistributionVolume'),
+    'SystemicExposure': ('.ranking', 'SystemicExposure'),
+    'CppClassification': ('.ranking', 'CppClassification'),
+    'CellularUptake': ('.ranking', 'CellularUptake'),
+    'TissueConcentration': ('.ranking', 'TissueConcentration'),
     'Scope': ('.ranking', 'Scope'),
     'Stability': ('.ranking', 'Stability'),
     'SurvivalExpr': ('.ranking', 'SurvivalExpr'),

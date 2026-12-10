@@ -49,8 +49,24 @@ Each MHC prediction model produces one or more *kinds* of output. The built-in a
 | `Affinity` | `pMHC_affinity` | Binding affinity (IC50 nM) |
 | `Presentation` | `pMHC_presentation` | Presentation score (EL) |
 | `Stability` | `pMHC_stability` | pMHC complex stability |
-| `Processing` | `antigen_processing` | Antigen processing score |
+| `TcrBinding` | `pMHC_TCR_binding` | pMHC–TCR binding score |
+| `Immunogenicity` | `immunogenicity` | T-cell immunogenicity score |
 | `Foreignness` | `foreignness` | Allele-independent category score (WEIRDO) |
+| `Processing` | `antigen_processing` | Antigen processing score |
+| `ProteasomeCleavage` | `proteasome_cleavage` | Proteasomal cleavage score |
+| `EndolysosomalCleavage` | `endolysosomal_cleavage` | Endolysosomal cleavage score |
+| `SubstrateCleavage` | `substrate_cleavage` | Whole-substrate peptidase cleavage score |
+| `TapTransport` | `tap_transport` | TAP transport score |
+| `ErapTrimming` | `erap_trimming` | ERAP trimming score |
+| `PeptideHalfLife` | `peptide_half_life` | Parent peptide half-life |
+| `SystemicClearance` | `systemic_clearance` | Systemic clearance (PK) |
+| `DistributionVolume` | `distribution_volume` | Volume of distribution (PK) |
+| `SystemicExposure` | `systemic_exposure` | Systemic exposure / AUC (PK) |
+| `CppClassification` | `cpp_classification` | Cell-penetrating peptide classification |
+| `CellularUptake` | `cellular_uptake` | Quantitative cellular uptake |
+| `TissueConcentration` | `tissue_concentration` | Organ/tissue concentration |
+
+Every canonical `mhctools.Kind` (including future additions) is also resolved automatically in string DSL expressions (e.g. `immunogenicity.score >= 0.5`, `tcr_binding.best_score`, `peptide_view(peptide_half_life.value) >= 60`).
 
 Each accessor has three fields:
 

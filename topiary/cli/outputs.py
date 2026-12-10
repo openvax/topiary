@@ -101,6 +101,23 @@ _WT_OUTPUT_COLUMNS = (
     "wt_predictor_version",
 )
 
+_SELF_NEAREST_OUTPUT_COLUMNS = (
+    "self_nearest_peptide",
+    "self_nearest_peptide_length",
+    "self_nearest_edit_distance",
+    "self_nearest_blosum_distance",
+    "self_nearest_gene_id",
+    "self_nearest_transcript_id",
+    "self_nearest_reference_offset",
+    "self_nearest_reference_version",
+)
+
+_SELF_NEAREST_PREDICTION_COLUMNS = (
+    "self_nearest_value",
+    "self_nearest_score",
+    "self_nearest_percentile_rank",
+)
+
 
 def _single_character(value):
     """argparse type for --output-csv-sep: pandas writes only one-character separators.
@@ -314,6 +331,14 @@ def default_output_columns(args=None, *, include_variant=True, expression_data=N
         columns.extend(_VARIANT_OUTPUT_COLUMNS)
     if args is not None and getattr(args, "predict_wt", False):
         columns.extend(_WT_OUTPUT_COLUMNS)
+    if args is not None and (
+        getattr(args, "nearest_self_oncoref", None) is not None
+        or getattr(args, "nearest_self_fasta", None)
+        or getattr(args, "nearest_self_ensembl", False)
+    ):
+        columns.extend(_SELF_NEAREST_OUTPUT_COLUMNS)
+    if args is not None and getattr(args, "predict_self_nearest", False):
+        columns.extend(_SELF_NEAREST_PREDICTION_COLUMNS)
     for col in _expression_output_columns(expression_data):
         if col not in columns:
             columns.append(col)

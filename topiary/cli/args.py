@@ -67,6 +67,7 @@ LAZY_RUNTIME_IMPORTS = {
     "sequences_from_gene_ids": ("..sources", "sequences_from_gene_ids"),
     "sequences_from_transcript_ids": ("..sources", "sequences_from_transcript_ids"),
     "tissue_expressed_sequences": ("..sources", "tissue_expressed_sequences"),
+    "SelfProteome": ("..self_proteome", "SelfProteome"),
     "TopiaryPredictor": ("..predictor", "TopiaryPredictor"),
     "Affinity": ("..ranking", "Affinity"),
     "BoolOp": ("..ranking", "BoolOp"),
@@ -186,7 +187,7 @@ def _add_input_args(arg_parser):
         default=False,
         action="store_true",
         help="Exclude peptides from non-CTA (cancer-testis antigen) proteins. "
-             "Human only. Requires pirlygenes.",
+             "Requires oncoref.",
     )
     input_group.add_argument(
         "--exclude-tissues",
@@ -240,7 +241,7 @@ def _add_input_args(arg_parser):
         default=False,
         action="store_true",
         help="Predict across CTA (cancer-testis antigen) proteins. "
-             "Human only. Requires pirlygenes. " + gene_selection_help,
+             "Requires oncoref. " + gene_selection_help,
     )
     input_group.add_argument(
         "--species",
@@ -262,6 +263,92 @@ def _add_input_args(arg_parser):
     )
 
     return input_group
+
+
+def _add_variant_context_args(arg_parser):
+    group = arg_parser.add_argument_group(
+        title="Variant Context",
+        description="Cis phasing, patient germline context, and varcode 14.7+ annotator options",
+    )
+    group.add_argument(
+        "--germline-vcf",
+        default=None,
+        help="Germline VCF file for varcode.GermlineContext so somatic effects "
+             "and WT comparators use the patient's germline protein baseline.",
+    )
+    group.add_argument(
+        "--phase-sample",
+        default=None,
+        help="Sample name in the input --vcf (or --phase-vcf) used to build "
+             "varcode.VCFPhaseResolver for cis-haplotype phasing.",
+    )
+    group.add_argument(
+        "--phase-vcf",
+        default=None,
+        help="Optional separate phased VCF file for varcode.VCFPhaseResolver "
+             "(defaults to the somatic --vcf; requires --phase-sample).",
+    )
+    group.add_argument(
+        "--annotate-noncanonical-coding",
+        default=False,
+        action="store_true",
+        help="Enable complete-CDS coding consequence annotation for noncanonical "
+             "biotypes (e.g. NMD, IG/TR, polymorphic pseudogene) via varcode.",
+    )
+    group.add_argument(
+        "--cryptic-splice",
+        default=False,
+        action="store_true",
+        help="Enable cryptic splice-site prediction (including VCF INFO/SpliceAI "
+             "annotations composed with cis phasing) via varcode.CrypticSplicePolicy.",
+    )
+    group.add_argument(
+        "--cryptic-splice-min-delta",
+        type=float,
+        default=None,
+        help="Minimum SpliceAI delta score for --cryptic-splice (0..1, default "
+             "0.2 when --cryptic-splice is set; implies --cryptic-splice).",
+    )
+    return group
+
+
+def _add_nearest_self_args(arg_parser):
+    group = arg_parser.add_argument_group(
+        title="Nearest-Self Annotation",
+        description="Non-destructive nearest-self proteome annotation (self_nearest_* columns)",
+    )
+    group.add_argument(
+        "--nearest-self-oncoref",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="BUNDLE",
+        help="Annotate self_nearest_* columns using SelfProteome.from_oncoref_bundle(). "
+             "Omit BUNDLE to use the packaged/cached default oncoref bundle, or pass "
+             "a bundle path/ref.",
+    )
+    group.add_argument(
+        "--nearest-self-fasta",
+        default=None,
+        nargs="+",
+        metavar="FASTA",
+        help="Annotate self_nearest_* columns against one or more reference protein FASTA files.",
+    )
+    group.add_argument(
+        "--nearest-self-ensembl",
+        default=False,
+        action="store_true",
+        help="Annotate self_nearest_* columns against the Ensembl non-CTA proteome "
+             "(uses input/source species and release).",
+    )
+    group.add_argument(
+        "--predict-self-nearest",
+        default=False,
+        action="store_true",
+        help="Score each self_nearest_peptide at its row's allele to populate "
+             "self_nearest_value/score/percentile_rank. Requires a --nearest-self-* source.",
+    )
+    return group
 
 
 class CommandLineError(ValueError):
@@ -333,6 +420,7 @@ def create_arg_parser(
         add_cached_predictor_args(arg_parser)
     if variants:
         add_variant_args(arg_parser)
+        _add_variant_context_args(arg_parser)
     if protein_changes:
         add_protein_change_args(arg_parser)
     if filters:
@@ -345,6 +433,7 @@ def create_arg_parser(
         add_output_args(arg_parser)
     if direct_inputs:
         _add_input_args(arg_parser)
+        _add_nearest_self_args(arg_parser)
     return arg_parser
 
 
@@ -630,12 +719,164 @@ def _validate_input_modes(args):
         incompatible_flags.append("--transcript-expression")
     if getattr(args, "variant_expression", None):
         incompatible_flags.append("--variant-expression")
+    if getattr(args, "germline_vcf", None):
+        incompatible_flags.append("--germline-vcf")
+    if getattr(args, "phase_sample", None):
+        incompatible_flags.append("--phase-sample")
+    if getattr(args, "phase_vcf", None):
+        incompatible_flags.append("--phase-vcf")
+    if getattr(args, "annotate_noncanonical_coding", False):
+        incompatible_flags.append("--annotate-noncanonical-coding")
+    if getattr(args, "cryptic_splice", False):
+        incompatible_flags.append("--cryptic-splice")
+    if getattr(args, "cryptic_splice_min_delta", None) is not None:
+        incompatible_flags.append("--cryptic-splice-min-delta")
 
     if incompatible_flags:
         raise CommandLineError(
             "Direct sequence inputs can't be combined with variant/RNA inputs: %s"
             % ", ".join(incompatible_flags)
         )
+
+
+def _validate_variant_context_args(args):
+    phase_sample = getattr(args, "phase_sample", None)
+    phase_vcf = getattr(args, "phase_vcf", None)
+    if phase_vcf and not phase_sample:
+        raise CommandLineError("--phase-vcf requires --phase-sample.")
+    if phase_sample and not (getattr(args, "vcf", None) or phase_vcf):
+        raise CommandLineError("--phase-sample requires --vcf or --phase-vcf.")
+    min_delta = getattr(args, "cryptic_splice_min_delta", None)
+    if min_delta is not None and not (0.0 <= min_delta <= 1.0):
+        raise CommandLineError(
+            f"--cryptic-splice-min-delta must be between 0 and 1, got {min_delta}."
+        )
+
+
+def _validate_nearest_self_args(args):
+    sources = [
+        flag
+        for flag, enabled in (
+            ("--nearest-self-oncoref", getattr(args, "nearest_self_oncoref", None) is not None),
+            ("--nearest-self-fasta", bool(getattr(args, "nearest_self_fasta", None))),
+            ("--nearest-self-ensembl", bool(getattr(args, "nearest_self_ensembl", False))),
+        )
+        if enabled
+    ]
+    if len(sources) > 1:
+        raise CommandLineError(
+            "Specify at most one nearest-self source; got: " + ", ".join(sources)
+        )
+    if getattr(args, "predict_self_nearest", False) and not sources:
+        raise CommandLineError(
+            "--predict-self-nearest requires --nearest-self-oncoref, "
+            "--nearest-self-fasta, or --nearest-self-ensembl."
+        )
+
+
+def _peptide_lengths_for_models(models):
+    model_list = models if isinstance(models, (list, tuple)) else [models]
+    lengths: set[int] = set()
+    for model in model_list:
+        vals = getattr(model, "default_peptide_lengths", None)
+        if vals:
+            lengths.update(int(x) for x in vals)
+    return tuple(sorted(lengths)) if lengths else (8, 9, 10, 11)
+
+
+def _build_self_proteome(args, models, genomes):
+    nearest_oncoref = getattr(args, "nearest_self_oncoref", None)
+    nearest_fasta = getattr(args, "nearest_self_fasta", None)
+    nearest_ensembl = getattr(args, "nearest_self_ensembl", False)
+    if nearest_oncoref is None and not nearest_fasta and not nearest_ensembl:
+        return None
+
+    SelfProteome = resolve_runtime_symbol("SelfProteome")
+    peptide_lengths = _peptide_lengths_for_models(models)
+
+    if nearest_oncoref is not None:
+        bundle = nearest_oncoref or None
+        return SelfProteome.from_oncoref_bundle(bundle, peptide_lengths=peptide_lengths)
+
+    if nearest_fasta:
+        if len(nearest_fasta) == 1:
+            return SelfProteome.from_fasta(
+                nearest_fasta[0], peptide_lengths=peptide_lengths,
+            )
+        read_fasta = resolve_runtime_symbol("read_fasta")
+        combined = {}
+        for idx, path in enumerate(nearest_fasta):
+            for name, seq in read_fasta(path).items():
+                key = name if name not in combined else f"{Path(path).stem}_{idx}:{name}"
+                combined[key] = seq
+        version = "fasta:" + ",".join(Path(p).name for p in nearest_fasta)
+        return SelfProteome.from_sequences(
+            combined,
+            peptide_lengths=peptide_lengths,
+            reference_version=version,
+        )
+
+    opts = source_options(args)
+    if genomes:
+        from .references import _genome_species
+
+        species_names = {_genome_species(g) for g in genomes}
+        if len(species_names) == 1:
+            opts["species"] = species_names.pop()
+            if opts["release"] is None:
+                releases = {getattr(g, "release", None) for g in genomes}
+                if len(releases) == 1:
+                    rel = releases.pop()
+                    if isinstance(rel, int) and not isinstance(rel, bool):
+                        opts["release"] = rel
+    require_release(opts, "--ensembl-release")
+    return SelfProteome.from_ensembl(
+        species=opts["species"],
+        release=opts["release"],
+        peptide_lengths=peptide_lengths,
+    )
+
+
+def _build_variant_context(args, variants):
+    germline_vcf = getattr(args, "germline_vcf", None)
+    phase_sample = getattr(args, "phase_sample", None)
+    phase_vcf = getattr(args, "phase_vcf", None)
+    annotate_noncanonical = bool(getattr(args, "annotate_noncanonical_coding", False))
+    cryptic_splice = bool(getattr(args, "cryptic_splice", False))
+    min_delta = getattr(args, "cryptic_splice_min_delta", None)
+
+    germline = None
+    phase_resolver = None
+    cryptic_splice_policy = None
+
+    if germline_vcf or phase_sample or cryptic_splice or min_delta is not None:
+        from varcode import CrypticSplicePolicy, GermlineContext, VCFPhaseResolver, load_vcf
+
+        ref_genome = None
+        if variants is not None and len(variants) > 0:
+            ref_genome = getattr(variants[0], "genome", None)
+        elif getattr(args, "genome", None) is not None:
+            ref_genome = genome_from_args(args)
+
+        if germline_vcf:
+            germline_variants = load_vcf(germline_vcf, genome=ref_genome)
+            germline = GermlineContext(germline_variants)
+
+        if phase_sample:
+            phase_vc = load_vcf(phase_vcf, genome=ref_genome) if phase_vcf else variants
+            phase_resolver = VCFPhaseResolver(phase_vc, sample=phase_sample)
+
+        if cryptic_splice or min_delta is not None:
+            cryptic_splice_policy = CrypticSplicePolicy(
+                min_splice_delta=0.2 if min_delta is None else min_delta,
+            )
+
+    return dict(
+        germline=germline,
+        phase_resolver=phase_resolver,
+        annotate_noncanonical_coding=annotate_noncanonical,
+        cryptic_splice_policy=cryptic_splice_policy,
+    )
 
 
 def _has_prediction_input(args):
@@ -775,6 +1016,8 @@ def predict_epitopes_from_args(args):
     # can take seconds: a missing file or a bad --filter-by fails at once (#310).
     filter_by, sort_by, sort_direction = _build_filter_and_sort(args)
     _validate_input_modes(args)
+    _validate_variant_context_args(args)
+    _validate_nearest_self_args(args)
     direct_input, is_peptides = _get_direct_input(args)
     protein_change_effects = None
     variants = None
@@ -809,6 +1052,7 @@ def predict_epitopes_from_args(args):
     # JSON can supply their own references. None of this consults MHC alleles.
     genomes: list[Any] = []
     if (has_builtin_exclusions(args)
+            or getattr(args, "nearest_self_ensembl", False)
             or getattr(args, "species", None) is not None
             or getattr(args, "ensembl_release", None) is not None):
         if variants is not None:
@@ -829,6 +1073,7 @@ def predict_epitopes_from_args(args):
     skip_errors = bool(
         args.skip_variant_errors or getattr(args, "skip_errors", False)
     )
+    self_proteome = _build_self_proteome(args, models, genomes)
     predictor = resolve_runtime_symbol("TopiaryPredictor")(
         models=models,
         padding_around_mutation=args.padding_around_mutation,
@@ -838,6 +1083,8 @@ def predict_epitopes_from_args(args):
         only_novel_epitopes=args.only_novel_epitopes,
         raise_on_error=not skip_errors,
         protein_x_policy=getattr(args, "protein_x_policy", "skip"),
+        self_proteome=self_proteome,
+        predict_self_nearest=getattr(args, "predict_self_nearest", False),
         predict_wt=getattr(args, "predict_wt", False),
         cache_miss_handler=cache_misses.append if report_cache_misses else None,
     )
@@ -856,10 +1103,12 @@ def predict_epitopes_from_args(args):
 
     shared = dict(expression_data=expr_data)
     if variants is not None:
+        variant_ctx = _build_variant_context(args, variants)
         df = predictor.predict_from_variants(
             variants=variants,
             additional_effects=protein_change_effects,
             **shared,
+            **variant_ctx,
         )
     else:
         # Named protein changes are already mutation effects; they skip

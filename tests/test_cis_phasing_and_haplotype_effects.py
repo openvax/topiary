@@ -331,3 +331,69 @@ def test_distant_cis_missense_plus_indel_excludes_unchanged_interior(
     assert "AAAAAAAAA" not in peptides
     assert any("V" in pep for pep in peptides)
     assert any("K" in pep for pep in peptides)
+
+
+def test_annotate_noncanonical_coding_and_cryptic_splice_policy_across_both_doors(tmp_path):
+    """varcode>=14.7 annotate_noncanonical_coding and cryptic_splice_policy work through both doors."""
+    from varcode import CrypticSplicePolicy
+
+    cds_codons = 20
+    seq = "C" * 9 + "ATG" + "GCC" * (cds_codons - 1) + "TAA" + "G" * 9
+    attrs = (
+        'gene_id "G_NMD"; gene_name "NMDGENE"; transcript_id "T_NMD"; protein_id "P_NMD"; '
+        'gene_biotype "protein_coding"; transcript_biotype "nonsense_mediated_decay";'
+    )
+    gtf = tmp_path / "nmd.gtf"
+    gtf.write_text(
+        f'1\ttest\tgene\t100\t{99 + len(seq)}\t.\t+\t.\t{attrs}\n'
+        f'1\ttest\ttranscript\t100\t{99 + len(seq)}\t.\t+\t.\t{attrs}\n'
+        f'1\ttest\texon\t100\t{99 + len(seq)}\t.\t+\t.\t{attrs} exon_id "E1"; exon_number "1";\n'
+        f'1\ttest\tCDS\t109\t{109 + cds_codons * 3 - 1}\t.\t+\t0\t{attrs} exon_number "1";\n'
+        f'1\ttest\tstart_codon\t109\t111\t.\t+\t0\t{attrs} exon_number "1";\n'
+        f'1\ttest\tstop_codon\t{109 + cds_codons * 3}\t{109 + cds_codons * 3 + 2}\t.\t+\t0\t{attrs} exon_number "1";\n'
+    )
+    tx_fa = tmp_path / "tx.fa"
+    tx_fa.write_text(">T_NMD\n" + seq + "\n")
+    pep_fa = tmp_path / "pep.fa"
+    pep_fa.write_text(">P_NMD\n" + "M" + "A" * (cds_codons - 1) + "\n")
+    genome = Genome(
+        "test_nmd_asm",
+        "test_nmd_ann",
+        "1",
+        gtf_path_or_url=str(gtf),
+        transcript_fasta_paths_or_urls=[str(tx_fa)],
+        protein_fasta_paths_or_urls=[str(pep_fa)],
+        cache_directory_path=str(tmp_path),
+    )
+    genome.species = find_species_by_name("homo_sapiens")
+    genome.index()
+    try:
+        vc = VariantCollection([Variant("1", 125, "C", "T", genome)])
+        pred = _predictor()
+
+        # Default: NMD transcript is not annotated as coding -> empty through both doors.
+        assert fragments_from_variants(vc, padding_around_mutation=8, epitope_lengths=(9,)) == []
+        assert pred.predict_from_variants(vc).empty
+
+        # Opt-in annotate_noncanonical_coding=True + CrypticSplicePolicy: both doors emit p.A6V.
+        policy = CrypticSplicePolicy(min_splice_delta=0.2)
+        frags = fragments_from_variants(
+            vc,
+            padding_around_mutation=8,
+            epitope_lengths=(9,),
+            annotate_noncanonical_coding=True,
+            cryptic_splice_policy=policy,
+        )
+        assert len(frags) == 1
+        assert frags[0].effect == "p.A6V"
+
+        df = pred.predict_from_variants(
+            vc,
+            annotate_noncanonical_coding=True,
+            cryptic_splice_policy=policy,
+        )
+        assert not df.empty
+        assert (df["effect"] == "p.A6V").all()
+        assert any("V" in pep for pep in df["peptide"])
+    finally:
+        genome.close()
