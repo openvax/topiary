@@ -552,7 +552,8 @@ def test_cold_import_every_lazy_export_module_has_no_circular_import():
 
     cases = [
         "import topiary.properties",
-        "from topiary import add_peptide_properties, available_properties",
+        "from topiary import add_peptide_properties, available_properties, peptide_properties",
+        "from topiary import peptide_properties; assert peptide_properties('QAAAAAC', groups=['manufacturability'])['c_terminal_cysteine'] is True",
         "from topiary import Aromaticity",
     ]
     by_mod = {}

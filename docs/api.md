@@ -762,7 +762,10 @@ contract.
 ## Peptide properties
 
 ```python
-from topiary.properties import add_peptide_properties, available_properties
+from topiary import add_peptide_properties, available_properties, peptide_properties
+
+# Compute properties for a single peptide string (returns dict, no DataFrame allocation)
+props = peptide_properties("SIINFEKL", groups=["manufacturability"])
 
 # Add properties to predictions DataFrame
 df = add_peptide_properties(df)                              # all

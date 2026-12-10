@@ -64,6 +64,8 @@ from topiary import (
     Affinity, Column, apply_filter, apply_sort,
     Foreignness, peptide_view,
     parse as parse_dsl,
+    add_peptide_properties,
+    peptide_properties,
 )
 from topiary import from_cleavage_results
 from topiary import model_from_spec
@@ -102,6 +104,12 @@ SELF_WINDOW_TWINS = (
     lambda reference, peptides, **options: self_matches_in_windows(
         {str(index): peptide for index, peptide in enumerate(peptides)}, reference,
         peptide_lengths=[len(peptides[0])], **options),
+)
+PEPTIDE_PROPERTIES_TWINS = (
+    lambda peptides, **options: [peptide_properties(p, **options) for p in peptides],
+    lambda peptides, **options: add_peptide_properties(
+        pd.DataFrame({"peptide": list(peptides)}), **options
+    ).drop(columns=["peptide"]).to_dict(orient="records"),
 )
 
 
@@ -2345,3 +2353,72 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scop
         attached = [door(pred_result, ev) for door in ATTACH_SELF_EVIDENCE_TWINS]
         pd.testing.assert_frame_equal(attached[0].df, attached[1].df)
         assert attached[0].extra == attached[1].extra
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"groups": ["core"]},
+        {"groups": ["manufacturability"]},
+        {"groups": ["immunogenicity"]},
+        {"groups": ["core", "manufacturability"]},
+        {"include": ["charge", "c_terminal_cysteine", "max_7mer_hydrophobicity", "tcr_aromaticity"]},
+        {"groups": ["manufacturability"], "prefix": "wt_"},
+    ],
+)
+def test_peptide_properties_and_add_peptide_properties_agree(options):
+    """Scalar peptide_properties and DataFrame add_peptide_properties agree on every value and error."""
+    import math
+    from topiary.properties import _PROPERTIES, _SCALAR_PROPERTIES
+
+    assert list(_SCALAR_PROPERTIES.keys()) == list(_PROPERTIES.keys())
+
+    peptides = [
+        "",
+        "C",
+        "P",
+        "N",
+        "M",
+        "Q",
+        "E",
+        "A",
+        "AAAAAA",
+        "QAAAAAC",
+        "SIINFEKL",
+        "GILGFVFTL",
+        "ELAGIGILTV",
+        "NDPDPFWYKRH",
+        "MAAAADPDPCFWYKKRRDDPP",
+        "SIINXEKL",
+    ]
+    scalar_rows, df_rows = (door(peptides, **options) for door in PEPTIDE_PROPERTIES_TWINS)
+    assert len(scalar_rows) == len(df_rows) == len(peptides)
+    for peptide, left, right in zip(peptides, scalar_rows, df_rows):
+        assert list(left.keys()) == list(right.keys()), f"key mismatch on {peptide!r}"
+        for key in left:
+            lv, rv = left[key], right[key]
+            if isinstance(lv, float) and math.isnan(lv):
+                assert isinstance(rv, float) and math.isnan(rv), f"{peptide!r}.{key}: {lv!r} vs {rv!r}"
+            elif isinstance(lv, bool):
+                assert isinstance(rv, bool) and lv is rv, f"{peptide!r}.{key}: {lv!r} vs {rv!r}"
+            else:
+                assert lv == pytest.approx(rv), f"{peptide!r}.{key}: {lv!r} vs {rv!r}"
+
+
+def test_peptide_properties_twins_refuse_invalid_options_identically():
+    """Both doors raise the same ValueError on unknown properties/groups and accept generator include."""
+    for bad_options, pattern in (
+        ({"include": ["nonexistent"]}, "Unknown properties"),
+        ({"groups": ["bogus"]}, "Unknown groups"),
+    ):
+        for door in PEPTIDE_PROPERTIES_TWINS:
+            with pytest.raises(ValueError, match=pattern):
+                door(["SIINFEKL"], **bad_options)
+
+    gen_result = peptide_properties("SIINFEKL", include=(k for k in ("charge", "cysteine_count")))
+    assert gen_result == {"charge": pytest.approx(0.0), "cysteine_count": 0}
+
+    for bad_peptide in (None, 123, ["SIINFEKL"], pd.DataFrame({"peptide": ["SIINFEKL"]})):
+        with pytest.raises(TypeError, match="peptide must be a str"):
+            peptide_properties(bad_peptide)

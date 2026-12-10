@@ -4549,12 +4549,11 @@ def test_netmhcpan_cache_import_and_replay_preserve_score_only_units(tmp_path):
 
 
 def test_vaxrank_manufacturability_properties_compose_without_losing_detail():
-    """Topiary exposes every terminal flag used by Vaxrank selection."""
-    from topiary import add_peptide_properties
+    """Topiary exposes every terminal flag used by Vaxrank selection via both DataFrame and scalar doors."""
+    from topiary import add_peptide_properties, peptide_properties
 
-    peptides = pd.DataFrame({
-        "peptide": ["QAAAAAC", "EAAAAAP", "NAAAAAA", "MAAAAAA", "AAAAAAA"],
-    })
+    sequences = ["QAAAAAC", "EAAAAAP", "NAAAAAA", "MAAAAAA", "AAAAAAA"]
+    peptides = pd.DataFrame({"peptide": sequences})
     result = add_peptide_properties(peptides, groups=["manufacturability"])
 
     assert result["c_terminal_cysteine"].tolist() == [True, False, False, False, False]
@@ -4566,6 +4565,12 @@ def test_vaxrank_manufacturability_properties_compose_without_losing_detail():
     )
     assert result["cterm_7mer_hydrophobicity"].iloc[-1] == pytest.approx(1.8)
     assert result["max_7mer_hydrophobicity"].iloc[-1] == pytest.approx(1.8)
+
+    # Scalar per-peptide path (used inside Vaxrank's ManufacturabilityScores.from_amino_acids)
+    scalar_records = [peptide_properties(seq, groups=["manufacturability"]) for seq in sequences]
+    df_records = result.drop(columns=["peptide"]).to_dict(orient="records")
+    for scalar_row, df_row in zip(scalar_records, df_records):
+        assert scalar_row == pytest.approx(df_row)
 
 
 def test_prediction_stages_share_model_inventory_without_sharing_policy():

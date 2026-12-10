@@ -4,8 +4,10 @@ Compute amino acid properties on any peptide column and use them in ranking expr
 
 ## Usage
 
+### On a DataFrame
+
 ```python
-from topiary.properties import add_peptide_properties
+from topiary import add_peptide_properties
 
 # Add all properties
 df = add_peptide_properties(df)
@@ -21,6 +23,20 @@ df = add_peptide_properties(df, peptide_column="wt_peptide", prefix="wt_")
 ```
 
 The function returns a copy — the original DataFrame is not modified.
+
+### On a single peptide
+
+For per-peptide hot paths (such as vaccine-peptide manufacturability scoring),
+call `peptide_properties` directly without constructing a single-row DataFrame:
+
+```python
+from topiary import peptide_properties
+
+props = peptide_properties("QAAAAAC", groups=["manufacturability"])
+# {'charge': 0.0, 'hydrophobicity': ..., 'c_terminal_cysteine': True, ...}
+
+wt_props = peptide_properties("AAAAAAA", include=["charge", "hydrophobicity"], prefix="wt_")
+```
 
 ## Named groups
 

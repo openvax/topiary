@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "5.127.0"
+__version__ = "5.128.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -198,6 +198,7 @@ if TYPE_CHECKING:
         MolecularWeight as MolecularWeight,
         add_peptide_properties as add_peptide_properties,
         available_properties as available_properties,
+        peptide_properties as peptide_properties,
     )
     from .sources import (
         best_protein_transcript as best_protein_transcript,
@@ -511,6 +512,7 @@ LAZY_EXPORTS = {
     'MolecularWeight': ('.properties', 'MolecularWeight'),
     'add_peptide_properties': ('.properties', 'add_peptide_properties'),
     'available_properties': ('.properties', 'available_properties'),
+    'peptide_properties': ('.properties', 'peptide_properties'),
     'Presentation': ('.ranking', 'Presentation'),
     'Processing': ('.ranking', 'Processing'),
     'Foreignness': ('.ranking', 'Foreignness'),
