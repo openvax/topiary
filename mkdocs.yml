@@ -24,6 +24,10 @@ theme:
 
 extra_css:
   - stylesheets/docs.css
+  - stylesheets/technical-report.css
+
+extra_javascript:
+  - javascripts/technical-report.js
 
 plugins:
   - search
@@ -39,6 +43,7 @@ validation:
 
 nav:
   - Home: index.md
+  - Technical Report: technical-report.md
   - Quickstart: quickstart.md
   - Command-line interface: cli.md
   - Guides:

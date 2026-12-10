@@ -1,0 +1,154 @@
+// Progressive enhancement for the online Topiary Technical Report so it mirrors the
+// academic PDF without altering docs/technical-report.md's markdown source.
+(() => {
+  const KICKER_RE = /^(Architecture|Methods|Results|Discussion|Back matter|Supplementary Information|Appendix\s+[A-Z])$/i;
+  const FIG_CAP_RE = /^(Figure\s+[A-Z]?\d+\.)\s*/;
+
+  function openLightbox(img) {
+    const overlay = document.createElement("div");
+    overlay.className = "wp-lightbox";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-label", img.alt || "Enlarged figure");
+
+    const inner = document.createElement("div");
+    inner.className = "wp-lightbox-inner";
+    const big = document.createElement("img");
+    big.src = img.currentSrc || img.src;
+    big.alt = img.alt || "";
+    inner.appendChild(big);
+    overlay.appendChild(inner);
+
+    function close() {
+      overlay.remove();
+      document.removeEventListener("keydown", onKey);
+    }
+    function onKey(ev) {
+      if (ev.key === "Escape") close();
+    }
+    overlay.addEventListener("click", close);
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(overlay);
+  }
+
+  function isSingleEmParagraph(el) {
+    if (!el || el.tagName !== "P") return false;
+    const meaningful = [...el.childNodes].filter(
+      n => n.nodeType !== Node.TEXT_NODE || n.textContent.trim() !== ""
+    );
+    return meaningful.length === 1 && meaningful[0].tagName === "EM";
+  }
+
+  function isTechnicalReportPage(article) {
+    if (location.pathname.includes("/technical-report")) return true;
+    const h1 = article.querySelector("h1");
+    return Boolean(h1 && h1.textContent.trim().startsWith("Topiary:"));
+  }
+
+  function enhance() {
+    const article = document.querySelector("article.md-content__inner");
+    if (!article) return;
+    if (!isTechnicalReportPage(article)) {
+      article.classList.remove("topiary-technical-report");
+      return;
+    }
+    if (article.dataset.wpEnhanced === "true") return;
+    article.dataset.wpEnhanced = "true";
+    article.classList.add("topiary-technical-report");
+
+    const h1 = article.querySelector("h1");
+    if (h1) {
+      const eyebrow = document.createElement("p");
+      eyebrow.className = "wp-eyebrow";
+      eyebrow.textContent = "LIVING TECHNICAL REPORT  ·  ARCHITECTURE, METHODS & BENCHMARKS";
+      h1.before(eyebrow);
+
+      const p1 = h1.nextElementSibling;
+      if (p1 && p1.tagName === "P") {
+        p1.classList.add("wp-subtitle");
+        let cursor = p1.nextElementSibling;
+        while (cursor && cursor.tagName === "P") {
+          if (/Download Technical Report PDF|Preprint PDF/i.test(cursor.textContent)) {
+            cursor.classList.add("wp-meta-bar");
+            break;
+          }
+          cursor = cursor.nextElementSibling;
+        }
+      }
+    }
+
+    const absH3 = article.querySelector("h3#abstract");
+    if (absH3) {
+      const box = document.createElement("section");
+      box.className = "wp-abstract";
+      absH3.before(box);
+      box.appendChild(absH3);
+      let cursor = box.nextElementSibling;
+      while (cursor && cursor.tagName === "P") {
+        const next = cursor.nextElementSibling;
+        box.appendChild(cursor);
+        cursor = next;
+      }
+    }
+
+    for (const h2 of [...article.querySelectorAll("h2")]) {
+      const nxt = h2.nextElementSibling;
+      if (isSingleEmParagraph(nxt) && KICKER_RE.test(nxt.textContent.trim())) {
+        const kicker = document.createElement("p");
+        kicker.className = "wp-kicker";
+        kicker.textContent = nxt.textContent.trim();
+        h2.before(kicker);
+        nxt.remove();
+      }
+    }
+
+    for (const p of [...article.querySelectorAll("p")]) {
+      const imgs = p.querySelectorAll("img");
+      if (imgs.length !== 1 || p.textContent.trim() !== "") continue;
+      const img = imgs[0];
+      const capP = p.nextElementSibling;
+      const fig = document.createElement("figure");
+      fig.className = "wp-figure";
+
+      const frame = document.createElement("div");
+      frame.className = "wp-figure-frame";
+      frame.title = "Click to zoom figure";
+      frame.appendChild(img);
+      frame.addEventListener("click", () => openLightbox(img));
+      fig.appendChild(frame);
+
+      if (isSingleEmParagraph(capP) && FIG_CAP_RE.test(capP.textContent.trim())) {
+        const cap = document.createElement("figcaption");
+        const em = capP.querySelector("em");
+        const html = em ? em.innerHTML : capP.innerHTML;
+        cap.innerHTML = html.replace(
+          FIG_CAP_RE,
+          '<strong class="wp-fig-label">$1</strong> '
+        );
+        fig.appendChild(cap);
+        capP.remove();
+      }
+      p.replaceWith(fig);
+    }
+
+    for (const p of [...article.querySelectorAll("p")]) {
+      const text = p.textContent.trim();
+      if (/^Table\s+[A-Z]?\d+\./.test(text) && p.querySelector("strong")) {
+        p.classList.add("wp-table-caption");
+      }
+    }
+    for (const wrap of [...article.querySelectorAll(".md-typeset__scrollwrap, table")]) {
+      const nxt = wrap.nextElementSibling;
+      if (isSingleEmParagraph(nxt) && !FIG_CAP_RE.test(nxt.textContent.trim())) {
+        nxt.classList.add("wp-table-note");
+      }
+    }
+  }
+
+  if (typeof document$ !== "undefined" && document$.subscribe) {
+    document$.subscribe(enhance);
+  } else if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", enhance);
+  } else {
+    enhance();
+  }
+})();
