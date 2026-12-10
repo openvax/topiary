@@ -1,11 +1,12 @@
 """Peptide-intrinsic amino-acid properties — charge, hydrophobicity,
 aromaticity, mass, and a handful of manufacturability /
 immunogenicity heuristics. Every property is a pure function of the
-peptide string and is implemented with vectorized pandas ops, so
-there are no external dependencies.
+peptide string, with no external dependencies.
 
-Two entry points:
+Three entry points:
 
+* :func:`peptide_properties` computes property values for a single
+  peptide string and returns a dict (no DataFrame allocation overhead).
 * :func:`add_peptide_properties` writes property values as new
   columns on a predictions DataFrame.
 * The module-level :class:`~topiary.ranking.PeptideProperty`
@@ -129,7 +130,7 @@ _DIFFICULT_NTERM = {"Q", "E", "C"}
 
 
 def _sum_lookup(peptide, table):
-    return sum(table.get(c, 0.0) for c in peptide)
+    return sum((table.get(c, 0.0) for c in peptide), 0.0)
 
 
 def _mean_lookup(peptide, table):
@@ -168,6 +169,80 @@ def _tcr_residues(peptide):
     return "".join(peptide[i] for i in positions if i < len(peptide))
 
 
+def _scalar_charge(peptide):
+    return _sum_lookup(peptide, _CHARGE)
+
+
+def _scalar_hydrophobicity(peptide):
+    return _mean_lookup(peptide, _KD_HYDRO)
+
+
+def _scalar_aromaticity(peptide):
+    return peptide.count("F") + peptide.count("W") + peptide.count("Y")
+
+
+def _scalar_molecular_weight(peptide):
+    # Sum of residue masses minus (n-1) water molecules lost in peptide bonds
+    return _sum_lookup(peptide, _MASS) - 18.015 * (len(peptide) - 1) if peptide else 0.0
+
+
+def _scalar_cysteine_count(peptide):
+    return peptide.count("C")
+
+
+def _scalar_max_7mer_hydrophobicity(peptide):
+    return _max_window_mean(peptide, _KD_HYDRO, 7)
+
+
+def _scalar_cterm_7mer_hydrophobicity(peptide):
+    return _mean_lookup(peptide[-7:], _KD_HYDRO)
+
+
+def _scalar_difficult_nterm(peptide):
+    return bool(peptide) and peptide[0] in _DIFFICULT_NTERM
+
+
+def _scalar_c_terminal_cysteine(peptide):
+    return peptide.endswith("C")
+
+
+def _scalar_c_terminal_proline(peptide):
+    return peptide.endswith("P")
+
+
+def _scalar_difficult_cterm(peptide):
+    return _scalar_c_terminal_cysteine(peptide) or _scalar_c_terminal_proline(peptide)
+
+
+def _scalar_n_terminal_asparagine(peptide):
+    return peptide.startswith("N")
+
+
+def _scalar_n_terminal_methionine(peptide):
+    return peptide.startswith("M")
+
+
+def _scalar_asp_pro_bonds(peptide):
+    return peptide.count("DP")
+
+
+def _scalar_tcr_charge(peptide):
+    residues = _tcr_residues(peptide)
+    return _sum_lookup(residues, _CHARGE) if residues else float("nan")
+
+
+def _scalar_tcr_aromaticity(peptide):
+    residues = _tcr_residues(peptide)
+    if not residues:
+        return float("nan")
+    return residues.count("F") + residues.count("W") + residues.count("Y")
+
+
+def _scalar_tcr_hydrophobicity(peptide):
+    residues = _tcr_residues(peptide)
+    return _mean_lookup(residues, _KD_HYDRO) if residues else float("nan")
+
+
 # ---------------------------------------------------------------------------
 # Property registry
 # ---------------------------------------------------------------------------
@@ -175,11 +250,11 @@ def _tcr_residues(peptide):
 # Each property: (column_name, compute_fn(peptides: pd.Series) -> pd.Series)
 
 def _compute_charge(peptides):
-    return peptides.apply(lambda p: _sum_lookup(p, _CHARGE))
+    return peptides.apply(_scalar_charge)
 
 
 def _compute_hydrophobicity(peptides):
-    return peptides.apply(lambda p: _mean_lookup(p, _KD_HYDRO))
+    return peptides.apply(_scalar_hydrophobicity)
 
 
 def _compute_aromaticity(peptides):
@@ -187,10 +262,7 @@ def _compute_aromaticity(peptides):
 
 
 def _compute_molecular_weight(peptides):
-    # Sum of residue masses minus (n-1) water molecules lost in peptide bonds
-    return peptides.apply(
-        lambda p: _sum_lookup(p, _MASS) - 18.015 * (len(p) - 1) if p else 0.0
-    )
+    return peptides.apply(_scalar_molecular_weight)
 
 
 def _compute_cysteine_count(peptides):
@@ -202,11 +274,11 @@ def _compute_instability_index(peptides):
 
 
 def _compute_max_7mer_hydrophobicity(peptides):
-    return peptides.apply(lambda p: _max_window_mean(p, _KD_HYDRO, 7))
+    return peptides.apply(_scalar_max_7mer_hydrophobicity)
 
 
 def _compute_cterm_7mer_hydrophobicity(peptides):
-    return peptides.apply(lambda p: _mean_lookup(p[-7:], _KD_HYDRO))
+    return peptides.apply(_scalar_cterm_7mer_hydrophobicity)
 
 
 def _compute_difficult_nterm(peptides):
@@ -241,22 +313,18 @@ def _compute_asp_pro_bonds(peptides):
 
 
 def _compute_tcr_charge(peptides):
-    return peptides.apply(
-        lambda p: _sum_lookup(r, _CHARGE) if (r := _tcr_residues(p)) else float("nan")
-    )
+    return peptides.apply(_scalar_tcr_charge)
 
 
 def _compute_tcr_aromaticity(peptides):
-    return peptides.apply(
-        lambda p: sum(1 for c in r if c in "FWY") if (r := _tcr_residues(p)) else float("nan")
-    )
+    return peptides.apply(_scalar_tcr_aromaticity)
 
 
 def _compute_tcr_hydrophobicity(peptides):
-    return peptides.apply(
-        lambda p: _mean_lookup(r, _KD_HYDRO) if (r := _tcr_residues(p)) else float("nan")
-    )
+    return peptides.apply(_scalar_tcr_hydrophobicity)
 
+
+_VALID_GROUPS = frozenset({"core", "manufacturability", "immunogenicity"})
 
 # Property name -> (compute function, groups it belongs to)
 _PROPERTIES = {
@@ -280,10 +348,111 @@ _PROPERTIES = {
     "tcr_hydrophobicity":        (_compute_tcr_hydrophobicity, {"immunogenicity"}),
 }
 
+_SCALAR_PROPERTIES = {
+    "charge":                    _scalar_charge,
+    "hydrophobicity":            _scalar_hydrophobicity,
+    "aromaticity":               _scalar_aromaticity,
+    "molecular_weight":          _scalar_molecular_weight,
+    "cysteine_count":            _scalar_cysteine_count,
+    "instability_index":         _instability_index,
+    "max_7mer_hydrophobicity":   _scalar_max_7mer_hydrophobicity,
+    "cterm_7mer_hydrophobicity": _scalar_cterm_7mer_hydrophobicity,
+    "difficult_nterm":           _scalar_difficult_nterm,
+    "difficult_cterm":           _scalar_difficult_cterm,
+    "c_terminal_cysteine":       _scalar_c_terminal_cysteine,
+    "c_terminal_proline":        _scalar_c_terminal_proline,
+    "n_terminal_asparagine":     _scalar_n_terminal_asparagine,
+    "n_terminal_methionine":     _scalar_n_terminal_methionine,
+    "asp_pro_bonds":             _scalar_asp_pro_bonds,
+    "tcr_charge":                _scalar_tcr_charge,
+    "tcr_aromaticity":           _scalar_tcr_aromaticity,
+    "tcr_hydrophobicity":        _scalar_tcr_hydrophobicity,
+}
+
+
+def _resolve_property_names(groups=None, include=None):
+    """Validate and expand property selection shared by scalar and DataFrame doors."""
+    if include is not None:
+        names = list(include)
+        bad = [n for n in names if n not in _PROPERTIES]
+        if bad:
+            raise ValueError(
+                f"Unknown properties: {bad}. "
+                f"Available: {sorted(_PROPERTIES.keys())}"
+            )
+        return names
+    if groups is not None:
+        group_set = set(groups)
+        bad_groups = sorted(group_set - _VALID_GROUPS)
+        if bad_groups:
+            raise ValueError(
+                f"Unknown groups: {bad_groups}. "
+                f"Available: core, manufacturability, immunogenicity"
+            )
+        return [
+            name for name, (_, prop_groups) in _PROPERTIES.items()
+            if prop_groups & group_set
+        ]
+    return list(_PROPERTIES.keys())
+
 
 def available_properties():
     """Return dict of property_name -> set of groups it belongs to."""
     return {name: groups for name, (_, groups) in _PROPERTIES.items()}
+
+
+def peptide_properties(
+    peptide,
+    groups=None,
+    include=None,
+    prefix="",
+):
+    """Compute amino acid properties for a single peptide sequence.
+
+    Scalar counterpart to :func:`add_peptide_properties` for per-peptide
+    call sites (for example, vaccine-peptide manufacturability scoring)
+    that need the same property definitions without allocating a
+    single-row DataFrame.
+
+    Parameters
+    ----------
+    peptide : str
+        Peptide amino acid sequence. An empty string returns ``0.0`` /
+        ``0`` / ``False`` for biophysical and manufacturability
+        properties and ``NaN`` for MHC-I TCR-facing properties, matching
+        :func:`add_peptide_properties`.
+    groups : iterable of str, optional
+        Named property groups: ``"core"``, ``"manufacturability"``,
+        ``"immunogenicity"``. If ``None`` and ``include`` is ``None``,
+        computes all registered properties.
+    include : iterable of str, optional
+        Specific property names to compute. Overrides ``groups``.
+    prefix : str, optional
+        Prefix for output dictionary keys (e.g. ``"wt_"`` for WT
+        peptides).
+
+    Returns
+    -------
+    dict[str, float | int | bool]
+        Mapping from ``prefix + property_name`` to its scalar value.
+
+    Raises
+    ------
+    TypeError
+        If ``peptide`` is not a ``str``.
+    ValueError
+        If ``include`` names an unknown property or ``groups`` names an
+        unknown group.
+    """
+    if not isinstance(peptide, str):
+        raise TypeError(
+            f"peptide must be a str, got {type(peptide).__name__}. "
+            "For a DataFrame of peptides, use add_peptide_properties()."
+        )
+    names = _resolve_property_names(groups=groups, include=include)
+    if prefix:
+        return {prefix + name: _SCALAR_PROPERTIES[name](peptide) for name in names}
+    return {name: _SCALAR_PROPERTIES[name](peptide) for name in names}
 
 
 def add_peptide_properties(
@@ -324,28 +493,7 @@ def add_peptide_properties(
             f"Available: {sorted(df.columns)}"
         )
 
-    if include is not None:
-        names = include
-        bad = [n for n in names if n not in _PROPERTIES]
-        if bad:
-            raise ValueError(
-                f"Unknown properties: {bad}. "
-                f"Available: {sorted(_PROPERTIES.keys())}"
-            )
-    elif groups is not None:
-        group_set = set(groups)
-        bad_groups = sorted(group_set - {"core", "manufacturability", "immunogenicity"})
-        if bad_groups:
-            raise ValueError(
-                f"Unknown groups: {bad_groups}. "
-                f"Available: core, manufacturability, immunogenicity"
-            )
-        names = [
-            name for name, (_, prop_groups) in _PROPERTIES.items()
-            if prop_groups & group_set
-        ]
-    else:
-        names = list(_PROPERTIES.keys())
+    names = _resolve_property_names(groups=groups, include=include)
 
     df = df.copy()
     peptides = df[peptide_column]
