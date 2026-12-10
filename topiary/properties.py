@@ -31,10 +31,6 @@ already materialized them, reference the columns directly through
 :class:`~topiary.Column`.
 """
 
-from .ranking.nodes import PeptideProperty
-
-
-
 # ---------------------------------------------------------------------------
 # Amino acid property tables
 # ---------------------------------------------------------------------------
@@ -369,6 +365,10 @@ def add_peptide_properties(
 
 
 def _singleton(name):
+    # Imported after _PROPERTIES is defined so cold-importing topiary.properties
+    # before topiary.ranking does not trigger a circular import (#671).
+    from .ranking.nodes import PeptideProperty
+
     return PeptideProperty(name, _PROPERTIES[name][0])
 
 
