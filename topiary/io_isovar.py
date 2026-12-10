@@ -970,12 +970,21 @@ def fragments_from_variants(
                 f"without one there is no isovar run to configure. Drop "
                 f"them, or pass the alignment file."
             )
-        effects = _effects_for(
-            variants,
-            germline=germline,
-            phase_resolver=phase_resolver,
-            annotate_noncanonical_coding=annotate_noncanonical_coding,
-            cryptic_splice_policy=cryptic_splice_policy,
+        effects = (
+            _effects_for(
+                variants,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
+            )
+            if (
+                germline is not None
+                or phase_resolver is not None
+                or annotate_noncanonical_coding
+                or cryptic_splice_policy is not None
+            )
+            else _effects_for(variants)
         )
         return _labelled(fragments_from_effects(
             effects,
@@ -1068,12 +1077,21 @@ def fragments_from_variants(
 
     if unsupported and allow_reference_fallback:
         fallback_variants = [v for v in unsupported if v is not None]
-        fallback_effects = _effects_for(
-            fallback_variants,
-            germline=germline,
-            phase_resolver=phase_resolver,
-            annotate_noncanonical_coding=annotate_noncanonical_coding,
-            cryptic_splice_policy=cryptic_splice_policy,
+        fallback_effects = (
+            _effects_for(
+                fallback_variants,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
+            )
+            if (
+                germline is not None
+                or phase_resolver is not None
+                or annotate_noncanonical_coding
+                or cryptic_splice_policy is not None
+            )
+            else _effects_for(fallback_variants)
         )
         fragments.extend(fragments_from_effects(
             fallback_effects,
