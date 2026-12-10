@@ -31,45 +31,30 @@ Before telling the user a change is "complete":
 - `./test.sh` — pytest (with coverage where configured)
 - `./deploy.sh` — takes no arguments. Reads `topiary.__version__`, refuses an already-released version, then lint → test → build → twine upload → tag → push the tag.
 
-## Two doors, one answer
+## Prefer one canonical API (test parity when shapes genuinely differ)
 
-**When two callables answer the same question, a test must drive both.**
-A test that exercises one door can never see a divergence; only a test
-that runs the pair through the same battery can.
+**Prefer one obvious way to do each thing.** Don't add a second entry point
+(a duplicate free function alongside a method, or a thin alias) when one
+canonical function or method covers the use case.
 
-This has now happened four times in one release cycle:
+Only keep multiple entry points when the input/output shape or format genuinely
+differs — for example, Python DSL vs. string DSL, scalar vs. DataFrame
+(`peptide_properties` vs. `add_peptide_properties`), TSV vs. CSV, or RNA vs.
+DNA evidence.
 
-- `attach_rna_evidence` let pandas align a misaligned Series (all-null
-  column); `attach_dna_evidence` assigned positionally (misaligned
-  column). Silent, and in opposite directions.
-- The same pair applied omit-not-null on the DNA side two releases
-  before the RNA side.
-- pVACseq's aggregated and all-epitopes branches attached read evidence
-  under different vocabularies.
-- `CachedPredictor.concat` raises on any duplicate key while the
-  constructor accepts contradictory rows silently (topiary#231).
+When multiple entry points *must* coexist:
 
-Every one passed review and passed its own tests.
-
-So:
-
-- **Register the pair.** `tests/test_twin_conformance.py` holds a `TWINS`
-  table of callables that must agree, with a map between argument names
-  that differ legitimately (`overlapping` vs `depth`). Writing a function
-  that answers a question an existing function already answers — an
-  assay variant, a format branch, a second constructor — means adding a
-  row, not trusting the next reviewer.
-- **Assert on the pair, not the member.** "Both refuse it or neither
-  does" catches divergence even where neither behaviour is obviously
-  wrong on its own. The harness found a fifth divergence on its first
-  run.
-- **Prefer one implementation where the shapes allow it.** A shared
-  helper both must route through (`_aligned`) removes an axis
-  permanently. Where the call shapes genuinely differ — `concat` versus
-  a constructor — the conformance test is the only available guard.
-- **Renames are prose changes too.** A mechanical rename across a repo
-  will rewrite comments that make claims about the *old* name, inverting
-  them. Read the prose hunks of a rename diff; tests cannot see them.
+- **Share one implementation.** Route both entry points through the same helper
+  (e.g. `_aligned`, `_resolve_property_names`) so they cannot drift.
+- **Test them together.** `tests/test_api_consistency.py` runs equivalent entry
+  points through the same inputs and edge cases (including error handling: both
+  reject invalid input or neither does). Testing each entry point only in
+  isolation has repeatedly missed subtle divergences (`attach_rna_evidence` vs.
+  `attach_dna_evidence`, pVACseq aggregated vs. all-epitopes branches, and
+  `CachedPredictor` vs. `CachedPredictor.concat` in topiary#231).
+- **Check prose on renames.** Mechanical renames can rewrite comments that
+  referred to the old name and invert their meaning; review comment/docstring
+  hunks manually.
 
 ## Test the whole, not the parts
 

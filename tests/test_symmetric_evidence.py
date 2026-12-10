@@ -430,7 +430,7 @@ def test_both_attach_functions_refuse_a_misaligned_series_identically():
 
 def test_a_bare_sequence_is_positional_on_both_sides():
     """No index to honour, so position is the only reading -- and the
-    twins must agree on it."""
+    both RNA and DNA helpers must agree on it."""
     from topiary.evidence import attach_rna_evidence
 
     df = pd.DataFrame({"x": [1, 2]}, index=[10, 11])

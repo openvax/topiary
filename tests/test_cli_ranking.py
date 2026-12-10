@@ -353,8 +353,8 @@ def test_sort_direction_auto_raw_lower_is_better_column_sorts_ascending(column):
     ],
 )
 def test_bare_rank_column_and_scoped_dsl_field_sort_the_same_way(bare, scoped):
-    # Two doors onto one column: the bare name parses to a Column, the
-    # dotted form to a scoped Field.  Both must order the rows alike.
+    # Consistency check: the bare name parses to a Column and the
+    # dotted form to a scoped Field; both must order the rows alike.
     frame = _frame_with_column(bare)
     orders = []
     for expression in [bare, scoped]:

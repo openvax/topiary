@@ -89,7 +89,7 @@ RNA_DEPTH_X_SOURCE_VAF = "rna_depth_x_source_vaf"
 
 #: DNA depth x DNA VAF, rounded — arithmetic, not counted.
 #:
-#: The DNA twin of :data:`RNA_DEPTH_X_VAF`. Kept as a separate term
+#: The DNA counterpart of :data:`RNA_DEPTH_X_VAF`. Kept as a separate term
 #: rather than reusing the RNA one so that a row naming its derivation
 #: also names its assay: a caller reading ``rna_depth_x_vaf`` in a
 #: ``dna_evidence_method`` column would have no way to tell a mislabelled
@@ -368,7 +368,7 @@ def _aligned(values, index, argument):
     opposite directions: a Series whose index did not match the frame
     was aligned by pandas on the RNA side (yielding an all-null column)
     and assigned positionally on the DNA side (yielding a misaligned
-    one). Both lose data without saying so, and twins that answer the
+    one). Both lose data without saying so, and counterparts that answer the
     same question differently are worse than either answer.
 
     So: an already-aligned Series passes through, a bare sequence is
@@ -641,7 +641,7 @@ def attach_dna_evidence(
 ) -> pd.DataFrame:
     """Write the DNA-evidence columns onto *df*, naming the derivation.
 
-    The DNA twin of :func:`attach_rna_evidence`, deliberately the same
+    The DNA counterpart of :func:`attach_rna_evidence`, deliberately the same
     shape: ``n_dna_alt`` / ``n_dna_ref`` / ``n_dna_overlapping`` /
     ``dna_vaf`` / ``dna_evidence_subject`` / ``dna_evidence_method``.
     A caller who has written a filter against RNA depth can write the

@@ -12,14 +12,14 @@ from topiary import (
 )
 from topiary.cli.script import main
 from tests.test_cached_protein_scan_context import _covering_cache, _row, PEPTIDE
-from tests.test_twin_conformance import CACHE_MISS_PREDICTION_TWINS
+from tests.test_api_consistency import CACHE_MISS_PREDICTION_PATHS
 
 MISSING = "AAAAAAAAA"
 
 
-@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_TWINS)
+@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_PATHS)
 @pytest.mark.parametrize("missing", [MISSING, "XACDEFGHI"])
-def test_strict_and_reporting_policies_drive_both_prediction_doors(door, missing):
+def test_strict_and_reporting_policies_drive_both_prediction_paths(door, missing):
     inputs = {"covered": PEPTIDE, "missing": missing, "also_covered": PEPTIDE}
     model = _covering_cache([PEPTIDE])
     strict = TopiaryPredictor(models=[model], raise_on_error=False, protein_x_policy="allow")
@@ -38,7 +38,7 @@ def test_strict_and_reporting_policies_drive_both_prediction_doors(door, missing
     assert missing in failure["message"]
 
 
-@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_TWINS)
+@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_PATHS)
 def test_other_models_still_score_the_missing_input_and_reports_do_not_leak_between_calls(door):
     first = _covering_cache([PEPTIDE])
     second = _covering_cache([PEPTIDE, MISSING], prediction_method_name="other", predictor_version="1")
@@ -91,7 +91,7 @@ def test_one_covered_prediction_cannot_hide_a_missing_kind_or_genotype(dimension
         assert "HLA-C*07:01" in failures[0]["message"]
 
 
-@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_TWINS)
+@pytest.mark.parametrize("door", CACHE_MISS_PREDICTION_PATHS)
 def test_all_missing_returns_no_fabricated_predictions_and_reports_every_input(door):
     failures = []
     predictor = TopiaryPredictor(models=[_covering_cache([PEPTIDE])], cache_miss_handler=failures.append)

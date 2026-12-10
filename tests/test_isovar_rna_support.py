@@ -6,7 +6,7 @@ import pytest
 
 from topiary import normalize_isovar_rna_support
 from .test_isovar_hypotheses import hypothesis_export
-from .test_twin_conformance import ISOVAR_RNA_SUPPORT_TWINS
+from .test_api_consistency import ISOVAR_RNA_SUPPORT_PATHS
 
 
 def support_record():
@@ -52,7 +52,7 @@ def test_reader_pair_rejects_the_same_invalid_support(fault):
                        unknown_library_reads=0, read_ids=[], fragment_ids=[], label_statuses={})
     elif fault == "not_mapping":
         support = False
-    for reader in ISOVAR_RNA_SUPPORT_TWINS:
+    for reader in ISOVAR_RNA_SUPPORT_PATHS:
         with pytest.raises(ValueError):
             reader(support)
 
@@ -64,7 +64,7 @@ def test_reader_pair_accepts_the_same_incomplete_label_measurement(legacy):
         support["segments"] = support.pop("reads")
         support["segment_ids"] = support.pop("read_ids")
     before = deepcopy(support)
-    (protein,) = [reader(support) for reader in ISOVAR_RNA_SUPPORT_TWINS]
+    (protein,) = [reader(support) for reader in ISOVAR_RNA_SUPPORT_PATHS]
     row = protein.df.iloc[0]
     expected = normalize_isovar_rna_support(support)
     for field in ("reads", "fragments", "umis", "cells", "umis_complete", "cells_complete",

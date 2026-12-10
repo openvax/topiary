@@ -10,7 +10,7 @@ from topiary import (
     evaluate_selection_policy, policy_coverage, replay_selection_policy, summarize_policy_coverage,
 )
 from .test_candidate_tables import source
-from .test_twin_conformance import DELIMITED_IO_TWINS
+from .test_api_consistency import DELIMITED_IO_PATHS
 
 
 KEYS = ["prediction_id", "peptide", "allele"]
@@ -163,7 +163,7 @@ def test_unknown_included_filter_is_not_fully_assessable():
     assert comparison.df.assessment_set.tolist() == ["both", "neither"]
 
 
-@pytest.mark.parametrize("suffix,writer,_,reader", DELIMITED_IO_TWINS)
+@pytest.mark.parametrize("suffix,writer,_,reader", DELIMITED_IO_PATHS)
 def test_coverage_and_comparison_roundtrip_replay(tmp_path, suffix, writer, _, reader):
     evaluated = evaluation()
     requested = requests(evaluated)
@@ -219,8 +219,8 @@ def short_context_inputs():
 @pytest.mark.parametrize("values", [(0., np.nan), (2., 3.)])
 @pytest.mark.parametrize("filtered", [False, True])
 def test_report_and_comparison_share_assessability(values, filtered):
-    from .test_twin_conformance import POLICY_COVERAGE_TWINS
-    report, compare = POLICY_COVERAGE_TWINS
+    from .test_api_consistency import POLICY_COVERAGE_PATHS
+    report, compare = POLICY_COVERAGE_PATHS
     evaluated = evaluation(values=values)
     if filtered:
         evaluated = evaluation(values=values, policy=replace(evaluated.policy, filter_by="n_rna_alt > 10"))

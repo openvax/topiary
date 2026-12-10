@@ -11,7 +11,7 @@ from topiary import (
     replay_selection_policy, resolve_selection_policy, select_policy_representatives,
 )
 from .test_candidate_tables import source
-from .test_twin_conformance import DELIMITED_IO_TWINS
+from .test_api_consistency import DELIMITED_IO_PATHS
 
 
 BINDING = SelectionCriterion("binding", "affinity.value < 500", "eligibility")
@@ -32,7 +32,7 @@ def test_reusable_binding_and_opt_in_processing_change_only_referencing_policy(t
     assert select_policy_representatives(changed, candidate_keys=["peptide", "allele"]).peptide.iloc[0] == "GILGFVFTL"
     assert baseline.audit.query("criterion == 'processing'").status.eq("not_evaluated").all()
     assert changed.audit.query("criterion == 'processing'").status.eq("value").all()
-    for suffix, writer, _, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, _, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("criteria." + suffix)
         writer(changed.evidence, path)
         restored = replay_selection_policy(reader(path))
@@ -177,7 +177,7 @@ def test_representative_choice_runtime_keys_and_audit_rationale_survive_reload(t
     assert evaluation.audit.representative_reason.str.contains("ordered keys").all()
     record = evaluation.evidence.extra["policy_evaluation"]["representative_selection"]
     assert record["candidate_keys"] == ["peptide", "allele"] and record["strata"] == []
-    for suffix, writer, _, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, _, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("choice." + suffix)
         writer(evaluation.evidence, path)
         reloaded = reader(path)

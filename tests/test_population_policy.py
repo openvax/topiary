@@ -8,10 +8,10 @@ from topiary import (
     Affinity, Column, EvalContext, ordinal_rank, apply_sort,
 )
 from .test_candidate_tables import source
-from .test_twin_conformance import POPULATION_TWINS
+from .test_api_consistency import POPULATION_PATHS
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 def test_occurrence_population_not_prediction_rows(run):
     frame = source(n_rna_alt=[4., 16.]).df
     repeated = pd.concat([frame, frame.iloc[:1]], ignore_index=True)
@@ -21,7 +21,7 @@ def test_occurrence_population_not_prediction_rows(run):
     assert run(Affinity.value.dense_rank(), ctx).tolist() == [1., 2.]
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 @pytest.mark.parametrize('bottom,expected', [(False, [1., np.nan]), (True, [1., 2.])])
 def test_explicit_missing_ranks(run, bottom, expected):
     ctx = EvalContext(source(values=(50., np.nan)).df)
@@ -29,7 +29,7 @@ def test_explicit_missing_ranks(run, bottom, expected):
     assert run(Column('optional').fillna(1), ctx).tolist() == [1., 1.]
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 def test_lexicographic_ties_and_text(run):
     frame = source(values=(50., 50.), gene=['Z', 'A']).df
     expression = ordinal_rank(Affinity.value, Column('gene'))
@@ -39,7 +39,7 @@ def test_lexicographic_ties_and_text(run):
     assert run(expression, EvalContext(frame)).tolist() == [1., 1.]
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 @pytest.mark.parametrize('expression', [Column('n_rna_alt').population_max(),
                                        Column('n_rna_alt').dense_rank(),
                                        ordinal_rank(Column('n_rna_alt'))])
@@ -49,7 +49,7 @@ def test_multiple_named_samples_require_separate_partitions(run, expression):
         run(expression, EvalContext(frame))
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 def test_fill_preserves_conflict_checks(run):
     frame = source().df
     frame = pd.concat([frame, frame.iloc[:1].assign(n_rna_alt=999)], ignore_index=True)
@@ -71,7 +71,7 @@ def test_population_max_all_missing_and_empty():
         assert node.eval(ctx).empty
 
 
-@pytest.mark.parametrize('run', POPULATION_TWINS)
+@pytest.mark.parametrize('run', POPULATION_PATHS)
 def test_optional_column_still_validates_other_references(run):
     frame = source().df
     node = Column('optional').fillna(1) + Column('n_rna_alt')

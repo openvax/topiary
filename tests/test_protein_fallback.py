@@ -223,8 +223,8 @@ def test_empty_and_short_inputs_never_infer():
 
 @pytest.mark.parametrize("change", ["method", "version"])
 def test_contextual_fallback_doors_check_every_response(change):
-    from .test_twin_conformance import CONTEXTUAL_FALLBACK_TWINS
-    for door in CONTEXTUAL_FALLBACK_TWINS:
+    from .test_api_consistency import CONTEXTUAL_FALLBACK_PATHS
+    for door in CONTEXTUAL_FALLBACK_PATHS:
         cache, model = filled_cache()
         door(cache, "ELAGIGILT")
         before = cache.to_dataframe()

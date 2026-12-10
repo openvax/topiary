@@ -13,7 +13,7 @@ from topiary import (
     read_tsv,
     self_matches_in_windows,
 )
-from .test_twin_conformance import ATTACH_SELF_EVIDENCE_TWINS, SELF_MATCH_TWINS, SELF_WINDOW_TWINS
+from .test_api_consistency import ATTACH_SELF_EVIDENCE_PATHS, SELF_MATCH_PATHS, SELF_WINDOW_PATHS
 
 
 def reference():
@@ -35,7 +35,7 @@ def predictions():
                  prediction_method_name="synthetic", predictor_version=None) for value in [0., 50.]]
 
 
-@pytest.mark.parametrize("search", SELF_MATCH_TWINS)
+@pytest.mark.parametrize("search", SELF_MATCH_PATHS)
 def test_all_origins_and_candidate_sequences_are_retained(search):
     result = search(reference(), ["SIINFEKL", "SIINFEKL"], max_mismatches=1, excluded_gene_ids={"CTA"})
     assert result.df.self_peptide.tolist() == ["SIINFEKL", "SIINFEKL", "SIINFEKM"] * 2
@@ -47,7 +47,7 @@ def test_all_origins_and_candidate_sequences_are_retained(search):
     assert result.df.self_match_id.nunique() == 3
 
 
-@pytest.mark.parametrize("search", SELF_WINDOW_TWINS)
+@pytest.mark.parametrize("search", SELF_WINDOW_PATHS)
 def test_window_and_direct_exact_queries_agree(search):
     result = search(reference(), ["SIINFEKL", "AAAAAAAA", "SIINFEKL"], excluded_gene_ids={"CTA"})
     assert result.df.self_gene_id.isna().tolist() == [False, False, True, False, False]
@@ -220,7 +220,7 @@ def test_bundle_origin_roles_drive_self_in_scope_and_roundtrip(tmp_path):
     assert restored.extra == default_res.extra
 
 
-@pytest.mark.parametrize("attach", ATTACH_SELF_EVIDENCE_TWINS)
+@pytest.mark.parametrize("attach", ATTACH_SELF_EVIDENCE_PATHS)
 def test_attach_self_evidence_preserves_tiers_roles_and_strict_allele_matching(tmp_path, attach):
     from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
 

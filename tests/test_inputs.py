@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 from topiary import iter_fasta_records
-from .test_twin_conformance import FASTA_INPUT_TWINS
+from .test_api_consistency import FASTA_INPUT_PATHS
 
 from topiary.inputs import (
     exclude_by,
@@ -130,7 +130,7 @@ def test_fasta_inputs_share_malformed_record_errors(tmp_path, contents):
     path = tmp_path / "invalid.fa"
     path.write_text(contents)
     errors = []
-    for _, reader in FASTA_INPUT_TWINS:
+    for _, reader in FASTA_INPUT_PATHS:
         with pytest.raises(ValueError) as error:
             reader(path)
         errors.append(str(error.value))
@@ -142,7 +142,7 @@ def test_fasta_inputs_share_malformed_record_errors(tmp_path, contents):
 def test_fasta_inputs_accept_the_same_record_shapes(tmp_path, contents):
     path = tmp_path / "valid.fa"
     path.write_text(contents)
-    results = {name: reader(path) for name, reader in FASTA_INPUT_TWINS}
+    results = {name: reader(path) for name, reader in FASTA_INPUT_PATHS}
     assert results["proteins"] == results["peptides"] == dict(results["records"])
     assert results["self_proteome"].n_reference_peptides == 0  # all shorter than 8
 

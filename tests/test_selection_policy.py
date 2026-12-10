@@ -14,7 +14,7 @@ from topiary import (
     resolve_selection_policy, rank_with_policy,
 )
 from .test_candidate_tables import source
-from .test_twin_conformance import SELECTION_POLICY_TWINS, POLICY_MAPPING_TWINS
+from .test_api_consistency import SELECTION_POLICY_PATHS, POLICY_MAPPING_PATHS
 
 
 def test_definition_is_immutable_and_file_preserves_every_setting(tmp_path):
@@ -127,7 +127,7 @@ default_versions: []
     write_selection_policy(policy, path)
     for decode in (json.loads, yaml.safe_load):
         definition = decode(path.read_text())
-        for resolve in POLICY_MAPPING_TWINS:
+        for resolve in POLICY_MAPPING_PATHS:
             restored = resolve(definition)
             assert restored.to_dict() == policy.to_dict()
             assert restored.sha256 == read_selection_policy(path).sha256
@@ -139,13 +139,13 @@ def test_saved_complete_defaults_survive_changed_constructor_defaults(monkeypatc
     saved = SelectionPolicy("frozen-v1", "affinity.value").to_dict()
     monkeypatch.setattr(SelectionPolicy.__init__, "__defaults__", (None, True, "best", (), None, None, None, None, (), (), "exclude"))
     assert SelectionPolicy("new-defaults", "affinity.value").ascending is True
-    for resolve in POLICY_MAPPING_TWINS:
+    for resolve in POLICY_MAPPING_PATHS:
         assert resolve(saved).to_dict() == saved
 
 
 def test_derivation_and_execution_provenance_are_distinct_and_detached(tmp_path):
     from topiary import __version__
-    from .test_twin_conformance import DELIMITED_IO_TWINS
+    from .test_api_consistency import DELIMITED_IO_PATHS
 
     original = source(predictor_version=None)
     original.topiary_version = "historical"
@@ -161,7 +161,7 @@ def test_derivation_and_execution_provenance_are_distinct_and_detached(tmp_path)
     assert record["execution"]["topiary_version"] == __version__
     assert record["execution"]["prediction_inventory"][0]["predictor_version"] is None
     assert "execution" not in policy.to_dict()
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("ranked." + suffix)
         writer(ranked, path)
         assert reader(path).extra["selection_policy"] == record
@@ -197,7 +197,7 @@ def test_profile_and_direct_ranker_agree(case, settings):
     evidence = combine_sources(inputs, sample_name="patient")
     original = evidence.df.copy(deep=True)
     profile = SelectionPolicy("test-v1", "affinity.value", **settings)
-    direct, replay = SELECTION_POLICY_TWINS
+    direct, replay = SELECTION_POLICY_PATHS
     calls = (lambda: direct(evidence, profile.score_by, **settings),
              lambda: replay(evidence, profile).df)
     outputs, errors = [], []
@@ -222,7 +222,7 @@ def test_profile_model_and_version_selections_change_results():
         source(values=(800., 20.), prediction_method_name="alternative").df,
     ], ignore_index=True)
     evidence = combine_sources({"one": TopiaryResult(rows)}, sample_name="patient")
-    direct, replay = SELECTION_POLICY_TWINS
+    direct, replay = SELECTION_POLICY_PATHS
     orders = []
     for method, version in (("original", "1"), ("original", "2"), ("alternative", "1")):
         settings = dict(ascending=True, default_methods={"affinity": method},

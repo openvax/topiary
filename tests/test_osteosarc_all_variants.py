@@ -215,7 +215,7 @@ def test_every_literal_allele_has_a_checked_rna_and_consumer_outcome(entry, all_
         read_fragments, read_tsv, write_fragments, TopiaryResult,
     )
     from .osteosarc_all_helpers import strip_isovar_1105_provenance, validate_rna_protein
-    from .test_twin_conformance import ISOVAR_RESULT_TWINS
+    from .test_api_consistency import ISOVAR_RESULT_PATHS
 
     genome, models = all_variant_reference
     variant = audit_variant(entry, genome)
@@ -225,7 +225,7 @@ def test_every_literal_allele_has_a_checked_rna_and_consumer_outcome(entry, all_
                        protein_context_peptide_length=25, variant_sequence_assembly=True))
     with pysam.AlignmentFile(bam_path) as bam:
         result, = isovar.run_isovar([variant], bam, **options)
-    describe, adapt = ISOVAR_RESULT_TWINS
+    describe, adapt = ISOVAR_RESULT_PATHS
     observed = describe(result)
     diagnostic_fragment = adapt(result)
     assert bool(diagnostic_fragment) == bool(observed["protein_sequence"])

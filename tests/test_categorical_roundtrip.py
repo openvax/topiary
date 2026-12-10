@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from topiary import Column, EvalContext, parse
-from .test_twin_conformance import DSL_RENDER_TWINS
+from .test_api_consistency import DSL_RENDER_PATHS
 
 
 def frame(values, column="label"):
@@ -21,7 +21,7 @@ def frame(values, column="label"):
 def assert_same(node, df, preserve_unknown=False):
     context = EvalContext(df, preserve_unknown=preserve_unknown)
     expected = node.eval(context)
-    for render in DSL_RENDER_TWINS:
+    for render in DSL_RENDER_PATHS:
         text = render(node)
         restored = parse(text)
         pd.testing.assert_series_equal(restored.eval(context), expected, check_exact=True)

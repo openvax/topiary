@@ -4,10 +4,10 @@ import pytest
 
 from .common import eq_
 from .data import data_path
-from .test_twin_conformance import GTF_FPKM_TWINS
+from .test_api_consistency import GTF_FPKM_PATHS
 
 
-@pytest.mark.parametrize("name,reader", GTF_FPKM_TWINS, ids=[name for name, _ in GTF_FPKM_TWINS])
+@pytest.mark.parametrize("name,reader", GTF_FPKM_PATHS, ids=[name for name, _ in GTF_FPKM_PATHS])
 def test_load_stringtie_gtf_transcripts(name, reader):
     transcript_fpkms = reader(
         data_path("B16-StringTie-chr1-subset.gtf")

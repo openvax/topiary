@@ -15,7 +15,7 @@ from topiary.io import (
 )
 from topiary.wide import to_wide
 from topiary import TopiaryResult
-from .test_twin_conformance import DELIMITED_IO_TWINS
+from .test_api_consistency import DELIMITED_IO_PATHS
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +222,7 @@ def _sample_long_df_with_version_state(version_state):
 @pytest.mark.parametrize("wide", [False, True])
 @pytest.mark.parametrize("call_style", ["dataframe", "result-function", "result-method"])
 @pytest.mark.parametrize("dtype", [object, "string", "category"])
-def test_flank_io_twins_preserve_known_empty_and_unknown_context(tmp_path, wide, call_style, dtype):
+def test_flank_io_formats_preserve_known_empty_and_unknown_context(tmp_path, wide, call_style, dtype):
     values = ["", "AAA", None, pd.NA, np.nan, "NA", "<NA>", r"\N", r"\\tail", r"\<NA>"]
     frame = pd.concat([_sample_long_df().iloc[[0]]] * len(values), ignore_index=True)
     frame["row_id"] = range(len(frame))
@@ -232,7 +232,7 @@ def test_flank_io_twins_preserve_known_empty_and_unknown_context(tmp_path, wide,
     frame.index = [7] * len(frame)
     original = frame.copy(deep=True)
     results = []
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         result = TopiaryResult(frame, extra={"keep": "annotation"})
         if wide:
             result = result.to_wide()
@@ -269,8 +269,8 @@ def test_flank_io_twins_preserve_known_empty_and_unknown_context(tmp_path, wide,
     pd.testing.assert_frame_equal(frame, original)
 
 
-def test_flank_io_twins_keep_legacy_blank_cells_unknown(tmp_path):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_flank_io_formats_keep_legacy_blank_cells_unknown(tmp_path):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         sep = "\t" if suffix == "tsv" else ","
         path = tmp_path / ("legacy-flanks." + suffix)
         path.write_text(sep.join(["peptide", "n_flank", "c_flank"]) + "\n"
@@ -282,7 +282,7 @@ def test_flank_io_twins_keep_legacy_blank_cells_unknown(tmp_path):
 
 @pytest.mark.parametrize("call_style", ["dataframe", "result-function", "result-method"])
 @pytest.mark.parametrize("dtype", [object, "string", "category"])
-def test_literal_text_io_twins_preserve_ids_missingness_and_numeric_values(tmp_path, call_style, dtype):
+def test_literal_text_io_formats_preserve_ids_missingness_and_numeric_values(tmp_path, call_style, dtype):
     values = ["001", "NA", "NULL", "", None, pd.NA, "<NA>", r"\<NA>", r"\tail", "1e10"]
     frame = pd.DataFrame({
         "sample_name": pd.Series(values, dtype=dtype),
@@ -290,7 +290,7 @@ def test_literal_text_io_twins_preserve_ids_missingness_and_numeric_values(tmp_p
         "row_id": range(len(values)),
     })
     original = frame.copy(deep=True)
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("literal-text." + suffix)
         result = TopiaryResult(frame)
         if call_style == "dataframe":
@@ -324,18 +324,18 @@ def test_literal_text_io_twins_preserve_ids_missingness_and_numeric_values(tmp_p
     {"version": "escaped-v1", "columns": ["sample_name", "sample_name"]},
     {"version": "escaped-v1", "columns": ["absent"]},
 ])
-def test_literal_text_io_twins_refuse_malformed_declarations(tmp_path, encoding):
+def test_literal_text_io_formats_refuse_malformed_declarations(tmp_path, encoding):
     import json
 
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("invalid-text." + suffix)
         path.write_text("#topiary_text_encoding=json:" + json.dumps(encoding) + "\nsample_name\n001\n")
         with pytest.raises(ValueError, match="[Tt]ext encoding"):
             reader(path)
 
 
-def test_literal_text_io_twins_keep_unmarked_files_under_legacy_inference(tmp_path):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_literal_text_io_formats_keep_unmarked_files_under_legacy_inference(tmp_path):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         sep = "\t" if suffix == "tsv" else ","
         path = tmp_path / ("legacy-text." + suffix)
         path.write_text(sep.join(["sample_name", "sequence"]) + "\n" + sep.join(["001", "NA"]) + "\n")
@@ -355,8 +355,8 @@ _JSON_CELLS = [
 ]
 
 
-def test_json_io_twins_keep_all_missing_declared_cells(tmp_path):
-    for suffix, _, _, reader in DELIMITED_IO_TWINS:
+def test_json_io_formats_keep_all_missing_declared_cells(tmp_path):
+    for suffix, _, _, reader in DELIMITED_IO_PATHS:
         sep = "\t" if suffix == "tsv" else ","
         path = tmp_path / ("missing-json." + suffix)
         path.write_text(
@@ -370,14 +370,14 @@ def test_json_io_twins_keep_all_missing_declared_cells(tmp_path):
 
 
 @pytest.mark.parametrize("call_style", ["dataframe", "result-function", "result-method"])
-def test_json_io_twins_round_trip_dicts_lists_and_missing(tmp_path, call_style):
+def test_json_io_formats_round_trip_dicts_lists_and_missing(tmp_path, call_style):
     frame = pd.DataFrame({
         "measurement_context": pd.Series(_JSON_CELLS, dtype=object),
         "value": np.arange(len(_JSON_CELLS), dtype=float),
         "row_id": range(len(_JSON_CELLS)),
     })
     original = frame.copy(deep=True)
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("json-cells." + suffix)
         result = TopiaryResult(frame)
         if call_style == "dataframe":
@@ -408,12 +408,12 @@ def test_json_io_twins_round_trip_dicts_lists_and_missing(tmp_path, call_style):
 
 
 @pytest.mark.parametrize('call_style', ['dataframe', 'result-function', 'result-method'])
-def test_json_io_twins_preserve_mixed_structures_and_scalars(tmp_path, call_style):
+def test_json_io_formats_preserve_mixed_structures_and_scalars(tmp_path, call_style):
     cells = [[[7, 8]], '[[7, 8]]', {'count': 0}, [], {}, False, 0, 1.5,
              '', 'NA', '<NA>', 'a,b\t"c"\nd', None, np.nan]
     frame = pd.DataFrame({'source_annotation': pd.Series(cells, dtype=object),
                           'row': range(len(cells))})
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ('mixed.' + suffix)
         result = TopiaryResult(frame)
         if call_style == 'dataframe':
@@ -436,13 +436,13 @@ def test_json_io_twins_preserve_mixed_structures_and_scalars(tmp_path, call_styl
 
 
 @pytest.mark.parametrize('call_style', ['dataframe', 'result-function', 'result-method'])
-def test_json_io_twins_preserve_nullable_scalar_annotations(tmp_path, call_style):
+def test_json_io_formats_preserve_nullable_scalar_annotations(tmp_path, call_style):
     cells = [9, None, 0, np.nan, 1.5, '9', False, True]
     frame = pd.DataFrame({'annotation': pd.Series(cells, dtype=object),
                           'peptide_length': pd.Series([9, None, 0, None, 9, 9, 9, 9], dtype='Int64'),
                           'known': pd.Series([True, None, False, None, True, True, True, True], dtype='boolean'),
                           'numeric_measurement': np.arange(len(cells), dtype=float)})
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ('scalar.' + suffix)
         result = TopiaryResult(frame)
         if call_style == 'dataframe':
@@ -475,10 +475,10 @@ def test_json_io_twins_preserve_nullable_scalar_annotations(tmp_path, call_style
     ({"version": "json-v1", "columns": ["context", "context"]}, "JSON encoding columns must be distinct strings"),
     ({"version": "json-v1", "columns": ["absent"]}, "JSON encoding names columns absent"),
 ])
-def test_json_io_twins_refuse_malformed_declarations(tmp_path, encoding, error):
+def test_json_io_formats_refuse_malformed_declarations(tmp_path, encoding, error):
     import json
 
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("invalid-json." + suffix)
         path.write_text("#topiary_json_encoding=json:" + json.dumps(encoding) + "\ncontext\n[]\n")
         with pytest.raises(ValueError, match=error):
@@ -486,8 +486,8 @@ def test_json_io_twins_refuse_malformed_declarations(tmp_path, encoding, error):
 
 
 @pytest.mark.parametrize("cell", ["{not json", "3", '"text"', "null", ""])
-def test_json_io_twins_refuse_cells_that_are_not_dicts_or_lists(tmp_path, cell):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_json_io_formats_refuse_cells_that_are_not_dicts_or_lists(tmp_path, cell):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         sep = "\t" if suffix == "tsv" else ","
         path = tmp_path / ("invalid-cell." + suffix)
         path.write_text('#topiary_json_encoding=json:{"version":"json-v1","columns":["context"]}\n'
@@ -496,8 +496,8 @@ def test_json_io_twins_refuse_cells_that_are_not_dicts_or_lists(tmp_path, cell):
             reader(path)
 
 
-def test_json_io_twins_refuse_a_column_declared_under_both_encodings(tmp_path):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_json_io_formats_refuse_a_column_declared_under_both_encodings(tmp_path):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("both." + suffix)
         path.write_text('#topiary_text_encoding=json:{"version":"escaped-v1","columns":["context"]}\n'
                         '#topiary_json_encoding=json:{"version":"json-v1","columns":["context"]}\n'
@@ -507,9 +507,9 @@ def test_json_io_twins_refuse_a_column_declared_under_both_encodings(tmp_path):
 
 
 @pytest.mark.parametrize("bad_cell", [{"when": object()}, {"ids": {1, 2}}, [b"bytes"]])
-def test_json_io_twins_reject_unrepresentable_cells_before_touching_output(tmp_path, bad_cell):
+def test_json_io_formats_reject_unrepresentable_cells_before_touching_output(tmp_path, bad_cell):
     frame = pd.DataFrame({"context": pd.Series([{"fine": 1}, bad_cell], dtype=object)})
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("unrepresentable." + suffix)
         path.write_bytes(b"keep original\n")
         for write in (writer, method):
@@ -520,8 +520,8 @@ def test_json_io_twins_reject_unrepresentable_cells_before_touching_output(tmp_p
 
 @pytest.mark.parametrize("values", [[], [""], [None], ["", None]])
 @pytest.mark.parametrize("column", ["n_flank", "c_flank"])
-def test_flank_io_twins_handle_empty_tables_and_single_columns(tmp_path, values, column):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_flank_io_formats_handle_empty_tables_and_single_columns(tmp_path, values, column):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("minimal." + suffix)
         writer(pd.DataFrame({column: values}), path)
         restored = reader(path).df
@@ -531,8 +531,8 @@ def test_flank_io_twins_handle_empty_tables_and_single_columns(tmp_path, values,
 
 
 @pytest.mark.parametrize("bad_value", [0, False, [], {}])
-def test_flank_io_twins_reject_invalid_context_before_touching_output(tmp_path, bad_value):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_flank_io_formats_reject_invalid_context_before_touching_output(tmp_path, bad_value):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("invalid." + suffix)
         path.write_bytes(b"keep original\n")
         for write in (writer, method):
@@ -545,8 +545,8 @@ def test_flank_io_twins_reject_invalid_context_before_touching_output(tmp_path, 
     ("future-version", "AAA", "Unsupported flank encoding"),
     ("escaped-v1", r"\AAA", "Invalid escaped flank cell"),
 ])
-def test_flank_io_twins_refuse_unknown_or_malformed_encodings(tmp_path, encoding, cell, error):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+def test_flank_io_formats_refuse_unknown_or_malformed_encodings(tmp_path, encoding, cell, error):
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("invalid-encoding." + suffix)
         path.write_text(f"#topiary_flank_encoding={encoding}\nn_flank\n{cell}\n")
         with pytest.raises(ValueError, match=error):
@@ -577,7 +577,7 @@ def _write_extra_case(writer, method, path, extra, call_style):
     " source", "form\t", "", " ", "custom=source", "custom\n#source", "custom\r#form", 1, None,
 ])
 def test_metadata_extra_keys_fail_before_touching_output(tmp_path, key, call_style):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("predictions." + suffix)
         original = b"existing output must survive\n"
         path.write_bytes(original)
@@ -591,7 +591,7 @@ def test_metadata_extra_keys_fail_before_touching_output(tmp_path, key, call_sty
 
 
 @pytest.mark.parametrize("call_style", ["dataframe", "result-function", "result-method", "override"])
-def test_metadata_extra_twins_preserve_nested_reserved_names(tmp_path, call_style):
+def test_metadata_extra_formats_preserve_nested_reserved_names(tmp_path, call_style):
     extra = {
         "dataset": {"source": "a" * 64, "form": "source reads", "topiary_version": "producer",
                     "filter_by": {"passed": True, "missing": None}, "sort_by": [3, 1],
@@ -602,7 +602,7 @@ def test_metadata_extra_twins_preserve_nested_reserved_names(tmp_path, call_styl
         "source_digest": "sha256", "custom:source": "custom namespace",
     }
     frames = []
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("predictions." + suffix)
         _write_extra_case(writer, method, path, extra, call_style)
         restored = reader(path, tag="output")
@@ -661,11 +661,11 @@ class _UnprintableExtra:
     ("notes", _ExtraText('json:{"flag":true}')),
     ("kind_support", _ExtraText("{'fixture': {'enabled': True}}")),
 ])
-def test_metadata_extra_text_twins_preserve_values_and_builtins(tmp_path, key, value, call_style):
+def test_metadata_extra_text_formats_preserve_values_and_builtins(tmp_path, key, value, call_style):
     from topiary import __version__
 
     frames = []
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("text." + suffix)
         _write_extra_case(writer, method, path, {key: value}, call_style)
         restored = reader(path, tag="output")
@@ -689,7 +689,7 @@ def test_metadata_extra_text_twins_preserve_values_and_builtins(tmp_path, key, v
 
 @pytest.mark.parametrize("call_style", ["dataframe", "result-function", "result-method", "override"])
 def test_metadata_extra_text_conversion_failure_preserves_output(tmp_path, call_style):
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("failed." + suffix)
         for existing in (False, True):
             if existing:
@@ -710,7 +710,7 @@ def test_legacy_comment_metadata_keeps_builtins_and_custom_values(tmp_path):
         "#patient=PT01\n#settings=json:{\"source\":\"dataset\",\"enabled\":true}\n"
         "#kind_support={'fixture': {'custom': {'mhc_dependence': 'independent'}}}\n"
     )
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("legacy." + suffix)
         separator = "\t" if suffix == "tsv" else ","
         path.write_text(comments + separator.join(["peptide", "kind", "value"]) + "\n"
@@ -734,7 +734,7 @@ def test_legacy_comment_metadata_keeps_builtins_and_custom_values(tmp_path):
 
 
 @pytest.mark.parametrize("form", ["long", "wide"])
-def test_binary_floats_round_trip_exactly_through_both_writer_doors(tmp_path, form):
+def test_binary_floats_round_trip_exactly_through_both_writers(tmp_path, form):
     from .test_candidate_tables import source
 
     boundary = 0.12345678901234567
@@ -742,7 +742,7 @@ def test_binary_floats_round_trip_exactly_through_both_writer_doors(tmp_path, fo
     result = source(values=values, review_score=values, score=values)
     if form == "wide":
         result = result.to_wide()
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         for write in (writer, method):
             path = tmp_path / ("precise." + suffix)
             write(result, path)
@@ -1214,7 +1214,7 @@ class TestRoundTripIntegration:
 def test_builtin_multiline_and_ambiguous_metadata_roundtrips_cleanly(tmp_path, expr):
     """Built-in string metadata fields preserve newlines and ambiguous text without corrupting tables (#668)."""
     df = pd.DataFrame({"peptide": ["TEST"]})
-    for suffix, writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / f"report.{suffix}"
         meta = Metadata(
             topiary_version=f"5.126.12\n{expr}",
@@ -1280,7 +1280,7 @@ def test_multiline_filter_by_dsl_result_roundtrips_cleanly(tmp_path):
     filtered = TopiaryResult(df).filter_by(multiline_expr)
     assert len(filtered) == 1
 
-    for suffix, _writer, method, reader in DELIMITED_IO_TWINS:
+    for suffix, _writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / f"filtered.{suffix}"
         method(filtered, path)
         restored = reader(path, tag="filtered")
@@ -1296,7 +1296,7 @@ def test_multiline_filter_by_dsl_result_roundtrips_cleanly(tmp_path):
 def test_metadata_models_invalid_keys_fail_before_touching_output(tmp_path, bad_model):
     """Invalid Metadata.models keys are rejected before opening or truncating output (#668)."""
     df = pd.DataFrame({"peptide": ["TEST"]})
-    for suffix, writer, _method, _reader in DELIMITED_IO_TWINS:
+    for suffix, writer, _method, _reader in DELIMITED_IO_PATHS:
         path = tmp_path / f"models.{suffix}"
         original = b"existing output must survive\n"
         path.write_bytes(original)

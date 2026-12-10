@@ -333,7 +333,7 @@ def test_names_or_raw_does_not_absorb_other_errors(monkeypatch):
         canonical_allele_names_or_raw(["HLA-A*02:01"])
 
 
-# Two doors, one answer (AGENTS.md): the lenient path gives the strict
+# Strict vs lenient consistency: the lenient path gives the strict
 # path's name wherever the strict path accepts, and keeps the input
 # wherever it refuses.
 

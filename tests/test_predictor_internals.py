@@ -13,7 +13,7 @@ from topiary.predictor import (
     _build_model_lookup,
     _resolve_model_name,
 )
-from .test_twin_conformance import CACHE_MISS_PREDICTION_TWINS
+from .test_api_consistency import CACHE_MISS_PREDICTION_PATHS
 
 
 def test_model_lookup_cache_is_immutable_and_reused():
@@ -274,7 +274,7 @@ def test_result_attrs_fill_versions_per_missing_method(tmp_path, missing_state):
     ])
 
     outputs = []
-    for door in CACHE_MISS_PREDICTION_TWINS:
+    for door in CACHE_MISS_PREDICTION_PATHS:
         df = door(predictor, {"pep": "SIINFEKLA"})
         outputs.append(df)
         expected = {"with_rows": "1.0", "from_model": "2.0"}

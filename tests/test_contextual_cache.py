@@ -10,7 +10,7 @@ from topiary import (
 )
 from .test_candidate_tables import Model, MultiKindModel, source
 from .test_peptide_occurrences import occurrences
-from .test_twin_conformance import CACHE_FALLBACK_IDENTITY_TWINS, CACHE_PROVENANCE_TWINS
+from .test_api_consistency import CACHE_FALLBACK_IDENTITY_PATHS, CACHE_PROVENANCE_PATHS
 
 
 @pytest.mark.parametrize("kind", ["unknown", "termini", "peptide_only", "supplied"])
@@ -155,7 +155,7 @@ class ChangingModel(Model):
         return frame
 
 
-@pytest.mark.parametrize("query", CACHE_FALLBACK_IDENTITY_TWINS)
+@pytest.mark.parametrize("query", CACHE_FALLBACK_IDENTITY_PATHS)
 @pytest.mark.parametrize("changed", ["version", "method", "mixed"])
 def test_every_fallback_batch_verifies_identity(query, changed):
     fallback = ChangingModel()
@@ -174,7 +174,7 @@ def test_all_table_cache_loaders_preserve_threshold_decisions(tmp_path):
     path = tmp_path / "predictions.tsv"
     frame.to_csv(path, sep="\t", index=False)
     expression = parse(f"affinity.score >= {boundary!r}")
-    for name, loader in CACHE_PROVENANCE_TWINS:
+    for name, loader in CACHE_PROVENANCE_PATHS:
         supplied = frame if name == "dataframe" else tmp_path if name == "directory" else path
         restored = loader(supplied).to_dataframe()
         assert restored.score.tolist() == frame.score.tolist(), name

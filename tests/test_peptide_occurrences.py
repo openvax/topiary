@@ -12,7 +12,7 @@ from topiary import (
     rescore_candidates, read_tsv, prediction_mhc_scope,
 )
 from .test_candidate_tables import Model, MultiKindModel, source
-from .test_twin_conformance import PEPTIDE_OCCURRENCE_TWINS, NAMED_OCCURRENCE_TWINS, WILDTYPE_SCOPE_TWINS
+from .test_api_consistency import PEPTIDE_OCCURRENCE_PATHS, NAMED_OCCURRENCE_PATHS, WILDTYPE_SCOPE_PATHS
 
 
 def occurrences():
@@ -25,7 +25,7 @@ def occurrences():
 
 
 @pytest.mark.parametrize("suffix", [".tsv", ".parquet"])
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_file_cache_replays_exact_occurrence_contexts(tmp_path, suffix, predict):
     inputs = occurrences()
     fresh = predict(inputs, Model())
@@ -42,7 +42,7 @@ def test_file_cache_replays_exact_occurrence_contexts(tmp_path, suffix, predict)
     assert replayed.value.tolist() == [803., 803., 801., 13.]
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_contexts_batch_once_and_keep_every_occurrence(predict):
     inputs = occurrences()
     before = inputs.copy(deep=True)
@@ -68,7 +68,7 @@ def test_contexts_batch_once_and_keep_every_occurrence(predict):
 def test_real_mhctools_named_and_occurrence_doors_agree(peptides):
     names = {str(index): peptide for index, peptide in enumerate(peptides)}
     frames = []
-    for predict in NAMED_OCCURRENCE_TWINS:
+    for predict in NAMED_OCCURRENCE_PATHS:
         random.seed(123)
         frames.append(predict(names, RandomBindingPredictor(alleles=["HLA-A*02:01", "HLA-B*07:02"])))
     columns = ["source_sequence_name", "peptide", "peptide_offset", "allele", "kind", "value", "score"]
@@ -88,7 +88,7 @@ def test_real_mhctools_named_and_occurrence_doors_agree(peptides):
     ({"candidate_id": "old-candidate"}, "prediction columns"),
     ({"n_flank": None}, "both flanks"),
 ])
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_invalid_inputs_raise_before_inference(change, match, predict):
     inputs = occurrences().assign(**change)
     model = Model()
@@ -113,7 +113,7 @@ def test_unknown_and_empty_flanks_are_distinct_and_positions_not_invented(tmp_pa
         predict_peptide_occurrences(inputs, Model())
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_source_windows_derive_distinct_occurrence_contexts(predict):
     inputs = pd.DataFrame([
         dict(prediction_id="aa", peptide="SIINFEKL", source_sequence="AASIINFEKLKK", peptide_offset=2),
@@ -132,7 +132,7 @@ def test_source_windows_derive_distinct_occurrence_contexts(predict):
     assert result.source_sequence.tolist() == inputs.source_sequence.tolist()
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_explicit_shorter_source_context_is_preserved_and_validated(predict):
     inputs = pd.DataFrame([dict(
         prediction_id="p", peptide="SIINFEKL", source_sequence="XXAASIINFEKLKKYY",
@@ -151,7 +151,7 @@ def test_explicit_shorter_source_context_is_preserved_and_validated(predict):
     ({"source_sequence": "AAGILGFVFTLKK"}, "does not match"),
     ({"source_sequence": 42}, "source_sequence must contain"),
 ])
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_invalid_source_window_fails_before_inference(change, match, predict):
     inputs = pd.DataFrame([dict(
         prediction_id="p", peptide="SIINFEKL", peptide_offset=2, **change)])
@@ -190,7 +190,7 @@ def test_filters_distinguish_occurrences_in_the_same_source():
     assert output.prediction_id.tolist() == ["other-context", "other-peptide"]
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_empty_input_calls_no_model(predict):
     model = Model()
     assert predict([], model).empty
@@ -304,7 +304,7 @@ def test_shared_sequences_in_distinct_samples_remain_distinct_inference_contexts
     pd.testing.assert_frame_equal(output[inputs.columns], inputs)
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_repeated_source_ids_keep_window_sample_order_and_comparator_identity(predict):
     inputs = occurrences().assign(prediction_id="same-source", sample_name="patient-one")
     inputs = pd.concat([inputs, inputs.iloc[:1].assign(sample_name="patient-two", n_flank="TT")], ignore_index=True)
@@ -321,7 +321,7 @@ def test_repeated_source_ids_keep_window_sample_order_and_comparator_identity(pr
     assert filtered.sample_name.tolist() == ["patient-one", "patient-one", "patient-two"]
 
 
-@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_TWINS)
+@pytest.mark.parametrize("predict", PEPTIDE_OCCURRENCE_PATHS)
 def test_repeated_source_id_with_unknown_coordinates_uses_peptide_identity(predict):
     inputs = occurrences().iloc[[0, 3]].drop(columns="peptide_offset").assign(prediction_id="source")
     output = predict(inputs, Model())
@@ -373,7 +373,7 @@ def test_fragment_and_exact_comparators_match_the_same_mhc_scope(dependence):
                               for name, sequence in inputs.items()], ignore_index=True)
 
     fragment = ProteinFragment(fragment_id="one", sequence="SIINFEKL", reference_sequence="GIINFEKL")
-    frames = [predict(fragment, ScopeModel()) for predict in WILDTYPE_SCOPE_TWINS]
+    frames = [predict(fragment, ScopeModel()) for predict in WILDTYPE_SCOPE_PATHS]
     for output in frames:
         assert output.wt_value.eq(.8).all()
         assert output.value.eq(.2).all()

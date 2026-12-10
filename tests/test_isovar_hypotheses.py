@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from topiary import combine_sources, protein_evidence_view, read_isovar_hypotheses
-from .test_twin_conformance import ISOVAR_HYPOTHESIS_INPUT_TWINS
+from .test_api_consistency import ISOVAR_HYPOTHESIS_INPUT_PATHS
 
 
 FIXTURE = Path(__file__).parent / "data" / "isovar_hypotheses.json"
@@ -22,11 +22,11 @@ def hypothesis_export(name=None):
 def read_both(export, tmp_path):
     path = tmp_path / "hypotheses.json"
     path.write_text(json.dumps(export))
-    return [reader(export, path) for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS]
+    return [reader(export, path) for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS]
 
 
 @pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
-def test_reader_twins_keep_synonymous_alternative_and_partial_observations(tmp_path, name):
+def test_readers_keep_synonymous_alternative_and_partial_observations(tmp_path, name):
     export = hypothesis_export(name)
     original = deepcopy(export)
     outputs = read_both(export, tmp_path)
@@ -124,7 +124,7 @@ def test_missing_translation_or_read_id_never_fabricates_identity(tmp_path):
     ("mutation", "mutation_interval"), ("reference", "Unknown Isovar evidence_set_id"),
     ("evidence_scope", "identity or scope"), ("count", "count"),
 ])
-def test_reader_twins_refuse_ambiguous_or_inconsistent_exports(tmp_path, fault, match):
+def test_readers_refuse_ambiguous_or_inconsistent_exports(tmp_path, fault, match):
     export = hypothesis_export()
     event = export["events"][0]
     protein = event["protein_hypotheses"][0]
@@ -156,7 +156,7 @@ def test_reader_twins_refuse_ambiguous_or_inconsistent_exports(tmp_path, fault, 
             evidence["segments"] = 999
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError, match=match):
             reader(export, path)
 
@@ -175,7 +175,7 @@ def test_reader_does_not_import_isovar_or_invoke_reconstruction(monkeypatch):
 
 
 @pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
-def test_reader_twins_coalesce_exact_repeats_without_changing_support(tmp_path, name):
+def test_readers_coalesce_exact_repeats_without_changing_support(tmp_path, name):
     export = hypothesis_export(name)
     expected = read_isovar_hypotheses(export).df
     proteins = export["events"][0]["protein_hypotheses"]
@@ -196,7 +196,7 @@ def test_reader_twins_coalesce_exact_repeats_without_changing_support(tmp_path, 
 
 @pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
 @pytest.mark.parametrize("field", ["sequence", "support", "reference", "edits", "flag_type"])
-def test_reader_twins_reject_conflicts_in_entire_repeated_record(tmp_path, name, field):
+def test_readers_reject_conflicts_in_entire_repeated_record(tmp_path, name, field):
     export = hypothesis_export(name)
     translations = export["events"][0]["protein_hypotheses"][0]["translations"]
     conflict = deepcopy(translations[0])
@@ -214,7 +214,7 @@ def test_reader_twins_reject_conflicts_in_entire_repeated_record(tmp_path, name,
     translations.append(conflict)
     path = tmp_path / "conflict.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError, match="Conflicting Isovar translation_id"):
             reader(export, path)
 
@@ -226,7 +226,7 @@ def test_unknown_read_identity_does_not_admit_invalid_counts(tmp_path, count):
     support.update(evidence_set_id=None, segments=count)
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError, match="nonnegative integer"):
             reader(export, path)
 
@@ -237,7 +237,7 @@ def test_nonempty_translation_list_requires_real_translations(tmp_path, bad):
     export["events"][0]["protein_hypotheses"][0]["translations"] = [bad]
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError, match="translation"):
             reader(export, path)
 
@@ -265,7 +265,7 @@ def test_reader_rejects_malformed_comparison_identity_and_evidence(tmp_path, fau
         translation[fault] = "false"
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError):
             reader(export, path)
 
@@ -281,6 +281,6 @@ def test_reader_rejects_text_instead_of_boolean_outcomes(tmp_path, field):
     target[field] = "false"
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
-    for _, reader in ISOVAR_HYPOTHESIS_INPUT_TWINS:
+    for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
         with pytest.raises(ValueError, match="boolean or null"):
             reader(export, path)

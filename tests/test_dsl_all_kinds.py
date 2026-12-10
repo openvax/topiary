@@ -92,7 +92,7 @@ def test_every_non_deprecated_mhctools_kind_has_exported_dsl_accessor():
     CANONICAL_KIND_ACCESSORS,
 )
 def test_python_and_string_dsl_agree_for_every_kind(kind_val, export_name, accessor, alias):
-    """Two doors, one answer: Python KindAccessor and string DSL agree across score, best_score, and scopes."""
+    """Python KindAccessor and string DSL agree across score, best_score, and scopes."""
     is_mhc_independent = mhc_dependence(kind_val) == "none"
     allele = "" if is_mhc_independent else "HLA-A*02:01"
     df = pd.DataFrame(

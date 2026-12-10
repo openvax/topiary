@@ -8,7 +8,7 @@ from topiary import (
     combine_sources, from_wide, to_wide,
 )
 from .test_protein_fallback import ProteinModel, PEPTIDE
-from .test_twin_conformance import PROTEIN_SCAN_REPLAY_TWINS, DELIMITED_IO_TWINS
+from .test_api_consistency import PROTEIN_SCAN_REPLAY_PATHS, DELIMITED_IO_PATHS
 
 
 def mixed_scan():
@@ -21,7 +21,7 @@ def mixed_scan():
     return TopiaryPredictor(models=models).predict_from_named_sequences(proteins), proteins
 
 
-@pytest.mark.parametrize("replay", PROTEIN_SCAN_REPLAY_TWINS)
+@pytest.mark.parametrize("replay", PROTEIN_SCAN_REPLAY_PATHS)
 def test_native_scan_metadata_replays_without_fabricated_model_rows(replay):
     frame, proteins = mixed_scan()
     restored = replay(frame)
@@ -36,7 +36,7 @@ def test_native_scan_metadata_replays_without_fabricated_model_rows(replay):
         assert sorted(cached.value.tolist()) == sorted(expected.value.tolist())
 
 
-@pytest.mark.parametrize("suffix,writer,method,reader", DELIMITED_IO_TWINS)
+@pytest.mark.parametrize("suffix,writer,method,reader", DELIMITED_IO_PATHS)
 def test_file_replay_retains_each_models_flags_and_limits(tmp_path, suffix, writer, method, reader):
     frame, _ = mixed_scan()
     wide = to_wide(frame)
