@@ -108,14 +108,14 @@ def test_model_factory_is_called_like_a_class():
 @pytest.mark.parametrize("door_index", range(3))
 def test_configured_callable_predictor_is_preserved(alleles, door_index):
     """A configured predictor is an instance even if it is callable (#597)."""
-    from .test_twin_conformance import MODEL_SPEC_TWINS
+    from .test_api_consistency import MODEL_SPEC_PATHS
 
     class CallablePredictor(RandomBindingPredictor):
         def __call__(self, *args, **kwargs):
             raise AssertionError("Configured predictor was reconstructed")
 
     model = CallablePredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])
-    configured = MODEL_SPEC_TWINS[door_index](model, alleles=alleles)
+    configured = MODEL_SPEC_PATHS[door_index](model, alleles=alleles)
     assert configured is model
     assert configured.alleles == ["HLA-A*02:01"]
     result = TopiaryPredictor(models=configured).predict_from_named_peptides({"flu": "GILGFVFTL"})
@@ -135,13 +135,13 @@ def test_model_factory_without_alleles_is_built_without_them():
 def test_allele_free_forwarding_class_ignores_global_alleles(alleles, door_index):
     """An allele-free class stays allele-free with a **kwargs signature (#598)."""
     from mhctools import Calis
-    from .test_twin_conformance import MODEL_SPEC_TWINS
+    from .test_api_consistency import MODEL_SPEC_PATHS
 
     class WrappedCalis(Calis):
         def __init__(self, **options):
             super().__init__(**options)
 
-    model = MODEL_SPEC_TWINS[door_index](WrappedCalis, alleles=alleles)
+    model = MODEL_SPEC_PATHS[door_index](WrappedCalis, alleles=alleles)
     assert isinstance(model, WrappedCalis)
     result = TopiaryPredictor(models=model).predict_from_named_peptides({"flu": "GILGFVFTL"})
     assert result.peptide.tolist() == ["GILGFVFTL"]

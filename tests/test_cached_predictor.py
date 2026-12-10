@@ -578,36 +578,36 @@ class TestMhcflurryCompositeVersion:
         monkeypatch.setitem(sys.modules, "mhcflurry.downloads", fake_downloads)
 
     def test_returns_composite_string(self, monkeypatch):
-        from tests.test_twin_conformance import mhcflurry_version_twins
+        from tests.test_api_consistency import mhcflurry_version_paths
 
         self._stub_mhcflurry(monkeypatch, version="2.2.1", release="2.2.0")
-        assert {compose() for _, compose in mhcflurry_version_twins()} == {"2.2.1+release-2.2.0"}
+        assert {compose() for _, compose in mhcflurry_version_paths()} == {"2.2.1+release-2.2.0"}
 
     def test_raises_when_mhcflurry_missing(self, monkeypatch):
         import sys
-        from tests.test_twin_conformance import mhcflurry_version_twins
+        from tests.test_api_consistency import mhcflurry_version_paths
 
         monkeypatch.setitem(sys.modules, "mhcflurry", None)
-        for _, compose in mhcflurry_version_twins():
+        for _, compose in mhcflurry_version_paths():
             with pytest.raises(RuntimeError, match="not installed"):
                 compose()
 
     def test_raises_when_release_missing(self, monkeypatch):
-        from tests.test_twin_conformance import mhcflurry_version_twins
+        from tests.test_api_consistency import mhcflurry_version_paths
 
         self._stub_mhcflurry(monkeypatch, release="")
-        for _, compose in mhcflurry_version_twins():
+        for _, compose in mhcflurry_version_paths():
             with pytest.raises(RuntimeError, match="no active model release"):
                 compose()
 
     def test_both_refuse_default_directory_overridden_with_custom_weights(self, monkeypatch):
         import sys
-        from tests.test_twin_conformance import mhcflurry_version_twins
+        from tests.test_api_consistency import mhcflurry_version_paths
 
         self._stub_mhcflurry(monkeypatch)
         sys.modules["mhcflurry.downloads"].get_default_class1_presentation_models_dir = \
             lambda **kwargs: "/models/custom"
-        for _, compose in mhcflurry_version_twins():
+        for _, compose in mhcflurry_version_paths():
             with pytest.raises(RuntimeError, match="custom"):
                 compose()
 

@@ -10,12 +10,12 @@ from topiary import (
     predict_peptide_occurrences,
 )
 from .test_protein_fallback import PEPTIDE, ProteinModel, filled_cache
-from .test_twin_conformance import PROTEIN_SCAN_PRODUCER_TWINS
+from .test_api_consistency import PROTEIN_SCAN_PRODUCER_PATHS
 
 LIMITS = ("prediction_n_flank_limit", "prediction_c_flank_limit")
 
 
-@pytest.mark.parametrize("produce", PROTEIN_SCAN_PRODUCER_TWINS)
+@pytest.mark.parametrize("produce", PROTEIN_SCAN_PRODUCER_PATHS)
 @pytest.mark.parametrize("n_limit,c_limit", [(5, 5), (0, 5), (5, 0), (0, 0)])
 def test_producer_doors_record_limits_and_recompute_boundary_extensions(produce, n_limit, c_limit):
     model = ProteinModel()
@@ -98,7 +98,7 @@ def test_legacy_cache_miss_is_filled_without_rewriting_old_metadata():
 
 
 @pytest.mark.parametrize("bad", [-1, 1.5, True, "False", "inf", "bad"])
-def test_invalid_limits_are_rejected_at_public_and_cache_doors(bad):
+def test_invalid_limits_are_rejected_in_public_and_cache_apis(bad):
     row = dict(prediction_n_flank_limit=bad)
     with pytest.raises(ValueError, match="nonnegative integer"):
         prediction_flank_limits(row)

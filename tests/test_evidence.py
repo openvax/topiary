@@ -176,7 +176,7 @@ def test_a_source_with_no_rna_gets_no_rna_columns():
     A column of nulls says it looked and found nothing.
 
     The DNA side had this from the start; the RNA side kept writing six
-    null columns until the twin-conformance harness compared them.
+    null columns until the API-consistency tests compared them.
     """
     frame = attach_rna_evidence(pd.DataFrame({"x": [1, 2, 3]}))
 

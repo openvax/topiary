@@ -24,7 +24,7 @@ from topiary.rna import load_cufflinks_dataframe
 
 from .common import eq_
 from .data import data_path
-from .test_twin_conformance import CUFFLINKS_FPKM_TWINS
+from .test_api_consistency import CUFFLINKS_FPKM_PATHS
 
 
 @pytest.mark.parametrize("custom_columns", [False, True])
@@ -51,7 +51,7 @@ def test_hidata_replacement_agrees_across_public_readers(
     if not drop_hidata:
         expected.update(ENSG000002=0. if replacement is None else replacement,
                         ENSG000004=5. if replacement is None else replacement)
-    for name, read_values in CUFFLINKS_FPKM_TWINS:
+    for name, read_values in CUFFLINKS_FPKM_PATHS:
         if name == "expression":
             continue
         actual = read_values(path, sep="\t", drop_hidata=drop_hidata,
@@ -65,7 +65,7 @@ def test_fractional_hidata_replacement_accepts_integer_valued_input(tmp_path, fp
     path.write_text(f"tracking_id\t{fpkm_column}\tFPKM_status\tlocus\tgene_short_name\n"
                     "ENSG000001\t0\tHIDATA\tchr1:1-10\tGENE1\n"
                     "ENSG000002\t2\tOK\tchr1:11-20\tGENE2\n")
-    for name, read_values in CUFFLINKS_FPKM_TWINS:
+    for name, read_values in CUFFLINKS_FPKM_PATHS:
         if name == "expression":
             continue
         assert read_values(path, sep="\t", fpkm_column=fpkm_column, drop_hidata=False,

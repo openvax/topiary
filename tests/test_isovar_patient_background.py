@@ -9,7 +9,7 @@ import pytest
 
 from topiary import read_isovar_patient_background_pairs, read_tsv
 from .test_isovar_hypotheses import hypothesis_export
-from .test_twin_conformance import ISOVAR_PATIENT_BACKGROUND_INPUT_TWINS
+from .test_api_consistency import ISOVAR_PATIENT_BACKGROUND_INPUT_PATHS
 
 
 def _support(evidence_sets, identity, reads, fragments):
@@ -135,11 +135,11 @@ def read_all(export, tmp_path):
     with gzip.open(gzip_path, "wt", encoding="utf-8") as handle:
         json.dump(export, handle)
     return [reader(export, path, gzip_path)
-            for _, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_TWINS]
+            for _, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_PATHS]
 
 
 @pytest.mark.parametrize("limit,complete", [(0, True), (1, False), (2, True), (None, None)])
-def test_reader_twins_preserve_unlimited_capped_and_unknown_settings(tmp_path, limit, complete):
+def test_readers_preserve_unlimited_capped_and_unknown_settings(tmp_path, limit, complete):
     export = patient_background_export()
     event = export["events"][0]
     event.update(protein_sequence_limit=limit, protein_hypotheses_complete=complete)
@@ -151,19 +151,19 @@ def test_reader_twins_preserve_unlimited_capped_and_unknown_settings(tmp_path, l
 
 
 @pytest.mark.parametrize("limit", [-1, False, True, 0.0, "0"])
-def test_reader_twins_reject_malformed_limits(tmp_path, limit):
+def test_readers_reject_malformed_limits(tmp_path, limit):
     export = patient_background_export()
     export["events"][0]["protein_sequence_limit"] = limit
     path, compressed = tmp_path / "pairs.json", tmp_path / "pairs.json.gz"
     path.write_text(json.dumps(export))
     with gzip.open(compressed, "wt", encoding="utf-8") as handle:
         json.dump(export, handle)
-    for _, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_TWINS:
+    for _, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_PATHS:
         with pytest.raises(ValueError, match="protein_sequence_limit"):
             reader(export, path, compressed)
 
 
-def test_reader_twins_coalesce_exact_pairs_without_summing_support(tmp_path):
+def test_readers_coalesce_exact_pairs_without_summing_support(tmp_path):
     export = patient_background_export()
     event = export['events'][0]
     event['pairs'] *= 3
@@ -183,7 +183,7 @@ def test_reader_twins_coalesce_exact_pairs_without_summing_support(tmp_path):
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
-def test_reader_twins_preserve_pair_identity_state_and_provenance(tmp_path, unavailable):
+def test_readers_preserve_pair_identity_state_and_provenance(tmp_path, unavailable):
     export = patient_background_export(unavailable=unavailable)
     original = deepcopy(export)
     outputs = read_all(export, tmp_path)
@@ -343,7 +343,7 @@ def test_structured_pair_fields_round_trip_through_typed_tsv(tmp_path):
     ("baseline", "do not reproduce patient-background sequence"),
     ("limit", "protein_sequence_limit"),
 ])
-def test_reader_twins_reject_inconsistent_pair_exports(tmp_path, fault, match):
+def test_readers_reject_inconsistent_pair_exports(tmp_path, fault, match):
     export = patient_background_export()
     event = export["events"][0]
     pair = event["pairs"][0]
@@ -384,7 +384,7 @@ def test_reader_twins_reject_inconsistent_pair_exports(tmp_path, fault, match):
             "T" + pair["baseline"]["nucleotide_sequence"][1:])
     else:
         event["protein_sequence_limit"] = -1
-    for name, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_TWINS:
+    for name, reader in ISOVAR_PATIENT_BACKGROUND_INPUT_PATHS:
         with pytest.raises(ValueError, match=match):
             if name == "mapping":
                 reader(export, None, None)

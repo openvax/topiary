@@ -475,8 +475,9 @@ def _distinct_cache_rows(df, subset=None):
 def conflicting_predictions(df: pd.DataFrame) -> pd.DataFrame:
     """Rows sharing a prediction key but disagreeing about the prediction.
 
-    The one place that decides whether a duplicate key is a problem, so
-    the two doors into a cache cannot answer it differently. They used
+    The single place that decides whether a duplicate key is a problem, so
+    :class:`CachedPredictor` and :meth:`CachedPredictor.concat` cannot answer
+    it differently. They used
     to: :meth:`CachedPredictor.concat` raised on *any* repeated key,
     including rows that agreed on everything, which broke
     :meth:`CachedPredictor.from_directory` whenever two shards happened

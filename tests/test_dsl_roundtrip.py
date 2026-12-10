@@ -37,7 +37,7 @@ from topiary.ranking import (
     parse,
     wt,
 )
-from .test_twin_conformance import DSL_RENDER_TWINS
+from .test_api_consistency import DSL_RENDER_PATHS
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +73,7 @@ def _assert_roundtrips(node, df=None):
     if df is None:
         df = _simple_df()
     original = node.eval(EvalContext(df)).astype(float)
-    for render in DSL_RENDER_TWINS:
+    for render in DSL_RENDER_PATHS:
         text = render(node)
         reparsed = parse(text).eval(EvalContext(df)).astype(float)
         pd.testing.assert_series_equal(

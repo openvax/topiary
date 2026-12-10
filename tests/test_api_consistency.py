@@ -1,24 +1,20 @@
-"""Functions that answer the same question must answer it the same way.
+"""Consistency tests for entry points that must behave identically.
 
-The defect class this exists for, three instances of it in one release
-cycle:
+Historically, several divergence bugs passed per-function unit tests because
+each entry point was tested in isolation:
 
-- ``attach_rna_evidence`` let pandas align a misaligned Series, producing
-  an all-null column; ``attach_dna_evidence`` assigned positionally,
-  producing a misaligned one. Both silent, in opposite directions.
+- ``attach_rna_evidence`` let pandas align a misaligned Series (all-null
+  column), whereas ``attach_dna_evidence`` assigned positionally (misaligned
+  column).
 - pVACseq's aggregated and all-epitopes branches attached read evidence
   under different vocabularies.
-- ``CachedPredictor.concat`` raises on any duplicate key while the
-  constructor accepts contradictory rows silently (topiary#231).
+- ``CachedPredictor.concat`` raised on any duplicate key while the
+  constructor accepted contradictory rows silently (topiary#231).
 
-None of these were caught by tests, because every test exercised one
-door. A test that exercises one door can never see a divergence; only a
-test that drives both through the same battery can.
-
-**Adding a twin here is the point.** When you write a function that
-answers a question an existing function already answers -- an assay
-variant, a format branch, a second constructor -- add the pair to
-``TWINS`` rather than trusting review to notice the next divergence.
+Where multiple entry points must coexist because their input/output shape or
+format genuinely differs (e.g., RNA vs DNA evidence, TSV vs CSV, Python DSL
+vs string DSL, scalar vs DataFrame), test them together here over the same
+inputs and edge cases.
 """
 
 import dataclasses
@@ -80,32 +76,32 @@ from .osteosarc_helpers import load_osteosarc
 from .sid_data import sid_data_root
 
 
-MODEL_SPEC_TWINS = (
+MODEL_SPEC_PATHS = (
     model_from_spec,
     lambda spec, alleles=None: TopiaryPredictor(models=spec, alleles=alleles).models[0],
     lambda spec, alleles=None: TopiaryPredictor(models=[spec], alleles=alleles).models[0],
 )
 
 
-SELF_MATCH_TWINS = (
+SELF_MATCH_PATHS = (
     match_self_peptides,
     lambda reference, peptides, **options: reference.match_candidates(peptides, **options),
 )
-SELF_BINDING_TWINS = (
+SELF_BINDING_PATHS = (
     binding_aware_self_evidence,
     lambda reference, peptides, **options: reference.binding_evidence(peptides, **options),
 )
-ATTACH_SELF_EVIDENCE_TWINS = (
+ATTACH_SELF_EVIDENCE_PATHS = (
     attach_self_evidence,
     lambda result, self_evidence: result.attach_self_evidence(self_evidence),
 )
-SELF_WINDOW_TWINS = (
+SELF_WINDOW_PATHS = (
     lambda reference, peptides, **options: match_self_peptides(reference, peptides, **options),
     lambda reference, peptides, **options: self_matches_in_windows(
         {str(index): peptide for index, peptide in enumerate(peptides)}, reference,
         peptide_lengths=[len(peptides[0])], **options),
 )
-PEPTIDE_PROPERTIES_TWINS = (
+PEPTIDE_PROPERTIES_PATHS = (
     lambda peptides, **options: [peptide_properties(p, **options) for p in peptides],
     lambda peptides, **options: add_peptide_properties(
         pd.DataFrame({"peptide": list(peptides)}), **options
@@ -114,7 +110,7 @@ PEPTIDE_PROPERTIES_TWINS = (
 
 
 @dataclass(frozen=True)
-class Twin:
+class EquivalentPair:
     """Two callables that must behave identically on the args they share.
 
     Parameters
@@ -142,8 +138,8 @@ class Twin:
         )
 
 
-TWINS = (
-    Twin(
+EQUIVALENT_PAIRS = (
+    EquivalentPair(
         name="rna/dna evidence",
         left=attach_rna_evidence,
         right=attach_dna_evidence,
@@ -154,7 +150,7 @@ TWINS = (
 )
 
 
-GENE_SEQUENCE_SOURCE_TWINS = (
+GENE_SEQUENCE_SOURCE_PATHS = (
     lambda: sources.sequences_from_gene_names(["GENE"]),
     lambda: sources.sequences_from_gene_ids(["GENE_ID"]),
     sources.cta_sequences,
@@ -168,7 +164,7 @@ def _protein_change_reference(species, release):
         genome=None, species=species, ensembl_release=release))
 
 
-SEQUENCE_REFERENCE_TWINS = (sources.ensembl_genome, _protein_change_reference)
+SEQUENCE_REFERENCE_PATHS = (sources.ensembl_genome, _protein_change_reference)
 
 
 @pytest.mark.parametrize("species,release,expected_species,expected_release", [
@@ -182,7 +178,7 @@ def test_sequence_and_protein_change_sources_share_reference_defaults(
 ):
     import pyensembl
     genomes = []
-    for resolve in SEQUENCE_REFERENCE_TWINS:
+    for resolve in SEQUENCE_REFERENCE_PATHS:
         if species == "mouse" and release is None:
             with pytest.raises(ValueError, match="specify release"):
                 resolve(species=species, release=release)
@@ -195,7 +191,7 @@ def test_sequence_and_protein_change_sources_share_reference_defaults(
             pyensembl.ensembl_grch38.release if expected_release is None else expected_release)
 
 
-ANTIGEN_SEQUENCE_INPUT_TWINS = (
+ANTIGEN_SEQUENCE_INPUT_PATHS = (
     ("cta", lambda fasta: ["--cta"]),
     ("gene-name", lambda fasta: ["--gene-names", "GENE"]),
     ("gene-id", lambda fasta: ["--gene-ids", "TARGET"]),
@@ -247,7 +243,7 @@ def test_antigen_sources_share_prediction_filter_rank_and_exclusion(
     results = {}
     for setting, options in settings.items():
         frames = []
-        for name, input_args in ANTIGEN_SEQUENCE_INPUT_TWINS:
+        for name, input_args in ANTIGEN_SEQUENCE_INPUT_PATHS:
             args = cli.arg_parser.parse_args([
                 "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01",
                 *input_args(fasta), *options,
@@ -283,7 +279,7 @@ def test_gene_sequence_sources_agree_on_transcript_preference(monkeypatch, compl
     monkeypatch.setattr(sources, "tissue_expressed_gene_ids", lambda *a, **k: {gene.id})
     chosen = short if complete_start else long
     expected = {f"GENE|{chosen.id}": chosen.protein_sequence}
-    assert [load() for load in GENE_SEQUENCE_SOURCE_TWINS] == [expected] * 4
+    assert [load() for load in GENE_SEQUENCE_SOURCE_PATHS] == [expected] * 4
 
 
 def gene_source_transcript_id(load):
@@ -303,10 +299,10 @@ def protein_change_transcript_id():
     return effect.transcript.id
 
 
-TRANSCRIPT_CHOICE_TWINS = tuple(
+TRANSCRIPT_CHOICE_PATHS = tuple(
     (name, lambda load=load: gene_source_transcript_id(load))
     for name, load in zip(("gene-name", "gene-id", "cta", "tissue"),
-                          GENE_SEQUENCE_SOURCE_TWINS)
+                          GENE_SEQUENCE_SOURCE_PATHS)
 ) + (("protein-change", protein_change_transcript_id),)
 
 
@@ -337,7 +333,7 @@ def test_antigen_and_protein_change_doors_choose_the_same_transcript(
     monkeypatch.setattr(sources, "tissue_expressed_gene_ids", lambda *a, **k: {gene.id})
 
     chosen = short if complete_start else long
-    assert [door() for _, door in TRANSCRIPT_CHOICE_TWINS] == [chosen.id] * 5
+    assert [door() for _, door in TRANSCRIPT_CHOICE_PATHS] == [chosen.id] * 5
 
 
 def protein_inputs_through_model(model, sequences):
@@ -349,13 +345,13 @@ def protein_inputs_through_topiary(model, sequences):
 
 
 # Opting in to X must preserve the configured model/cache's accepted inputs.
-PROTEIN_INPUT_PREDICTION_TWINS = (
+PROTEIN_INPUT_PREDICTION_PATHS = (
     protein_inputs_through_model,
     protein_inputs_through_topiary,
 )
 
 
-HUMAN_REFERENCE_TWINS = (
+HUMAN_REFERENCE_PATHS = (
     ("audit", lambda cache: reference_genome(sid_data_root("osteosarc_all_variants"), cache)),
     ("six-locus", lambda cache: next(iter(load_osteosarc(cache)[0].values())).genome),
     ("indels", lambda cache: next(iter(load_osteosarc(cache, "osteosarc_indels")[0].values())).genome),
@@ -363,7 +359,7 @@ HUMAN_REFERENCE_TWINS = (
 
 
 @pytest.mark.isovar
-@pytest.mark.parametrize("name,load", HUMAN_REFERENCE_TWINS, ids=[p[0] for p in HUMAN_REFERENCE_TWINS])
+@pytest.mark.parametrize("name,load", HUMAN_REFERENCE_PATHS, ids=[p[0] for p in HUMAN_REFERENCE_PATHS])
 def test_human_reference_subsets_select_compartment_specific_genetic_codes(name, load, tmp_path):
     """Every human subset must retain the nuclear/mitochondrial distinction.
 
@@ -381,7 +377,7 @@ def test_human_reference_subsets_select_compartment_specific_genetic_codes(name,
 
 
 # All four public Cufflinks readers must expose the same expression values.
-CUFFLINKS_FPKM_TWINS = (
+CUFFLINKS_FPKM_PATHS = (
     ("dataframe", lambda *a, **kw: load_cufflinks_dataframe(*a, **kw).set_index("id").fpkm.to_dict()),
     ("rows", lambda *a, **kw: {key: row.fpkm for key, row in load_cufflinks_dict(*a, **kw).items()}),
     ("values", load_cufflinks_fpkm_dict),
@@ -390,11 +386,11 @@ CUFFLINKS_FPKM_TWINS = (
 
 
 @pytest.mark.parametrize("fixture", ["genes.fpkm_tracking", "isoforms.fpkm_tracking"])
-def test_cufflinks_fpkm_twins_agree_on_fixtures(fixture):
+def test_cufflinks_fpkm_loaders_agree_on_fixtures(fixture):
     from .data import data_path
 
     path = data_path(fixture)
-    results = {name: reader(path) for name, reader in CUFFLINKS_FPKM_TWINS}
+    results = {name: reader(path) for name, reader in CUFFLINKS_FPKM_PATHS}
     expected = results["dataframe"]
     assert expected
     for name, actual in results.items():
@@ -402,7 +398,7 @@ def test_cufflinks_fpkm_twins_agree_on_fixtures(fixture):
 
 
 # Both public StringTie readers must retain the same transcript FPKM values.
-GTF_FPKM_TWINS = (
+GTF_FPKM_PATHS = (
     ("values", load_transcript_fpkm_dict_from_gtf),
     ("dataframe", lambda path: load_expression(
         path, val_cols="FPKM").set_index("reference_id")["FPKM"].to_dict()),
@@ -410,7 +406,7 @@ GTF_FPKM_TWINS = (
 
 
 # File and CLI-spec expression readers must expose identical measurements.
-EXPRESSION_INPUT_TWINS = (
+EXPRESSION_INPUT_PATHS = (
     ("file", lambda path, **columns: load_expression(path, **columns)),
     ("spec", lambda path, **columns: load_expression_from_spec(
         str(path) + (":" + columns["id_col"] + ":" + columns["val_cols"]
@@ -430,7 +426,7 @@ def test_short_expression_input_doors_agree(tmp_path, suffix, separator, n_rows,
                               for index, identity in enumerate(ids)) + "\n")
     columns = {"id_col": "gene_id", "val_cols": "TPM"} if explicit else {}
     results = []
-    for _, door in EXPRESSION_INPUT_TWINS:
+    for _, door in EXPRESSION_INPUT_PATHS:
         if not explicit and not n_rows:
             # A header has no numeric measurements from which to infer a
             # value column. Both doors must ask for that declaration.
@@ -454,7 +450,7 @@ def _read_isovar_hypotheses_gzip(export, path):
     return read_isovar_hypotheses(gzip_path, tag="hypotheses")
 
 
-ISOVAR_HYPOTHESIS_INPUT_TWINS = (
+ISOVAR_HYPOTHESIS_INPUT_PATHS = (
     ("mapping", lambda export, path: read_isovar_hypotheses(export, tag="hypotheses")),
     ("json", lambda export, path: read_isovar_hypotheses(path, tag="hypotheses")),
     ("gzip", _read_isovar_hypotheses_gzip),
@@ -462,7 +458,7 @@ ISOVAR_HYPOTHESIS_INPUT_TWINS = (
 
 # Mapping, JSON and the producer CLI's default JSON.gz output must retain the
 # same patient-background identities, unavailable states and evidence records.
-ISOVAR_PATIENT_BACKGROUND_INPUT_TWINS = (
+ISOVAR_PATIENT_BACKGROUND_INPUT_PATHS = (
     ("mapping", lambda export, path, gzip_path: read_isovar_patient_background_pairs(
         export, tag="pairs")),
     ("json", lambda export, path, gzip_path: read_isovar_patient_background_pairs(path)),
@@ -477,12 +473,12 @@ def _protein_support_record(support):
     return read_isovar_hypotheses(export)
 
 
-ISOVAR_RNA_SUPPORT_TWINS = (_protein_support_record,)
+ISOVAR_RNA_SUPPORT_PATHS = (_protein_support_record,)
 
 
 # Both file formats expose a function and a result method. Drive all four
 # through the same metadata validation and write/read battery in test_io.py.
-DELIMITED_IO_TWINS = (
+DELIMITED_IO_PATHS = (
     ("tsv", to_tsv, TopiaryResult.to_tsv, read_tsv),
     ("csv", to_csv, TopiaryResult.to_csv, read_csv),
 )
@@ -490,38 +486,38 @@ DELIMITED_IO_TWINS = (
 
 # Candidate ranking must use the same feature/prediction semantics as the
 # lower-level DSL scorer that downstream consumers already call.
-CANDIDATE_SCORE_TWINS = (rank_candidates, evaluate_scores)
+CANDIDATE_SCORE_PATHS = (rank_candidates, evaluate_scores)
 
 # Named policy replay must preserve the existing candidate ranker's decisions.
 # Both receive the same settings in test_selection_policy.py.
-SELECTION_POLICY_TWINS = (rank_candidates, rank_with_policy)
+SELECTION_POLICY_PATHS = (rank_candidates, rank_with_policy)
 
 # Complete definitions resolve identically whether decoded from a saved file
 # or encountered in an already-composed authoring configuration.
-POLICY_MAPPING_TWINS = (SelectionPolicy.from_dict, resolve_selection_policy)
+POLICY_MAPPING_PATHS = (SelectionPolicy.from_dict, resolve_selection_policy)
 
 # Full occurrence decisions must match the public context/filter path, including
 # sparse genotype projection. Driven by test_policy_evaluation.py.
-OCCURRENCE_POLICY_TWINS = (evaluate_selection_policy, EvalContext)
-FILTER_DECISION_TWINS = (evaluate_filter, apply_filter)
+OCCURRENCE_POLICY_PATHS = (evaluate_selection_policy, EvalContext)
+FILTER_DECISION_PATHS = (evaluate_filter, apply_filter)
 
 # Both public expression renderers must preserve evaluation. The shared
 # original-versus-reparsed battery lives in test_dsl_roundtrip.py.
 # Categorical literals and saved-policy replay use this same pair, including
 # negation and escaped strings (test_categorical_roundtrip.py).
-DSL_RENDER_TWINS = (repr, lambda node: node.to_expr_string())
+DSL_RENDER_PATHS = (repr, lambda node: node.to_expr_string())
 
 # Coverage summaries and common-set comparisons must agree on assessability.
-POLICY_COVERAGE_TWINS = (policy_coverage, compare_policy_evaluations)
+POLICY_COVERAGE_PATHS = (policy_coverage, compare_policy_evaluations)
 
 # Explicit occurrence and named-peptide calls agree when context is the same.
 # Driven by test_peptide_occurrences.py; source coordinates differ legitimately.
-PEPTIDE_OCCURRENCE_TWINS = (
+PEPTIDE_OCCURRENCE_PATHS = (
     predict_peptide_occurrences,
     lambda occurrences, model, predict_wt=False, **kwargs: TopiaryPredictor(
         models=model, predict_wt=predict_wt).predict_from_peptide_occurrences(occurrences, **kwargs),
 )
-NAMED_OCCURRENCE_TWINS = (
+NAMED_OCCURRENCE_PATHS = (
     lambda names, model: TopiaryPredictor(models=model).predict_from_named_peptides(names),
     lambda names, model: predict_peptide_occurrences(
         pd.DataFrame([dict(prediction_id=name, peptide=peptide, peptide_offset=0)
@@ -531,7 +527,7 @@ NAMED_OCCURRENCE_TWINS = (
 # Genomic variants and already-resolved mutation effects must make the same
 # prediction/filtering decisions for the same biological change. Identity and
 # input provenance legitimately differ; their measurements must not.
-MUTATION_PREDICTION_TWINS = (
+MUTATION_PREDICTION_PATHS = (
     (
         "variant",
         lambda predictor, variants, effects, **kwargs: (
@@ -562,7 +558,7 @@ def _transcript_expression_data(expression):
 # Reference translation and the mutation predictor must select the same
 # concrete Varcode comparison, including candidate-bearing ordinary effects.
 # Driven by the real Varcode 11 regressions in test_consumer_workflows.py.
-VARCODE_FRAGMENT_TWINS = (
+VARCODE_FRAGMENT_PATHS = (
     lambda predictor, effects, expression: predictor.predict_from_mutation_effects(
         effects, expression_data=_transcript_expression_data(expression)),
     lambda predictor, effects, expression: predictor.predict_from_fragments(
@@ -587,7 +583,7 @@ def test_variant_and_effect_prediction_doors_agree_on_shared_mutation():
     ])
     expression_data = _transcript_expression_data({effects[0].transcript_id: 2.0})
     frames = []
-    for _, door in MUTATION_PREDICTION_TWINS:
+    for _, door in MUTATION_PREDICTION_PATHS:
         predictor = TopiaryPredictor(
             models=ProteinModel(),
             filter_by="transcript_fpkm >= 1.0",
@@ -627,7 +623,7 @@ def test_variant_and_effect_prediction_doors_agree_on_shared_mutation():
 
 # Both comparator paths must match measurements by their declared MHC scope,
 # including haplotypes whose MT/WT deconvolved presenter differs (#453).
-WILDTYPE_SCOPE_TWINS = (
+WILDTYPE_SCOPE_PATHS = (
     lambda fragment, model: TopiaryPredictor(models=model, predict_wt=True, only_novel_epitopes=False).predict_from_fragments([fragment]),
     lambda fragment, model: TopiaryPredictor(models=model, predict_wt=True).predict_from_peptide_occurrences([
         dict(prediction_id=fragment.fragment_id, peptide=fragment.sequence, peptide_offset=0,
@@ -659,7 +655,7 @@ def _result_measurement_sort(frame, expression, **options):
 
 # These doors must agree on conflicting, equal and missing measurements.
 # The composed battery lives in test_consumer_workflows.py.
-DSL_MEASUREMENT_TWINS = (
+DSL_MEASUREMENT_PATHS = (
     ("score", _measurement_scores),
     ("filter", _measurement_filter),
     ("sort", _measurement_sort),
@@ -668,7 +664,7 @@ DSL_MEASUREMENT_TWINS = (
 )
 
 # Python node construction and parsed display must agree on report populations.
-POPULATION_TWINS = (lambda expression, ctx: expression.eval(ctx),
+POPULATION_PATHS = (lambda expression, ctx: expression.eval(ctx),
                    lambda expression, ctx: parse_dsl(repr(expression)).eval(ctx))
 
 
@@ -680,7 +676,7 @@ def test_candidate_ranking_and_dsl_scoring_agree(expression, missing):
 
     frame = source(n_rna_alt=[5, None] if missing else [5, 15])
     combined = combine_sources({"original": frame}, sample_name="p")
-    rank, score = CANDIDATE_SCORE_TWINS
+    rank, score = CANDIDATE_SCORE_PATHS
     ranked = rank(combined, expression)
     expected = dict(zip(combined.df.candidate_id, score(combined.df, parse(expression))))
     pd.testing.assert_series_equal(
@@ -702,7 +698,7 @@ def test_candidate_ranking_and_dsl_reject_ambiguous_columns(axis, labels, values
     original = source(peptides=("SIINFEKL", "SIINFEKL"), values=(50., 50.),
                       percentile_rank=values, original_rank=1, n_rna_alt=5,
                       **{axis: labels}).df
-    rank, score = CANDIDATE_SCORE_TWINS
+    rank, score = CANDIDATE_SCORE_PATHS
     for ordered in (original, original.iloc[::-1]):
         combined = combine_sources({"original": ordered}, sample_name="p")
         assert combined.df.source_observation_id.nunique() == 1
@@ -735,27 +731,27 @@ def _predictor(**options):
 # as_dsl_node, so they accept and refuse the same things (#414): before,
 # rank_candidates refused a kind accessor the predictor accepted, and the
 # apply_* functions crashed on strings and on the bool `Column(...) == x`.
-DSL_FILTER_DOORS = (
+DSL_FILTER_PATHS = (
     ("apply_filter", lambda combined, x: apply_filter(combined.df, x)),
     ("rank_candidates filter_by",
      lambda combined, x: rank_candidates(combined, "affinity.value", filter_by=x)),
     ("TopiaryResult.filter_by", lambda combined, x: combined.filter_by(x)),
     ("TopiaryPredictor filter_by", lambda combined, x: _predictor(filter_by=x)),
 )
-DSL_SCORE_DOORS = (
+DSL_SCORE_PATHS = (
     ("evaluate_scores", lambda combined, x: evaluate_scores(combined.df, x)),
     ("rank_candidates score_by", lambda combined, x: rank_candidates(combined, x)),
 )
 # Doors taking sort keys route through as_dsl_nodes: one expression or a list.
-DSL_SORT_DOORS = (
+DSL_SORT_PATHS = (
     ("apply_sort", lambda combined, x: apply_sort(combined.df, x)),
     ("TopiaryResult.sort_by", lambda combined, x: combined.sort_by(x)),
     ("TopiaryPredictor sort_by", lambda combined, x: _predictor(sort_by=x)),
 )
-DSL_EXPRESSION_DOORS = (
-    *DSL_FILTER_DOORS, *DSL_SCORE_DOORS, *DSL_SORT_DOORS,
+DSL_EXPRESSION_PATHS = (
+    *DSL_FILTER_PATHS, *DSL_SCORE_PATHS, *DSL_SORT_PATHS,
     *((f"{name} [list]", lambda combined, x, door=door: door(combined, [x]))
-      for name, door in DSL_SORT_DOORS),
+      for name, door in DSL_SORT_PATHS),
 )
 
 
@@ -788,7 +784,7 @@ def test_dsl_expression_doors_refuse_the_same_non_expressions(value, is_bool):
     from .test_candidate_tables import source
 
     combined = combine_sources({"original": source()}, sample_name="p")
-    for name, door in DSL_EXPRESSION_DOORS:
+    for name, door in DSL_EXPRESSION_PATHS:
         with pytest.raises(TypeError) as raised:
             door(combined, value)
         # Only a bool points at .eq(): it is almost always `Column(...) == x`.
@@ -796,8 +792,8 @@ def test_dsl_expression_doors_refuse_the_same_non_expressions(value, is_bool):
 
 
 @pytest.mark.parametrize("doors,forms", [
-    (DSL_FILTER_DOORS, ("affinity.value < 55", Affinity.value < 55)),
-    (DSL_SCORE_DOORS + DSL_SORT_DOORS, ("affinity.value", Affinity.value, Affinity)),
+    (DSL_FILTER_PATHS, ("affinity.value < 55", Affinity.value < 55)),
+    (DSL_SCORE_PATHS + DSL_SORT_PATHS, ("affinity.value", Affinity.value, Affinity)),
 ], ids=["filter", "score-and-sort"])
 def test_dsl_expression_doors_treat_a_string_node_and_accessor_alike(doors, forms):
     from .test_candidate_tables import source
@@ -810,7 +806,7 @@ def test_dsl_expression_doors_treat_a_string_node_and_accessor_alike(doors, form
 
 
 # Real aggregated/all-epitopes doors, paired by original run and MHC view.
-PVACSEQ_CORPUS_TWINS = tuple(
+PVACSEQ_CORPUS_PATHS = tuple(
     (aggregate, next(report for report in PVACSEQ_REPORTS
                      if report["pair"] == aggregate["pair"] and
                      report["category"] == "all_epitopes"))
@@ -820,16 +816,16 @@ PVACSEQ_CORPUS_TWINS = tuple(
 
 # Both source-flavor doors receive the same new RNA evidence; neither can
 # reinterpret counts/TPM or attach a different transcript's annotation.
-PVACSEQ_RNA_OVERLAY_TWINS = PVACSEQ_CORPUS_TWINS
+PVACSEQ_RNA_OVERLAY_PATHS = PVACSEQ_CORPUS_PATHS
 
 # Both report-reader doors must preserve identical position semantics through
 # fragment conversion and the predictor. The composed battery lives in
 # test_consumer_workflows.py; fixtures are built by report_geometry_helpers.
-PVACSEQ_MUTATION_GEOMETRY_TWINS = ("aggregated", "all_epitopes")
+PVACSEQ_MUTATION_GEOMETRY_PATHS = ("aggregated", "all_epitopes")
 
 
-@pytest.mark.parametrize("aggregate,all_epitopes", PVACSEQ_RNA_OVERLAY_TWINS,
-                         ids=[a["pair"] for a, _ in PVACSEQ_RNA_OVERLAY_TWINS])
+@pytest.mark.parametrize("aggregate,all_epitopes", PVACSEQ_RNA_OVERLAY_PATHS,
+                         ids=[a["pair"] for a, _ in PVACSEQ_RNA_OVERLAY_PATHS])
 def test_pvacseq_flavors_agree_on_new_rna_overlay(aggregate, all_epitopes):
     import pandas as pd
     from .osteosarc_overlay_helpers import add_rna
@@ -846,8 +842,8 @@ def test_pvacseq_flavors_agree_on_new_rna_overlay(aggregate, all_epitopes):
     pd.testing.assert_frame_equal(left, right.loc[left.index], check_dtype=False)
 
 
-@pytest.mark.parametrize("aggregate,all_epitopes", PVACSEQ_CORPUS_TWINS,
-                         ids=[a["pair"] for a, _ in PVACSEQ_CORPUS_TWINS])
+@pytest.mark.parametrize("aggregate,all_epitopes", PVACSEQ_CORPUS_PATHS,
+                         ids=[a["pair"] for a, _ in PVACSEQ_CORPUS_PATHS])
 def test_real_pvacseq_flavors_agree_on_selected_candidate(aggregate, all_epitopes):
     import numpy as np
 
@@ -871,7 +867,7 @@ def test_real_pvacseq_flavors_agree_on_selected_candidate(aggregate, all_epitope
 
 # Protein windows obey the selected lengths; explicit peptide lists do not.
 # The consumer workflow drives each registered live/cache pair identically.
-CACHE_LENGTH_TWINS = (
+CACHE_LENGTH_PATHS = (
     ("protein windows", RandomBindingPredictor.predict_proteins_dataframe,
      CachedPredictor.predict_proteins_dataframe),
     ("explicit peptides", RandomBindingPredictor.predict_dataframe,
@@ -882,13 +878,13 @@ CACHE_LENGTH_TWINS = (
 # Equal-length, unflanked peptides must have the same coverage policy and
 # prediction metadata through the protein scanner and whole-peptide API.
 # Batteries live in test_prediction_batch.py and test_predictor_internals.py.
-CACHE_MISS_PREDICTION_TWINS = (
+CACHE_MISS_PREDICTION_PATHS = (
     TopiaryPredictor.predict_from_named_sequences,
     TopiaryPredictor.predict_from_named_peptides,
 )
 
 
-CACHE_PROVENANCE_TWINS = (
+CACHE_PROVENANCE_PATHS = (
     ("dataframe", CachedPredictor.from_dataframe),
     ("topiary_output", CachedPredictor.from_topiary_output),
     ("tsv", CachedPredictor.from_tsv),
@@ -897,13 +893,13 @@ CACHE_PROVENANCE_TWINS = (
 
 # Every cache entry point must verify every fallback response, not just the
 # first one. Driven by test_contextual_cache.py.
-CACHE_FALLBACK_IDENTITY_TWINS = (
+CACHE_FALLBACK_IDENTITY_PATHS = (
     CachedPredictor.predict_peptides_dataframe,
     CachedPredictor.predict_contextual_peptides_dataframe,
 )
 
 
-CACHE_MEASUREMENT_REPLAY_DOORS = (
+CACHE_MEASUREMENT_REPLAY_PATHS = (
     lambda cache, peptide: cache.predict_peptides_dataframe([peptide]),
     lambda cache, peptide: cache.predict_contextual_peptides_dataframe([peptide]),
     lambda cache, peptide: cache.predict_proteins_dataframe({"query": peptide}),
@@ -911,19 +907,19 @@ CACHE_MEASUREMENT_REPLAY_DOORS = (
 
 # Both prediction table sources agree on single-model replay, duplicate
 # conflict rejection, and identical record deduplication.
-PREDICTOR_SOURCE_TWINS = (
+PREDICTOR_SOURCE_PATHS = (
     ("CachedPredictor", CachedPredictor),
     ("HistoricalPredictor", HistoricalPredictor),
 )
 
-HISTORICAL_CONSTRUCTION_TWINS = (
+HISTORICAL_CONSTRUCTION_PATHS = (
     HistoricalPredictor, HistoricalPredictor.from_dataframe,
     HistoricalPredictor.from_table, HistoricalPredictor.from_topiary_output,
 )
 
 # Both paths replay reported rows; typed source annotations must identify the
 # same distinct observations in historical storage and in wide-table grouping.
-ANNOTATION_REPLAY_TWINS = (
+ANNOTATION_REPLAY_PATHS = (
     lambda frame: HistoricalPredictor(frame).to_dataframe(),
     lambda frame: TopiaryResult(frame).to_wide().to_long().df,
 )
@@ -941,10 +937,10 @@ def osteosarc_cache_paths(manifest, directory, cache):
 
 # One set of bytes must give identical scientific answers through both an
 # offline export directory and another consumer's shared cache.
-OSTEOSARC_SOURCE_TWINS = (osteosarc_export_paths, osteosarc_cache_paths)
+OSTEOSARC_SOURCE_PATHS = (osteosarc_export_paths, osteosarc_cache_paths)
 
 
-def mhcflurry_version_twins():
+def mhcflurry_version_paths():
     """Both public entry points must apply the same installed-model rule."""
     from mhctools import mhcflurry_composite_version as upstream
     from topiary import mhcflurry_composite_version as downstream
@@ -973,7 +969,7 @@ def fragments_with_explicit_creator(variants, alignment_file, **options):
 
 # These callables consume variants and a BAM, not a DataFrame. The original
 # RNA battery in test_consumer_workflows.py drives this registered pair.
-ISOVAR_RECONSTRUCTION_TWINS = Twin(
+ISOVAR_RECONSTRUCTION_PATHS = EquivalentPair(
     name="RNA creator options/custom creator",
     left=fragments_with_creator_options,
     right=fragments_with_explicit_creator,
@@ -1000,11 +996,11 @@ def fragments_from_upstream_rna(variants, alignment_file, **kwargs):
         variants, alignment_file, filter_thresholds={}, filter_flags=[], **kwargs))
 
 
-ISOVAR_HANDOFF_TWINS = (fragments_from_original_rna, fragments_from_upstream_rna)
+ISOVAR_HANDOFF_PATHS = (fragments_from_original_rna, fragments_from_upstream_rna)
 
 # Diagnostic adapter and outcome report must agree on the sequence/evidence,
 # including filtered reconstructions. Driven by every original-BAM corpus case.
-ISOVAR_RESULT_TWINS = (describe_isovar_result, fragment_from_isovar_result)
+ISOVAR_RESULT_PATHS = (describe_isovar_result, fragment_from_isovar_result)
 
 
 def predict_fragment_records(fragments):
@@ -1013,7 +1009,7 @@ def predict_fragment_records(fragments):
         only_novel_epitopes=False).predict_from_fragments(fragments)
 
 
-FRAGMENT_IDENTITY_TWINS = (unique_fragments, predict_fragment_records)
+FRAGMENT_IDENTITY_PATHS = (unique_fragments, predict_fragment_records)
 
 
 @pytest.mark.parametrize("changes", [
@@ -1024,7 +1020,7 @@ FRAGMENT_IDENTITY_TWINS = (unique_fragments, predict_fragment_records)
 def test_fragment_identity_doors_reject_the_same_conflicts(changes):
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL")
     second = dataclasses.replace(first, **changes)
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         for records in ([first, second], [second, first]):
             with pytest.raises(ValueError, match="Conflicting.*same"):
                 door(iter(records))
@@ -1036,7 +1032,7 @@ def test_fragment_identity_doors_coalesce_identical_records():
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL",
                             annotations={"a": np.int64(3), "b": [float("nan")]})
     second = dataclasses.replace(first, annotations={"b": [float("nan")], "a": 3})
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         assert len(door(iter([first, second, first]))) == 1
         assert len(door([])) == 0
 
@@ -1044,7 +1040,7 @@ def test_fragment_identity_doors_coalesce_identical_records():
 def test_fragment_identity_doors_accept_one_object_but_not_unstorable_copies():
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL", annotations={"custom": object()})
     copy = dataclasses.replace(first)
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         assert len(door([first, first])) == 1
         with pytest.raises(ValueError, match="same.*cannot store"):
             door([first, copy])
@@ -1071,13 +1067,13 @@ def test_fragment_identity_doors_coalesce_a_record_with_its_saved_copy(fields, t
     path = tmp_path / "fragments.tsv"
     write_fragments([fresh], path)
     restored, = read_fragments(path)
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         assert len(door([fresh, restored])) == len(door([restored, fresh])) == 1
 
 
 def test_fragment_identity_doors_compare_mapping_keys_as_stored():
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL", annotations={1: "a", "b": 2})
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         assert len(door([first, dataclasses.replace(first)])) == 1
         assert len(door([first, dataclasses.replace(first, annotations={"1": "a", "b": 2})])) == 1
 
@@ -1089,7 +1085,7 @@ def test_fragment_identity_doors_compare_a_subclass_in_either_order():
 
     base = ProteinFragment(fragment_id="same", sequence="SIINFEKLL")
     scored = Scored(fragment_id="same", sequence="SIINFEKLL", score=1.0)
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         for records in ([base, scored], [scored, base],
                         [scored, dataclasses.replace(scored, score=2.0)]):
             with pytest.raises(ValueError, match="differ in (class|score)"):
@@ -1100,7 +1096,7 @@ def test_fragment_identity_doors_compare_a_subclass_in_either_order():
 def test_fragment_identity_doors_keep_one_candidate_across_samples():
     """One ID is one candidate: samples may differ in evidence, not peptides."""
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL", n_rna_alt_reads=3)
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         assert len(door([
             dataclasses.replace(first, sample_name="T1"),
             dataclasses.replace(first, sample_name="T2", n_rna_alt_reads=9),
@@ -1113,7 +1109,7 @@ def test_fragment_identity_doors_keep_one_candidate_across_samples():
 def test_fragment_identity_conflicts_name_every_differing_field():
     first = ProteinFragment(fragment_id="same", sequence="SIINFEKLL", n_rna_alt_reads=3)
     second = dataclasses.replace(first, n_rna_alt_reads=4, gene="GLIS3")
-    for door in FRAGMENT_IDENTITY_TWINS:
+    for door in FRAGMENT_IDENTITY_PATHS:
         with pytest.raises(ValueError, match="differ in gene, n_rna_alt_reads"):
             door([first, second])
 
@@ -1128,7 +1124,7 @@ FRAME = pd.DataFrame({"x": [1, 2]}, index=[10, 11])
 # the same semantic assertion instead.
 # ---------------------------------------------------------------------------
 
-PVACSEQ_PRESENTATION_TWINS = (
+PVACSEQ_PRESENTATION_PATHS = (
     (
         "aggregated/all_epitopes presentation",
         "tests/data/pvacseq/mhc_i_aggregated_presentation.tsv",
@@ -1155,7 +1151,7 @@ def without_installed_metadata(monkeypatch):
 # absent package from a broken installed package in the same way.
 # ---------------------------------------------------------------------------
 
-DEPENDENCY_TWINS = (
+DEPENDENCY_PATHS = (
     (
         "isovar",
         ("run_isovar", "ProteinSequenceCreator"),
@@ -1176,10 +1172,9 @@ DEPENDENCY_TWINS = (
 # ---------------------------------------------------------------------------
 # ProteinFragment construction
 #
-# Direct construction and serialized input are two doors onto the same field
-# migration contract. Drive every applicable rename through both so adding a
-# constructor path cannot make old files and old Python calls mean different
-# things again.
+# Direct construction and serialized input share the same field migration
+# contract. Drive every applicable rename through both so old files and old
+# Python calls stay consistent.
 # ---------------------------------------------------------------------------
 
 _FRAGMENT_FIELD_NAMES = {
@@ -1203,7 +1198,7 @@ def _construct_fragment_from_dict(values):
     })
 
 
-FRAGMENT_CONSTRUCTION_DOORS = (
+FRAGMENT_CONSTRUCTION_PATHS = (
     ("direct", _construct_fragment_directly),
     ("from_dict", _construct_fragment_from_dict),
 )
@@ -1225,7 +1220,7 @@ def fragment_tsv_roundtrip(fragment, path):
 
 # The same scalar/type battery and real custom-creator workflow drive all
 # three serialization doors in test_consumer_workflows.py.
-FRAGMENT_SERIALIZATION_DOORS = (
+FRAGMENT_SERIALIZATION_PATHS = (
     ("dict", fragment_dict_roundtrip),
     ("json", fragment_json_roundtrip),
     ("tsv", fragment_tsv_roundtrip),
@@ -1233,9 +1228,8 @@ FRAGMENT_SERIALIZATION_DOORS = (
 
 
 def release_allowed_through_api(project, version):
-    # Release tooling lives in scripts/, not the package (#316); the two doors
-    # it offers -- the function and the command deploy.sh runs -- still must
-    # agree.
+    # Release tooling lives in scripts/, not the package (#316); the Python
+    # function and the CLI command deploy.sh runs still must agree.
     from scripts.check_pypi_release import pypi_release_exists
 
     try:
@@ -1250,7 +1244,7 @@ def release_allowed_through_cli(project, version):
     return main([project, version]) == 0
 
 
-RELEASE_PREFLIGHT_DOORS = (release_allowed_through_api, release_allowed_through_cli)
+RELEASE_PREFLIGHT_PATHS = (release_allowed_through_api, release_allowed_through_cli)
 
 
 def whole_peptides_through_predictor(model, peptides):
@@ -1268,12 +1262,12 @@ def whole_peptides_through_predictions(model, peptides):
 
 # Real mhctools wrappers, with only their external sidecars stubbed, drive
 # this pair in test_consumer_workflows.py. It tests integration, not model accuracy.
-WHOLE_PEPTIDE_PREDICTION_DOORS = (whole_peptides_through_predictor, whole_peptides_through_predictions)
+WHOLE_PEPTIDE_PREDICTION_PATHS = (whole_peptides_through_predictor, whole_peptides_through_predictions)
 
 
 # The public Python accessor and its DSL spelling must select the same model
 # and preserve the explicit peptide-level projection, including after replay.
-FOREIGNNESS_EXPRESSION_TWINS = (
+FOREIGNNESS_EXPRESSION_PATHS = (
     peptide_view(Foreignness["weirdo"].score),
     parse_dsl("peptide_view(foreignness[weirdo].score)"),
 )
@@ -1294,7 +1288,7 @@ def stability_through_native_conversion(path):
     ])
 
 
-STABILITY_PREDICTION_DOORS = (
+STABILITY_PREDICTION_PATHS = (
     stability_through_stdout_cache,
     stability_through_native_conversion,
 )
@@ -1322,7 +1316,7 @@ def test_fragment_construction_doors_agree_on_renames(old, new, style):
             "field_provenance": {old: APPROXIMATED},
         }
 
-    fragments = [door(values) for _, door in FRAGMENT_CONSTRUCTION_DOORS]
+    fragments = [door(values) for _, door in FRAGMENT_CONSTRUCTION_PATHS]
     assert fragments[0].to_dict() == fragments[1].to_dict()
     for fragment in fragments:
         assert getattr(fragment, old) == getattr(fragment, new) == 12
@@ -1341,7 +1335,7 @@ def test_fragment_construction_doors_agree_on_conflicts(old, new, conflict):
         }
 
     errors = []
-    for _, door in FRAGMENT_CONSTRUCTION_DOORS:
+    for _, door in FRAGMENT_CONSTRUCTION_PATHS:
         with pytest.raises(ValueError) as raised:
             door(values)
         errors.append(str(raised.value))
@@ -1352,7 +1346,7 @@ def test_fragment_construction_doors_agree_on_conflicts(old, new, conflict):
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_dependency_metadata_has_one_floor(
@@ -1371,7 +1365,7 @@ def test_dependency_metadata_has_one_floor(
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_dependency_missing_errors_match(
@@ -1400,7 +1394,7 @@ def test_dependency_missing_errors_match(
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_dependency_broken_import_errors_match(
@@ -1431,7 +1425,7 @@ def test_dependency_broken_import_errors_match(
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_dependency_capability_errors_match(
@@ -1455,10 +1449,10 @@ def test_dependency_capability_errors_match(
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
-def test_dependency_capabilities_load_through_both_doors(
+def test_dependency_capabilities_load_consistently(
     monkeypatch, without_installed_metadata, dependency, required_api, check, feature, specifier,
 ):
     del dependency, feature, specifier
@@ -1472,10 +1466,10 @@ def test_dependency_capabilities_load_through_both_doors(
 
 @pytest.mark.parametrize(
     ("dependency", "required_api", "check", "feature", "specifier"),
-    DEPENDENCY_TWINS,
+    DEPENDENCY_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
-def test_dependency_floors_refuse_older_releases_through_both_doors(
+def test_dependency_floors_refuse_older_releases_consistently(
     monkeypatch, dependency, required_api, check, feature, specifier,
 ):
     """An older release imports fine and answers wrongly; both doors refuse it.
@@ -1512,7 +1506,7 @@ def test_dependency_floors_refuse_older_releases_through_both_doors(
 
 @pytest.mark.parametrize(
     ("name", "aggregated_path", "all_epitopes_path"),
-    PVACSEQ_PRESENTATION_TWINS,
+    PVACSEQ_PRESENTATION_PATHS,
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_pvacseq_flavors_agree_on_aggregate_presentation(
@@ -1536,11 +1530,11 @@ def test_pvacseq_flavors_agree_on_aggregate_presentation(
 
 
 # ---------------------------------------------------------------------------
-# The cache's two doors (topiary#231)
+# Cache construction vs concat (topiary#231)
 #
-# Not expressible as a Twin: they take different arguments (a frame vs a
-# list of caches) and one is a classmethod. The pairing is still the
-# point, so they get their own battery over the same inputs.
+# Not expressible as an EquivalentPair: they take different arguments (a frame
+# vs a list of caches) and one is a classmethod, so they get their own parity
+# tests over the same inputs.
 # ---------------------------------------------------------------------------
 
 
@@ -1572,7 +1566,7 @@ def test_cache_loader_doors_agree_on_provenance(recorded, supplied, accepted, tm
     frame.to_csv(path, sep="\t", index=False)
     outcomes = {}
     versions = {}
-    for name, loader in CACHE_PROVENANCE_TWINS:
+    for name, loader in CACHE_PROVENANCE_PATHS:
         source = frame if name == "dataframe" else tmp_path if name == "directory" else path
         try:
             cache = loader(source, predictor_version=supplied)
@@ -1733,7 +1727,7 @@ def test_cache_replay_doors_preserve_measurement_context(context, suffix, tmp_pa
     if suffix != "parquet":
         caches.append(CachedPredictor.from_tsv(path, sep="," if suffix.startswith("csv") else "\t"))
     for current in caches:
-        for query in CACHE_MEASUREMENT_REPLAY_DOORS:
+        for query in CACHE_MEASUREMENT_REPLAY_PATHS:
             frame = query(current, "SIINFEKLA")
             assert len(frame) == 1
             value = frame.measurement_context.iloc[0]
@@ -1743,7 +1737,7 @@ def test_cache_replay_doors_preserve_measurement_context(context, suffix, tmp_pa
                 np.testing.assert_equal(value, context)
 
 
-@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_TWINS)
+@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_PATHS)
 def test_cache_and_historical_agree_on_single_model_replay(name, constructor):
     row = _cache_row()
     df = pd.DataFrame([row])
@@ -1759,7 +1753,7 @@ def test_cache_and_historical_agree_on_single_model_replay(name, constructor):
     assert res.predictor_version.iloc[0] == "4.1"
 
 
-@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_TWINS)
+@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_PATHS)
 def test_cache_and_historical_agree_on_duplicate_rejection(name, constructor):
     row1 = _cache_row(value=100.0)
     row2 = _cache_row(value=200.0)
@@ -1768,7 +1762,7 @@ def test_cache_and_historical_agree_on_duplicate_rejection(name, constructor):
         constructor(df)
 
 
-@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_TWINS)
+@pytest.mark.parametrize("name,constructor", PREDICTOR_SOURCE_PATHS)
 def test_cache_and_historical_agree_on_identical_deduplication(name, constructor):
     row1 = _cache_row(value=100.0)
     row2 = _cache_row(value=100.0)
@@ -1778,62 +1772,53 @@ def test_cache_and_historical_agree_on_identical_deduplication(name, constructor
     assert len(res) == 1
 
 
-def _ids(twin):
-    return [f"{twin.name}:{arg}" for arg in twin.shared]
+def _ids(pair):
+    return [f"{pair.name}:{arg}" for arg in pair.shared]
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_a_misaligned_series_is_refused_by_both_or_neither(twin):
-    """The instance that motivated this file.
-
-    One door aligning while the other assigns positionally loses data
-    either way, and the caller is told nothing.
-    """
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_a_misaligned_series_is_refused_by_both_or_neither(pair):
+    """Aligning on one side while assigning positionally on the other silently loses data."""
     misaligned = pd.Series([100, 200])  # RangeIndex, frame is [10, 11]
 
-    for arg in twin.shared:
+    for arg in pair.shared:
         outcomes = []
-        for fn, kwargs in twin.calls(arg, misaligned):
+        for fn, kwargs in pair.calls(arg, misaligned):
             try:
                 fn(FRAME, **kwargs)
                 outcomes.append("accepted")
             except Exception as exc:
                 outcomes.append(type(exc).__name__)
         assert outcomes[0] == outcomes[1], (
-            f"{twin.name}: {arg!r} -> {outcomes[0]}, "
-            f"{twin.shared[arg]!r} -> {outcomes[1]}"
+            f"{pair.name}: {arg!r} -> {outcomes[0]}, "
+            f"{pair.shared[arg]!r} -> {outcomes[1]}"
         )
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_a_wrong_length_sequence_is_refused_by_both_or_neither(twin):
-    for arg in twin.shared:
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_a_wrong_length_sequence_is_refused_by_both_or_neither(pair):
+    for arg in pair.shared:
         outcomes = []
-        for fn, kwargs in twin.calls(arg, [1, 2, 3]):
+        for fn, kwargs in pair.calls(arg, [1, 2, 3]):
             try:
                 fn(FRAME, **kwargs)
                 outcomes.append("accepted")
             except Exception as exc:
                 outcomes.append(type(exc).__name__)
         assert outcomes[0] == outcomes[1], (
-            f"{twin.name}: wrong-length {arg!r} -> {outcomes[0]}, "
-            f"{twin.shared[arg]!r} -> {outcomes[1]}"
+            f"{pair.name}: wrong-length {arg!r} -> {outcomes[0]}, "
+            f"{pair.shared[arg]!r} -> {outcomes[1]}"
         )
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_an_aligned_series_and_a_bare_sequence_agree(twin):
-    """A bare sequence has no index to honour, so it is positional.
-
-    Both doors must read it that way, and must agree with the aligned
-    Series carrying the same numbers -- otherwise the convenience of
-    passing a list quietly means something different per door.
-    """
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_an_aligned_series_and_a_bare_sequence_agree(pair):
+    """A bare sequence has no index to honour, so both sides treat it positionally."""
     values = [100, 200]
     aligned = pd.Series(values, index=FRAME.index)
 
-    for twin_arg, other_arg in ((a, twin.shared[a]) for a in twin.shared):
-        for fn, arg in ((twin.left, twin_arg), (twin.right, other_arg)):
+    for left_arg, right_arg in ((a, pair.shared[a]) for a in pair.shared):
+        for fn, arg in ((pair.left, left_arg), (pair.right, right_arg)):
             from_series = fn(FRAME, **{arg: aligned})
             from_list = fn(FRAME, **{arg: values})
             added = [c for c in from_series.columns if c != "x"]
@@ -1844,42 +1829,37 @@ def test_an_aligned_series_and_a_bare_sequence_agree(twin):
                 )
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_absent_input_writes_no_column_on_either_side(twin):
-    """Omit-not-null, checked as a property of the pair.
-
-    This rule was applied to the DNA side first and reached the RNA side
-    two releases later; a pair-level assertion would have failed the day
-    they diverged.
-    """
-    bare_left = twin.left(FRAME)
-    bare_right = twin.right(FRAME)
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_absent_input_writes_no_column_on_either_side(pair):
+    """Omit-not-null, checked across both sides of the pair."""
+    bare_left = pair.left(FRAME)
+    bare_right = pair.right(FRAME)
     for out, label in ((bare_left, "left"), (bare_right, "right")):
         nulled = [
             c for c in out.columns
             if c != "x" and not out[c].notna().any()
         ]
         assert not nulled, (
-            f"{twin.name} ({label}): wrote all-null columns for absent "
+            f"{pair.name} ({label}): wrote all-null columns for absent "
             f"inputs: {nulled}"
         )
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_all_null_input_writes_no_column_on_either_side(twin):
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_all_null_input_writes_no_column_on_either_side(pair):
     """An all-null Series is the column-level form of absent input."""
     values = pd.Series([None, None], index=FRAME.index)
 
-    for arg in twin.shared:
-        for fn, kwargs in twin.calls(arg, values):
+    for arg in pair.shared:
+        for fn, kwargs in pair.calls(arg, values):
             out = fn(FRAME, **kwargs)
             assert list(out.columns) == ["x"]
 
 
-@pytest.mark.parametrize("twin", TWINS, ids=lambda t: t.name)
-def test_coverage_without_a_fraction_has_the_same_subject(twin):
-    left = twin.left(FRAME, overlapping=[10, 20])
-    right = twin.right(FRAME, depth=[10, 20])
+@pytest.mark.parametrize("pair", EQUIVALENT_PAIRS, ids=lambda p: p.name)
+def test_coverage_without_a_fraction_has_the_same_subject(pair):
+    left = pair.left(FRAME, overlapping=[10, 20])
+    right = pair.right(FRAME, depth=[10, 20])
 
     assert set(left["rna_evidence_subject"]) == {"reads"}
     assert set(right["dna_evidence_subject"]) == {"reads"}
@@ -1887,7 +1867,7 @@ def test_coverage_without_a_fraction_has_the_same_subject(twin):
 
 # Native catalogue and historical audit adapter: statuses and diagnostics must
 # stay identical even when bad rows precede, follow, or accompany valid ones.
-OSTEOSARC_INVENTORY_TWINS = (parse_variants, variant_inventory)
+OSTEOSARC_INVENTORY_PATHS = (parse_variants, variant_inventory)
 
 
 @pytest.mark.parametrize("position", ["10", "010", "", "NA", "1.5", "-1"])
@@ -1901,7 +1881,7 @@ def test_osteosarc_inventory_doors_keep_status_and_diagnostics(position, placeme
     rows = row + other if placement == "first" else other + row
     if placement == "alongside-valid":
         rows += "example\tGENE\tchr1\t10\tA\tC\n"
-    native, adapter = OSTEOSARC_INVENTORY_TWINS
+    native, adapter = OSTEOSARC_INVENTORY_PATHS
     variants = list(native(html, HEADER + rows).select(on_site=True))
     records = adapter(html, HEADER + rows)
     assert [v.id for v in variants] == [r["variant_id"] for r in records]
@@ -1918,7 +1898,7 @@ def test_osteosarc_inventory_doors_reject_invalid_headers(header):
     from osteosarc import SchemaError
     from .test_osteosarc_audit_inventory import INDEX
 
-    for parse in OSTEOSARC_INVENTORY_TWINS:
+    for parse in OSTEOSARC_INVENTORY_PATHS:
         with pytest.raises(SchemaError):
             parse(INDEX, header)
 
@@ -1932,7 +1912,7 @@ def test_osteosarc_inventory_doors_preserve_ragged_row_diagnostics(bad_row, bad_
     good = "other\tOTHER\tchr2\t20\tG\tT"
     rows = [bad_row, good] if bad_first else [good, bad_row]
     table = HEADER + "\n".join(rows) + "\n"
-    native, adapter = OSTEOSARC_INVENTORY_TWINS
+    native, adapter = OSTEOSARC_INVENTORY_PATHS
     variants = list(native(html, table).select(on_site=True))
     records = adapter(html, table)
     assert [v.status for v in variants] == [r["input_status"] for r in records] == [
@@ -1941,7 +1921,7 @@ def test_osteosarc_inventory_doors_preserve_ragged_row_diagnostics(bad_row, bad_
 
 
 # The same single input must score identically with and without source tracking.
-SOURCE_VIEW_TWINS = (
+SOURCE_VIEW_PATHS = (
     TopiaryResult,
     lambda frame: combine_sources({"only": frame}, sample_name="p"),
 )
@@ -1964,7 +1944,7 @@ def test_source_tracking_preserves_scoped_prediction_aggregation(scope, expressi
     frame[f"{scope}_score"] = [.8, .1, .2, .9]
     frame[f"{scope}_percentile_rank"] = [1., 10., 2., 20.]
     frame[f"{scope}_peptide"] = "SIINFEKLK"
-    plain, combined = (constructor(frame) for constructor in SOURCE_VIEW_TWINS)
+    plain, combined = (constructor(frame) for constructor in SOURCE_VIEW_PATHS)
     for expr in (expression, expression.replace("affinity.", f"{scope}.affinity.")):
         expected = evaluate_scores(plain.df, parse(expr))
         assert expected.notna().all()
@@ -1982,7 +1962,7 @@ def _direct_links(result):
     return evidence_views(result)
 
 
-RECONCILIATION_TWINS = (_reconciled_links, _direct_links)
+RECONCILIATION_PATHS = (_reconciled_links, _direct_links)
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -1993,7 +1973,7 @@ def test_reconciliation_entry_points_agree(conflict):
         rows["orf_id"] = "conflicting"
     result = combine_sources({"source": rows})
     outcomes = []
-    for door in RECONCILIATION_TWINS:
+    for door in RECONCILIATION_PATHS:
         try:
             outcomes.append(door(result))
         except ValueError:
@@ -2006,7 +1986,7 @@ def test_reconciliation_entry_points_agree(conflict):
 
 
 # Reader and optional fragment conversion must interpret native geometry alike.
-EXACTO_INPUT_TWINS = (read_exacto, read_exacto_fragments)
+EXACTO_INPUT_PATHS = (read_exacto, read_exacto_fragments)
 
 
 @pytest.mark.parametrize("malformed", [False, True])
@@ -2016,7 +1996,7 @@ def test_exacto_table_and_fragment_doors_agree(malformed):
     if malformed:
         rows[0]["type"] = "unsupported"
     outputs = []
-    for door in EXACTO_INPUT_TWINS:
+    for door in EXACTO_INPUT_PATHS:
         try:
             outputs.append(door(table(rows, "primary_structures"), sample_name="p"))
         except ValueError:
@@ -2056,7 +2036,7 @@ def test_foreignness_annotation_and_model_metric_remain_distinct():
     assert evaluate_scores(frame, parse_dsl('foreignness.score'), group_keys=['peptide']).tolist() == [0.9, 0.1]
 
 
-@pytest.mark.parametrize('construct', HISTORICAL_CONSTRUCTION_TWINS)
+@pytest.mark.parametrize('construct', HISTORICAL_CONSTRUCTION_PATHS)
 def test_historical_constructors_preserve_unknown_provenance_and_reject_conflicts(construct):
     row = _cache_row(predictor_version=None, wt_value=30.)
     source = construct(pd.DataFrame([row, row]), source_id='report')
@@ -2067,7 +2047,7 @@ def test_historical_constructors_preserve_unknown_provenance_and_reject_conflict
         construct(pd.DataFrame([row, dict(row, wt_value=31.)]), source_id='report')
 
 
-@pytest.mark.parametrize('replay', ANNOTATION_REPLAY_TWINS)
+@pytest.mark.parametrize('replay', ANNOTATION_REPLAY_PATHS)
 @pytest.mark.parametrize('annotations', [(False, 0), (True, 1), ({'flag': False}, {'flag': 0}), ([True], [1])])
 def test_annotation_replay_doors_preserve_boolean_numeric_identity(replay, annotations):
     rows = pd.DataFrame([_cache_row(annotation=value) for value in annotations])
@@ -2079,7 +2059,7 @@ def test_annotation_replay_doors_preserve_boolean_numeric_identity(replay, annot
 
 # Exact occurrence queries and scans both preserve known inference inputs.
 # Unknown legacy context has intentionally different inventory semantics.
-PROTEIN_CONTEXT_TWINS = (
+PROTEIN_CONTEXT_PATHS = (
     lambda row, n, c: prediction_flanks_match(
         row, n_flank=None if row["prediction_flanks_supplied"] is False else n,
         c_flank=None if row["prediction_flanks_supplied"] is False else c),
@@ -2087,7 +2067,7 @@ PROTEIN_CONTEXT_TWINS = (
         row, n + row["peptide"] + c, len(n)),
 )
 
-CONTEXTUAL_FALLBACK_TWINS = (
+CONTEXTUAL_FALLBACK_PATHS = (
     lambda cache, peptide: cache.predict_contextual_peptides_dataframe(
         [peptide], n_flanks=["MA"], c_flanks=["GG"]),
     lambda cache, peptide: cache.predict_proteins_dataframe({"p": "MA" + peptide + "GG"}),
@@ -2096,7 +2076,7 @@ CONTEXTUAL_FALLBACK_TWINS = (
 # Selecting a patient genotype means the same thing for exact occurrences and
 # protein scans. A reusable cache must not leak another patient's alleles
 # through one door while the other correctly filters them (topiary#547).
-CACHE_SELECTED_ALLELE_TWINS = (
+CACHE_SELECTED_ALLELE_PATHS = (
     lambda cache, peptide: cache.predict_contextual_peptides_dataframe(
         [peptide], n_flanks=[""], c_flanks=[""]),
     lambda cache, peptide: cache.predict_proteins_dataframe({"p": peptide}),
@@ -2114,7 +2094,7 @@ def test_contextual_cache_doors_share_selected_alleles_and_restore_union():
         prediction_n_flank_limit=2, prediction_c_flank_limit=2,
         prediction_mhc_dependence="single_allele",
     ) for allele, value in (("HLA-A*02:01", 20.), ("HLA-A*03:01", 30.))])
-    for door in CACHE_SELECTED_ALLELE_TWINS:
+    for door in CACHE_SELECTED_ALLELE_PATHS:
         cache = CachedPredictor(rows)
         cache.alleles = ["HLA-A*02:01"]
         assert door(cache, peptide).allele.tolist() == ["HLA-A*02:01"]
@@ -2128,7 +2108,7 @@ def _prediction_frame_through_scan(frame):
     return TopiaryPredictor(models=model).predict_from_named_sequences({"query": "SIINFEKLA"})
 
 
-PREDICTION_SCHEMA_TWINS = (from_predictions, _prediction_frame_through_scan)
+PREDICTION_SCHEMA_PATHS = (from_predictions, _prediction_frame_through_scan)
 
 
 @pytest.mark.parametrize("flag,n,c,requested_n,requested_c,expected", [
@@ -2143,7 +2123,7 @@ PREDICTION_SCHEMA_TWINS = (from_predictions, _prediction_frame_through_scan)
 ])
 def test_protein_and_exact_context_agree_on_explicit_inference(flag, n, c, requested_n, requested_c, expected):
     row = dict(peptide="SIINFEKLA", n_flank=n, c_flank=c, prediction_flanks_supplied=flag)
-    assert [door(row, requested_n, requested_c) for door in PROTEIN_CONTEXT_TWINS] == [expected, expected]
+    assert [door(row, requested_n, requested_c) for door in PROTEIN_CONTEXT_PATHS] == [expected, expected]
 
 
 @pytest.mark.parametrize("matching", [True, False])
@@ -2151,7 +2131,7 @@ def test_prediction_schema_doors_validate_model_name_aliases(matching):
     frame = pd.DataFrame([dict(peptide="SIINFEKLA", kind="pMHC_affinity", value=10.,
                                predictor_name="test", prediction_method_name="test" if matching else "other",
                                allele="HLA-A*02:01", predictor_version="1", source_sequence_name="query", offset=0)])
-    for door in PREDICTION_SCHEMA_TWINS:
+    for door in PREDICTION_SCHEMA_PATHS:
         if matching:
             result = door(frame)
             assert result.columns.is_unique
@@ -2162,14 +2142,14 @@ def test_prediction_schema_doors_validate_model_name_aliases(matching):
 
 
 # The direct producer and a cache miss must retain the same scan-window policy.
-PROTEIN_SCAN_PRODUCER_TWINS = (
+PROTEIN_SCAN_PRODUCER_PATHS = (
     lambda model, proteins: TopiaryPredictor(models=model).predict_from_named_sequences(proteins),
     lambda model, proteins: CachedPredictor(fallback=model).predict_proteins_dataframe(proteins),
 )
 
 
 # Serialization must preserve each producer's inference inputs and row presence.
-PROTEIN_SCAN_REPLAY_TWINS = (
+PROTEIN_SCAN_REPLAY_PATHS = (
     lambda frame: frame.copy(),
     lambda frame: TopiaryResult(frame).to_wide().long_df,
 )
@@ -2189,7 +2169,7 @@ def test_prediction_schema_doors_preserve_typed_measurements(kind, allele, value
                           predictor_name='test', predictor_version='1',
                           source_sequence_name='query', offset=0)
     raw = pd.DataFrame([original.to_row()])
-    for door in PREDICTION_SCHEMA_TWINS:
+    for door in PREDICTION_SCHEMA_PATHS:
         frame = door(raw)
         row = frame.iloc[0]
         restored = Prediction(
@@ -2203,13 +2183,13 @@ def test_prediction_schema_doors_preserve_typed_measurements(kind, allele, value
         assert pd.isna(row.value) if value is None else row.value == value
 
 
-CLEAVAGE_RESULT_TWINS = (
+CLEAVAGE_RESULT_PATHS = (
     ("native", from_cleavage_results),
     ("serialized", lambda results: from_cleavage_results(
         result.to_dict() for result in results)),
 )
 
-FASTA_INPUT_TWINS = (
+FASTA_INPUT_PATHS = (
     ("records", lambda path: list(iter_fasta_records(path))),
     ("proteins", read_fasta),
     ("peptides", read_peptide_fasta),
@@ -2230,7 +2210,7 @@ def selected_windows_through_helper(model, sequences, windows):
     return from_predictions(predict_protein_windows(model, sequences, windows))
 
 
-PROTEIN_WINDOW_PREDICTION_TWINS = (
+PROTEIN_WINDOW_PREDICTION_PATHS = (
     selected_windows_through_native, selected_windows_through_helper,
 )
 
@@ -2249,11 +2229,11 @@ def test_selected_windows_match_native_scanner(flanked, cached):
     producer = filled_cache(model, sequences)[0] if cached else model
     columns = ["source_sequence_name", "peptide_offset", "peptide", "allele", "kind", "value", "score", "n_flank", "c_flank"]
     frames = [door(producer, sequences, windows).sort_values(columns[:2])[columns].reset_index(drop=True)
-              for door in PROTEIN_WINDOW_PREDICTION_TWINS]
+              for door in PROTEIN_WINDOW_PREDICTION_PATHS]
     pd.testing.assert_frame_equal(frames[0], frames[1], check_dtype=False)
 
 
-def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
+def test_isovar_result_and_effect_agree_on_effect_metadata():
     """describe_isovar_result, fragment_from_isovar_result, and fragment_from_effect agree on metadata (#659, #664)."""
     from varcode import Variant
     from topiary import fragment_from_effect
@@ -2291,7 +2271,7 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
         filter_values={"has_mutant_protein_sequence_from_rna": True},
     )
 
-    desc, rna_frag = (door(result) for door in ISOVAR_RESULT_TWINS)
+    desc, rna_frag = (door(result) for door in ISOVAR_RESULT_PATHS)
     ref_frag = fragment_from_effect(effect, padding_around_mutation=4)
 
     assert rna_frag is not None and ref_frag is not None
@@ -2308,7 +2288,7 @@ def test_isovar_result_and_effect_twins_agree_on_effect_metadata():
 
 
 @pytest.mark.parametrize("in_scope_roles", [None, ("exclude",), ("exclude", "review", "allow")])
-def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scope_roles):
+def test_oncoref_bundle_roles_agree_across_self_evidence_apis(tmp_path, in_scope_roles):
     """match_self_peptides, match_candidates, self_matches_in_windows, and binding_aware_self_evidence agree on roles (#124)."""
     from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
 
@@ -2320,14 +2300,14 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scop
     peptides = ["SIINFEKL", "GILGFVFT", "ELAGIGIL"]
     match_results = [
         door(ref, peptides, in_scope_roles=in_scope_roles)
-        for door in SELF_MATCH_TWINS
+        for door in SELF_MATCH_PATHS
     ]
     pd.testing.assert_frame_equal(match_results[0].df, match_results[1].df)
     assert match_results[0].extra == match_results[1].extra
 
     window_results = [
         door(ref, peptides, in_scope_roles=in_scope_roles)
-        for door in SELF_WINDOW_TWINS
+        for door in SELF_WINDOW_PATHS
     ]
     shared_cols = list(match_results[0].df.columns)
     pd.testing.assert_frame_equal(window_results[0].df[shared_cols], window_results[1].df[shared_cols])
@@ -2343,14 +2323,14 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_twins(tmp_path, in_scop
             prediction_method_name="synthetic", predictor_version="1",
             in_scope_roles=in_scope_roles,
         )
-        for door in SELF_BINDING_TWINS
+        for door in SELF_BINDING_PATHS
     ]
     pd.testing.assert_frame_equal(binding_results[0].df, binding_results[1].df)
     assert binding_results[0].extra == binding_results[1].extra
 
     pred_result = TopiaryResult(pd.DataFrame(preds))
     for ev in (match_results[0], binding_results[0]):
-        attached = [door(pred_result, ev) for door in ATTACH_SELF_EVIDENCE_TWINS]
+        attached = [door(pred_result, ev) for door in ATTACH_SELF_EVIDENCE_PATHS]
         pd.testing.assert_frame_equal(attached[0].df, attached[1].df)
         assert attached[0].extra == attached[1].extra
 
@@ -2392,7 +2372,7 @@ def test_peptide_properties_and_add_peptide_properties_agree(options):
         "MAAAADPDPCFWYKKRRDDPP",
         "SIINXEKL",
     ]
-    scalar_rows, df_rows = (door(peptides, **options) for door in PEPTIDE_PROPERTIES_TWINS)
+    scalar_rows, df_rows = (door(peptides, **options) for door in PEPTIDE_PROPERTIES_PATHS)
     assert len(scalar_rows) == len(df_rows) == len(peptides)
     for peptide, left, right in zip(peptides, scalar_rows, df_rows):
         assert list(left.keys()) == list(right.keys()), f"key mismatch on {peptide!r}"
@@ -2406,13 +2386,13 @@ def test_peptide_properties_and_add_peptide_properties_agree(options):
                 assert lv == pytest.approx(rv), f"{peptide!r}.{key}: {lv!r} vs {rv!r}"
 
 
-def test_peptide_properties_twins_refuse_invalid_options_identically():
+def test_peptide_properties_paths_refuse_invalid_options_identically():
     """Both doors raise the same ValueError on unknown properties/groups and accept generator include."""
     for bad_options, pattern in (
         ({"include": ["nonexistent"]}, "Unknown properties"),
         ({"groups": ["bogus"]}, "Unknown groups"),
     ):
-        for door in PEPTIDE_PROPERTIES_TWINS:
+        for door in PEPTIDE_PROPERTIES_PATHS:
             with pytest.raises(ValueError, match=pattern):
                 door(["SIINFEKL"], **bad_options)
 

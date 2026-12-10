@@ -80,7 +80,7 @@ def _predictor() -> TopiaryPredictor:
     )
 
 
-def test_split_cis_mnv_collapses_consistently_across_both_doors(synthetic_coding_genome):
+def test_split_cis_mnv_collapses_consistently(synthetic_coding_genome):
     # Codon 6 (0-based AA 5): genomic 124..126 = GCC (Ala).
     # 124 G>A alone -> ACC (Thr); 125 C>T alone -> GTC (Val);
     # combined cis MNV 124 GC>AT -> ATC (Ile).
@@ -104,7 +104,7 @@ def test_split_cis_mnv_collapses_consistently_across_both_doors(synthetic_coding
     assert "I" in frag.sequence and "T" not in frag.sequence and "V" not in frag.sequence
     assert len(frag.annotations["source_variants"]) == 2
 
-    # Two doors, one answer: TopiaryPredictor.predict_from_variants matches fragments_from_variants.
+    # Consistency check: TopiaryPredictor.predict_from_variants matches fragments_from_variants.
     pred = _predictor()
     df_variants = pred.predict_from_variants(vc, phase_resolver=_AllCisResolver())
     df_fragments = pred.predict_from_fragments(phased)
@@ -333,7 +333,7 @@ def test_distant_cis_missense_plus_indel_excludes_unchanged_interior(
     assert any("K" in pep for pep in peptides)
 
 
-def test_annotate_noncanonical_coding_and_cryptic_splice_policy_across_both_doors(tmp_path):
+def test_annotate_noncanonical_coding_and_cryptic_splice_policy_consistently(tmp_path):
     """varcode>=14.7 annotate_noncanonical_coding and cryptic_splice_policy work through both doors."""
     from varcode import CrypticSplicePolicy
 

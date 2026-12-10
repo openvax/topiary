@@ -12,7 +12,7 @@ from topiary import (
     select_policy_representatives,
 )
 from .test_candidate_tables import source
-from .test_twin_conformance import DELIMITED_IO_TWINS, OCCURRENCE_POLICY_TWINS, FILTER_DECISION_TWINS
+from .test_api_consistency import DELIMITED_IO_PATHS, OCCURRENCE_POLICY_PATHS, FILTER_DECISION_PATHS
 
 
 @pytest.mark.parametrize("filter_by", [None, "n_rna_alt >= 10", "affinity.value < 100", "n_rna_alt > 100"])
@@ -22,8 +22,8 @@ def test_occurrence_and_existing_dsl_paths_agree(filter_by, score_fill, min_scor
     policy = SelectionPolicy("baseline", "affinity.value", filter_by=filter_by,
                              score_fill=score_fill, min_score=min_score)
     keys = ["source_sequence_name", "peptide", "peptide_offset", "allele"]
-    evaluate, make_context = OCCURRENCE_POLICY_TWINS
-    decide_filter, filter_rows = FILTER_DECISION_TWINS
+    evaluate, make_context = OCCURRENCE_POLICY_PATHS
+    decide_filter, filter_rows = FILTER_DECISION_PATHS
     evaluation = evaluate(TopiaryResult(frame), policy, group_keys=keys)
     kept = filter_rows(frame, filter_by, group_keys=keys)
     direct_ctx = make_context(kept, group_keys=keys)
@@ -56,7 +56,7 @@ def test_different_flanks_offsets_and_genes_keep_alternatives_and_replay(tmp_pat
     assert combined.df.iloc[row].n_rna_alt == 15  # never 30 from repeated discovery
     changed = evaluate_selection_policy(combined, replace(policy, filter_by="gene == 'G1'"))
     assert select_policy_representatives(changed).score.tolist() == [5.]
-    for suffix, writer, _, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, _, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("retained." + suffix)
         writer(evaluation.evidence, path)
         restored = reader(path)
@@ -102,7 +102,7 @@ def test_source_local_models_versions_used_for_filter_and_score(tmp_path):
     evaluation = evaluate_selection_policy(evidence, policy, source_contexts=contexts)
     assert evaluation.selected[["source_label", "peptide", "score"]].values.tolist() == [
         ["one", "GILGFVFTL", 50.], ["two", "SIINFEKL", 20.]]
-    for suffix, writer, _, reader in DELIMITED_IO_TWINS:
+    for suffix, writer, _, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("models." + suffix)
         writer(evaluation.evidence, path)
         pd.testing.assert_frame_equal(replay_selection_policy(reader(path)).occurrences,

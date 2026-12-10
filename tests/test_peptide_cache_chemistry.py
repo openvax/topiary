@@ -311,7 +311,7 @@ def test_tumor_source_context_and_administered_chemistry_never_substitute():
     assert not prediction_peptide_input_matches(legacy._df.iloc[0], ac_input)
 
 
-def test_conflicting_and_agreeing_peptide_inputs_across_cache_doors():
+def test_conflicting_and_agreeing_peptide_inputs_across_cache_paths():
     occ1 = PeptideInput("SIINFEKL", occurrence_id="occ1", source_start=10)
     occ2 = PeptideInput("SIINFEKL", occurrence_id="occ2", source_start=50)
     ac = PeptideInput("SIINFEKL", n_term="acetylated", occurrence_id="occ1", source_start=10)

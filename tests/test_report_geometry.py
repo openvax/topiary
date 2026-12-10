@@ -87,9 +87,9 @@ def test_explicit_reference_and_germline_sequences_keep_their_scope():
 def test_pvacseq_missing_peptide_retains_unknown_geometry(tmp_path):
     from topiary import read_pvacseq
     from tests.report_geometry_helpers import write_pvacseq_geometry_report
-    from tests.test_twin_conformance import PVACSEQ_MUTATION_GEOMETRY_TWINS
+    from tests.test_api_consistency import PVACSEQ_MUTATION_GEOMETRY_PATHS
 
-    for flavor in PVACSEQ_MUTATION_GEOMETRY_TWINS:
+    for flavor in PVACSEQ_MUTATION_GEOMETRY_PATHS:
         path = write_pvacseq_geometry_report(tmp_path / f"{flavor}.tsv", flavor)
         source = pd.read_csv(path, sep="\t")
         source["Best Peptide" if flavor == "aggregated" else "MT Epitope Seq"] = None

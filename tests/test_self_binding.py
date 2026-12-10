@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from topiary import SelfProteome, read_tsv
-from .test_twin_conformance import SELF_BINDING_TWINS, SELF_MATCH_TWINS
+from .test_api_consistency import SELF_BINDING_PATHS, SELF_MATCH_PATHS
 
 
 QUERY = "SIINFEKL"
@@ -22,7 +22,7 @@ def reference():
     return SelfProteome.from_peptides({"CTA": NEAR, "healthy": NEAR, "strongest": FAR}, peptide_lengths=[8])
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_nearest_equally_strong_and_strongest_are_distinct_with_all_origins(evidence):
     result = evidence(reference(), [QUERY, QUERY], alleles=["A0201", "B0702"], max_mismatches=2,
                       predictions=[prediction(QUERY, 2), prediction(NEAR, 2), prediction(FAR, .1),
@@ -39,7 +39,7 @@ def test_nearest_equally_strong_and_strongest_are_distinct_with_all_origins(evid
     assert first["allele"] == "HLA-A*02:01" and second["allele"] == "HLA-B*07:02"
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_missing_query_and_missing_self_have_separate_axis_completeness(evidence):
     records = [prediction(NEAR, .1)]
     row = evidence(reference(), [QUERY], alleles=["A0201"], max_mismatches=2,
@@ -54,7 +54,7 @@ def test_missing_query_and_missing_self_have_separate_axis_completeness(evidence
     assert not row.self_mimic_complete
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_tied_sequences_and_excluded_origins_remain_structured(evidence):
     ref = SelfProteome.from_peptides({"cta": "SIINFEKM", "normal": "SIINFEKM",
                                      "other": "SIINFEKA"}, peptide_lengths=[8])
@@ -68,7 +68,7 @@ def test_tied_sequences_and_excluded_origins_remain_structured(evidence):
     assert {c["self_gene_id"] for c in row.self_nearest_candidates} == {"cta", "normal", "other"}
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 @pytest.mark.parametrize("change", [
     dict(prediction_method_name="other"), dict(predictor_version="2"),
     dict(kind="pMHC_presentation"), dict(allele="B0702"),
@@ -83,7 +83,7 @@ def test_other_measurements_never_supply_selected_coverage(evidence, change):
     assert result.df.self_nearest_candidates.iloc[0][0]["self_predictions"]
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 @pytest.mark.parametrize("extra", [dict(percentile_rank=3), dict(n_flank="A")])
 def test_conflicts_do_not_become_complete_predictions(evidence, extra):
     result = evidence(reference(), [QUERY], alleles=["A0201"], max_mismatches=1,
@@ -94,7 +94,7 @@ def test_conflicts_do_not_become_complete_predictions(evidence, extra):
     assert result.df.self_mimic_status.tolist() == ["unassessed"]
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_explicit_metric_context_and_nonhuman_allele(evidence):
     records = [prediction(QUERY, 1, "H-2-Kb", score=.4, measurement_context={"assay": "x"}),
                prediction(NEAR, 99, "H-2-Kb", score=.8, measurement_context={"assay": "x"})]
@@ -105,7 +105,7 @@ def test_explicit_metric_context_and_nonhuman_allele(evidence):
     assert row.allele == "H2-K*b"
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_typed_roundtrip_retains_bounded_policy_and_missing_values(evidence, tmp_path):
     result = evidence(reference(), [QUERY, "AAAAAAAA", QUERY], alleles=["A0201", None, "A0201"],
                       max_mismatches=2, predictions=[prediction(QUERY, 1), prediction(NEAR, .1)], **MODEL)
@@ -120,7 +120,7 @@ def test_typed_roundtrip_retains_bounded_policy_and_missing_values(evidence, tmp
     assert empty.empty and list(empty.df) == list(result.df)
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 @pytest.mark.parametrize("options", [
     dict(predictor_version="None"), dict(prediction_method_name=""),
     dict(binding_metric="value"), dict(binding_metric="score"),
@@ -133,7 +133,7 @@ def test_comparison_requires_explicit_unambiguous_policy(evidence, options):
         evidence(reference(), [QUERY], alleles=["A0201"], predictions=[], **(MODEL | options))
 
 
-@pytest.mark.parametrize("search", SELF_MATCH_TWINS)
+@pytest.mark.parametrize("search", SELF_MATCH_PATHS)
 def test_indel_enumeration_is_bounded_and_retains_all_origins(search):
     ref = SelfProteome.from_peptides({"two_deletions": "SINFEL", "one_deletion": "SINFEKL",
                                      "same_length": NEAR, "inserted": "SIINAFEAKL",
@@ -148,7 +148,7 @@ def test_indel_enumeration_is_bounded_and_retains_all_origins(search):
     assert set(search(ref, [QUERY], max_edits=1).df.self_peptide) < set(matched.self_peptide)
 
 
-@pytest.mark.parametrize("search", SELF_MATCH_TWINS)
+@pytest.mark.parametrize("search", SELF_MATCH_PATHS)
 def test_missing_indel_lengths_cannot_produce_complete_negative(search):
     result = search(reference(), ["AAAAAAAA"], max_edits=2)
     assert not result.df.self_search_complete.any()
@@ -157,7 +157,7 @@ def test_missing_indel_lengths_cannot_produce_complete_negative(search):
         search(reference(), [QUERY], max_edits=2, max_mismatches=1)
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 @pytest.mark.parametrize("rank", [None, float('nan'), -1, 101, True])
 def test_invalid_rank_is_unknown_not_a_negative(evidence, rank):
     result = evidence(reference(), [QUERY], alleles=["A0201"], max_mismatches=1,
@@ -166,7 +166,7 @@ def test_invalid_rank_is_unknown_not_a_negative(evidence, rank):
     assert not result.df.self_mimic_complete.any()
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_raw_value_comparison_needs_matching_units_and_changes_the_axis(evidence):
     records = [prediction(QUERY, 1, value=5), prediction(NEAR, 2, value=1)]
     rank = evidence(reference(), [QUERY], alleles=["A0201"], max_mismatches=1,
@@ -180,7 +180,7 @@ def test_raw_value_comparison_needs_matching_units_and_changes_the_axis(evidence
     assert wrong_units.df.self_mimic_status.tolist() == ["unassessed"]
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_mixed_hit_and_no_hit_queries_do_not_invent_nan_candidates(evidence, tmp_path):
     result = evidence(reference(), [QUERY, "AAAAAAAA"], alleles=["A0201", "A0201"],
                       max_mismatches=1, predictions=[prediction(QUERY, 1), prediction(NEAR, .1),
@@ -194,7 +194,7 @@ def test_mixed_hit_and_no_hit_queries_do_not_invent_nan_candidates(evidence, tmp
     assert restored.df.self_nearest_candidates.iloc[1] == []
 
 
-@pytest.mark.parametrize("evidence", SELF_BINDING_TWINS)
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
 def test_missing_allele_measurements_never_supply_a_same_allele_match(evidence):
     with pytest.warns(UserWarning, match="carry no allele"):
         result = evidence(reference(), [QUERY, QUERY], alleles=["A0201", None],

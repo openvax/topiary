@@ -10,7 +10,7 @@ from topiary import (
     cleavage_interval_coverage, from_cleavage_results, read_tsv,
     select_cleavage_sites, to_tsv,
 )
-from .test_twin_conformance import CLEAVAGE_RESULT_TWINS
+from .test_api_consistency import CLEAVAGE_RESULT_PATHS
 
 
 def reference_model():
@@ -33,7 +33,7 @@ def test_native_and_serialized_evidence_agree(outcome):
         result = replace(result, unsupported_reason="outside the fixture domain")
     elif outcome != "unassessed":
         result = replace(result, substrate_observation=outcome)
-    frames = [door([result]) for _, door in CLEAVAGE_RESULT_TWINS]
+    frames = [door([result]) for _, door in CLEAVAGE_RESULT_PATHS]
     pd.testing.assert_frame_equal(*frames)
     row = frames[0].iloc[0]
     assert row.conditions == {"pH": "7"}
@@ -48,7 +48,7 @@ def test_native_and_serialized_evidence_agree(outcome):
 
 
 def test_empty_inputs_and_invalid_records():
-    frames = [door([]) for _, door in CLEAVAGE_RESULT_TWINS]
+    frames = [door([]) for _, door in CLEAVAGE_RESULT_PATHS]
     pd.testing.assert_frame_equal(*frames)
     assert frames[0].empty and "bond" in frames[0]
     with pytest.raises(TypeError, match="CleavageResult"):
