@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+import warnings
 
 from .selection_criteria import SelectionCriterion, RankingTerm, resolve_selection_expression
 
@@ -400,6 +401,14 @@ def rank_with_policy(result, policy, *, provenance=None):
     from .candidates import rank_candidates
     from .result import TopiaryResult
     from .ranking import EvalContext, known_versions
+
+    warnings.warn(
+        "rank_with_policy() is deprecated; use evaluate_selection_policy() "
+        "(followed by select_policy_representatives()) or rank_candidates() "
+        "instead. It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     if not isinstance(policy, SelectionPolicy):
         raise TypeError("policy must be a SelectionPolicy")

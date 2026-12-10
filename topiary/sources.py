@@ -29,6 +29,7 @@ proteome, transcript choices and peptide coordinates all move between releases.
 """
 
 import logging
+import warnings
 
 import pyensembl
 
@@ -407,8 +408,10 @@ def representative_transcript(transcripts):
 def best_protein_transcript(gene):
     """The transcript whose translation stands for a gene's protein.
 
-    The gene-wide question, answered by :func:`representative_transcript`
-    over every transcript the gene has.
+    .. deprecated:: 5.129.0
+        Use :func:`representative_transcript` directly
+        (``representative_transcript(gene.transcripts)``). Will be removed in
+        topiary 6.0.
 
     Parameters
     ----------
@@ -421,6 +424,13 @@ def best_protein_transcript(gene):
         The chosen transcript, or ``None`` when the gene translates no
         transcript at all.
     """
+    warnings.warn(
+        "best_protein_transcript(gene) is deprecated; use "
+        "representative_transcript(gene.transcripts) instead. "
+        "It will be removed in topiary 6.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return representative_transcript(gene.transcripts)
 
 
@@ -442,7 +452,7 @@ def _sequences_for_genes(genome, identifiers, by="name"):
             logging.warning("Gene %s not found in Ensembl %s", ident, genome)
             continue
         for gene in genes:
-            transcript = best_protein_transcript(gene)
+            transcript = representative_transcript(gene.transcripts)
             if transcript:
                 key = f"{gene.name}|{transcript.id}"
                 sequences[key] = transcript.protein_sequence

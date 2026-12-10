@@ -455,7 +455,8 @@ def test_negative_transform_limits_survive_saved_policy_replay(tmp_path):
     pd.testing.assert_series_equal(
         evaluate_scores(evidence.df, parse(restored.score_by)), original, check_exact=True,
     )
-    ranked = rank_with_policy(evidence, restored)
+    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+        ranked = rank_with_policy(evidence, restored)
     assert ranked.df.peptide.tolist() == ["GILGFVFTL", "SIINFEKL"]
     assert ranked.df.candidate_score.tolist() == [1., -1.]
     # The unbounded expression excludes the first occurrence instead.
@@ -490,7 +491,8 @@ def test_rendered_expression_preserves_saved_policy_scores_and_selection(tmp_pat
             evaluate_scores(evidence.df, parse(restored.score_by)), expected,
             check_exact=True,
         )
-        ranked = rank_with_policy(evidence, restored)
+        with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+            ranked = rank_with_policy(evidence, restored)
         assert ranked.df.peptide.tolist() == ["GILGFVFTL"]
         assert ranked.df.candidate_score.tolist() == [10.]
 
@@ -525,7 +527,10 @@ def test_saved_profiles_replay_exact_scores_and_change_selection(tmp_path, form)
         path = tmp_path / (profile.name + ".json")
         write_selection_policy(profile, path)
         paths.append(path)
-    expected = [rank_with_policy(combined, profile) for profile in profiles]
+    expected = []
+    for profile in profiles:
+        with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+            expected.append(rank_with_policy(combined, profile))
     assert [r.df.peptide.tolist() for r in expected] == [
         ["SIINFEKL", "GILGFVFTL"], ["GILGFVFTL", "SIINFEKL"], ["SIINFEKL"],
     ]
@@ -538,7 +543,8 @@ def test_saved_profiles_replay_exact_scores_and_change_selection(tmp_path, form)
         restored = reader(evidence_path)
         for path, original in zip(paths, expected):
             profile = read_selection_policy(path)
-            ranked = rank_with_policy(restored, profile)
+            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+                ranked = rank_with_policy(restored, profile)
             pd.testing.assert_frame_equal(ranked.df[columns], original.df[columns], check_exact=True)
             output_path = tmp_path / (profile.name + "." + suffix)
             method(ranked if form == "long" else ranked.to_wide(), output_path)
@@ -557,7 +563,8 @@ def test_saved_profiles_replay_exact_scores_and_change_selection(tmp_path, form)
             # Loading the definition from the ranked export is sufficient to
             # replay against the full evidence; filtered exports cannot recover it.
             embedded = SelectionPolicy.from_dict(saved.extra["selection_policy"]["definition"])
-            reranked = rank_with_policy(restored, embedded)
+            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+                reranked = rank_with_policy(restored, embedded)
             pd.testing.assert_frame_equal(reranked.df[columns], original.df[columns], check_exact=True)
             actual = saved.df.set_index("candidate_id").candidate_score.sort_index()
             wanted = original.df.set_index("candidate_id").candidate_score.sort_index()
@@ -694,12 +701,12 @@ PVACSEQ_PRESENTATION = (
 
 
 def test_binding_self_axes_change_dsl_selection_and_replay_all_ties(tmp_path):
-    from topiary import binding_aware_self_evidence, SelfProteome, self_mimic, self_strongest_nearby
+    from topiary import SelfProteome, self_mimic, self_strongest_nearby
     from .test_self_binding import QUERY, NEAR, FAR, MODEL, prediction
     from .test_api_consistency import DELIMITED_IO_PATHS
 
     ref = SelfProteome.from_peptides({"cta": NEAR, "normal": NEAR, "distant": FAR}, peptide_lengths=[8])
-    result = binding_aware_self_evidence(ref, [QUERY, QUERY], alleles=["A0201", "B0702"],
+    result = ref.binding_evidence([QUERY, QUERY], alleles=["A0201", "B0702"],
         max_mismatches=2, excluded_gene_ids=["cta"], predictions=[
             prediction(QUERY, 2), prediction(NEAR, 2), prediction(FAR, .1),
             prediction(QUERY, 2, "B0702"), prediction(NEAR, .1, "B0702"), prediction(FAR, 4, "B0702")], **MODEL)
@@ -721,12 +728,12 @@ def test_binding_self_axes_change_dsl_selection_and_replay_all_ties(tmp_path):
 
 def test_self_evidence_unknown_decisions_survive_policy_replay(tmp_path):
     from dataclasses import replace
-    from topiary import (SelfProteome, SelectionCriterion, SelectionPolicy, TopiaryResult, match_self_peptides,
+    from topiary import (SelfProteome, SelectionCriterion, SelectionPolicy, TopiaryResult,
                          evaluate_selection_policy, replay_selection_policy, from_predictions)
     from .test_api_consistency import DELIMITED_IO_PATHS
 
     reference = SelfProteome.from_peptides({"one": "SIINFEKL", "two": "SIINFEKM"}, peptide_lengths=[8])
-    evidence = match_self_peptides(reference, ["SIINFEKL", "SIINFEKM", "AAAAAAAA"],
+    evidence = reference.match_candidates(["SIINFEKL", "SIINFEKM", "AAAAAAAA"],
         alleles=["A0201"] * 3, observations=[dict(evidence_id="observed", peptide="SIINFEKL",
             source="synthetic", tissue="heart", evidence_kind="observed",
             allele_assignment="confirmed", allele="A0201")])
@@ -4923,7 +4930,7 @@ def test_oncoref_bundle_role_policy_changes_binding_aware_self_evidence_and_surv
     self_mimic / self_strongest_nearby outcomes on a review-only self match while
     preserving every origin and its role through TSV IO.
     """
-    from topiary import SelfProteome, binding_aware_self_evidence, read_tsv
+    from topiary import SelfProteome, read_tsv
     from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
 
     bundle_dir = tmp_path / "bundle"
@@ -4936,13 +4943,13 @@ def test_oncoref_bundle_role_policy_changes_binding_aware_self_evidence_and_surv
              percentile_rank=0.4, prediction_method_name="synthetic", predictor_version="1")
         for p in ("SIINFEKL", "GILGFVFT", "ELAGIGIL")
     ]
-    conservative = binding_aware_self_evidence(
-        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+    conservative = ref.binding_evidence(
+        ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
         alleles=["HLA-A*02:01"] * 3, predictions=preds,
         prediction_method_name="synthetic", predictor_version="1",
     )
-    strict = binding_aware_self_evidence(
-        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+    strict = ref.binding_evidence(
+        ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
         alleles=["HLA-A*02:01"] * 3, predictions=preds,
         prediction_method_name="synthetic", predictor_version="1",
         in_scope_roles=("exclude",),
@@ -4984,7 +4991,6 @@ def test_attached_self_presentation_tiers_drive_dsl_and_survive_tsv_roundtrip(tm
         Column,
         SelfProteome,
         TopiaryResult,
-        binding_aware_self_evidence,
         read_tsv,
     )
     from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
@@ -5011,8 +5017,8 @@ def test_attached_self_presentation_tiers_drive_dsl_and_survive_tsv_roundtrip(tm
              kind="pMHC_affinity", value=15.0, score=0.85, percentile_rank=0.2,
              prediction_method_name="synthetic", predictor_version="1"),
     ]
-    binding_ev = binding_aware_self_evidence(
-        ref, ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
+    binding_ev = ref.binding_evidence(
+        ["SIINFEKL", "GILGFVFT", "ELAGIGIL"],
         alleles=["HLA-A*02:01"] * 3, predictions=preds,
         prediction_method_name="synthetic", predictor_version="1",
         observations=obs,

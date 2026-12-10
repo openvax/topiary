@@ -121,8 +121,10 @@ default_versions: []
     no_filter = resolve_selection_policy(dict(composed, filter_by=None))
     assert no_filter.filter_by is None
     evidence = combine_sources({"one": source()}, sample_name="patient")
-    assert len(rank_with_policy(evidence, policy).df) == 1
-    assert len(rank_with_policy(evidence, no_filter).df) == 2
+    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+        assert len(rank_with_policy(evidence, policy).df) == 1
+    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+        assert len(rank_with_policy(evidence, no_filter).df) == 2
     path = tmp_path / "policy.json"
     write_selection_policy(policy, path)
     for decode in (json.loads, yaml.safe_load):
@@ -131,8 +133,11 @@ default_versions: []
             restored = resolve(definition)
             assert restored.to_dict() == policy.to_dict()
             assert restored.sha256 == read_selection_policy(path).sha256
-            pd.testing.assert_frame_equal(rank_with_policy(evidence, restored).df,
-                                          rank_with_policy(evidence, policy).df)
+            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+                left = rank_with_policy(evidence, restored).df
+            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+                right = rank_with_policy(evidence, policy).df
+            pd.testing.assert_frame_equal(left, right)
 
 
 def test_saved_complete_defaults_survive_changed_constructor_defaults(monkeypatch):
@@ -152,7 +157,8 @@ def test_derivation_and_execution_provenance_are_distinct_and_detached(tmp_path)
     evidence = combine_sources({"one": original}, sample_name="patient")
     policy = SelectionPolicy("openvax-v1", "affinity.value")
     provenance = {"base_sha256": "base-digest", "overrides": [{"file": "overrides.yaml", "sha256": "file-digest"}]}
-    ranked = rank_with_policy(evidence, policy, provenance=provenance)
+    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
+        ranked = rank_with_policy(evidence, policy, provenance=provenance)
     record = deepcopy(ranked.extra["selection_policy"])
     provenance["overrides"].clear()
     assert record["provenance"]["overrides"]

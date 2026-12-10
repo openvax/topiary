@@ -89,12 +89,13 @@ Key invariants:
   live in `ranked.extra['selection_policy']['execution']`; optional authoring
   history (`provenance=`, e.g. base digests and config hashes) is stored outside
   the digest.
-- **No implicit prediction or defaults**: `rank_with_policy` delegates to
-  `rank_candidates` (filter first, score surviving evidence, select one
-  representative per candidate and stratum). Unknown filter results exclude
-  groups; missing scores remain unranked; zeros remain zero. For input-dependent
-  defaults, call `resolve_default_methods` / `resolve_default_versions` yourself
-  before saving; source-local selections require separate policies or
+- **No implicit prediction or defaults**: `evaluate_selection_policy` (followed
+  by `select_policy_representatives`) and `rank_candidates` are the canonical
+  entry points (`rank_with_policy` is deprecated and scheduled for removal in
+  6.0). Unknown filter results exclude groups; missing scores remain unranked;
+  zeros remain zero. For input-dependent defaults, call
+  `resolve_default_methods` / `resolve_default_versions` yourself before
+  saving; source-local selections require separate policies or
   `source_contexts=`.
 - **Exact round-trip**: CSV/TSV exports preserve definitions, digests, execution
   records, and binary-exact floats in long and wide form. Keep the full evidence

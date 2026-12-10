@@ -225,7 +225,8 @@ def test_load_cufflinks_drops_fail_and_hidata_matching_legacy_reader():
     path = os.path.join(DATA_DIR, "genes.fpkm_tracking")
     df = load_expression(path)
     loaded = dict(zip(df["tracking_id"], df["FPKM"]))
-    expected = load_cufflinks_fpkm_dict(path)
+    with pytest.warns(DeprecationWarning, match="load_cufflinks_fpkm_dict"):
+        expected = load_cufflinks_fpkm_dict(path)
     assert loaded == expected
     assert "CUFF.6" not in loaded  # FAIL
     assert "CUFF.8" not in loaded  # HIDATA

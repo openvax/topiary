@@ -93,10 +93,15 @@ def test_explicit_transcript_requests_preserve_partial_sequence(gene_sources):
 
 
 def test_top_level_selector_is_the_shared_source_selector(gene_sources):
+    from topiary import representative_transcript
+
     selected = transcript("complete", "MACDEFGHIK", True)
     gene_sources.transcripts = [transcript("partial", "M" * 40, False), selected]
+    assert representative_transcript is sources.representative_transcript
+    assert representative_transcript(gene_sources.transcripts) is selected
     assert best_protein_transcript is sources.best_protein_transcript
-    assert best_protein_transcript(gene_sources) is selected
+    with pytest.warns(DeprecationWarning, match="representative_transcript"):
+        assert best_protein_transcript(gene_sources) is selected
 
 
 @pytest.mark.parametrize("source_flag", ["gene_names", "gene_ids", "cta"])
