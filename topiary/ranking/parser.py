@@ -29,7 +29,6 @@ from difflib import get_close_matches
 import numpy as np
 
 from .nodes import (
-    Affinity,
     BinOp,
     BoolOp,
     Column,
@@ -41,10 +40,6 @@ from .nodes import (
     KindAccessor,
     Len,
     PeptideProperty,
-    Presentation,
-    Processing,
-    Foreignness,
-    Stability,
     peptide_view,
     _CONTEXT_KEYWORDS,
     _FIELD_ALIASES,
@@ -76,16 +71,11 @@ _TRANSFORM_NAMES = {
     "population_max", "dense_rank", "fillna",
 }
 
+# Derived from KIND_ALIASES so every mhctools.Kind (including future additions)
+# automatically works as a DSL accessor (e.g. immunogenicity.best_score,
+# tcr_binding.score, peptide_half_life >= 60).
 _KIND_ACCESSOR_ALIASES = {
-    "affinity": Affinity,
-    "presentation": Presentation,
-    "stability": Stability,
-    "processing": Processing,
-    "foreignness": Foreignness,
-    "ba": Affinity,
-    "aff": Affinity,
-    "ic50": Affinity,
-    "el": Presentation,
+    alias: KindAccessor(kind) for alias, kind in KIND_ALIASES.items()
 }
 
 # DSL field-access names that resolve to the BestAlleleField aggregators on

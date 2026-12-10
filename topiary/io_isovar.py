@@ -803,6 +803,8 @@ def fragments_from_variants(
     sample_name: Optional[str] = None,
     germline=None,
     phase_resolver=None,
+    annotate_noncanonical_coding: bool = False,
+    cryptic_splice_policy=None,
     include_nc_orf_candidates: bool = False,
     **isovar_kwargs,
 ):
@@ -969,8 +971,19 @@ def fragments_from_variants(
                 f"them, or pass the alignment file."
             )
         effects = (
-            _effects_for(variants, germline=germline, phase_resolver=phase_resolver)
-            if germline is not None or phase_resolver is not None
+            _effects_for(
+                variants,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
+            )
+            if (
+                germline is not None
+                or phase_resolver is not None
+                or annotate_noncanonical_coding
+                or cryptic_splice_policy is not None
+            )
             else _effects_for(variants)
         )
         return _labelled(fragments_from_effects(
@@ -1069,8 +1082,15 @@ def fragments_from_variants(
                 fallback_variants,
                 germline=germline,
                 phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
             )
-            if germline is not None or phase_resolver is not None
+            if (
+                germline is not None
+                or phase_resolver is not None
+                or annotate_noncanonical_coding
+                or cryptic_splice_policy is not None
+            )
             else _effects_for(fallback_variants)
         )
         fragments.extend(fragments_from_effects(
@@ -1093,10 +1113,13 @@ def _effects_for(
     raise_on_error: Optional[bool] = None,
     germline=None,
     phase_resolver=None,
+    annotate_noncanonical_coding: bool = False,
+    cryptic_splice_policy=None,
 ):
-    """Variant effects with optional cis-MNV phasing and germline context."""
+    """Variant effects with optional cis phasing, germline context, and varcode 14.7 annotator options."""
     from pathlib import Path
     from varcode import (
+        DNAEffectAnnotator,
         EffectCollection,
         Variant,
         VariantCollection,
@@ -1107,17 +1130,27 @@ def _effects_for(
     if isinstance(variants, (str, Path)):
         variants = load_vcf(str(variants))
 
+    annotator = (
+        DNAEffectAnnotator(
+            cryptic_policy=cryptic_splice_policy,
+            annotate_noncanonical_coding=bool(annotate_noncanonical_coding),
+        )
+        if annotate_noncanonical_coding or cryptic_splice_policy is not None
+        else None
+    )
+    has_advanced_options = (
+        germline is not None
+        or phase_resolver is not None
+        or annotator is not None
+    )
+
     if isinstance(variants, VariantCollection):
         collection = variants
-    elif hasattr(variants, "effects") and germline is None and phase_resolver is None:
+    elif hasattr(variants, "effects") and not has_advanced_options:
         return variants.effects(raise_on_error=raise_on_error)
     else:
         items = list(variants)
-        if (
-            germline is None
-            and phase_resolver is None
-            and not all(isinstance(v, Variant) for v in items)
-        ):
+        if not has_advanced_options and not all(isinstance(v, Variant) for v in items):
             collected = []
             for variant in items:
                 collected.extend(variant.effects())
@@ -1126,10 +1159,11 @@ def _effects_for(
 
     if phase_resolver is not None:
         collection = combine_cis_snvs(collection, phase_resolver=phase_resolver)
-    if germline is None and phase_resolver is None:
+    if not has_advanced_options:
         return collection.effects(raise_on_error=raise_on_error)
     return collection.effects(
         raise_on_error=raise_on_error,
+        annotator=annotator,
         phase_resolver=phase_resolver,
         germline=germline,
         collapse_cis=(phase_resolver is not None),

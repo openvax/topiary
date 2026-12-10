@@ -128,7 +128,7 @@ def _cache_report_path(args):
     for name, values in vars(args).items():
         if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
                          "transcript_expression", "variant_expression", "output_html",
-                         "output_provenance")
+                         "output_provenance", "germline_vcf", "phase_vcf")
                 or name.endswith(("_file", "_files", "_csv", "_fasta", "_path", "_directory"))):
             continue
         for item in values if isinstance(values, (list, tuple)) else [values]:

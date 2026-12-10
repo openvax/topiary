@@ -159,12 +159,31 @@ class KindAccessor:
     def __pow__(self, other): return self.value ** other
 
 
-# Top-level accessors for common kinds
+def _kind_accessor(attr: str) -> KindAccessor:
+    """Build a KindAccessor for a mhctools.Kind constant (or string fallback)."""
+    return KindAccessor(getattr(Kind, attr, attr))
+
+
+# Top-level accessors for all canonical mhctools prediction kinds
 Affinity = KindAccessor(Kind.pMHC_affinity)
 Presentation = KindAccessor(Kind.pMHC_presentation)
 Stability = KindAccessor(Kind.pMHC_stability)
-Processing = KindAccessor(Kind.antigen_processing)
+TcrBinding = _kind_accessor("pMHC_TCR_binding")
+Immunogenicity = _kind_accessor("immunogenicity")
 Foreignness = KindAccessor(Kind.foreignness)
+Processing = KindAccessor(Kind.antigen_processing)
+ProteasomeCleavage = _kind_accessor("proteasome_cleavage")
+EndolysosomalCleavage = _kind_accessor("endolysosomal_cleavage")
+SubstrateCleavage = _kind_accessor("substrate_cleavage")
+TapTransport = _kind_accessor("tap_transport")
+ErapTrimming = _kind_accessor("erap_trimming")
+PeptideHalfLife = _kind_accessor("peptide_half_life")
+SystemicClearance = _kind_accessor("systemic_clearance")
+DistributionVolume = _kind_accessor("distribution_volume")
+SystemicExposure = _kind_accessor("systemic_exposure")
+CppClassification = _kind_accessor("cpp_classification")
+CellularUptake = _kind_accessor("cellular_uptake")
+TissueConcentration = _kind_accessor("tissue_concentration")
 
 # Pre-built IsIn nodes for the most common categorical filter: MHC class.
 # Both require a ``mhc_class`` column in the DataFrame — present after

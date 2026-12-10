@@ -1347,6 +1347,8 @@ class TopiaryPredictor:
         *,
         germline=None,
         phase_resolver=None,
+        annotate_noncanonical_coding: bool = False,
+        cryptic_splice_policy=None,
     ):
         """
         Predict epitopes from a Variant collection, filtering options, and
@@ -1379,6 +1381,17 @@ class TopiaryPredictor:
             cis-haplotype effects are predicted instead of duplicate
             unphased per-variant fragments.
 
+        annotate_noncanonical_coding : bool, default False
+            When True, configure Varcode's ``DNAEffectAnnotator`` with
+            ``annotate_noncanonical_coding=True`` so complete-CDS noncanonical
+            transcripts (e.g. NMD, IG/TR, polymorphic pseudogene) receive full
+            coding consequences.
+
+        cryptic_splice_policy : varcode.CrypticSplicePolicy, optional
+            Optional Varcode splice policy (e.g. ``CrypticSplicePolicy(min_splice_delta=0.2)``)
+            enabling cryptic splice outcomes (including VCF ``INFO/SpliceAI``
+            annotations composed with cis phasing).
+
         Returns
         -------
         pandas.DataFrame
@@ -1390,6 +1403,8 @@ class TopiaryPredictor:
             raise_on_error=self.raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
+            cryptic_splice_policy=cryptic_splice_policy,
         )
         if additional_effects is not None:
             effects = effects.clone_with_new_elements(

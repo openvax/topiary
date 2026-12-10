@@ -251,6 +251,46 @@ model that supports X, retaining strict producer errors. Use `windows` for the
 X-free override. Other residues, exact peptide/peptide-occurrence inputs and
 reference exclusion sets retain their existing validation and semantics.
 
+## Variant context and nearest-self annotation
+
+For VCF variant inputs, Topiary forwards cis phasing, patient germline baselines,
+and Varcode 14.7+ annotator options directly from the CLI:
+
+```bash
+# Cis-phased somatic VCF against a patient germline baseline
+topiary \
+  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --vcf somatic.phased.vcf --phase-sample TUMOR \
+  --germline-vcf germline.vcf \
+  --output-csv phased_predictions.csv
+
+# Enable complete-CDS noncanonical coding annotation and SpliceAI cryptic splicing
+topiary \
+  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --vcf somatic.spliceai.vcf \
+  --annotate-noncanonical-coding \
+  --cryptic-splice --cryptic-splice-min-delta 0.2
+```
+
+Use `--phase-vcf` when phasing genotypes live in a separate VCF from `--vcf`
+(paired with `--phase-sample`).
+
+For non-destructive nearest-self comparison (attaching `self_nearest_*` columns
+instead of dropping matching rows as `--exclude-*` does):
+
+```bash
+# Annotate nearest-self against the verified oncoref bundle and score self peptides
+topiary \
+  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --vcf somatic.vcf \
+  --nearest-self-oncoref --predict-self-nearest \
+  --filter-by "self_nearest_edit_distance >= 1" \
+  --output-csv nearest_self.csv
+```
+
+Alternative nearest-self sources are `--nearest-self-fasta FASTA [FASTA ...]`
+and `--nearest-self-ensembl`.
+
 ## Filtering and ranking
 
 `--filter-by` and `--sort-by` take [ranking DSL](ranking.md) strings:
