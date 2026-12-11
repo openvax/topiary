@@ -6,7 +6,7 @@
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>
     <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-12-11T09:27:55.711435</dc:date>
+    <dc:date>2026-12-11T10:13:11.136394</dc:date>
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
@@ -40,7 +40,7 @@ Q 13.7815 45.4425 13.7815 51.81625
 L 13.7815 223.9075 
 Q 13.7815 230.28125 20.363 230.28125 
 z
-" clip-path="url(#p553740160f)" style="fill: #f8fafc; stroke: #1b4f72; stroke-width: 1.1; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #f8fafc; stroke: #1b4f72; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_3">
     <path d="M 20.363 84.95975 
@@ -53,7 +53,7 @@ Q 13.7815 45.4425 13.7815 51.81625
 L 13.7815 78.586 
 Q 13.7815 84.95975 20.363 84.95975 
 z
-" clip-path="url(#p553740160f)" style="fill: #1b4f72; stroke: #1b4f72; stroke-width: 0.8; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #1b4f72; stroke: #1b4f72; stroke-width: 0.8; stroke-linejoin: miter"/>
    </g>
    <g id="patch_4">
     <path d="M 186.87495 230.28125 
@@ -66,7 +66,7 @@ Q 180.29345 45.4425 180.29345 51.81625
 L 180.29345 223.9075 
 Q 180.29345 230.28125 186.87495 230.28125 
 z
-" clip-path="url(#p553740160f)" style="fill: #f8fafc; stroke: #475569; stroke-width: 1.1; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #f8fafc; stroke: #475569; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_5">
     <path d="M 186.87495 84.95975 
@@ -79,7 +79,7 @@ Q 180.29345 45.4425 180.29345 51.81625
 L 180.29345 78.586 
 Q 180.29345 84.95975 186.87495 84.95975 
 z
-" clip-path="url(#p553740160f)" style="fill: #475569; stroke: #475569; stroke-width: 0.8; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #475569; stroke: #475569; stroke-width: 0.8; stroke-linejoin: miter"/>
    </g>
    <g id="patch_6">
     <path d="M 353.3869 230.28125 
@@ -92,7 +92,7 @@ Q 346.8054 45.4425 346.8054 51.81625
 L 346.8054 223.9075 
 Q 346.8054 230.28125 353.3869 230.28125 
 z
-" clip-path="url(#p553740160f)" style="fill: #f8fafc; stroke: #0f766e; stroke-width: 1.1; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #f8fafc; stroke: #0f766e; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_7">
     <path d="M 353.3869 84.95975 
@@ -105,7 +105,7 @@ Q 346.8054 45.4425 346.8054 51.81625
 L 346.8054 78.586 
 Q 346.8054 84.95975 353.3869 84.95975 
 z
-" clip-path="url(#p553740160f)" style="fill: #0f766e; stroke: #0f766e; stroke-width: 0.8; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #0f766e; stroke: #0f766e; stroke-width: 0.8; stroke-linejoin: miter"/>
    </g>
    <g id="patch_8">
     <path d="M 519.89885 230.28125 
@@ -118,7 +118,7 @@ Q 513.31735 45.4425 513.31735 51.81625
 L 513.31735 223.9075 
 Q 513.31735 230.28125 519.89885 230.28125 
 z
-" clip-path="url(#p553740160f)" style="fill: #f8fafc; stroke: #2e7d32; stroke-width: 1.1; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #f8fafc; stroke: #2e7d32; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_9">
     <path d="M 519.89885 84.95975 
@@ -131,7 +131,7 @@ Q 513.31735 45.4425 513.31735 51.81625
 L 513.31735 78.586 
 Q 513.31735 84.95975 519.89885 84.95975 
 z
-" clip-path="url(#p553740160f)" style="fill: #2e7d32; stroke: #2e7d32; stroke-width: 0.8; stroke-linejoin: miter"/>
+" clip-path="url(#p1344c22bcb)" style="fill: #2e7d32; stroke: #2e7d32; stroke-width: 0.8; stroke-linejoin: miter"/>
    </g>
    <g id="text_1">
     <text style="font-weight: 700; font-size: 10.2px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #0f172a" x="336.275" y="23.8133" transform="rotate(-0 336.275 23.8133)">Topiary workflow</text>
@@ -140,45 +140,43 @@ z
     <text style="font-weight: 700; font-size: 8.4px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #ffffff" x="85.51985" y="68.384725" transform="rotate(-0 85.51985 68.384725)">1. Inputs</text>
    </g>
    <g id="text_3">
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 124.366719)">• DNA variants (varcode,</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 137.205019)">  phased cis-MNVs)</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 150.043319)">• Tumor RNA (isovar)</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 163.075775)">• Proteins, FASTA, CTAs</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 175.655794)">• External reports:</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 188.558219)">  pVACseq, LENS, Exacto</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 130.785869)">• Somatic variants (VCF/MAF)</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 144.2672)">• Tumor RNA assemblies</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 156.462469)">• Protein or peptide FASTA</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 169.236644)">• External reports:</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(24.97005 182.139069)">  pVACseq, LENS, Exacto</text>
    </g>
    <g id="text_4">
-    <text style="font-weight: 700; font-size: 8.4px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #ffffff" x="252.0318" y="68.384725" transform="rotate(-0 252.0318 68.384725)">2. Predict &amp; cache</text>
+    <text style="font-weight: 700; font-size: 8.4px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #ffffff" x="252.0318" y="68.384725" transform="rotate(-0 252.0318 68.384725)">2. Predict</text>
    </g>
    <g id="text_5">
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 124.366719)">• MHC predictors via</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 137.205019)">  mhctools (NetMHCpan,</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 150.005319)">  MHCflurry, WEIRDO)</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 162.771775)">• Alleles via mhcgnomes</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 175.719919)">  (HLA, H2, DLA)</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 188.558219)">• Saved prediction cache</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 125.00975)">• Translate variants into</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 137.140894)">  candidate peptides</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 150.731475)">• Normalize MHC alleles</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 162.8359)">  (human, mouse, dog)</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 175.6742)">• Score binding, presentation,</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(191.482 188.478656)">  processing &amp; foreignness</text>
    </g>
    <g id="text_6">
     <text style="font-weight: 700; font-size: 8.4px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #ffffff" x="418.54375" y="68.384725" transform="rotate(-0 418.54375 68.384725)">3. Annotate &amp; rank</text>
    </g>
    <g id="text_7">
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 124.366719)">• Self-proteome matches</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 137.893175)">  via OncoRef roles</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 149.979194)">• Peptide properties</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 162.817494)">• Filter &amp; sort expressions</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 175.6742)">  (Python or string)</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 188.5125)">• Saved ranking policies</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 130.74015)">• Check matches against</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 143.590325)">  reference self-proteome</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 156.462469)">• Compute peptide properties</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 169.198644)">• Filter &amp; rank with Python</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(357.99395 182.029225)">  or string expressions</text>
    </g>
    <g id="text_8">
     <text style="font-weight: 700; font-size: 8.4px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #ffffff" x="585.0557" y="68.384725" transform="rotate(-0 585.0557 68.384725)">4. Outputs</text>
    </g>
    <g id="text_9">
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 124.256875)">• Long or wide DataFrames</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 137.399175)">• TSV, CSV, HTML tables</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 149.971475)">• Predictor-free replay</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 162.847775)">  of saved policies</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 175.681919)">• topiary CLI &amp; Python API</text>
-    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 189.20125)">• Downstream: Vaxrank</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 125.00975)">• Ranked DataFrames and</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 137.205019)">  TSV, CSV, HTML reports</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 150.68635)">• Re-rank saved tables</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 162.771775)">  without re-running models</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 175.681919)">• CLI &amp; Python API</text>
+    <text style="font-size: 7.6px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #1e293b" transform="translate(524.5059 188.5125)">• Vaccine design (Vaxrank)</text>
    </g>
    <g id="patch_10">
     <path d="M 159.918035 137.861875 
@@ -213,7 +211,7 @@ z
   </g>
  </g>
  <defs>
-  <clipPath id="p553740160f">
+  <clipPath id="p1344c22bcb">
    <rect x="7.2" y="7.2" width="658.15" height="254.95"/>
   </clipPath>
  </defs>

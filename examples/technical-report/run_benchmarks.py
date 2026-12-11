@@ -1212,39 +1212,37 @@ def make_fig1_architecture(out_path: Path) -> None:
 
     y0, h0, w0 = 5.5, 28.0, 20.8
     stage_box(1.5, y0, w0, h0, "1. Inputs", [
-        "• DNA variants (varcode,",
-        "  phased cis-MNVs)",
-        "• Tumor RNA (isovar)",
-        "• Proteins, FASTA, CTAs",
+        "• Somatic variants (VCF/MAF)",
+        "• Tumor RNA assemblies",
+        "• Protein or peptide FASTA",
         "• External reports:",
         "  pVACseq, LENS, Exacto",
     ], "#F8FAFC", NAVY)
 
-    stage_box(26.8, y0, w0, h0, "2. Predict & cache", [
-        "• MHC predictors via",
-        "  mhctools (NetMHCpan,",
-        "  MHCflurry, WEIRDO)",
-        "• Alleles via mhcgnomes",
-        "  (HLA, H2, DLA)",
-        "• Saved prediction cache",
+    stage_box(26.8, y0, w0, h0, "2. Predict", [
+        "• Translate variants into",
+        "  candidate peptides",
+        "• Normalize MHC alleles",
+        "  (human, mouse, dog)",
+        "• Score binding, presentation,",
+        "  processing & foreignness",
     ], "#F8FAFC", SLATE)
 
     stage_box(52.1, y0, w0, h0, "3. Annotate & rank", [
-        "• Self-proteome matches",
-        "  via OncoRef roles",
-        "• Peptide properties",
-        "• Filter & sort expressions",
-        "  (Python or string)",
-        "• Saved ranking policies",
+        "• Check matches against",
+        "  reference self-proteome",
+        "• Compute peptide properties",
+        "• Filter & rank with Python",
+        "  or string expressions",
     ], "#F8FAFC", TEAL)
 
     stage_box(77.4, y0, w0, h0, "4. Outputs", [
-        "• Long or wide DataFrames",
-        "• TSV, CSV, HTML tables",
-        "• Predictor-free replay",
-        "  of saved policies",
-        "• topiary CLI & Python API",
-        "• Downstream: Vaxrank",
+        "• Ranked DataFrames and",
+        "  TSV, CSV, HTML reports",
+        "• Re-rank saved tables",
+        "  without re-running models",
+        "• CLI & Python API",
+        "• Vaccine design (Vaxrank)",
     ], "#F8FAFC", GREEN)
 
     ym = y0 + h0 / 2

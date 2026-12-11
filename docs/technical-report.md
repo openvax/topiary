@@ -42,7 +42,7 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 
 ![Figure 1](assets/technical-report/figures/fig1_topiary_architecture.svg)
 
-<p class="figure-caption"><strong>Figure 1. Overview of the Topiary workflow.</strong> DNA variants (Varcode), tumor RNA assemblies (Isovar), protein sequences, and external reports (pVACseq, LENS, Exacto) normalize into <code>ProteinFragment</code> records and <code>mhcgnomes</code> alleles, pass through live <code>mhctools</code> predictors or a saved cache, pick up OncoRef self-proteome roles and peptide properties, and are filtered and ranked into TSV, CSV, or HTML tables.</p>
+<p class="figure-caption"><strong>Figure 1. Overview of the Topiary workflow.</strong> Somatic variants, tumor RNA assemblies, protein sequences, and external reports (pVACseq, LENS, Exacto) are translated into candidate peptides, scored across MHC predictors, annotated against the reference proteome and with sequence properties, and filtered or ranked into TSV, CSV, or HTML tables.</p>
 
 ### Core Design Choices
 

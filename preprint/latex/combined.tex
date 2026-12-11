@@ -161,7 +161,7 @@ Topiary organizes epitope analysis into four steps: reading antigen inputs into 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig1_topiary_architecture.pdf}
-\caption{Overview of the Topiary workflow. Variants, tumor RNA assemblies, protein sequences, or external reports (pVACseq, LENS, Exacto) are converted into \code{ProteinFragment} records, scored through \code{mhctools} or a saved cache, annotated with OncoRef self-proteome roles and peptide properties, and filtered or ranked into TSV, CSV, or HTML tables.}
+\caption{Overview of the Topiary workflow. Variants, tumor RNA assemblies, protein sequences, or external reports (pVACseq, LENS, Exacto) are translated into candidate peptides, scored with MHC predictors, annotated against the reference proteome and with sequence properties, and filtered or ranked into TSV, CSV, or HTML tables.}
 \label{fig:1}
 \end{figure}
 
