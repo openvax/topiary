@@ -23,7 +23,7 @@
   linkcolor=accent,
   urlcolor=accent,
   citecolor=accent,
-  pdftitle={Topiary: Declarative Multi-Modal Epitope Prediction, Self-Proteome Evidence, and Reproducible Policy Replay},
+  pdftitle={Topiary: Predicting, Filtering, and Ranking MHC-Presented Epitopes},
   pdfauthor={Alex Rubinsteyn*, Tavi Nathanson, Julia Kodysh, B. Arman Aksoy, Tim O'Donnell, Jeff Hammerbacher}
 ]{hyperref}
 
@@ -95,11 +95,11 @@
 
 {\raggedright
 \noindent\textsf{\textbf{\fontsize{7.8}{10}\selectfont\color{accent}PREPRINT $\cdot$ BIOINFORMATICS / CANCER IMMUNOLOGY}}\par\vspace{4pt}
-\noindent\textsf{\textbf{\fontsize{16.0}{20.0}\selectfont\color{ink}Topiary: Declarative Multi-Modal Epitope Prediction, Self-Proteome Evidence, and Reproducible Policy Replay}}\par\vspace{4pt}
-\noindent\textit{\fontsize{10.4}{13.8}\selectfont\color{muted}Unified variant-to-epitope scoring, a 19-kind ranking DSL, and offline OncoRef cross-reactivity auditing across human, murine, and canine cohorts}\par\vspace{7pt}
+\noindent\textsf{\textbf{\fontsize{16.0}{20.0}\selectfont\color{ink}Topiary: Predicting, Filtering, and Ranking MHC-Presented Epitopes}}\par\vspace{4pt}
+\noindent\textit{\fontsize{10.4}{13.8}\selectfont\color{muted}A Python library and command-line tool for epitope prediction, multi-predictor ranking, and self-proteome annotation}\par\vspace{7pt}
 \noindent\textsf{\textbf{\fontsize{9.5}{13}\selectfont\color{ink}Alex Rubinsteyn*, Tavi Nathanson, Julia Kodysh, B. Arman Aksoy, Tim O'Donnell, Jeff Hammerbacher}}\par\vspace{2pt}
 \noindent\textit{\fontsize{8.5}{11.6}\selectfont\color{muted}OpenVax; Personalized Immunotherapy Research Lab (PIRL), Lineberger Comprehensive Cancer Center, University of North Carolina at Chapel Hill, Chapel Hill, NC, USA $\cdot$ *Correspondence: alex.rubinsteyn@unc.edu}\par\vspace{5pt}
-\noindent\textsf{\fontsize{8.0}{10.5}\selectfont\color{muted}Topiary v5.129.3 $\cdot$ December 2026 $\cdot$ Main Manuscript + Supplementary Information $\cdot$ \href{https://github.com/openvax/topiary}{github.com/openvax/topiary}}\par\vspace{6pt}
+\noindent\textsf{\fontsize{8.0}{10.5}\selectfont\color{muted}Topiary v5.129.4 $\cdot$ December 2026 $\cdot$ Main Manuscript + Supplementary Information $\cdot$ \href{https://github.com/openvax/topiary}{github.com/openvax/topiary}}\par\vspace{6pt}
 }
 \noindent\textcolor{ink}{\rule{\textwidth}{0.65pt}}\par\vspace{10pt}
 
@@ -117,7 +117,7 @@
 ]
 \noindent\textsf{\textbf{\fontsize{8.2}{10.5}\selectfont\color{accent}ABSTRACT}}\par\vspace{3pt}
 {\fontsize{8.9}{12.2}\selectfont\setlength{\parskip}{3.5pt}
-Computational selection of peptide epitopes for cancer vaccines, T-cell receptor therapies, and viral immunology requires combining variant translation, multi-modal peptide-MHC prediction, external pipeline ingestion, self-proteome safety evaluation, and peptide manufacturability scoring. In practice, ad-hoc analysis scripts frequently fail on unphased cis multi-nucleotide variants, silent allele-scope collisions between allele-dependent and peptide-level predictors, destructive binary self-proteome filtering that eliminates actionable cancer-testis antigens (CTAs), and non-reproducible ranking thresholds. Here we present Topiary, a Python library and command-line tool that provides the composable epitope prediction, ranking, and cross-reactivity annotation layer of the OpenVax stack. Topiary normalizes DNA variants, RNA-assembled translations, reference proteins, and third-party pipeline tables (pVACseq, LENS, Exacto) into a unified typed \code{ProteinFragment} and long/wide \code{TopiaryResult} model. A declarative ranking DSL spanning all 19 canonical \code{mhctools.\allowbreak{}Kind} accessors with explicit MHC-dependence semantics (\code{single\_\allowbreak{}allele}, \code{haplotype}, \code{none}) powers SHA-256-fingerprinted \code{SelectionPolicy} specifications that replay bit-identically from saved TSV and CSV files without re-invoking predictors. On a reproducible live benchmark across human (HLA), mouse (H2), and dog (DLA) cohorts using NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12,107,129-unique-9-mer offline OncoRef human proteome bundle, Topiary eliminates 100\% of single-SNV ghost 9-mers on COLO829 melanoma cis-dinucleotide loci (18/18 in \textit{PTBP3}; 9/9 in \textit{KATNA1}), preserves safe CTAs (\code{MAGEA4}, \code{CTAG1B}) while surfacing a 4-occurrence paralog review flag (\code{ENSG00000275013}) on \code{PRAME 435} (\code{NLTHVLYPV}) alongside distinct confirmed versus predicted MS presentation tiers, accelerates warm context-aware cached scans 6.98$\times$ over live MHCflurry, and computes all 18 scalar biophysical and manufacturability properties in 9.65 $\mu$s/peptide (291.4$\times$ faster than per-peptide DataFrame construction).
+Selecting candidate T-cell epitopes for cancer vaccines, TCR therapies, and viral immunology requires combining variant translation, peptide-MHC prediction, cross-reactivity checks against the normal proteome, and peptide manufacturability filters. In practice, custom scripts that glue these steps together often break on adjacent cis mutations, mix up per-allele and peptide-level model outputs, delete actionable cancer-testis antigens (CTAs) during naive self-proteome subtraction, or lose track of the exact thresholds used to rank candidates. Here we describe Topiary, an open-source Python library and command-line tool for predicting, filtering, and ranking MHC-presented epitopes across the OpenVax stack. Topiary accepts somatic variants, tumor RNA assemblies, protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto), normalizes MHC alleles across species with \code{mhcgnomes}, runs one or more predictors through \code{mhctools}, and returns a single long or wide pandas DataFrame. Filtering and ranking rules are written in a shared Python or string expression syntax covering binding, presentation, stability, processing, cleavage, foreignness, and wild-type contrast, and can be saved alongside predictions so rankings can be re-evaluated later without re-running any predictor. Across human (HLA), mouse (H2), and dog (DLA) benchmarks using NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12.1M-9-mer human OncoRef sequence bundle, we show that phased variant collapse removes all single-SNV ghost 9-mers at COLO829 melanoma dinucleotide loci (18/18 in \textit{PTBP3}; 9/9 in \textit{KATNA1}), role-based self-proteome annotation retains safe CTAs (\code{MAGEA4}, \code{CTAG1B}) while flagging a 4-occurrence paralog match (\code{ENSG00000275013}) on \code{PRAME 435}, cached protein scans run 7.0$\times$ faster than live MHCflurry, and scalar peptide property calculation runs in \textasciitilde{}10–15 $\mu$s per peptide.
 }
 \end{tcolorbox}
 \vspace{6pt}
@@ -128,44 +128,56 @@ Computational selection of peptide epitopes for cancer vaccines, T-cell receptor
 
 \section*{Introduction}
 
-Personalized cancer immunotherapy, off-the-shelf tumor-associated antigen vaccines, and comparative veterinary oncology depend on prioritizing short peptides presented by major histocompatibility complex (MHC) molecules [1-3]. Consortium benchmarking by TESLA [\hyperlink{ref-12}{12}] demonstrated that T-cell immunogenicity is jointly governed by pMHC binding affinity, complex stability [\hyperlink{ref-24}{24}], tumor expression, differential mutant-versus-wild-type binding (agretopicity / DAI) [\hyperlink{ref-20}{20}], and pathogen similarity (foreignness) [\hyperlink{ref-21}{21}]—while simultaneously revealing wide discordance across predictors such as NetMHCpan [\hyperlink{ref-3}{3}], MHCflurry [\hyperlink{ref-2}{2}], MixMHCpred [\hyperlink{ref-25}{25}], PRIME [\hyperlink{ref-26}{26}], BigMHC [\hyperlink{ref-27}{27}], and proteasomal cleavage models [\hyperlink{ref-28}{28}]. Although end-to-end pipelines and feature annotators including pVACtools [\hyperlink{ref-4}{4}], LENS [\hyperlink{ref-5}{5}], NeoFox [\hyperlink{ref-14}{14}], antigen.garnish [\hyperlink{ref-15}{15}], MuPeXI [\hyperlink{ref-16}{16}], NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}] address parts of this workflow, composing heterogeneous tools into an auditable, multi-species prioritization pass remains brittle.
+Cancer vaccines, engineered T-cell therapies, and infectious-disease studies all rely on prioritizing short peptides presented by major histocompatibility complex (MHC) molecules [1-3]. In the TESLA consortium benchmark [\hyperlink{ref-12}{12}], immunogenic tumor epitopes were best distinguished by combining MHC binding affinity, complex stability [\hyperlink{ref-24}{24}], transcript expression, mutant-versus-wild-type binding contrast [\hyperlink{ref-20}{20}], and similarity to pathogen peptides [\hyperlink{ref-21}{21}]. At the same time, individual predictors such as NetMHCpan [\hyperlink{ref-3}{3}], MHCflurry [\hyperlink{ref-2}{2}], MixMHCpred [\hyperlink{ref-25}{25}], PRIME [\hyperlink{ref-26}{26}], BigMHC [\hyperlink{ref-27}{27}], and proteasomal cleavage models [\hyperlink{ref-28}{28}] often disagree on individual peptides, so practical workflows combine outputs from several tools.
 
 
-Four recurring failure modes motivate Topiary's architecture. First, somatic variant callers emit adjacent cis multi-nucleotide variants (MNVs) such as UV-induced CC>TT dinucleotide substitutions as separate VCF records; translating each SNV independently misclassifies coding consequences [\hyperlink{ref-13}{13}], emitting nonexistent "ghost" mutant peptides while omitting the true joint translation. Second, multi-modal prediction tables mix per-allele affinity (\code{pMHC\_\allowbreak{}affinity}), genotype-level presentation (\code{pMHC\_\allowbreak{}presentation}), and allele-free readouts (\code{antigen\_\allowbreak{}processing}, \code{foreignness}, cleavage, pharmacokinetics); naive table joins either drop allele-free scores or erroneously broadcast missing-allele rows across every allele. Third, binary subtraction of the reference human proteome discards clinically actionable cancer-testis antigens (\code{PRAME}, \code{MAGEA4}, \code{CTAG1B}), whereas uncritical CTA whitelisting can overlook peptide sharing with somatic paralogs or vital-organ proteins associated with fatal clinical cross-reactivity—notably MAGE-A3 TCR cross-reactivity against cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}] and brain-expressed \textit{MAGE-A12} [\hyperlink{ref-23}{23}]. Fourth, ranking formulas and threshold scripts drift silently across predictor versions unless scoring policies and provenance are serialized alongside predictions.
+Several tools address parts of this workflow, including pVACtools [\hyperlink{ref-4}{4}], LENS [\hyperlink{ref-5}{5}], NeoFox [\hyperlink{ref-14}{14}], antigen.garnish [\hyperlink{ref-15}{15}], MuPeXI [\hyperlink{ref-16}{16}], NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}]. Even with these tools available, four practical problems come up repeatedly when teams move from single-sample prototypes to multi-cohort studies or clinical review:
 
 
-Topiary addresses these challenges as the central typed epitope-prediction and ranking engine of the OpenVax stack, bridging upstream sequence, variant, and reference-proteome packages (\code{pyensembl}, \code{varcode}, \code{isovar}, \code{mhctools}, \code{mhcgnomes}, \code{oncoref}, \code{weirdo}) with downstream vaccine design (\code{vaxrank}) [\hyperlink{ref-1}{1}]. Here we describe Topiary's design, contrast it with related epitope prioritization frameworks, and evaluate five core capabilities on a reproducible benchmark suite (\code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}run\_\allowbreak{}benchmarks.\allowbreak{}py}).
+\begin{itemize}[leftmargin=1.4em, itemsep=3pt, topsep=4pt]
+
+\item \textbf{Unphased nearby mutations:} Adjacent cis multi-nucleotide variants (MNVs), such as UV-induced CC>TT substitutions in melanoma, are often emitted as separate VCF records. Translating each SNV on its own misclassifies the protein consequence [\hyperlink{ref-13}{13}] and produces mutant peptides that do not exist in the tumor.
+
+\item \textbf{Mixed prediction scopes:} One table often combines per-allele scores (\code{pMHC\_\allowbreak{}affinity}), genotype-level presentation (\code{pMHC\_\allowbreak{}presentation}), and allele-independent scores (\code{antigen\_\allowbreak{}processing}, \code{foreignness}, cleavage, or peptide half-life). Joining these carelessly either drops allele-free scores or broadcasts missing-allele rows across alleles that were never scored.
+
+\item \textbf{All-or-nothing self filtering:} Removing every peptide present in the reference human proteome discards clinically targeted cancer-testis antigens (\code{PRAME}, \code{MAGEA4}, \code{CTAG1B}). On the other hand, whitelisting CTA gene names without checking shared peptides can miss paralogs or normal-tissue proteins that cause severe cross-reactivity, as seen in fatal MAGE-A3 TCR trials targeting cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}] and brain \textit{MAGE-A12} [\hyperlink{ref-23}{23}].
+
+\item \textbf{Reproducibility of rankings:} Thresholds and composite scores written in ad-hoc scripts are difficult to audit or replay once model versions change.
+
+\end{itemize}
+
+Topiary is the epitope prediction and ranking package in the OpenVax ecosystem. It connects upstream variant, RNA, and reference libraries (\code{pyensembl}, \code{varcode}, \code{isovar}, \code{mhctools}, \code{mhcgnomes}, \code{oncoref}, \code{weirdo}) to downstream vaccine design in Vaxrank [\hyperlink{ref-1}{1}]. Below we summarize Topiary's design, evaluate it on a reproducible benchmark suite across human, mouse, and canine epitopes, and compare it with existing tools.
 
 
 \sectionkicker{RESULTS}
 
 \section*{Results}
 
-\subsection*{Typed Architecture and Cross-Species Multi-Predictor Integration}
+\subsection*{Overview and multi-species prediction}
 
-Topiary separates antigen representation (\code{ProteinFragment}), multi-predictor execution and version-locked caching (\code{TopiaryPredictor}, \code{CachedPredictor}), typed tabular outputs (\code{TopiaryResult}), declarative policy evaluation (\code{SelectionPolicy}), and non-destructive cross-reactivity annotation (\code{SelfProteome}) (Fig. 1). Allele strings across vertebrate species are canonicalized through \code{mhcgnomes} rather than species-specific prefixes, and every prediction kind carries explicit MHC-dependence semantics (\code{single\_\allowbreak{}allele}, \code{haplotype}, or \code{none}) centralized in \code{KIND\_\allowbreak{}MHC\_\allowbreak{}DEPENDENCE} and \code{mhc\_\allowbreak{}dependence()}.
+Topiary organizes epitope analysis into four steps: reading antigen inputs into \code{ProteinFragment} records, running or replaying MHC predictors, annotating self-proteome matches and peptide properties, and filtering or ranking candidates into a \code{TopiaryResult} table (Fig. 1). Allele names are parsed with \code{mhcgnomes} rather than string prefixes, so human (HLA), mouse (H2), dog (DLA), and non-human primate alleles follow the same code path. Every prediction kind carries an explicit MHC scope (\code{single\_\allowbreak{}allele}, \code{haplotype}, or \code{none}) so allele-free scores such as antigen processing or foreignness combine cleanly with per-allele binding scores.
 
 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig1_topiary_architecture.pdf}
-\caption{Architecture of Topiary across the OpenVax immunogenomics stack. DNA variants (Varcode/PyEnsembl), tumor RNA assemblies (Isovar), protein/CTA sequences, and external pipeline outputs (pVACseq, LENS, Exacto) normalize into typed \code{ProteinFragment} records and \code{mhcgnomes}-canonicalized alleles, feeding multi-predictor inference or a context-aware \code{CachedPredictor}, the 19-kind ranking DSL, offline OncoRef \code{SelfProteome} annotation, and SHA-256-digested \code{SelectionPolicy} replay.}
+\caption{Overview of the Topiary workflow. Variants, tumor RNA assemblies, protein sequences, or external reports (pVACseq, LENS, Exacto) are translated into candidate peptides, scored with MHC predictors, annotated against the reference proteome and with sequence properties, and filtered or ranked into TSV, CSV, or HTML tables.}
 \label{fig:1}
 \end{figure}
 
-To test cross-species normalization, multi-predictor complementarity, and exact equivalence between Topiary's Python AST DSL and its string parser, we scored 15 curated viral, somatic, and CTA epitopes across \textit{Homo sapiens} (HLA), \textit{Mus musculus} (H2), and \textit{Canis lupus familiaris} (DLA) using live NetMHCpan 4.2c (\code{-\allowbreak{}BA} and \code{EL}) and MHCflurry 2.5.38 (Fig. 2, Table 1). Both predictors agreed closely on canonical strong binders including Influenza M1 \code{GILGFVFTL} (10.68 nM NetMHCpan vs. 25.84 nM MHCflurry on \code{HLA-\allowbreak{}A*02:01}), CMV pp65 \code{TPRVTGGGAM} (4.74 vs. 14.43 nM on \code{HLA-\allowbreak{}B*07:02}), and \code{PRAME 435} \code{NLTHVLYPV} (6.66 vs. 13.73 nM). At the same time, clinically validated non-canonical binders showed marked predictor divergence: the \textit{KRAS} G12D / \code{HLA-\allowbreak{}C*08:02} epitope \code{GADGVGKSA} [\hyperlink{ref-6}{6}] scored 108.83 nM under MHCflurry (33.74$\times$ tighter than wild-type \code{GAGGVGKSA} at 3,672.09 nM) versus 5,398.34 nM under NetMHCpan (still a 5.89$\times$ mutant-over-WT improvement), while \code{ARHGAP5 T437I} (\code{EMKEKFKKI}, \code{HLA-\allowbreak{}B*08:01}) exhibited a 10.45$\times$ NetMHCpan binding gain over wild-type (82.47 vs. 861.80 nM). Across murine (\code{H2-\allowbreak{}K*b}, \code{H2-\allowbreak{}D*b}) and canine (\code{DLA-\allowbreak{}88*501:01}, \code{DLA-\allowbreak{}88*034:01}) cohorts, the identical pipeline recovered OVA \code{SIINFEKL} (26.80 nM), B16 \code{Phip T441N} (470.34 nM), and canine osteosarcoma \textit{TP53} \code{KTYQGNYGF} (129.26 nM, 0.018\% rank, EL 0.6579). Filtering with Python DSL nodes (\code{Affinity <= 500} and \code{wt.\allowbreak{}Affinity.\allowbreak{}value > Affinity.\allowbreak{}value}) and parsed strings (\code{parse(.\allowbreak{}.\allowbreak{}.\allowbreak{})}) produced bit-identical DataFrames (\code{dsl\_\allowbreak{}exact\_\allowbreak{}parity: true}, \code{wt\_\allowbreak{}dsl\_\allowbreak{}exact\_\allowbreak{}parity: true}) across all 19 canonical \code{mhctools.\allowbreak{}Kind} accessors.
+To verify multi-predictor scoring, cross-species allele handling, and wild-type contrast, we scored 15 viral, somatic, and CTA epitopes across human (HLA), mouse (H2), and dog (DLA) alleles with NetMHCpan 4.2c and MHCflurry 2.5.38 (Fig. 2, Table 1). Both predictors agreed on canonical strong binders such as Influenza M1 \code{GILGFVFTL} (10.68 nM NetMHCpan vs. 25.84 nM MHCflurry on \code{HLA-\allowbreak{}A*02:01}), CMV pp65 \code{TPRVTGGGAM} (4.74 vs. 14.43 nM on \code{HLA-\allowbreak{}B*07:02}), and \code{PRAME 435} \code{NLTHVLYPV} (6.66 vs. 13.73 nM). They diverged sharply on two clinically relevant non-canonical binders: \textit{KRAS} G12D / \code{HLA-\allowbreak{}C*08:02} (\code{GADGVGKSA}) [\hyperlink{ref-6}{6}] scored 108.83 nM under MHCflurry (33.7$\times$ tighter than wild-type \code{GAGGVGKSA} at 3,672.09 nM) versus 5,398.34 nM under NetMHCpan (5.89$\times$ tighter than wild-type), and NY-ESO-1 (\code{CTAG1B 157}, \code{SLLMWITQC}) scored 375.32 nM under MHCflurry versus 4,321.97 nM under NetMHCpan. On \code{ARHGAP5 T437I} (\code{EMKEKFKKI}, \code{HLA-\allowbreak{}B*08:01}), NetMHCpan predicted a 10.45$\times$ mutant-over-wild-type affinity gain (82.47 vs. 861.80 nM). In mouse and dog, the same pipeline scored OVA \code{SIINFEKL} (26.80 nM on \code{H2-\allowbreak{}K*b}), B16 \code{Phip T441N} (470.34 nM on \code{H2-\allowbreak{}K*b}), and canine osteosarcoma \textit{TP53} \code{KTYQGNYGF} (129.26 nM, 0.018\% rank, EL 0.6579 on \code{DLA-\allowbreak{}88*034:01}). Filtering with Python expressions (\code{Affinity <= 500}, \code{wt.\allowbreak{}Affinity.\allowbreak{}value > Affinity.\allowbreak{}value}) and their string equivalents produced identical tables across all 19 supported prediction kinds.
 
 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig2_multipredictor_multispecies.pdf}
-\caption{Multi-predictor, multi-species epitope scoring and mutant-versus-wild-type contrast. (A) Predicted MHC IC50 (nM, log scale; lower = stronger; 50 nM and 500 nM thresholds marked) across 15 curated viral, somatic, and CTA epitopes spanning human (HLA), mouse (H2), and canine (DLA) alleles canonicalized via \code{mhcgnomes}. (B) Paired mutant (\code{affinity.\allowbreak{}value}) versus wild-type (\code{wt.\allowbreak{}affinity.\allowbreak{}value}) binding contrast evaluated via Topiary's \code{wt.\allowbreak{}*} DSL scope.}
+\caption{Multi-species binding affinity and mutant-versus-wild-type contrast. (A) NetMHCpan 4.2c IC50 (nM, log scale) across 15 human (HLA), mouse (H2), and dog (DLA) epitopes, with 50 nM and 500 nM reference lines. (B) Paired mutant (\code{affinity.\allowbreak{}value}) and wild-type (\code{wt.\allowbreak{}affinity.\allowbreak{}value}) IC50 values for the eight somatic epitopes.}
 \label{fig:2}
 \end{figure}
 
 \begin{table}[tbp]
 \centering
-\caption{Summary of multi-predictor, multi-species epitope scoring (NetMHCpan 4.2c and MHCflurry 2.5.38).}
+\caption{Predicted MHC binding affinity for representative human, mouse, and canine epitopes (NetMHCpan 4.2c and MHCflurry 2.5.38).}
 \label{tab:1}
 \vspace{2pt}
 {\scriptsize
@@ -187,52 +199,58 @@ Dog & WLOS TP53 mut2 & \code{DLA-\allowbreak{}88*034:01} & \code{KTYQGNYGF} & 12
 \bottomrule
 \end{tabularx}}
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize\textit{Complete 15-epitope table including BRAF V600E, HPV16 E7, MAGEA4 230, B16 Wdr13 S460I, and WLOS TP53 mut1 is provided in the accompanying benchmark archive.}}
+\parbox{\textwidth}{\footnotesize\textit{The full 15-epitope table (including BRAF V600E, HPV16 E7, MAGEA4 230, B16 Wdr13 S460I, and WLOS TP53 mut1) is stored in \code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}benchmark\_\allowbreak{}results.\allowbreak{}json}.}}
 \end{table}
 
-\subsection*{Phased Cis-MNV Collapse, External Readers, and Bit-Exact Policy Replay}
+\subsection*{Phased variants, external reports, and saved ranking rules}
 
-We next benchmarked variant consequence modeling with Varcode 14.7.0 on GRCh38 (Ensembl 93) across five oncogenic hotspots (\textit{KRAS} G12D/G12V, \textit{BRAF} V600E, \textit{TP53} R175H, \textit{PIK3CA} H1047R), two real COLO829 melanoma cis CC>TT dinucleotide loci (\textit{PTBP3} and \textit{KATNA1}), and a synthetic complete-CDS nonsense-mediated decay (NMD) transcript (Fig. 3a). Unphased translation of COLO829 \textit{PTBP3} (\code{chr9:112292241 G>A} + \code{chr9:112292242 G>A}) produced two single-SNV fragments (\code{p.\allowbreak{}P43L}, \code{p.\allowbreak{}P43S}) and 18 unique mutant 9-mers, all of which are nonexistent ghost peptides; enabling \code{collapse\_\allowbreak{}cis=True} collapsed them into the single true joint haplotype (\code{p.\allowbreak{}P43F}, 9 unique 9-mers), eliminating 18/18 (100\%) ghost 9-mers. Similarly, COLO829 \textit{KATNA1} (\code{chr6:147463684 G>A} + \code{chr6:147463685 G>A}) collapsed from 2 fragments (\code{p.\allowbreak{}P241L}, \code{p.\allowbreak{}P241S}, 18 unique 9-mers) to 1 fragment (\code{p.\allowbreak{}P241L}, 9 unique 9-mers), eliminating 9 ghost 9-mers. Topiary also fails closed on \code{Unresolved} or \code{Failure} joint haplotypes rather than leaking superseded single-variant fragments, and surfaces Varcode 14.7's opt-in \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}coding=True} flag (recovering 1 coding fragment \code{p.\allowbreak{}A6V} / 6 predictions from a complete-CDS NMD transcript skipped under default settings).
+To test variant translation, we ran Topiary with Varcode on GRCh38 (Ensembl 93) across five oncogenic hotspots (\textit{KRAS} G12D/G12V, \textit{BRAF} V600E, \textit{TP53} R175H, \textit{PIK3CA} H1047R), two COLO829 melanoma cis CC>TT dinucleotide loci (\textit{PTBP3} and \textit{KATNA1}), and a synthetic complete-CDS nonsense-mediated decay (NMD) transcript (Fig. 3A). Without phasing, COLO829 \textit{PTBP3} (\code{chr9:112292241 G>A} and \code{chr9:112292242 G>A}) yielded two separate single-SNV proteins (\code{p.\allowbreak{}P43L} and \code{p.\allowbreak{}P43S}) and 18 mutant 9-mers, none of which exist in the actual tumor sequence. Turning on \code{collapse\_\allowbreak{}cis=True} produced the single joint effect (\code{p.\allowbreak{}P43F}, 9 unique 9-mers), removing all 18 ghost peptides. On COLO829 \textit{KATNA1} (\code{chr6:147463684 G>A} and \code{chr6:147463685 G>A}), phasing collapsed two fragments (\code{p.\allowbreak{}P241L}, \code{p.\allowbreak{}P241S}, 18 9-mers) into one (\code{p.\allowbreak{}P241L}, 9 9-mers), removing 9 ghost peptides. When a joint haplotype cannot be resolved, Topiary fails closed rather than falling back to superseded single-variant fragments. For transcripts annotated as NMD with a complete coding sequence, Topiary skips them by default (0 predictions) and recovers coding fragments (\code{p.\allowbreak{}A6V}, 6 predictions) when \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}coding=True} is set.
 
 
-To evaluate cross-pipeline unification and reproducible ranking, we normalized committed pVACseq (8 all-epitopes and 10 aggregated rows), LENS (auto-detected \code{v1.\allowbreak{}9}, 29 rows), and Exacto (228 rows / 228 fragments) fixtures and compared three SHA-256-digested \code{SelectionPolicy} configurations on a seven-candidate multi-modal cohort (Fig. 3b, Supplementary Table S1). Ranking by \code{affinity-\allowbreak{}only} (\code{f764c3715217}) elevated a high-cysteine, poor-presenting decoy (\code{CYCWEAKCP}, IC50 22 nM, presentation 0.12, C-terminal proline) to rank \#2 ahead of Influenza M1 (\code{GILGFVFTL}, \#4). Switching to \code{presentation-\allowbreak{}weighted} (\code{429122713369}) or \code{multi-\allowbreak{}modal-\allowbreak{}clean} (\code{5e48110bd902}, combining presentation, \code{peptide\_\allowbreak{}view(foreignness.\allowbreak{}score)}, \code{peptide\_\allowbreak{}view(processing.\allowbreak{}score)}, cysteine penalty, and a \code{no\_\allowbreak{}difficult\_\allowbreak{}cterm} eligibility criterion) promoted \code{GILGFVFTL} (\#1, score 0.7605) and \code{EMKEKFKKI} (\#2, 0.7555) while demoting \code{CYCWEAKCP} to rank \#7 (-0.3250, ineligible), yielding 16 occurrence-level rank/score changes relative to \code{affinity-\allowbreak{}only}. All three policies replayed bit-identically (\code{check\_\allowbreak{}exact=True}) from saved TSV and CSV files via \code{replay\_\allowbreak{}selection\_\allowbreak{}policy()} without calling any predictor, and structured list/dict annotations survived \code{to\_\allowbreak{}wide().\allowbreak{}to\_\allowbreak{}long()} round-trips losslessly.
+Topiary also reads tables from external pipelines into the same \code{TopiaryResult} schema. On committed test fixtures, \code{read\_\allowbreak{}pvacseq()} normalized both \code{all\_\allowbreak{}epitopes} (8 rows) and \code{aggregated} (10 rows) formats, \code{read\_\allowbreak{}lens()} auto-detected schema \code{v1.\allowbreak{}9} (29 rows across somatic, CTA, ERV, and viral sources), and \code{read\_\allowbreak{}exacto()} imported 228 rows and 228 \code{ProteinFragment} records.
+
+
+Ranking configurations can be bundled into a \code{SelectionPolicy} containing filter rules, a scoring formula, optional eligibility checks, and pinned predictor versions. On a seven-peptide test panel that included a high-cysteine, poorly presented peptide ending in proline (\code{CYCWEAKCP}, IC50 22 nM, presentation 0.12), ranking by affinity alone placed \code{CYCWEAKCP} second, ahead of Influenza M1 (\code{GILGFVFTL}, fourth). Switching to a presentation-weighted score or a combined presentation, foreignness, processing, and synthesis-feasibility policy promoted \code{GILGFVFTL} (\#1) and \code{EMKEKFKKI} (\#2) while dropping \code{CYCWEAKCP} to last place and marking it ineligible (Fig. 3B, Supplementary Table S1). Saving evaluated results to TSV or CSV embeds the policy definition and its SHA-256 digest in file headers; reloading with \code{replay\_\allowbreak{}selection\_\allowbreak{}policy()} reproduced every score and rank identically without calling any predictor.
 
 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig3_phasing_and_policies.pdf}
-\caption{Phased cis-MNV ghost elimination and multi-objective SelectionPolicy rank trajectories. (a) Unphased versus phased (\code{collapse\_\allowbreak{}cis=True}) mutant 9-mer counts on COLO829 melanoma dinucleotide loci (\textit{PTBP3} and \textit{KATNA1}), showing elimination of 18/18 and 9/18 ghost peptides respectively. (b) Candidate rank trajectories across \code{affinity-\allowbreak{}only}, \code{presentation-\allowbreak{}weighted}, and \code{multi-\allowbreak{}modal-\allowbreak{}clean} policies, all verified for bit-exact TSV and CSV replay.}
+\caption{Phased variant collapse and ranking-rule comparisons. (A) Unique mutant 9-mers at COLO829 melanoma cis dinucleotide loci (\textit{PTBP3} and \textit{KATNA1}) without phasing versus with \code{collapse\_\allowbreak{}cis=True}, showing elimination of 18/18 and 9/18 single-SNV ghost 9-mers. (B) Rank changes across seven peptides evaluated on the same prediction table under three \code{SelectionPolicy} definitions.}
 \label{fig:3}
 \end{figure}
 
-\subsection*{Offline OncoRef Self-Proteome Role Policies and MS Presentation Tiers}
+\subsection*{Self-proteome annotation}
 
-To replace destructive binary proteome subtraction with auditable safety metadata, \code{SelfProteome.\allowbreak{}from\_\allowbreak{}oncoref\_\allowbreak{}bundle()} indexes SHA-256-verified offline OncoRef sequence bundles while preserving per-occurrence antigen safety roles (\code{exclude}, \code{review}, \code{allow}). Loading the full current human OncoRef bundle (\code{oncoref 1.\allowbreak{}65.\allowbreak{}0}, 12,107,129 unique 9-mers; 539.39 s cold build) and querying 10 benchmark epitopes across three role policies demonstrated clean separation of therapeutic CTAs, ambiguous paralogs, and unsafe normal-tissue epitopes (Fig. 4, Table 2).
+Rather than deleting any peptide that matches a reference human protein, \code{SelfProteome.\allowbreak{}from\_\allowbreak{}oncoref\_\allowbreak{}bundle()} indexes a verified offline OncoRef sequence bundle and records every matching protein origin together with its safety role (\code{exclude}, \code{review}, or \code{allow}). We indexed the full human OncoRef bundle (12,107,129 unique 9-mers; 539 s single-core cold build) and queried 10 epitopes under three role scopes: \code{exclude} only (unsafe normal tissues), \code{exclude + review} (the precautionary default), and all human proteins (Fig. 4, Table 2).
 
 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig4_oncoref_self_proteome.pdf}
-\caption{Offline OncoRef self-proteome role policies and external MS presentation tiers across 12,107,129 unique human 9-mers. (a) In-scope self-match counts under \code{precautionary\_\allowbreak{}default} (\code{exclude} + \code{review}), \code{strict\_\allowbreak{}unsafe\_\allowbreak{}only} (\code{exclude}), and \code{central\_\allowbreak{}tolerance\_\allowbreak{}all} (all roles), highlighting preservation of clean CTAs (\code{MAGEA4}, \code{CTAG1B}) and discovery of 4 paralog \code{review} occurrences on \code{PRAME 435} (\code{NLTHVLYPV}). (b) Separation of confirmed versus predicted same-allele MS observations attached via \code{attach\_\allowbreak{}self\_\allowbreak{}evidence()}.}
+\caption{Exact 9-mer matches across the 12.1M-peptide human OncoRef bundle under three role scopes. Viral and somatic epitopes have zero matches; unsafe normal-tissue epitopes (\textit{TTN}, \textit{ERBB2}, \textit{ALB}) are flagged under all scopes; safe CTAs (\code{MAGEA4}, \code{CTAG1B}) have zero precautionary hits; and \code{PRAME 435} (\code{NLTHVLYPV}) surfaces four \code{review} matches from a paralogous locus (\code{ENSG00000275013}) alongside five \code{allow} matches from \textit{PRAME}.}
 \label{fig:4}
 \end{figure}
 
-Viral (\code{GILGFVFTL}, \code{RAHYNIVTF}) and somatic neoantigen (\code{VVGADGVGK}, \code{EMKEKFKKI}) epitopes had zero genomic matches across all 12.1M human 9-mers. Unsafe normal-tissue peptides—cardiac \textit{TTN} \code{ESDPIVAQY} (12 origins) [\hyperlink{ref-7}{7}], \textit{ERBB2} E75 \code{KIFGSLAFL} (21 origins), and hepatic \textit{ALB} \code{LVNEVTEFA} (48 origins)—were flagged under every policy. Clean CTAs \code{MAGEA4 230} (\code{KVLEHVVRV}, 29 \code{allow} origins across 2 genes) and \code{CTAG1B 157} (\code{SLLMWITQC}, 3 \code{allow} origins across 3 genes) carried 0 in-scope hits under \code{precautionary\_\allowbreak{}default} and \code{strict\_\allowbreak{}unsafe\_\allowbreak{}only}, while remaining visible under \code{central\_\allowbreak{}tolerance\_\allowbreak{}all} for thymic-tolerance modeling. Crucially, \code{PRAME 435} (\code{NLTHVLYPV}) mapped to 9 total origins across 2 genes: 5 \code{allow} origins in \textit{PRAME} (\code{ENSG00000185686}) and 4 \code{review} origins in a paralogous locus (\code{ENSG00000275013}). Under \code{precautionary\_\allowbreak{}default}, Topiary flagged these 4 \code{review} origins (\code{self\_\allowbreak{}has\_\allowbreak{}review\_\allowbreak{}match=True}, \code{self\_\allowbreak{}has\_\allowbreak{}unsafe\_\allowbreak{}match=False}) without deleting the candidate. Attaching external immunopeptidomics observations (modeled on HLA Ligand Atlas [\hyperlink{ref-8}{8}]) via \code{attach\_\allowbreak{}self\_\allowbreak{}evidence()} cleanly separated confirmed same-allele MS detections (\code{KIFGSLAFL}, \code{ESDPIVAQY}) from predicted same-allele MS (\code{NLTHVLYPV}) and persisted identically through TSV round-trip and string DSL queries.
+Viral (\code{GILGFVFTL}, \code{RAHYNIVTF}) and somatic (\code{VVGADGVGK}, \code{EMKEKFKKI}) epitopes had zero matches. Unsafe normal-tissue epitopes, including cardiac \textit{TTN} (\code{ESDPIVAQY}, 12 origins) [\hyperlink{ref-7}{7}], \textit{ERBB2} E75 (\code{KIFGSLAFL}, 21 origins), and liver \textit{ALB} (\code{LVNEVTEFA}, 48 origins), were flagged under every scope. Two clean CTAs, \code{MAGEA4 230} (\code{KVLEHVVRV}, 29 \code{allow} origins across 2 genes) and \code{CTAG1B 157} (\code{SLLMWITQC}, 3 \code{allow} origins across 3 genes), had zero precautionary hits while remaining visible when querying the full proteome for central-tolerance analysis.
+
+
+By contrast, \code{PRAME 435} (\code{NLTHVLYPV}) matched 9 origins across 2 genes: 5 \code{allow} origins in \textit{PRAME} (\code{ENSG00000185686}) and 4 \code{review} origins in a paralogous locus (\code{ENSG00000275013}). Under the precautionary default, Topiary flagged the 4 paralog origins without removing the candidate, illustrating why gene-symbol CTA whitelists alone miss shared paralog peptides. External mass-spectrometry immunopeptidomics observations (modeled on HLA Ligand Atlas [\hyperlink{ref-8}{8}]) can also be attached via \code{attach\_\allowbreak{}self\_\allowbreak{}evidence()}, keeping confirmed same-allele detections (\code{KIFGSLAFL}, \code{ESDPIVAQY}) separate from predicted same-allele assignments (\code{NLTHVLYPV}) across TSV export and reload (Supplementary Table S3).
 
 
 \begin{table}[tbp]
 \centering
-\caption{OncoRef role-policy match counts across 12,107,129 unique human 9-mers.}
+\caption{Exact 9-mer origin counts in the 12,107,129-peptide human OncoRef bundle.}
 \label{tab:2}
 \vspace{2pt}
 {\scriptsize
 \renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Epitope}} & \textbf{\textsf{Category}} & \textbf{\textsf{Peptide}} & \textbf{\textsf{Origins (Genes)}} & \textbf{\textsf{Roles}} & \textbf{\textsf{Precautionary}} & \textbf{\textsf{Strict Unsafe}} & \textbf{\textsf{All Self}} \\
+\textbf{\textsf{Epitope}} & \textbf{\textsf{Category}} & \textbf{\textsf{Peptide}} & \textbf{\textsf{Origins (Genes)}} & \textbf{\textsf{Roles}} & \textbf{\textsf{Unsafe only}} & \textbf{\textsf{Precautionary}} & \textbf{\textsf{All human}} \\
 \midrule
 Flu M1 / KRAS G12D & Viral / Somatic & \code{GILGFVFTL} / \code{VVGADGVGK} & 0 (0) & — & 0 & 0 & 0 \\
-PRAME 435 & CTA & \code{NLTHVLYPV} & 9 (2) & \code{allow}, \code{review} & 4 & 0 & 9 \\
+PRAME 435 & CTA & \code{NLTHVLYPV} & 9 (2) & \code{allow}, \code{review} & 0 & 4 & 9 \\
 MAGEA4 230 & CTA & \code{KVLEHVVRV} & 29 (2) & \code{allow} & 0 & 0 & 29 \\
 CTAG1B 157 & CTA & \code{SLLMWITQC} & 3 (3) & \code{allow} & 0 & 0 & 3 \\
 TTN (cardiac) & Unsafe self & \code{ESDPIVAQY} & 12 (1) & \code{exclude} & 12 & 12 & 12 \\
@@ -241,40 +259,40 @@ ALB (liver) & Unsafe self & \code{LVNEVTEFA} & 48 (1) & \code{exclude} & 48 & 48
 \bottomrule
 \end{tabularx}}
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize\textit{Precautionary includes \code{exclude} and \code{review}; Strict Unsafe includes \code{exclude} only; All Self includes \code{exclude}, \code{review}, and \code{allow}.}}
+\parbox{\textwidth}{\footnotesize\textit{Unsafe only includes \code{exclude}; Precautionary includes \code{exclude} and \code{review}; All human includes \code{exclude}, \code{review}, and \code{allow}.}}
 \end{table}
 
-\subsection*{Context-Aware Caching and Zero-DataFrame Scalar Peptide Properties}
+\subsection*{Prediction caching and peptide properties}
 
-Iterative policy refinement and vaccine-window scoring depend on fast, safe prediction reuse and low-overhead biophysical descriptors. On 20 distinct 30-aa protein windows scored against \code{HLA-\allowbreak{}A*02:01} and \code{HLA-\allowbreak{}B*07:02} (1,760 multi-kind rows), a warm \code{CachedPredictor} completed in 0.1587 s versus 1.1078 s for already-warmed MHCflurry 2.5.38 (\textbf{6.98$\times$ speedup}) while enforcing single-version identity, flanking-context agreement, and explicit conflict detection (\code{conflicting\_\allowbreak{}predictions()} caught 2/2 injected discordant rows) (Fig. 5a, Table 3). Notably, executing this benchmark on pandas 3.1.2 uncovered a 45.7$\times$–135$\times$ lookup regression (\code{openvax/\allowbreak{}topiary\#679}) caused by per-lookup \code{iloc[.\allowbreak{}.\allowbreak{}.\allowbreak{}].\allowbreak{}to\_\allowbreak{}dict("records")} slicing on Arrow string columns; lazily caching materialized record dicts and allele lists (\code{v5.\allowbreak{}129.\allowbreak{}1}) restored sub-200 ms throughput.
+Re-running ranking rules or overlapping protein windows should not require re-calling neural MHC predictors, but naive caches easily mix incompatible predictor versions or flanking contexts. Topiary's \code{CachedPredictor} keys stored predictions on peptide sequence, allele, kind, flanking residues, chemical modifications, and predictor \code{(name, version)}, and rejects conflicting values for the same key. On 20 random 30-aa protein windows scored across two HLA alleles (1,760 multi-kind rows), \code{CachedPredictor} returned all rows in 158.7 ms versus 1,107.8 ms for already-warmed live MHCflurry 2.5.38 (7.0$\times$ faster), while catching 2/2 injected conflicting rows (Fig. 5A, Table 3).
 
 
-For biophysical and solid-phase synthesis manufacturability descriptors [9-11], Topiary's scalar \code{peptide\_\allowbreak{}properties()} shares exact kernels with DataFrame-level \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} while eliminating per-call DataFrame overhead. Across 1,000 random 8–25 aa peptides (15 manufacturability properties), scalar \code{peptide\_\allowbreak{}properties()} ran in 15.32 ms total (15.32 $\mu$s/peptide) versus 4,463.61 ms (4,463.61 $\mu$s/peptide) for single-row \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()}—a \textbf{291.4$\times$ speedup} matching batched DataFrame speed (11.10 $\mu$s/peptide) with 100\% element-wise parity across all 18 properties (9.65 $\mu$s/peptide for all 18 scalar properties) (Fig. 5b, Table 3).
+Topiary also implements 18 sequence-derived biophysical, synthesis-manufacturability, and TCR-facing descriptors [9-11] with no external dependencies, available as DataFrame columns (\code{add\_\allowbreak{}peptide\_\allowbreak{}properties()}) or directly on a single string (\code{peptide\_\allowbreak{}properties()}). Across 1,000 random 8–25 aa peptides (15 manufacturability metrics), \code{peptide\_\allowbreak{}properties()} ran in 15.3 $\mu$s per peptide (9.65 $\mu$s across all 18 properties), matching batched DataFrame throughput (11.1 $\mu$s/peptide) without DataFrame construction overhead when called inside per-candidate loops such as Vaxrank's vaccine scoring (Fig. 5B, Table 3). All 18 properties agreed exactly between scalar and DataFrame calls across 50 test peptides.
 
 
 \begin{figure}[tbp]
 \centering
 \includegraphics[width=0.98\textwidth,height=0.52\textheight,keepaspectratio]{../figures/fig5_cache_and_scalar_perf.pdf}
-\caption{Throughput of context-aware \code{CachedPredictor} and scalar \code{peptide\_\allowbreak{}properties()}. (a) Latency for scoring 20 x 30-aa protein windows across 2 alleles (1,760 multi-kind rows) with warmed live MHCflurry 2.5.38 (1.108 s) versus warm \code{CachedPredictor} (0.159 s, 6.98x speedup). (b) Per-peptide latency (log scale) across 1,000 peptides (15 manufacturability properties): scalar \code{peptide\_\allowbreak{}properties()} (15.32 us/peptide) achieves a 291.4x speedup over single-row \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} while matching batched DataFrame throughput.}
+\caption{Runtime for cached prediction replay and peptide property calculation. (A) Wall-clock time for scoring 20 30-aa protein windows across two HLA alleles (1,760 multi-kind rows) with live MHCflurry 2.5.38 versus \code{CachedPredictor}. (B) Time per peptide (log scale) across 1,000 peptides (15 manufacturability properties) for single-row DataFrame calls, scalar \code{peptide\_\allowbreak{}properties()}, and batched \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()}.}
 \label{fig:5}
 \end{figure}
 
 \begin{table}[tbp]
 \centering
-\caption{Throughput and invariant verification for \code{CachedPredictor} and \code{peptide\_\allowbreak{}properties()}.}
+\caption{Runtime benchmarks for \code{CachedPredictor} and \code{peptide\_\allowbreak{}properties()}.}
 \label{tab:3}
 \vspace{2pt}
 {\scriptsize
 \renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Benchmark}} & \textbf{\textsf{Workload}} & \textbf{\textsf{Latency}} & \textbf{\textsf{Speedup}} & \textbf{\textsf{Verified Invariant}} \\
+\textbf{\textsf{Benchmark}} & \textbf{\textsf{Workload}} & \textbf{\textsf{Time}} & \textbf{\textsf{Relative Speed}} & \textbf{\textsf{Check}} \\
 \midrule
-Live MHCflurry 2.5.38 (warmed) & 20 $\times$ 30-aa windows (1,760 rows) & 1,107.8 ms & 1.00$\times$ & Baseline multi-kind predictions \\
-Warm \code{CachedPredictor} (\code{v5.\allowbreak{}129.\allowbreak{}1}) & 20 $\times$ 30-aa windows (1,760 rows) & 158.7 ms & 6.98$\times$ & Exact output + 2/2 conflicts caught \\
-Single-row \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 peptides (15 mfg props) & 4,463.6 $\mu$s/pep & 1.00$\times$ & Per-peptide DataFrame baseline \\
-Scalar \code{peptide\_\allowbreak{}properties()} & 1,000 peptides (15 mfg props) & 15.32 $\mu$s/pep & 291.4$\times$ & 100\% parity on 50/50 peptides (18 props) \\
-Batched \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 peptides (15 mfg props) & 11.10 $\mu$s/pep & 402.1$\times$ & Shared implementation with scalar API \\
+Live MHCflurry 2.5.38 (warmed) & 20 $\times$ 30-aa proteins (1,760 rows) & 1,107.8 ms & 1.0$\times$ & Baseline output \\
+\code{CachedPredictor} & 20 $\times$ 30-aa proteins (1,760 rows) & 158.7 ms & 7.0$\times$ & Exact rows; 2/2 conflicts caught \\
+Single-row \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 peptides (15 metrics) & 4,463.6 $\mu$s/pep & 1.0$\times$ & Per-peptide DataFrame baseline \\
+Scalar \code{peptide\_\allowbreak{}properties()} & 1,000 peptides (15 metrics) & 15.3 $\mu$s/pep & 291$\times$ & Exact match on 50/50 peptides (18 metrics) \\
+Batched \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 peptides (15 metrics) & 11.1 $\mu$s/pep & 402$\times$ & Shared scalar kernels \\
 \bottomrule
 \end{tabularx}}
 \end{table}
@@ -283,57 +301,57 @@ Batched \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 pept
 
 \section*{Discussion}
 
-Topiary demonstrates that turning epitope prioritization from ad-hoc glue code into a typed, declarative system improves both scientific accuracy and operational reproducibility. Preserving full genomic origins and OncoRef safety roles rather than performing binary proteome subtraction directly resolves the tension between retaining therapeutic CTAs and catching shared paralog or vital-organ liabilities such as \code{PRAME 435} / \code{ENSG00000275013}, cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}], or \textit{MAGE-A12} [\hyperlink{ref-23}{23}]. Similarly, fail-closed \textit{cis}-MNV collapse eliminates whole classes of nonexistent ghost peptides in UV-mutated tumors, while SHA-256-fingerprinted \code{SelectionPolicy} replay guarantees that archived clinical or cohort rankings remain reproducible even as underlying MHC predictors evolve.
+Topiary separates epitope analysis into explicit, reusable building blocks: variant and fragment translation, predictor execution and caching, self-proteome annotation, and saved ranking policies. Keeping genomic origins and OncoRef safety roles on every match resolves the trade-off between preserving CTA targets and surfacing paralog or normal-tissue cross-reactivity such as \code{PRAME 435} / \code{ENSG00000275013}, cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}], or brain \textit{MAGE-A12} [\hyperlink{ref-23}{23}]. Likewise, fail-closed cis-MNV collapse prevents nonexistent single-SNV peptides from entering candidate lists, and embedding policy definitions in TSV/CSV headers makes saved rankings easy to audit and reproduce.
 
 
-\subsection*{Comparison with Related Frameworks}
+\subsection*{Related tools}
 
-Existing neoantigen tools span complementary architectural layers (Table 4). Nextflow orchestrators such as LENS [\hyperlink{ref-5}{5}] and NextNEOpi [\hyperlink{ref-17}{17}] excel at automating raw sequencing through HLA typing, variant calling, and multi-antigen discovery (including ERVs, fusions, and viral antigens in LENS), while pVACtools [\hyperlink{ref-4}{4}] provides a mature VEP-based clinical suite with proximal variant phasing and tiered reporting (\code{Pass}, \code{Relaxed}, \code{Low}), and IEDB-AR [\hyperlink{ref-19}{19}] offers interactive web/REST access to reference predictors. In the post-prediction annotation space, NeoFox [\hyperlink{ref-14}{14}] standardizes \textasciitilde{}16 literature features (binding, DAI [\hyperlink{ref-20}{20}], self-dissimilarity, pathogen recognition potential [\hyperlink{ref-21}{21}]) in Python, antigen.garnish [\hyperlink{ref-15}{15}] brings multi-predictor ensembles and IEDB foreignness to R, and MuPeXI [\hyperlink{ref-16}{16}] and Neopepsee [\hyperlink{ref-18}{18}] couple single-SNV sequence extraction to fixed priority or machine-learning scores.
+Existing tools focus on different parts of the neoantigen stack (Table 4). Nextflow pipelines such as LENS [\hyperlink{ref-5}{5}] and NextNEOpi [\hyperlink{ref-17}{17}] automate raw sequencing through HLA typing, variant calling, and multi-antigen discovery (including ERVs, fusions, and viral antigens in LENS). pVACtools [\hyperlink{ref-4}{4}] provides a mature VEP-based clinical workflow with proximal phased variants and fixed pass/relaxed tiers, while IEDB-AR [\hyperlink{ref-19}{19}] offers web and REST access to reference predictors. For post-prediction annotation, NeoFox [\hyperlink{ref-14}{14}] computes \textasciitilde{}16 literature features (binding, DAI [\hyperlink{ref-20}{20}], self-dissimilarity, pathogen recognition potential [\hyperlink{ref-21}{21}]) in Python, antigen.garnish [\hyperlink{ref-15}{15}] combines multiple predictors with IEDB foreignness in R, and MuPeXI [\hyperlink{ref-16}{16}] and Neopepsee [\hyperlink{ref-18}{18}] pair variant extraction with fixed priority or machine-learning scores.
 
 
-Topiary complements rather than replaces upstream workflow orchestrators and individual pMHC models [2, 3, 24-28]. Its distinct contribution is a composable Python library and CLI combining: (i) cross-pipeline ingestion (\code{read\_\allowbreak{}pvacseq}, \code{read\_\allowbreak{}lens}, \code{read\_\allowbreak{}exacto}) into one typed long/wide table; (ii) native cross-species MHC normalization via \code{mhcgnomes} (HLA, H2, DLA); (iii) a 19-kind Python/string ranking DSL with explicit \code{single\_\allowbreak{}allele} / \code{haplotype} / \code{none} projection and bit-exact SHA-256 \code{SelectionPolicy} replay; (iv) fail-closed \code{varcode 14.\allowbreak{}7} \textit{cis}-MNV collapse and opt-in noncanonical coding; and (v) non-destructive OncoRef role-aware self-proteome and MS presentation-tier auditing [\hyperlink{ref-8}{8}] paired with a version- and flank-locked \code{CachedPredictor}.
+Topiary complements these tools rather than replacing upstream Nextflow pipelines or individual pMHC models [2, 3, 24-28]. Its focus is a Python library and CLI that (i) imports pVACseq, LENS, and Exacto reports alongside native OpenVax runs into one DataFrame schema, (ii) supports human, mouse, and canine MHC alleles natively via \code{mhcgnomes}, (iii) lets users write and replay arbitrary ranking rules over 19 prediction kinds with explicit MHC-dependence tracking, (iv) handles phased cis-MNVs and opt-in noncanonical coding via Varcode, and (v) annotates OncoRef self-proteome roles and external MS presentation tiers without discarding candidates.
 
 
 \begin{table}[tbp]
 \centering
-\caption{Architectural comparison of Topiary with related neoantigen prioritization frameworks.}
+\caption{Comparison of Topiary with related epitope prediction and annotation tools.}
 \label{tab:4}
 \vspace{2pt}
 {\scriptsize
 \renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Framework}} & \textbf{\textsf{Primary Scope}} & \textbf{\textsf{Ranking \& Replay}} & \textbf{\textsf{Cross-Pipeline Input}} & \textbf{\textsf{Self-Proteome Safety}} & \textbf{\textsf{Species / Cache}} \\
+\textbf{\textsf{Tool}} & \textbf{\textsf{Primary Scope}} & \textbf{\textsf{Ranking \& Replay}} & \textbf{\textsf{External Inputs}} & \textbf{\textsf{Self-Proteome Handling}} & \textbf{\textsf{Species \& Cache}} \\
 \midrule
-\textbf{Topiary} & Python library, DSL \& CLI & 19-kind AST/string DSL; SHA-256 bit-exact replay & Native (\code{pVACseq}, \code{LENS}, \code{Exacto}) & Non-destructive OncoRef roles + MS tiers & HLA/H2/DLA; version- \& flank-locked cache \\
-\textbf{pVACtools} [\hyperlink{ref-4}{4}] & Clinical VEP-to-epitope suite & Fixed threshold tiers (\code{Pass}/\code{Relaxed}) & pVACtools outputs & Reference match flag & Human-centered; no unified cache API \\
-\textbf{LENS} [\hyperlink{ref-5}{5}] & Multi-antigen Nextflow pipeline & Workflow tables \& annotations & LENS workflow & Reference filtering & Human HLA; Nextflow task cache \\
-\textbf{NeoFox} [\hyperlink{ref-14}{14}] & Python feature annotator & Fixed \textasciitilde{}16 literature features & Tabular neoantigens & Self-dissimilarity \& foreignness & Human HLA; no cache API \\
-\textbf{antigen.garnish} [\hyperlink{ref-15}{15}] & Multi-predictor R package & Ensemble + foreignness composite & VCF / peptide tables & Dissimilarity \& IEDB BLAST & Human \& mouse; no cache API \\
-\textbf{MuPeXI} [\hyperlink{ref-16}{16}] & VCF-to-priority wrapper & Fixed priority score (NetMHCpan) & VCF only & Normal-peptide similarity & Human HLA; no cache API \\
+\textbf{Topiary} & Python library \& CLI & Python/string expressions (19 kinds); saved policy replay & Native (\code{pVACseq}, \code{LENS}, \code{Exacto}) & OncoRef roles (\code{exclude}/\code{review}/\code{allow}) + MS tiers & HLA, H2, DLA; version- \& flank-checked cache \\
+\textbf{pVACtools} [\hyperlink{ref-4}{4}] & Clinical VEP-to-epitope suite & Fixed tiers (\code{Pass}/\code{Relaxed}) & pVACtools tables & Reference match flag & Human-focused; no cache API \\
+\textbf{LENS} [\hyperlink{ref-5}{5}] & Multi-antigen Nextflow pipeline & Workflow tables & LENS workflow & Reference filtering & Human HLA; Nextflow cache \\
+\textbf{NeoFox} [\hyperlink{ref-14}{14}] & Python feature annotator & \textasciitilde{}16 fixed features & Tabular neoantigens & Self-dissimilarity \& foreignness & Human HLA; no cache API \\
+\textbf{antigen.garnish} [\hyperlink{ref-15}{15}] & Multi-predictor R package & Ensemble + foreignness & VCF / peptide tables & Dissimilarity \& IEDB BLAST & Human \& mouse; no cache API \\
+\textbf{MuPeXI} [\hyperlink{ref-16}{16}] & VCF-to-priority wrapper & Fixed NetMHCpan priority score & VCF only & Normal-peptide similarity & Human HLA; no cache API \\
 \bottomrule
 \end{tabularx}}
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize\textit{Expanded comparison including NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}] is provided in the Living Technical Report (\code{docs/\allowbreak{}technical-\allowbreak{}report.\allowbreak{}md}).}}
+\parbox{\textwidth}{\footnotesize\textit{See \code{docs/\allowbreak{}technical-\allowbreak{}report.\allowbreak{}md} for an extended comparison including NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}].}}
 \end{table}
 
 \subsection*{Limitations}
 
-Key limitations remain. Building an in-memory 12.1M-9-mer human \code{SelfProteome} from raw OncoRef bundle sequences takes \textasciitilde{}9 minutes on a single core; pre-indexed memory-mapped k-mer stores are a priority for future releases. Computational MHC binding and presentation scores remain surrogates rather than direct measurements of T-cell immunogenicity, and proprietary predictors (such as DTU Health Tech's NetMHCpan suite) require external licensing outside Topiary's Apache-2.0 distribution.
+Building an in-memory 9-mer index over all 12.1M human OncoRef peptides currently takes \textasciitilde{}9 minutes on one CPU core; a pre-built disk-backed index would make repeated runs much faster. MHC binding and presentation scores remain computational surrogates rather than direct measurements of T-cell recognition. Finally, Topiary calls predictors through \code{mhctools} and does not bundle third-party binaries; DTU Health Tech tools such as NetMHCpan require a separate license, whereas MHCflurry is open-source.
 
 
 \sectionkicker{METHODS}
 
 \section*{Methods}
 
-\subsection*{Implementation and Software Stack}
+\subsection*{Software versions}
 
-Topiary (\code{v5.\allowbreak{}129.\allowbreak{}3}) is implemented in Python 3.11+ with \code{pandas 3.\allowbreak{}x} and distributed under the Apache-2.0 license at \code{https:/\allowbreak{}/\allowbreak{}github.\allowbreak{}com/\allowbreak{}openvax/\allowbreak{}topiary}. Live benchmarks were executed with \code{mhctools 4.\allowbreak{}15.\allowbreak{}1}, \code{mhcgnomes 3.\allowbreak{}103.\allowbreak{}6}, \code{mhcflurry 2.\allowbreak{}5.\allowbreak{}38}, \code{NetMHCpan 4.\allowbreak{}2c}, \code{varcode 14.\allowbreak{}7.\allowbreak{}0}, \code{pyensembl 2.\allowbreak{}44.\allowbreak{}7} (GRCh38 Ensembl 93), \code{isovar 1.\allowbreak{}107.\allowbreak{}9}, \code{oncoref 1.\allowbreak{}65.\allowbreak{}0}, \code{weirdo 2.\allowbreak{}9.\allowbreak{}5}, \code{pandas 3.\allowbreak{}1.\allowbreak{}2}, and \code{numpy 2.\allowbreak{}5.\allowbreak{}5}.
+Topiary (\code{v5.\allowbreak{}129.\allowbreak{}4}) runs on Python 3.11+ with \code{pandas 3.\allowbreak{}x} under the Apache-2.0 license (\code{https:/\allowbreak{}/\allowbreak{}github.\allowbreak{}com/\allowbreak{}openvax/\allowbreak{}topiary}). Live benchmarks used \code{mhctools 4.\allowbreak{}15.\allowbreak{}1}, \code{mhcgnomes 3.\allowbreak{}103.\allowbreak{}6}, \code{mhcflurry 2.\allowbreak{}5.\allowbreak{}38}, \code{NetMHCpan 4.\allowbreak{}2c}, \code{varcode 14.\allowbreak{}7.\allowbreak{}0}, \code{pyensembl 2.\allowbreak{}44.\allowbreak{}7} (GRCh38 Ensembl 93), \code{isovar 1.\allowbreak{}107.\allowbreak{}9}, \code{oncoref 1.\allowbreak{}65.\allowbreak{}0}, \code{weirdo 2.\allowbreak{}9.\allowbreak{}5}, \code{pandas 3.\allowbreak{}1.\allowbreak{}2}, and \code{numpy 2.\allowbreak{}5.\allowbreak{}5}.
 
 
-\subsection*{Reproducible Benchmark Execution}
+\subsection*{Reproducibility}
 
-All five benchmark modules and vector figures are generated directly by \code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}run\_\allowbreak{}benchmarks.\allowbreak{}py} and persisted in \code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}benchmark\_\allowbreak{}results.\allowbreak{}json}. Continuous integration executes \code{-\allowbreak{}-\allowbreak{}offline-\allowbreak{}smoke} (\code{tests/\allowbreak{}test\_\allowbreak{}technical\_\allowbreak{}report\_\allowbreak{}benchmarks.\allowbreak{}py}) using \code{RandomBindingPredictor} and a compact SHA-256-verified synthetic OncoRef bundle to verify pipeline integrity without external predictor binaries or large reference downloads. Detailed protocol parameters, CLI mappings, and complete 19-kind and 18-property registries are maintained in the Living Technical Report (\code{docs/\allowbreak{}technical-\allowbreak{}report.\allowbreak{}md}).
+All benchmarks and figures are generated by \code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}run\_\allowbreak{}benchmarks.\allowbreak{}py} and recorded in \code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}benchmark\_\allowbreak{}results.\allowbreak{}json}. Continuous integration runs the script in \code{-\allowbreak{}-\allowbreak{}offline-\allowbreak{}smoke} mode (\code{tests/\allowbreak{}test\_\allowbreak{}technical\_\allowbreak{}report\_\allowbreak{}benchmarks.\allowbreak{}py}) with \code{RandomBindingPredictor} and a compact verified synthetic OncoRef bundle. Complete parameter tables, CLI flags, and the full registries of 19 prediction kinds and 18 peptide properties are maintained in \code{docs/\allowbreak{}technical-\allowbreak{}report.\allowbreak{}md}.
 
 
 \sectionkicker{REFERENCES}
@@ -360,7 +378,7 @@ All five benchmark modules and vector figures are generated directly by \code{ex
 
 \item \hypertarget{ref-8}{}Marcu, A., Bichmann, L., Kuchenbecker, L., Kowalewski, D. J., Freudenmann, L. K., Backert, L., et al. (2021). HLA Ligand Atlas: a benign reference of HLA-presented peptides to improve T-cell-based cancer immunotherapy. \textit{Journal for ImmunoTherapy of Cancer}, 9(4), e002071.
 
-\item \hypertarget{ref-9}{}Guruprasad, K., Reddy, B. V. B., \& Pandit, M. W. (1990). Correlation between stability of a protein and its dipeptide composition. \textit{Protein Engineering}, 4(2), 155-161.
+\item \hypertarget{ref-9}{}Guruprasad, K., Reddy, B. V. B., \& Pandit, M. W. (1990). Correlation between stability of a protein and its dipeptide composition: a novel approach for predicting in vivo stability of a protein from its primary sequence. \textit{Protein Engineering}, 4(2), 155-161.
 
 \item \hypertarget{ref-10}{}Kyte, J., \& Doolittle, R. F. (1982). A simple method for displaying the hydropathic character of a protein. \textit{Journal of Molecular Biology}, 157(1), 105-132.
 
@@ -413,67 +431,67 @@ All five benchmark modules and vector figures are generated directly by \code{ex
 
 \section*{Supplementary Information}
 
-\subsection*{Supplementary Note S1: SelectionPolicy Digest and Predictor-Free Replay}
+\subsection*{Supplementary Note S1: Saving and replaying ranking policies}
 
-Each \code{SelectionPolicy} encodes its name, \code{filter\_\allowbreak{}by} and \code{score\_\allowbreak{}by} expressions, sort direction, optional strata, ordered \code{SelectionCriterion} rules (\code{eligibility} or \code{flag}), and pinned \code{default\_\allowbreak{}methods} / \code{default\_\allowbreak{}versions}. Writing an evaluated \code{TopiaryResult} with \code{to\_\allowbreak{}tsv()} or \code{to\_\allowbreak{}csv()} embeds the normalized policy JSON and its SHA-256 digest in \code{\#} header lines. Calling \code{replay\_\allowbreak{}selection\_\allowbreak{}policy()} reconstructs the exact policy from disk and re-evaluates all occurrence scores, ranks, and eligibility decisions without instantiating any MHC predictor (\code{pd.\allowbreak{}testing.\allowbreak{}assert\_\allowbreak{}series\_\allowbreak{}equal(.\allowbreak{}.\allowbreak{}.\allowbreak{}, check\_\allowbreak{}exact=True)} across both TSV and CSV in Module 3).
+A \code{SelectionPolicy} records its name, \code{filter\_\allowbreak{}by} and \code{score\_\allowbreak{}by} expressions, sort direction, optional strata, \code{SelectionCriterion} rules (\code{eligibility} or \code{flag}), and pinned predictor versions. Writing an evaluated \code{TopiaryResult} with \code{to\_\allowbreak{}tsv()} or \code{to\_\allowbreak{}csv()} embeds the normalized policy JSON and its SHA-256 digest in \code{\#} header lines. Calling \code{replay\_\allowbreak{}selection\_\allowbreak{}policy()} reconstructs the policy from disk and re-evaluates scores, ranks, and eligibility without instantiating any predictor (exact match verified on both TSV and CSV in Module 3).
 
 
-\subsection*{Supplementary Note S2: MHC-Dependence Resolution Priority}
+\subsection*{Supplementary Note S2: MHC-dependence resolution}
 
-Topiary resolves MHC dependence for every prediction kind through a single public function (\code{mhc\_\allowbreak{}dependence}) consulting four sources in strict order: (1) per-model \code{kind\_\allowbreak{}support()} metadata, (2) presence of a genotype \code{allele\_\allowbreak{}set} column in the rows, (3) the centralized 23-kind \code{KIND\_\allowbreak{}MHC\_\allowbreak{}DEPENDENCE} table (covering all 19 canonical DSL \code{KindAccessor} singletons plus matrix-specific pharmacokinetic half-lives), and (4) row inspection solely for unknown third-party kinds. Blank alleles on allele-scoped kinds emit explicit warnings rather than silently broadcasting values across unrelated alleles.
+Topiary resolves MHC dependence (\code{single\_\allowbreak{}allele}, \code{haplotype}, or \code{none}) through \code{mhc\_\allowbreak{}dependence()} using four sources in order: (1) per-model \code{kind\_\allowbreak{}support()} metadata, (2) a genotype \code{allele\_\allowbreak{}set} column in the table, (3) the 23-kind \code{KIND\_\allowbreak{}MHC\_\allowbreak{}DEPENDENCE} table, and (4) row inspection only for unknown third-party kinds. Missing alleles on allele-scoped kinds trigger a warning rather than broadcasting values across unrelated alleles.
 
 
 \begin{table}[tbp]
 \centering
-\caption{Multi-modal \code{SelectionPolicy} configurations evaluated in Module 3.}
+\caption{Three \code{SelectionPolicy} definitions compared on the same 7-peptide table.}
 \label{tab:S1}
 \vspace{2pt}
-{\scriptsize
+{\footnotesize
 \renewcommand{\arraystretch}{1.20}
-\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Policy}} & \textbf{\textsf{SHA-256 Prefix}} & \textbf{\textsf{Top-Ranked Peptide (Score)}} & \textbf{\textsf{Lowest-Ranked Peptide (Score)}} & \textbf{\textsf{Replay}} \\
+\textbf{\textsf{Policy}} & \textbf{\textsf{Top Peptide (Score)}} & \textbf{\textsf{Lowest Peptide (Score)}} & \textbf{\textsf{TSV \& CSV Replay}} \\
 \midrule
-\code{affinity-\allowbreak{}only} & \code{f764c3715217} & \code{NLTHVLYPV} (13.73 nM) & \code{VVGADGVGK} (126.93 nM) & Bit-exact \\
-\code{presentation-\allowbreak{}weighted} & \code{429122713369} & \code{GILGFVFTL} (0.8588) & \code{CYCWEAKCP} (0.3714) & Bit-exact \\
-\code{multi-\allowbreak{}modal-\allowbreak{}clean} & \code{5e48110bd902} & \code{GILGFVFTL} (0.7605) & \code{CYCWEAKCP} (-0.3250, ineligible) & Bit-exact \\
+\code{affinity-\allowbreak{}only} & \code{NLTHVLYPV} (13.73 nM) & \code{VVGADGVGK} (126.93 nM) & Exact \\
+\code{presentation-\allowbreak{}weighted} & \code{GILGFVFTL} (0.8588) & \code{CYCWEAKCP} (0.3714) & Exact \\
+\code{multi-\allowbreak{}modal-\allowbreak{}clean} & \code{GILGFVFTL} (0.7605) & \code{CYCWEAKCP} (-0.3250, ineligible) & Exact \\
 \bottomrule
 \end{tabularx}}
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize\textit{\code{CYCWEAKCP} ranks \#2 under \code{affinity-\allowbreak{}only} (22.00 nM) and drops to \#7 under \code{presentation-\allowbreak{}weighted} and \code{multi-\allowbreak{}modal-\allowbreak{}clean}, where it is also marked ineligible by \code{no\_\allowbreak{}difficult\_\allowbreak{}cterm}.}}
+\parbox{\textwidth}{\footnotesize\textit{Under \code{affinity-\allowbreak{}only}, \code{CYCWEAKCP} ranks second (22.00 nM); under both presentation-aware policies it drops to seventh and is flagged ineligible on its C-terminal proline.}}
 \end{table}
 
 \begin{table}[tbp]
 \centering
-\caption{Variant consequence, cis-MNV collapse, and external reader benchmarks (Modules 2 and 3).}
+\caption{Variant phasing, NMD coding, and external pipeline reader checks.}
 \label{tab:S2}
 \vspace{2pt}
 {\footnotesize
 \renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Experiment / Reader}} & \textbf{\textsf{Configuration}} & \textbf{\textsf{Fragments / Rows}} & \textbf{\textsf{Key Outcome}} \\
+\textbf{\textsf{Check / Reader}} & \textbf{\textsf{Input}} & \textbf{\textsf{Fragments / Rows}} & \textbf{\textsf{Outcome}} \\
 \midrule
-COLO829 \textit{PTBP3} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 18/18 ghost 9-mers eliminated (\code{p.\allowbreak{}P43F}) \\
-COLO829 \textit{KATNA1} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 9 ghost 9-mers eliminated (\code{p.\allowbreak{}P241L}) \\
-NMD complete-CDS & \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}coding} False vs. True & 0 -> 1 fragment & 0 -> 6 predictions recovered (\code{p.\allowbreak{}A6V}) \\
-\code{read\_\allowbreak{}pvacseq()} & \code{all\_\allowbreak{}epitopes} / \code{aggregated} fixtures & 8 / 10 rows & Shared normalization helper; canonical alleles and kinds \\
-\code{read\_\allowbreak{}lens()} & Auto-detected \code{v1.\allowbreak{}9} fixture & 29 rows & Multi-source somatic, CTA, ERV, and viral rows preserved \\
-\code{read\_\allowbreak{}exacto()} & Exacto TSV fixture & 228 rows (228 frags) & Typed \code{ProteinFragment} provenance preserved \\
+COLO829 \textit{PTBP3} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 18/18 ghosts removed (\code{p.\allowbreak{}P43F}) \\
+COLO829 \textit{KATNA1} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 9/18 ghosts removed (\code{p.\allowbreak{}P241L}) \\
+NMD complete-CDS & \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}coding} False vs. True & 0 -> 1 fragment & 0 -> 6 predictions (\code{p.\allowbreak{}A6V}) \\
+\code{read\_\allowbreak{}pvacseq()} & \code{all\_\allowbreak{}epitopes} / \code{aggregated} fixtures & 8 / 10 rows & Normalized via shared helper \\
+\code{read\_\allowbreak{}lens()} & Auto-detected \code{v1.\allowbreak{}9} fixture & 29 rows & Somatic, CTA, ERV, and viral rows preserved \\
+\code{read\_\allowbreak{}exacto()} & Exacto TSV fixture & 228 rows (228 frags) & \code{ProteinFragment} provenance preserved \\
 \bottomrule
 \end{tabularx}}
 \end{table}
 
 \begin{table}[tbp]
 \centering
-\caption{Attached self-presentation evidence tiers (\code{attach\_\allowbreak{}self\_\allowbreak{}evidence}, Module 4).}
+\caption{Attached self-proteome and MS presentation flags (\code{attach\_\allowbreak{}self\_\allowbreak{}evidence()}).}
 \label{tab:S3}
 \vspace{2pt}
 {\scriptsize
 \renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
 \toprule
-\textbf{\textsf{Peptide}} & \textbf{\textsf{Allele}} & \textbf{\textsf{OncoRef Roles}} & \textbf{\textsf{Confirmed Same-Allele MS}} & \textbf{\textsf{Predicted Same-Allele MS}} & \textbf{\textsf{In-Scope Matches}} \\
+\textbf{\textsf{Peptide}} & \textbf{\textsf{Allele}} & \textbf{\textsf{OncoRef Roles}} & \textbf{\textsf{Confirmed Same-Allele MS}} & \textbf{\textsf{Predicted Same-Allele MS}} & \textbf{\textsf{Precautionary Matches}} \\
 \midrule
 \code{GILGFVFTL} & \code{HLA-\allowbreak{}A*02:01} & — & False & False & 0 \\
 \code{VVGADGVGK} & \code{HLA-\allowbreak{}A*11:01} & — & False & False & 0 \\
@@ -484,7 +502,7 @@ NMD complete-CDS & \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}codin
 \bottomrule
 \end{tabularx}}
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize\textit{All attached boolean and count columns round-tripped losslessly through TSV and filtered identically with string DSL expressions.}}
+\parbox{\textwidth}{\footnotesize\textit{All boolean and count columns round-tripped through TSV and filtered identically with string expressions.}}
 \end{table}
 
 \end{document}

@@ -102,7 +102,7 @@ def test_technical_report_html_and_preprint_tex_converters():
         "topiary_build_technical_report",
     )
     html = report_builder.render_report_html(REPORT_MD.read_text(encoding="utf-8"))
-    assert "Topiary:" in html
+    assert "Topiary Technical Report" in html
     assert "fig1_topiary_architecture.svg" in html
     assert "fig5_cache_and_scalar_perf.svg" in html
 
