@@ -1177,126 +1177,97 @@ def pytest_approx(val: Any, rel: float = 1e-6, abs_tol: float = 1e-9):
 
 
 def make_fig1_architecture(out_path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(9.2, 4.4))
+    fig, ax = plt.subplots(figsize=(9.2, 3.6))
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 50)
+    ax.set_ylim(0, 40)
     ax.axis("off")
 
-    def box(x, y, w, h, title, lines, fc, ec, title_color="white", body_color="#1E293B"):
+    def stage_box(x, y, w, h, title, lines, fc, ec):
         rect = mpatches.FancyBboxPatch(
-            (x, y), w, h, boxstyle="round,pad=0.6,rounding_size=1.2",
-            facecolor=fc, edgecolor=ec, linewidth=1.2,
+            (x, y), w, h, boxstyle="round,pad=0.5,rounding_size=1.0",
+            facecolor=fc, edgecolor=ec, linewidth=1.1,
         )
         ax.add_patch(rect)
-        # Header band
-        hh = 4.6
+        hh = 5.2
         hdr = mpatches.FancyBboxPatch(
-            (x, y + h - hh), w, hh, boxstyle="round,pad=0.6,rounding_size=1.2",
+            (x, y + h - hh), w, hh, boxstyle="round,pad=0.5,rounding_size=1.0",
             facecolor=ec, edgecolor=ec, linewidth=0.8,
         )
         ax.add_patch(hdr)
         ax.text(x + w / 2, y + h - hh / 2, title, ha="center", va="center",
-                fontsize=8.0, fontweight="bold", color=title_color)
+                fontsize=8.4, fontweight="bold", color="white")
         body = "\n".join(lines)
-        ax.text(x + w / 2, y + (h - hh) / 2, body, ha="center", va="center",
-                fontsize=7.2, color=body_color, linespacing=1.32)
+        ax.text(x + 1.2, y + (h - hh) / 2, body, ha="left", va="center",
+                fontsize=7.6, color="#1E293B", linespacing=1.45)
 
     def arrow(x1, y1, x2, y2):
         ax.annotate(
             "", xy=(x2, y2), xytext=(x1, y1),
-            arrowprops=dict(arrowstyle="-|>,head_length=0.5,head_width=0.3",
-                            color=SLATE, lw=1.3),
+            arrowprops=dict(arrowstyle="-|>,head_length=0.55,head_width=0.32",
+                            color=SLATE, lw=1.4),
         )
 
-    ax.text(50, 48.2, "Topiary — Modular Epitope Prediction, Ranking DSL & Evidence Architecture",
-            ha="center", va="center", fontsize=10.0, fontweight="bold", color="#0F172A")
+    ax.text(50, 38.0, "Topiary workflow", ha="center", va="center",
+            fontsize=10.2, fontweight="bold", color="#0F172A")
 
-    # Layer 1: Inputs (left column)
-    box(1.5, 29, 20.5, 16, "1. Antigen & Pipeline Inputs", [
-        "• VCF + varcode 14.7 (cis-MNV,",
-        "  germline, noncanonical CDS)",
-        "• Tumor RNA BAM (isovar)",
-        "• Proteins / FASTA / CTAs",
-        "• pVACseq / LENS / Exacto",
-    ], "#EFF6FF", NAVY)
+    y0, h0, w0 = 5.5, 28.0, 20.8
+    stage_box(1.5, y0, w0, h0, "1. Inputs", [
+        "• DNA variants (varcode,",
+        "  phased cis-MNVs)",
+        "• Tumor RNA (isovar)",
+        "• Proteins, FASTA, CTAs",
+        "• External reports:",
+        "  pVACseq, LENS, Exacto",
+    ], "#F8FAFC", NAVY)
 
-    box(1.5, 5, 20.5, 19.5, "2. Reference & Safety", [
-        "• mhcgnomes (HLA/H2/DLA)",
-        "• SelfProteome.from_oncoref_",
-        "  bundle() (12.1M 9-mers)",
-        "• Origin roles: exclude /",
-        "  review / allow",
-        "• MS presentation tiers",
-    ], "#ECFDF5", TEAL)
-
-    # Layer 2: Prediction + Cache (middle-left)
-    box(27, 24, 21.5, 21, "3. TopiaryPredictor & Cache", [
-        "• ProteinFragment schema",
-        "• Multi-model mhctools",
-        "  (NetMHCpan, MHCflurry,",
-        "   WEIRDO, Pepsickle)",
-        "• CachedPredictor (flank-",
-        "  aware, conflict-checked)",
-        "• 18 scalar peptide_properties",
+    stage_box(26.8, y0, w0, h0, "2. Predict & cache", [
+        "• MHC predictors via",
+        "  mhctools (NetMHCpan,",
+        "  MHCflurry, WEIRDO)",
+        "• Alleles via mhcgnomes",
+        "  (HLA, H2, DLA)",
+        "• Saved prediction cache",
     ], "#F8FAFC", SLATE)
 
-    box(27, 5, 21.5, 14.5, "4. TopiaryResult Table", [
-        "• Unified long / wide forms",
-        "• Typed TSV/CSV + Metadata",
-        "• Binary-exact float replay",
-        "• attach_self_evidence()",
-    ], "#FFFBEB", AMBER)
+    stage_box(52.1, y0, w0, h0, "3. Annotate & rank", [
+        "• Self-proteome matches",
+        "  via OncoRef roles",
+        "• Peptide properties",
+        "• Filter & sort expressions",
+        "  (Python or string)",
+        "• Saved ranking policies",
+    ], "#F8FAFC", TEAL)
 
-    # Layer 3: Declarative DSL (middle-right)
-    box(53.5, 14.5, 22, 30.5, "5. Declarative Ranking DSL", [
-        "• 19 canonical mhctools.Kind",
-        "  accessors (Python & string)",
-        "• Scopes: wt.*, self_nearest.*,",
-        "  self_mimic.*, shuffled.*",
-        "• peptide_view() projection",
-        "• Population: OrdinalRank,",
-        "  DenseRank, FillMissing",
-        "• SelectionPolicy (SHA-256)",
-        "• evaluate / replay / compare",
-    ], "#EFF6FF", NAVY)
-
-    # Layer 4: Consumers (right column)
-    box(80.5, 27.5, 18, 17.5, "6. Downstream & CLI", [
-        "• topiary CLI (phasing,",
-        "  germline, nearest-self)",
-        "• Vaxrank vaccine",
-        "  construct engine",
-        "• tsamerge / audits",
-    ], "#F0FDF4", GREEN)
-
-    box(80.5, 5, 18, 18, "7. Reproducible Outputs", [
-        "• Ranked TSV / CSV / HTML",
-        "• Self-evidence & role",
-        "  audit tables",
+    stage_box(77.4, y0, w0, h0, "4. Outputs", [
+        "• Long or wide DataFrames",
+        "• TSV, CSV, HTML tables",
         "• Predictor-free replay",
-        "  & policy diffing",
-    ], "#FEF2F2", CRIMSON)
+        "  of saved policies",
+        "• topiary CLI & Python API",
+        "• Downstream: Vaxrank",
+    ], "#F8FAFC", GREEN)
 
-    # Connecting arrows
-    arrow(22.6, 37, 26.4, 36)
-    arrow(22.6, 14, 26.4, 13)
-    arrow(37.7, 23.4, 37.7, 20.1)
-    arrow(49.1, 34, 52.9, 34)
-    arrow(49.1, 13, 52.9, 22)
-    arrow(76.1, 35, 79.9, 36)
-    arrow(76.1, 21, 79.9, 15)
+    ym = y0 + h0 / 2
+    arrow(22.9, ym, 26.2, ym)
+    arrow(48.2, ym, 51.5, ym)
+    arrow(73.5, ym, 76.8, ym)
 
-    fig.tight_layout(pad=0.3)
+    fig.tight_layout(pad=0.25)
     fig.savefig(out_path, format="svg", bbox_inches="tight")
     plt.close(fig)
 
 
 def make_fig2_multipredictor_multispecies(m1: dict[str, Any], out_path: Path) -> None:
     recs = m1["records"]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 4.1), gridspec_kw={"width_ratios": [1.35, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.4, 4.6), gridspec_kw={"width_ratios": [1.35, 1.0]})
+
+    # Clean, non-redundant y-axis labels
+    def _clean_label(r: dict[str, Any]) -> str:
+        name = r["name"].replace(" (A11)", "").replace(" (C08)", "")
+        return f"{name} ({r['allele']})"
 
     # Panel A: IC50 (nM, log scale) across all 3 species
-    labels = [f"{r['name']} ({r['allele'].split('*')[0]})" for r in recs]
+    labels = [_clean_label(r) for r in recs]
     ic50s = [max((r["netmhcpan_affinity"] or {}).get("value") or 50000.0, 1.0) for r in recs]
     colors = [
         NAVY if r["species"] == "human" and r["category"] == "Viral"
@@ -1307,45 +1278,60 @@ def make_fig2_multipredictor_multispecies(m1: dict[str, Any], out_path: Path) ->
         for r in recs
     ]
     y = np.arange(len(labels))
-    ax1.barh(y, ic50s, color=colors, height=0.68, edgecolor="none")
+    ax1.barh(y, ic50s, color=colors, height=0.66, edgecolor="none")
     ax1.set_xscale("log")
     ax1.set_xlim(1, 100000)
+    ax1.set_ylim(len(labels) - 0.35, -1.15)
     ax1.axvline(50, color=GREEN, linestyle="--", lw=0.9, alpha=0.8)
     ax1.axvline(500, color=AMBER, linestyle=":", lw=1.0, alpha=0.9)
-    ax1.text(55, len(labels) - 0.6, "50 nM", fontsize=7, color=GREEN)
-    ax1.text(550, len(labels) - 0.6, "500 nM", fontsize=7, color=AMBER)
+    ax1.text(50, -0.72, "50 nM", fontsize=6.8, color=GREEN, ha="center", va="bottom")
+    ax1.text(500, -0.72, "500 nM", fontsize=6.8, color=AMBER, ha="center", va="bottom")
     ax1.set_yticks(y)
-    ax1.set_yticklabels(labels, fontsize=7.5)
-    ax1.invert_yaxis()
+    ax1.set_yticklabels(labels, fontsize=7.2)
     ax1.set_xlabel("Predicted MHC IC50 (nM, log scale; lower = stronger)")
-    ax1.set_title("A. Multi-Species Epitope Affinity (HLA, H2, DLA)")
+    ax1.set_title("A. Predicted binding affinity across species", pad=34)
     legend_handles = [
-        mpatches.Patch(color=NAVY, label="Human viral"),
+        mpatches.Patch(color=NAVY, label="Viral"),
         mpatches.Patch(color=TEAL, label="Human somatic"),
         mpatches.Patch(color=AMBER, label="Human CTA"),
         mpatches.Patch(color=GREEN, label="Mouse (H2)"),
-        mpatches.Patch(color=CRIMSON, label="Canine (DLA)"),
+        mpatches.Patch(color=CRIMSON, label="Dog (DLA)"),
     ]
-    ax1.legend(handles=legend_handles, loc="lower right", frameon=True, facecolor="white", framealpha=0.9, fontsize=7.0)
+    ax1.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.48, 1.01),
+        ncol=3,
+        frameon=False,
+        fontsize=6.8,
+        columnspacing=0.9,
+        handlelength=1.1,
+    )
 
-    # Panel B: Paired mutant vs wild-type IC50 contrast (wt.* DSL scope)
+    # Panel B: Paired mutant vs wild-type IC50 contrast
     paired = [r for r in recs if r["wt_peptide"] and r["netmhcpan_affinity"] and r["wt_netmhcpan_affinity"]]
     py = np.arange(len(paired))
     mut_vals = [max(r["netmhcpan_affinity"]["value"], 1.0) for r in paired]
     wt_vals = [max(r["wt_netmhcpan_affinity"]["value"], 1.0) for r in paired]
     plabels = [r["name"] for r in paired]
     h = 0.34
-    ax2.barh(py - h / 2, mut_vals, height=h, color=TEAL, label="Mutant (affinity.value)")
-    ax2.barh(py + h / 2, wt_vals, height=h, color=MID_GRAY, label="Wild-type (wt.affinity.value)")
+    ax2.barh(py - h / 2, mut_vals, height=h, color=TEAL, label="Mutant")
+    ax2.barh(py + h / 2, wt_vals, height=h, color=MID_GRAY, label="Wild-type")
     ax2.set_xscale("log")
     ax2.set_xlim(1, 100000)
+    ax2.set_ylim(len(paired) - 0.35, -0.75)
     ax2.axvline(500, color=AMBER, linestyle=":", lw=1.0)
     ax2.set_yticks(py)
-    ax2.set_yticklabels(plabels, fontsize=7.5)
-    ax2.invert_yaxis()
+    ax2.set_yticklabels(plabels, fontsize=7.4)
     ax2.set_xlabel("IC50 (nM, log scale)")
-    ax2.set_title("B. Mutant vs. Wild-Type Contrast (wt.* Scope)")
-    ax2.legend(loc="lower right", frameon=True, facecolor="white", fontsize=7.2)
+    ax2.set_title("B. Mutant vs. wild-type affinity", pad=34)
+    ax2.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.03),
+        ncol=2,
+        frameon=False,
+        fontsize=7.2,
+    )
 
     fig.tight_layout(w_pad=1.6)
     fig.savefig(out_path, format="svg", bbox_inches="tight")
@@ -1353,62 +1339,81 @@ def make_fig2_multipredictor_multispecies(m1: dict[str, Any], out_path: Path) ->
 
 
 def make_fig3_phasing_and_policies(m2: dict[str, Any], m3: dict[str, Any], out_path: Path) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 3.8), gridspec_kw={"width_ratios": [1.0, 1.25]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.4, 3.9), gridspec_kw={"width_ratios": [0.95, 1.35]})
 
-    # Panel A: Cis-MNV ghost 9-mer elimination + noncanonical coding recovery
+    # Panel A: Cis-MNV phasing on the two COLO829 loci (single clean unit: mutant 9-mers)
     mnvs = m2["cis_mnvs"]
-    nmd = m2["noncanonical_coding"]
-    cats = [m["name"].replace("COLO829 ", "") + "\n(cis-MNV)" for m in mnvs] + ["NMD Complete\nCDS (opt-in)"]
-    unphased = [m["unphased_unique_9mers"] for m in mnvs] + [nmd["default_predictions"]]
-    phased = [m["phased_unique_9mers"] for m in mnvs] + [nmd["opt_in_predictions"]]
-    ghosts = [m["ghost_9mers_eliminated"] for m in mnvs] + [0]
+    cats = [m["name"].replace("COLO829 ", "") for m in mnvs]
+    unphased_total = [m["unphased_unique_9mers"] for m in mnvs]
+    ghosts = [m["ghost_9mers_eliminated"] for m in mnvs]
+    unphased_real = [max(t - g, 0) for t, g in zip(unphased_total, ghosts)]
+    phased_total = [m["phased_unique_9mers"] for m in mnvs]
 
     x = np.arange(len(cats))
-    w = 0.27
-    ax1.bar(x - w, unphased, width=w, color=MID_GRAY, label="Default / unphased")
-    ax1.bar(x, phased, width=w, color=NAVY, label="Phased / opt-in varcode 14.7")
-    ax1.bar(x + w, ghosts, width=w, color=CRIMSON, label="Ghost single-SNV 9-mers removed")
-    for i in range(len(cats)):
-        ax1.text(x[i] - w, unphased[i] + 0.4, str(unphased[i]), ha="center", va="bottom", fontsize=7.5)
-        ax1.text(x[i], phased[i] + 0.4, str(phased[i]), ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=NAVY)
-        if ghosts[i] > 0:
-            ax1.text(x[i] + w, ghosts[i] + 0.4, str(ghosts[i]), ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=CRIMSON)
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(cats, fontsize=7.8)
-    ax1.set_ylabel("Unique mutant 9-mers / predictions")
-    ax1.set_ylim(0, max(unphased + phased + ghosts) * 1.28 + 2)
-    ax1.set_title("A. Cis-MNV Collapse & Noncanonical CDS")
-    ax1.legend(loc="upper right", frameon=True, facecolor="white", fontsize=7.0)
+    w = 0.32
+    ax1.bar(x - w / 2, unphased_real, width=w, color=SLATE, label="Unphased (shared with phased)")
+    ax1.bar(x - w / 2, ghosts, bottom=unphased_real, width=w, color=CRIMSON, label="Unphased ghost 9-mers")
+    ax1.bar(x + w / 2, phased_total, width=w, color=NAVY, label="Phased (collapse_cis=True)")
 
-    # Panel B: Rank bump chart across 3 SelectionPolicies
+    for i in range(len(cats)):
+        ax1.text(
+            x[i] - w / 2,
+            unphased_total[i] + 0.45,
+            f"{unphased_total[i]}\n({ghosts[i]} ghost)",
+            ha="center",
+            va="bottom",
+            fontsize=7.0,
+            color=CRIMSON,
+            fontweight="bold",
+        )
+        ax1.text(
+            x[i] + w / 2,
+            phased_total[i] + 0.45,
+            f"{phased_total[i]}\n(0 ghost)",
+            ha="center",
+            va="bottom",
+            fontsize=7.0,
+            color=NAVY,
+            fontweight="bold",
+        )
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(cats, fontsize=8.4)
+    ax1.set_ylabel("Unique mutant 9-mers")
+    ax1.set_ylim(0, max(unphased_total + phased_total) * 1.38 + 2)
+    ax1.set_title("A. Phasing cis dinucleotide variants (COLO829)", pad=18)
+    ax1.legend(
+        loc="upper right",
+        frameon=True,
+        facecolor="white",
+        edgecolor=LIGHT_GRAY,
+        fontsize=6.8,
+    )
+
+    # Panel B: Rank bump chart across 3 scoring rules
     pols = m3["policies"]
     all_peps = pols[0]["ranked_peptides"]
-    pol_names = ["1. Affinity\nonly", "2. Presentation\nweighted", "3. Multi-modal\n+ Mfg gate"]
+    pol_names = ["Affinity\nonly", "Presentation +\naffinity", "Presentation +\nforeignness + SPPS"]
     px = np.arange(len(pols))
     palette = [NAVY, TEAL, AMBER, GREEN, CRIMSON, "#7C3AED", "#0284C7"]
     for idx, pep in enumerate(all_peps):
-        ranks = []
-        for pol in pols:
-            if pep in pol["ranked_peptides"]:
-                ranks.append(pol["ranked_peptides"].index(pep) + 1)
-            else:
-                ranks.append(np.nan)
+        ranks = [
+            pol["ranked_peptides"].index(pep) + 1 if pep in pol["ranked_peptides"] else np.nan
+            for pol in pols
+        ]
         color = palette[idx % len(palette)]
-        ax2.plot(px, ranks, marker="o", lw=1.8, markersize=5.5, color=color)
+        ax2.plot(px, ranks, marker="o", lw=1.7, markersize=5.2, color=color)
         if not np.isnan(ranks[0]):
             ax2.text(px[0] - 0.08, ranks[0], pep, ha="right", va="center", fontsize=7.0, color=color, fontweight="bold")
         if not np.isnan(ranks[-1]):
             ax2.text(px[-1] + 0.08, ranks[-1], f"#{int(ranks[-1])} {pep}", ha="left", va="center", fontsize=7.0, color=color, fontweight="bold")
-        else:
-            ax2.text(px[1] + 0.12, ranks[1], f"{pep} (filtered)", ha="left", va="center", fontsize=6.8, color=CRIMSON, style="italic")
 
     ax2.set_xticks(px)
-    ax2.set_xticklabels(pol_names, fontsize=7.8)
-    ax2.set_xlim(-0.75, 2.95)
+    ax2.set_xticklabels(pol_names, fontsize=7.5)
+    ax2.set_xlim(-0.78, 2.98)
     ax2.set_ylim(len(all_peps) + 0.6, 0.4)
     ax2.set_yticks(range(1, len(all_peps) + 1))
-    ax2.set_ylabel("Candidate Rank (1 = top)")
-    ax2.set_title("B. SelectionPolicy Rank Shifts (Same Evidence)")
+    ax2.set_ylabel("Rank (1 = top)")
+    ax2.set_title("B. Candidate ranks under three scoring rules", pad=18)
 
     fig.tight_layout(w_pad=1.5)
     fig.savefig(out_path, format="svg", bbox_inches="tight")
@@ -1416,9 +1421,9 @@ def make_fig3_phasing_and_policies(m2: dict[str, Any], m3: dict[str, Any], out_p
 
 
 def make_fig4_oncoref_self_proteome(m4: dict[str, Any], out_path: Path) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 3.9), gridspec_kw={"width_ratios": [1.35, 1.0]})
+    # Single clean, readable panel with legend above bars (no overlap, no filler panel)
+    fig, ax = plt.subplots(figsize=(8.6, 4.3))
 
-    # Panel A: In-scope match counts across the 3 role policies on the real OncoRef bundle
     prec = m4["policy_results"]["precautionary_default"]
     strict = m4["policy_results"]["strict_unsafe_only"]
     full = m4["policy_results"]["central_tolerance_all"]
@@ -1430,105 +1435,78 @@ def make_fig4_oncoref_self_proteome(m4: dict[str, Any], out_path: Path) -> None:
     v_prec = [r["n_in_scope"] for r in prec]
     v_full = [r["n_in_scope"] for r in full]
 
-    ax1.barh(y - h, v_strict, height=h, color=CRIMSON, label="Strict Unsafe-only (exclude)")
-    ax1.barh(y, v_prec, height=h, color=AMBER, label="Default precautionary (exclude + review)")
-    ax1.barh(y + h, v_full, height=h, color=NAVY, label="Central-tolerance (exclude + review + allow)")
-    ax1.set_yticks(y)
-    ax1.set_yticklabels(labels, fontsize=7.3)
-    ax1.invert_yaxis()
-    ax1.set_xlabel("In-scope self origin matches (exact 9-mer)")
-    ax1.set_title(f"A. OncoRef Role Policies ({m4['n_unique_9mers']:,} 9-mers)")
-    ax1.legend(loc="lower right", frameon=True, facecolor="white", fontsize=6.8)
+    ax.barh(y - h, v_strict, height=h, color=CRIMSON, label="Unsafe only (exclude)")
+    ax.barh(y, v_prec, height=h, color=AMBER, label="Precautionary (exclude + review)")
+    ax.barh(y + h, v_full, height=h, color=NAVY, label="All human proteins (exclude + review + allow)")
 
-    # Panel B: Attached MS presentation-tier & role DSL flags
-    tiers = m4["presentation_tiers"]
-    tier_labels = [
-        "Zero in-scope\nself matches",
-        "Review role\n(PRAME paralog)",
-        "Unsafe role\n(vital organ)",
-        "Predicted MS\nsame-allele",
-        "Confirmed MS\nsame-allele",
-    ]
-    tier_counts = [
-        len(tiers["zero_in_scope_matches"]),
-        len(tiers["review_role_flagged"]),
-        len(tiers["unsafe_role_flagged"]),
-        len(tiers["predicted_same_allele_ms"]),
-        len(tiers["confirmed_same_allele_ms"]),
-    ]
-    tier_colors = [GREEN, AMBER, CRIMSON, "#0284C7", NAVY]
-    ty = np.arange(len(tier_labels))
-    ax2.barh(ty, tier_counts, color=tier_colors, height=0.58)
-    for i, c in enumerate(tier_counts):
-        ax2.text(c + 0.08, ty[i], str(c), va="center", ha="left", fontsize=8.0, fontweight="bold")
-    ax2.set_yticks(ty)
-    ax2.set_yticklabels(tier_labels, fontsize=7.6)
-    ax2.invert_yaxis()
-    ax2.set_xlim(0, max(tier_counts) + 1.2)
-    ax2.set_xlabel("Candidates matched by DSL filter (n = 6 panel)")
-    ax2.set_title("B. Attached Self-Evidence DSL Stratification")
+    # Annotate the PRAME paralog finding cleanly right beside its bars
+    for idx, r in enumerate(prec):
+        if "PRAME" in r["label"] and r["n_in_scope"] > 0:
+            ax.text(
+                max(v_full[idx], r["n_in_scope"]) + 0.9,
+                y[idx],
+                f"{r['n_in_scope']} review hits (paralog) + {v_full[idx] - r['n_in_scope']} allow (PRAME)",
+                va="center",
+                ha="left",
+                fontsize=7.4,
+                color=AMBER,
+                fontweight="bold",
+            )
 
-    fig.tight_layout(w_pad=1.6)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(0, max(v_full + [10]) * 1.12)
+    ax.set_xlabel("Matching protein origins in human OncoRef bundle (exact 9-mer)")
+    ax.set_title(f"Human proteome matches by OncoRef role ({m4['n_unique_9mers']:,} unique 9-mers)", pad=24)
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.48, 1.005),
+        ncol=3,
+        frameon=False,
+        fontsize=7.3,
+        columnspacing=1.0,
+    )
+
+    fig.tight_layout()
     fig.savefig(out_path, format="svg", bbox_inches="tight")
     plt.close(fig)
 
 
 def make_fig5_cache_and_scalar_perf(m5: dict[str, Any], out_path: Path) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 3.6))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 3.5))
 
-    # Panel A: Cold vs warm CachedPredictor scan wall-clock time
+    # Panel A: Live vs cached protein scan wall-clock time
     c = m5["cache"]
-    bars = ["Cold inference\n(" + c["model"] + ")", "Warm cache\n(CachedPredictor)"]
+    bars = [f"Live {c['model']}", "CachedPredictor"]
     times_ms = [c["cold_seconds"] * 1000.0, c["warm_seconds"] * 1000.0]
-    ax1.bar([0, 1], times_ms, width=0.48, color=[SLATE, TEAL])
+    ax1.bar([0, 1], times_ms, width=0.45, color=[SLATE, TEAL])
     ax1.set_xticks([0, 1])
-    ax1.set_xticklabels(bars, fontsize=8.0)
+    ax1.set_xticklabels(bars, fontsize=8.2)
     ax1.set_ylabel("Wall-clock time (ms)")
-    ax1.set_ylim(0, max(times_ms) * 1.25 + 1)
+    ax1.set_ylim(0, max(times_ms) * 1.24 + 1)
     for i, t in enumerate(times_ms):
-        ax1.text(i, t + max(times_ms) * 0.03, f"{t:.1f} ms", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
-    ax1.text(
-        0.5,
-        max(times_ms) * 0.82,
-        f"{c['speedup']:.1f}× speedup\n({c['n_prediction_rows']:,} rows)",
-        ha="center",
-        va="center",
-        fontsize=8.3,
-        fontweight="bold",
-        color=TEAL,
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#ECFDF5", edgecolor=TEAL, lw=0.9),
-    )
-    ax1.set_title("A. Context-Aware CachedPredictor Scan")
+        ax1.text(i, t + max(times_ms) * 0.03, f"{t:.1f} ms", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
+    ax1.set_title(f"A. Live vs. cached scan ({c['n_windows']} proteins, {c['n_prediction_rows']:,} rows)")
 
-    # Panel B: Scalar peptide_properties() vs 1-row DataFrame vs Batched DataFrame
+    # Panel B: Peptide property runtime per peptide
     pp = m5["peptide_properties"]
-    plabels = ["1-row DataFrame\n(per peptide)", "Batched DataFrame\n(vectorized)", "Scalar peptide_\nproperties()"]
+    plabels = ["Single-row\nDataFrame", "Scalar\npeptide_properties()", "Batched\nDataFrame"]
     us_vals = [
         pp["single_row_df_mfg_per_peptide_us"],
-        pp["batched_df_mfg_per_peptide_us"],
         pp["scalar_mfg_per_peptide_us"],
+        pp["batched_df_mfg_per_peptide_us"],
     ]
-    pcolors = [CRIMSON, AMBER, NAVY]
-    ax2.bar([0, 1, 2], us_vals, width=0.50, color=pcolors)
+    pcolors = [MID_GRAY, NAVY, TEAL]
+    ax2.bar([0, 1, 2], us_vals, width=0.48, color=pcolors)
     ax2.set_yscale("log")
     ax2.set_xticks([0, 1, 2])
-    ax2.set_xticklabels(plabels, fontsize=7.6)
-    ax2.set_ylabel("Latency per peptide (µs, log scale)")
-    ax2.set_ylim(max(min(us_vals) * 0.4, 0.5), max(us_vals) * 4.0)
+    ax2.set_xticklabels(plabels, fontsize=7.8)
+    ax2.set_ylabel("Time per peptide (µs, log scale)")
+    ax2.set_ylim(max(min(us_vals) * 0.4, 0.5), max(us_vals) * 3.5)
     for i, u in enumerate(us_vals):
-        ax2.text(i, u * 1.18, f"{u:.1f} µs", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
-    ax2.text(
-        1.55,
-        max(us_vals) * 0.9,
-        f"{pp['scalar_vs_1row_df_speedup']:.0f}× faster\nthan 1-row DF",
-        ha="center",
-        va="center",
-        fontsize=8.0,
-        fontweight="bold",
-        color=NAVY,
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#EFF6FF", edgecolor=NAVY, lw=0.9),
-    )
-    ax2.set_title("B. Manufacturability Properties (15 metrics)")
+        ax2.text(i, u * 1.2, f"{u:.1f} µs", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+    ax2.set_title(f"B. Peptide properties ({pp['n_peptides']:,} peptides, {pp['n_manufacturability_properties']} metrics)")
 
     fig.tight_layout(w_pad=1.6)
     fig.savefig(out_path, format="svg", bbox_inches="tight")
