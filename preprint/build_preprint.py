@@ -36,7 +36,7 @@ OUT_SUPP_PDF = PREPRINT_DIR / "topiary-preprint-supplement.pdf"
 OUT_COMBINED_PDF = PREPRINT_DIR / "topiary-preprint-combined.pdf"
 
 SUPPLEMENT_MARKER = "<!-- PART: SUPPLEMENT -->"
-TAG = "v5.129.1"
+TAG = "v5.129.3"
 TITLE_TEXT = "Topiary: Declarative Multi-Modal Epitope Prediction, Self-Proteome Evidence, and Reproducible Policy Replay"
 SUBTITLE_TEXT = (
     "Unified variant-to-epitope scoring, a 19-kind ranking DSL, and offline OncoRef "
