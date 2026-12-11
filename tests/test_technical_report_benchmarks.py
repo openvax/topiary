@@ -22,11 +22,12 @@ PREPRINT_DIR = REPO_ROOT / "preprint"
 PREPRINT_MD = PREPRINT_DIR / "manuscript.md"
 
 EXPECTED_FIGURES = [
-    "fig1_topiary_architecture.svg",
-    "fig2_multipredictor_multispecies.svg",
-    "fig3_phasing_and_policies.svg",
-    "fig4_oncoref_self_proteome.svg",
-    "fig5_cache_and_scalar_perf.svg",
+    "fig1_workflow.svg",
+    "fig2_species_affinity.svg",
+    "fig3_mutant_vs_wt.svg",
+    "fig4_cis_mnv_phasing.svg",
+    "fig5_ranking_policies.svg",
+    "fig6_oncoref_self_proteome.svg",
 ]
 
 
@@ -92,8 +93,8 @@ def test_technical_report_html_and_preprint_tex_converters():
     abstract_tex, main_tex = preprint_builder.md_body_to_tex(main_md, is_supplement=False)
     _, supp_tex = preprint_builder.md_body_to_tex(supp_md, is_supplement=True)
     assert "Topiary" in abstract_tex
-    assert "fig1_topiary_architecture.pdf" in main_tex
-    assert "fig5_cache_and_scalar_perf.pdf" in main_tex
+    assert "fig1_workflow.pdf" in main_tex
+    assert "fig6_oncoref_self_proteome.pdf" in main_tex
     assert "SelectionPolicy" in supp_tex
 
     pytest.importorskip("markdown")
@@ -103,8 +104,8 @@ def test_technical_report_html_and_preprint_tex_converters():
     )
     html = report_builder.render_report_html(REPORT_MD.read_text(encoding="utf-8"))
     assert "Topiary Technical Report" in html
-    assert "fig1_topiary_architecture.svg" in html
-    assert "fig5_cache_and_scalar_perf.svg" in html
+    assert "fig1_workflow.svg" in html
+    assert "fig6_oncoref_self_proteome.svg" in html
 
 
 def test_benchmark_suite_offline_smoke(tmp_path: Path):

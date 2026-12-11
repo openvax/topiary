@@ -36,7 +36,7 @@ OUT_SUPP_PDF = PREPRINT_DIR / "topiary-preprint-supplement.pdf"
 OUT_COMBINED_PDF = PREPRINT_DIR / "topiary-preprint-combined.pdf"
 
 SUPPLEMENT_MARKER = "<!-- PART: SUPPLEMENT -->"
-TAG = "v5.129.4"
+TAG = "v5.129.5"
 TITLE_TEXT = "Topiary: Predicting, Filtering, and Ranking MHC-Presented Epitopes"
 SUBTITLE_TEXT = (
     "A Python library and command-line tool for epitope prediction, "
@@ -676,10 +676,10 @@ def main(argv: list[str] | None = None) -> int:
     _, supp_body_tex = md_body_to_tex(supp_md, is_supplement=True, twocolumn=args.twocolumn)
 
     main_tex = build_latex_document(
-        eyebrow=r"PREPRINT $\cdot$ BIOINFORMATICS / CANCER IMMUNOLOGY",
-        meta_tex=rf"Topiary {TAG} $\cdot$ December 2026 $\cdot$ Code \& reproducible benchmarks: \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
+        eyebrow=r"WORKING DRAFT (WIP) $\cdot$ PREPRINT $\cdot$ BIOINFORMATICS / CANCER IMMUNOLOGY",
+        meta_tex=rf"Working draft (WIP; not yet submitted) $\cdot$ Topiary {TAG} $\cdot$ December 2026 $\cdot$ Code \& benchmarks: \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
         running_left=r"Rubinsteyn et al. $\cdot$ Topiary",
-        running_right=r"Preprint $\cdot$ December 2026",
+        running_right=r"Working Draft (WIP) $\cdot$ December 2026",
         abstract_tex=abstract_tex,
         main_body_tex=main_body_tex,
         supp_body_tex=None,
@@ -692,10 +692,10 @@ def main(argv: list[str] | None = None) -> int:
     compile_xelatex(main_tex_path, OUT_MAIN_PDF, xelatex_bin)
 
     supp_tex = build_latex_document(
-        eyebrow=r"SUPPLEMENTARY INFORMATION $\cdot$ PREPRINT",
-        meta_tex=rf"Supplementary Methods and Tables S1--S3 $\cdot$ Topiary {TAG} $\cdot$ \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
+        eyebrow=r"WORKING DRAFT (WIP) $\cdot$ SUPPLEMENTARY INFORMATION",
+        meta_tex=rf"Working draft (WIP) $\cdot$ Supplementary Methods and Tables S1--S3 $\cdot$ Topiary {TAG} $\cdot$ \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
         running_left=r"Rubinsteyn et al. $\cdot$ Topiary (Supplementary Information)",
-        running_right=r"Supplement $\cdot$ December 2026",
+        running_right=r"Working Draft (WIP) $\cdot$ December 2026",
         abstract_tex="",
         main_body_tex=supp_body_tex,
         supp_body_tex=None,
@@ -708,10 +708,10 @@ def main(argv: list[str] | None = None) -> int:
     compile_xelatex(supp_tex_path, OUT_SUPP_PDF, xelatex_bin)
 
     combined_tex = build_latex_document(
-        eyebrow=r"PREPRINT $\cdot$ BIOINFORMATICS / CANCER IMMUNOLOGY",
-        meta_tex=rf"Topiary {TAG} $\cdot$ December 2026 $\cdot$ Main Manuscript + Supplementary Information $\cdot$ \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
+        eyebrow=r"WORKING DRAFT (WIP) $\cdot$ PREPRINT $\cdot$ BIOINFORMATICS / CANCER IMMUNOLOGY",
+        meta_tex=rf"Working draft (WIP; not yet submitted) $\cdot$ Topiary {TAG} $\cdot$ December 2026 $\cdot$ Main + Supplement $\cdot$ \href{{https://github.com/openvax/topiary}}{{github.com/openvax/topiary}}",
         running_left=r"Rubinsteyn et al. $\cdot$ Topiary",
-        running_right=r"Preprint $\cdot$ December 2026",
+        running_right=r"Working Draft (WIP) $\cdot$ December 2026",
         abstract_tex=abstract_tex,
         main_body_tex=main_body_tex,
         supp_body_tex=supp_body_tex,
