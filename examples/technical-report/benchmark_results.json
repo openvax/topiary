@@ -1,0 +1,1279 @@
+{
+  "generated_at_utc": "2026-12-10T20:55:28.098038+00:00",
+  "offline_smoke": false,
+  "versions": {
+    "topiary": "5.129.1",
+    "mhctools": "4.15.1",
+    "mhcflurry": "2.5.38",
+    "mhcgnomes": "3.103.6",
+    "varcode": "14.7.0",
+    "isovar": "1.107.9",
+    "oncoref": "1.65.0",
+    "weirdo": "2.9.5",
+    "pirlygenes": "6.4.5",
+    "pyensembl": "2.44.7",
+    "osteosarc": "0.15.15",
+    "pandas": "3.1.2",
+    "numpy": "2.5.5"
+  },
+  "module_1_multipredictor_multispecies": {
+    "predictors": [
+      "MHCflurry",
+      "NetMHCpan"
+    ],
+    "species_evaluated": [
+      "Homo sapiens (HLA)",
+      "Mus musculus (H2)",
+      "Canis lupus familiaris (DLA)"
+    ],
+    "n_records": 15,
+    "n_canonical_dsl_kinds": 19,
+    "dsl_exact_parity": true,
+    "wt_dsl_exact_parity": true,
+    "records": [
+      {
+        "species": "human",
+        "name": "Influenza M1",
+        "category": "Viral",
+        "allele": "HLA-A*02:01",
+        "peptide": "GILGFVFTL",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 25.841,
+          "score": 0.6994,
+          "percentile_rank": 0.1309,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.85,
+          "percentile_rank": 0.1935,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 10.68,
+          "score": 0.7811,
+          "percentile_rank": 0.084,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.711,
+          "percentile_rank": 0.197,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "human",
+        "name": "CMV pp65",
+        "category": "Viral",
+        "allele": "HLA-B*07:02",
+        "peptide": "TPRVTGGGAM",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 14.429,
+          "score": 0.7533,
+          "percentile_rank": 0.0039,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.9418,
+          "percentile_rank": 0.0624,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 4.74,
+          "score": 0.8562,
+          "percentile_rank": 0.008,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.9377,
+          "percentile_rank": 0.044,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "human",
+        "name": "HPV16 E7",
+        "category": "Viral",
+        "allele": "HLA-C*03:04",
+        "peptide": "RAHYNIVTF",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 35.526,
+          "score": 0.67,
+          "percentile_rank": 0.1612,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.9659,
+          "percentile_rank": 0.0285,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 38.55,
+          "score": 0.6625,
+          "percentile_rank": 0.21,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.6847,
+          "percentile_rank": 0.114,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "human",
+        "name": "KRAS G12D (A11)",
+        "category": "Somatic",
+        "allele": "HLA-A*11:01",
+        "peptide": "VVGADGVGK",
+        "wt_peptide": "VVGAGGVGK",
+        "mhcflurry_affinity": {
+          "value": 126.927,
+          "score": 0.5523,
+          "percentile_rank": 0.5055,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.6651,
+          "percentile_rank": 0.4651,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 426.56,
+          "score": 0.4403,
+          "percentile_rank": 1.218,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.4965,
+          "percentile_rank": 0.431,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 256.72,
+          "score": 0.4872,
+          "percentile_rank": 0.89,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_mhcflurry_affinity": {
+          "value": 67.04,
+          "score": 0.6113,
+          "percentile_rank": 0.311,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": 0.6
+      },
+      {
+        "species": "human",
+        "name": "KRAS G12D (C08)",
+        "category": "Somatic",
+        "allele": "HLA-C*08:02",
+        "peptide": "GADGVGKSA",
+        "wt_peptide": "GAGGVGKSA",
+        "mhcflurry_affinity": {
+          "value": 108.83,
+          "score": 0.5666,
+          "percentile_rank": 0.2822,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.5018,
+          "percentile_rank": 0.7469,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 5398.34,
+          "score": 0.2057,
+          "percentile_rank": 1.701,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.1114,
+          "percentile_rank": 0.981,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 31771.16,
+          "score": 0.0419,
+          "percentile_rank": 23.761,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_mhcflurry_affinity": {
+          "value": 3672.088,
+          "score": 0.2413,
+          "percentile_rank": 2.735,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": 5.89
+      },
+      {
+        "species": "human",
+        "name": "BRAF V600E",
+        "category": "Somatic",
+        "allele": "HLA-A*03:01",
+        "peptide": "KIGDFGLATEK",
+        "wt_peptide": "KIGDFGLATVK",
+        "mhcflurry_affinity": {
+          "value": 47.312,
+          "score": 0.6435,
+          "percentile_rank": 0.143,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.8828,
+          "percentile_rank": 0.1469,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 133.99,
+          "score": 0.5473,
+          "percentile_rank": 0.359,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.8822,
+          "percentile_rank": 0.062,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 105.67,
+          "score": 0.5693,
+          "percentile_rank": 0.291,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_mhcflurry_affinity": {
+          "value": 36.919,
+          "score": 0.6665,
+          "percentile_rank": 0.0886,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": 0.79
+      },
+      {
+        "species": "human",
+        "name": "ARHGAP5 T437I",
+        "category": "Somatic",
+        "allele": "HLA-B*08:01",
+        "peptide": "EMKEKFKKI",
+        "wt_peptide": "EMKEKFKKT",
+        "mhcflurry_affinity": {
+          "value": 24.045,
+          "score": 0.7061,
+          "percentile_rank": 0.0184,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.9153,
+          "percentile_rank": 0.1004,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 82.47,
+          "score": 0.5922,
+          "percentile_rank": 0.101,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.8804,
+          "percentile_rank": 0.018,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 861.8,
+          "score": 0.3753,
+          "percentile_rank": 0.874,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_mhcflurry_affinity": {
+          "value": 100.734,
+          "score": 0.5737,
+          "percentile_rank": 0.2161,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": 10.45
+      },
+      {
+        "species": "human",
+        "name": "PRAME 435",
+        "category": "CTA",
+        "allele": "HLA-A*02:01",
+        "peptide": "NLTHVLYPV",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 13.037,
+          "score": 0.7627,
+          "percentile_rank": 0.046,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.8888,
+          "percentile_rank": 0.138,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 6.66,
+          "score": 0.8248,
+          "percentile_rank": 0.039,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.3716,
+          "percentile_rank": 0.664,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "human",
+        "name": "MAGEA4 230",
+        "category": "CTA",
+        "allele": "HLA-A*02:01",
+        "peptide": "KVLEHVVRV",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 14.433,
+          "score": 0.7533,
+          "percentile_rank": 0.0557,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.989,
+          "percentile_rank": 0.0045,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 13.34,
+          "score": 0.7606,
+          "percentile_rank": 0.114,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.9884,
+          "percentile_rank": 0.005,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "human",
+        "name": "CTAG1B 157",
+        "category": "CTA",
+        "allele": "HLA-A*02:01",
+        "peptide": "SLLMWITQC",
+        "wt_peptide": null,
+        "mhcflurry_affinity": {
+          "value": 375.315,
+          "score": 0.4521,
+          "percentile_rank": 1.2016,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "mhcflurry_presentation": {
+          "value": null,
+          "score": 0.2207,
+          "percentile_rank": 1.64,
+          "method": "mhcflurry",
+          "version": "2.5.38+release-2.3.0"
+        },
+        "netmhcpan_affinity": {
+          "value": 4321.97,
+          "score": 0.2263,
+          "percentile_rank": 7.182,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.0204,
+          "percentile_rank": 4.953,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_mhcflurry_affinity": null,
+        "foreignness_score": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "mouse",
+        "name": "OVA 257",
+        "category": "Model",
+        "allele": "H2-K*b",
+        "peptide": "SIINFEKL",
+        "wt_peptide": null,
+        "netmhcpan_affinity": {
+          "value": 26.8,
+          "score": 0.6961,
+          "percentile_rank": 0.06,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.9187,
+          "percentile_rank": 0.012,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": null,
+        "wt_to_mut_ic50_ratio": null
+      },
+      {
+        "species": "mouse",
+        "name": "B16 Phip T441N",
+        "category": "Somatic",
+        "allele": "H2-K*b",
+        "peptide": "VIHAVNNM",
+        "wt_peptide": "VIHAVTNM",
+        "netmhcpan_affinity": {
+          "value": 470.34,
+          "score": 0.4313,
+          "percentile_rank": 0.729,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.4871,
+          "percentile_rank": 0.236,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 245.23,
+          "score": 0.4915,
+          "percentile_rank": 0.424,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_to_mut_ic50_ratio": 0.52
+      },
+      {
+        "species": "mouse",
+        "name": "B16 Wdr13 S460I",
+        "category": "Somatic",
+        "allele": "H2-D*b",
+        "peptide": "SAPVLDVIV",
+        "wt_peptide": "SAPVLDVSV",
+        "netmhcpan_affinity": {
+          "value": 1233.88,
+          "score": 0.3421,
+          "percentile_rank": 0.302,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.5371,
+          "percentile_rank": 0.107,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 760.88,
+          "score": 0.3868,
+          "percentile_rank": 0.21,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_to_mut_ic50_ratio": 0.62
+      },
+      {
+        "species": "dog",
+        "name": "WLOS TP53 mut1",
+        "category": "Somatic",
+        "allele": "DLA-88*501:01",
+        "peptide": "NSFEVCVCA",
+        "wt_peptide": "NSFEVRVCA",
+        "netmhcpan_affinity": {
+          "value": 8572.35,
+          "score": 0.163,
+          "percentile_rank": 11.224,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.001,
+          "percentile_rank": 29.283,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 9459.81,
+          "score": 0.1539,
+          "percentile_rank": 12.358,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_to_mut_ic50_ratio": 1.1
+      },
+      {
+        "species": "dog",
+        "name": "WLOS TP53 mut2",
+        "category": "Somatic",
+        "allele": "DLA-88*034:01",
+        "peptide": "KTYQGNYGF",
+        "wt_peptide": "KTYQGSYGF",
+        "netmhcpan_affinity": {
+          "value": 129.26,
+          "score": 0.5507,
+          "percentile_rank": 0.018,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "netmhcpan_el": {
+          "value": null,
+          "score": 0.6581,
+          "percentile_rank": 0.055,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_netmhcpan_affinity": {
+          "value": 93.21,
+          "score": 0.5809,
+          "percentile_rank": 0.01,
+          "method": "netMHCpan",
+          "version": "4.2c"
+        },
+        "wt_to_mut_ic50_ratio": 0.72
+      }
+    ]
+  },
+  "module_2_variants_phasing_varcode147": {
+    "ensembl_release": 93,
+    "drivers": [
+      {
+        "label": "KRAS p.G12D",
+        "n_fragments": 1,
+        "effect": "p.G12D",
+        "n_all_9mers": 9,
+        "n_novel_9mers": 9,
+        "n_binders_le_500nm": 1,
+        "best_peptide": "VVGADGVGK",
+        "best_allele": "HLA-A*11:01",
+        "best_ic50_nm": 426.56,
+        "best_rank_pct": 1.218
+      },
+      {
+        "label": "KRAS p.G12V",
+        "n_fragments": 1,
+        "effect": "p.G12V",
+        "n_all_9mers": 9,
+        "n_novel_9mers": 9,
+        "n_binders_le_500nm": 2,
+        "best_peptide": "VVGAVGVGK",
+        "best_allele": "HLA-A*11:01",
+        "best_ic50_nm": 112.33,
+        "best_rank_pct": 0.516
+      },
+      {
+        "label": "BRAF p.V600E",
+        "n_fragments": 1,
+        "effect": "p.V640E",
+        "n_all_9mers": 9,
+        "n_novel_9mers": 9,
+        "n_binders_le_500nm": 0,
+        "best_peptide": "GDFGLATEK",
+        "best_allele": "HLA-A*03:01",
+        "best_ic50_nm": 15811.5,
+        "best_rank_pct": 10.456
+      },
+      {
+        "label": "TP53 p.R175H",
+        "n_fragments": 1,
+        "effect": "p.R175H",
+        "n_all_9mers": 9,
+        "n_novel_9mers": 9,
+        "n_binders_le_500nm": 0,
+        "best_peptide": "HMTEVVRHC",
+        "best_allele": "HLA-A*02:01",
+        "best_ic50_nm": 11352.73,
+        "best_rank_pct": 13.474
+      },
+      {
+        "label": "PIK3CA p.H1047R",
+        "n_fragments": 1,
+        "effect": "p.H1047R",
+        "n_all_9mers": 9,
+        "n_novel_9mers": 9,
+        "n_binders_le_500nm": 0,
+        "best_peptide": "FMKQMNDAR",
+        "best_allele": "HLA-A*03:01",
+        "best_ic50_nm": 12364.49,
+        "best_rank_pct": 7.906
+      }
+    ],
+    "cis_mnvs": [
+      {
+        "name": "COLO829 PTBP3",
+        "unphased_n_fragments": 2,
+        "phased_n_fragments": 1,
+        "unphased_effects": [
+          "p.P43L",
+          "p.P43S"
+        ],
+        "phased_effects": [
+          "p.P43F"
+        ],
+        "unphased_unique_9mers": 18,
+        "phased_unique_9mers": 9,
+        "ghost_9mers_eliminated": 18
+      },
+      {
+        "name": "COLO829 KATNA1",
+        "unphased_n_fragments": 2,
+        "phased_n_fragments": 1,
+        "unphased_effects": [
+          "p.P241L",
+          "p.P241S"
+        ],
+        "phased_effects": [
+          "p.P241L"
+        ],
+        "unphased_unique_9mers": 18,
+        "phased_unique_9mers": 9,
+        "ghost_9mers_eliminated": 9
+      }
+    ],
+    "noncanonical_coding": {
+      "default_fragments": 0,
+      "opt_in_fragments": 1,
+      "opt_in_effect": "p.A6V",
+      "default_predictions": 0,
+      "opt_in_predictions": 6
+    }
+  },
+  "module_3_pipelines_policies_io": {
+    "external_readers": {
+      "pvacseq_all_epitopes_rows": 8,
+      "pvacseq_aggregated_rows": 10,
+      "lens_version": "v1.9",
+      "lens_rows": 29,
+      "exacto_rows": 228,
+      "exacto_fragments": 228
+    },
+    "policies": [
+      {
+        "name": "affinity-only",
+        "sha256_prefix": "f764c3715217",
+        "n_selected": 7,
+        "ranked_peptides": [
+          "NLTHVLYPV",
+          "CYCWEAKCP",
+          "SLLMWITQC",
+          "GILGFVFTL",
+          "RAHYNIVTF",
+          "EMKEKFKKI",
+          "VVGADGVGK"
+        ],
+        "scores": [
+          6.7,
+          18.0,
+          19.2,
+          25.8,
+          38.6,
+          82.5,
+          126.9
+        ],
+        "top_peptide": "NLTHVLYPV",
+        "tsv_replay_exact": true,
+        "csv_replay_exact": true
+      },
+      {
+        "name": "presentation-weighted",
+        "sha256_prefix": "429122713369",
+        "n_selected": 7,
+        "ranked_peptides": [
+          "GILGFVFTL",
+          "EMKEKFKKI",
+          "NLTHVLYPV",
+          "RAHYNIVTF",
+          "VVGADGVGK",
+          "SLLMWITQC",
+          "CYCWEAKCP"
+        ],
+        "scores": [
+          0.8367,
+          0.8293,
+          0.766,
+          0.7295,
+          0.7158,
+          0.6953,
+          0.4498
+        ],
+        "top_peptide": "GILGFVFTL",
+        "tsv_replay_exact": true,
+        "csv_replay_exact": true
+      },
+      {
+        "name": "multi-modal-clean",
+        "sha256_prefix": "5e48110bd902",
+        "n_selected": 7,
+        "ranked_peptides": [
+          "GILGFVFTL",
+          "EMKEKFKKI",
+          "RAHYNIVTF",
+          "VVGADGVGK",
+          "NLTHVLYPV",
+          "SLLMWITQC",
+          "CYCWEAKCP"
+        ],
+        "scores": [
+          0.7605,
+          0.7555,
+          0.6885,
+          0.65,
+          0.4075,
+          0.2485,
+          -0.325
+        ],
+        "top_peptide": "GILGFVFTL",
+        "tsv_replay_exact": true,
+        "csv_replay_exact": true
+      }
+    ],
+    "affinity_vs_multimodal_changed_count": 16,
+    "wide_structured_roundtrip_verified": true
+  },
+  "module_4_oncoref_self_proteome": {
+    "bundle_source": "oncoref_bundle-human-openvax:reference:v1:sha256:ba6f6186a301a3ef9217ea0199ec3b851f9da2eb43558b7ba7e0d6fcd9cd85e9+include-all+bundle-938da7bdfa39+sha256:c8030674bc6c",
+    "load_seconds": 539.39,
+    "n_unique_9mers": 12107129,
+    "policy_results": {
+      "precautionary_default": [
+        {
+          "label": "Flu M1",
+          "category": "Viral",
+          "peptide": "GILGFVFTL",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "HPV16 E7",
+          "category": "Viral",
+          "peptide": "RAHYNIVTF",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "KRAS G12D",
+          "category": "Somatic",
+          "peptide": "VVGADGVGK",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "ARHGAP5 T437I",
+          "category": "Somatic",
+          "peptide": "EMKEKFKKI",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "PRAME 435",
+          "category": "CTA",
+          "peptide": "NLTHVLYPV",
+          "n_origins": 9,
+          "n_in_scope": 4,
+          "origin_roles": [
+            "allow",
+            "review"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000185686",
+            "ENSG00000275013"
+          ]
+        },
+        {
+          "label": "MAGEA4 230",
+          "category": "CTA",
+          "peptide": "KVLEHVVRV",
+          "n_origins": 29,
+          "n_in_scope": 0,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000147381",
+            "ENSG00000156009"
+          ]
+        },
+        {
+          "label": "CTAG1B 157",
+          "category": "CTA",
+          "peptide": "SLLMWITQC",
+          "n_origins": 3,
+          "n_in_scope": 0,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 3,
+          "gene_ids": [
+            "ENSG00000126890",
+            "ENSG00000184033",
+            "ENSG00000268651"
+          ]
+        },
+        {
+          "label": "TTN (cardiac)",
+          "category": "Unsafe self",
+          "peptide": "ESDPIVAQY",
+          "n_origins": 12,
+          "n_in_scope": 12,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000155657"
+          ]
+        },
+        {
+          "label": "ERBB2 (E75)",
+          "category": "Unsafe self",
+          "peptide": "KIFGSLAFL",
+          "n_origins": 21,
+          "n_in_scope": 21,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000141736"
+          ]
+        },
+        {
+          "label": "ALB (liver)",
+          "category": "Unsafe self",
+          "peptide": "LVNEVTEFA",
+          "n_origins": 48,
+          "n_in_scope": 48,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000163631"
+          ]
+        }
+      ],
+      "strict_unsafe_only": [
+        {
+          "label": "Flu M1",
+          "category": "Viral",
+          "peptide": "GILGFVFTL",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "HPV16 E7",
+          "category": "Viral",
+          "peptide": "RAHYNIVTF",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "KRAS G12D",
+          "category": "Somatic",
+          "peptide": "VVGADGVGK",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "ARHGAP5 T437I",
+          "category": "Somatic",
+          "peptide": "EMKEKFKKI",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "PRAME 435",
+          "category": "CTA",
+          "peptide": "NLTHVLYPV",
+          "n_origins": 9,
+          "n_in_scope": 0,
+          "origin_roles": [
+            "allow",
+            "review"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000185686",
+            "ENSG00000275013"
+          ]
+        },
+        {
+          "label": "MAGEA4 230",
+          "category": "CTA",
+          "peptide": "KVLEHVVRV",
+          "n_origins": 29,
+          "n_in_scope": 0,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000147381",
+            "ENSG00000156009"
+          ]
+        },
+        {
+          "label": "CTAG1B 157",
+          "category": "CTA",
+          "peptide": "SLLMWITQC",
+          "n_origins": 3,
+          "n_in_scope": 0,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 3,
+          "gene_ids": [
+            "ENSG00000126890",
+            "ENSG00000184033",
+            "ENSG00000268651"
+          ]
+        },
+        {
+          "label": "TTN (cardiac)",
+          "category": "Unsafe self",
+          "peptide": "ESDPIVAQY",
+          "n_origins": 12,
+          "n_in_scope": 12,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000155657"
+          ]
+        },
+        {
+          "label": "ERBB2 (E75)",
+          "category": "Unsafe self",
+          "peptide": "KIFGSLAFL",
+          "n_origins": 21,
+          "n_in_scope": 21,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000141736"
+          ]
+        },
+        {
+          "label": "ALB (liver)",
+          "category": "Unsafe self",
+          "peptide": "LVNEVTEFA",
+          "n_origins": 48,
+          "n_in_scope": 48,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000163631"
+          ]
+        }
+      ],
+      "central_tolerance_all": [
+        {
+          "label": "Flu M1",
+          "category": "Viral",
+          "peptide": "GILGFVFTL",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "HPV16 E7",
+          "category": "Viral",
+          "peptide": "RAHYNIVTF",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "KRAS G12D",
+          "category": "Somatic",
+          "peptide": "VVGADGVGK",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "ARHGAP5 T437I",
+          "category": "Somatic",
+          "peptide": "EMKEKFKKI",
+          "n_origins": 0,
+          "n_in_scope": 0,
+          "origin_roles": [],
+          "n_genes": 0,
+          "gene_ids": []
+        },
+        {
+          "label": "PRAME 435",
+          "category": "CTA",
+          "peptide": "NLTHVLYPV",
+          "n_origins": 9,
+          "n_in_scope": 9,
+          "origin_roles": [
+            "allow",
+            "review"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000185686",
+            "ENSG00000275013"
+          ]
+        },
+        {
+          "label": "MAGEA4 230",
+          "category": "CTA",
+          "peptide": "KVLEHVVRV",
+          "n_origins": 29,
+          "n_in_scope": 29,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 2,
+          "gene_ids": [
+            "ENSG00000147381",
+            "ENSG00000156009"
+          ]
+        },
+        {
+          "label": "CTAG1B 157",
+          "category": "CTA",
+          "peptide": "SLLMWITQC",
+          "n_origins": 3,
+          "n_in_scope": 3,
+          "origin_roles": [
+            "allow"
+          ],
+          "n_genes": 3,
+          "gene_ids": [
+            "ENSG00000126890",
+            "ENSG00000184033",
+            "ENSG00000268651"
+          ]
+        },
+        {
+          "label": "TTN (cardiac)",
+          "category": "Unsafe self",
+          "peptide": "ESDPIVAQY",
+          "n_origins": 12,
+          "n_in_scope": 12,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000155657"
+          ]
+        },
+        {
+          "label": "ERBB2 (E75)",
+          "category": "Unsafe self",
+          "peptide": "KIFGSLAFL",
+          "n_origins": 21,
+          "n_in_scope": 21,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000141736"
+          ]
+        },
+        {
+          "label": "ALB (liver)",
+          "category": "Unsafe self",
+          "peptide": "LVNEVTEFA",
+          "n_origins": 48,
+          "n_in_scope": 48,
+          "origin_roles": [
+            "exclude"
+          ],
+          "n_genes": 1,
+          "gene_ids": [
+            "ENSG00000163631"
+          ]
+        }
+      ]
+    },
+    "presentation_tiers": {
+      "evaluated_peptides": [
+        "GILGFVFTL",
+        "VVGADGVGK",
+        "NLTHVLYPV",
+        "KVLEHVVRV",
+        "KIFGSLAFL",
+        "ESDPIVAQY"
+      ],
+      "confirmed_same_allele_ms": [
+        "KIFGSLAFL",
+        "ESDPIVAQY"
+      ],
+      "predicted_same_allele_ms": [
+        "NLTHVLYPV"
+      ],
+      "unsafe_role_flagged": [
+        "KIFGSLAFL",
+        "ESDPIVAQY"
+      ],
+      "review_role_flagged": [
+        "NLTHVLYPV"
+      ],
+      "zero_in_scope_matches": [
+        "GILGFVFTL",
+        "VVGADGVGK",
+        "KVLEHVVRV"
+      ],
+      "tsv_roundtrip_verified": true
+    }
+  },
+  "module_5_cache_and_scalar_perf": {
+    "cache": {
+      "model": "MHCflurry",
+      "n_windows": 20,
+      "n_prediction_rows": 1760,
+      "cold_seconds": 1.1078,
+      "warm_seconds": 0.1587,
+      "speedup": 6.98,
+      "conflict_rows_caught": 2
+    },
+    "peptide_properties": {
+      "n_peptides": 1000,
+      "n_total_properties": 18,
+      "n_manufacturability_properties": 15,
+      "scalar_mfg_total_ms": 15.32,
+      "scalar_mfg_per_peptide_us": 15.32,
+      "single_row_df_mfg_total_ms": 4463.61,
+      "single_row_df_mfg_per_peptide_us": 4463.61,
+      "batched_df_mfg_total_ms": 11.1,
+      "batched_df_mfg_per_peptide_us": 11.1,
+      "scalar_vs_1row_df_speedup": 291.4,
+      "scalar_all18_per_peptide_us": 9.65,
+      "parity_verified_peptides": 50
+    }
+  }
+}

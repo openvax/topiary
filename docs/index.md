@@ -111,6 +111,7 @@ TPRVTGGGAM             antigen_processing       NaN 0.300611              NaN
 
 | Task | Guide |
 |---|---|
+| Read the architecture, 19-kind DSL spec, and live benchmarks | [Living Technical Report](technical-report.md) ([PDF](assets/technical-report/topiary-technical-report.pdf)) and [bioRxiv Snapshot Preprint](https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf) |
 | Scan proteins, read FASTA/CSV/VCF, or run multiple models | [Quickstart](quickstart.md) |
 | Run the `topiary` command from files or gene names | [Command-line interface](cli.md) |
 | Build filter and sort expressions in Python or strings | [Ranking DSL](ranking.md) and [Report-wide ranking terms](report-wide-ranking.md) |

@@ -142,8 +142,14 @@ eval "$(register-python-argcomplete topiary)"
 ## Documentation
 
 The full documentation is at
-[openvax.github.io/topiary](https://openvax.github.io/topiary/). In reading
-order:
+[openvax.github.io/topiary](https://openvax.github.io/topiary/). For an
+architectural overview and live multi-species benchmarks, see the
+[Living Technical Report](https://openvax.github.io/topiary/technical-report/)
+([PDF](https://openvax.github.io/topiary/assets/technical-report/topiary-technical-report.pdf))
+or the briefer bioRxiv-style snapshot preprint
+([main PDF](https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf),
+[combined PDF](https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf)).
+In reading order:
 
 1. [Quickstart](https://openvax.github.io/topiary/quickstart/): protein scans, input files, Ensembl and tissue lookups, multiple models.
 2. [Command-line interface](https://openvax.github.io/topiary/cli/): predictor names, input modes, output columns, exit status.

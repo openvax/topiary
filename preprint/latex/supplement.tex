@@ -1,0 +1,193 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[left=0.88in,right=0.88in,top=0.88in,bottom=0.84in,headheight=20pt,headsep=16pt,footskip=26pt]{geometry}
+\usepackage{fontspec}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\tcbuselibrary{skins}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{setspace}
+\usepackage{needspace}
+\usepackage{placeins}
+
+\usepackage[
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accent,
+  citecolor=accent,
+  pdftitle={Topiary: Declarative Multi-Modal Epitope Prediction, Self-Proteome Evidence, and Reproducible Policy Replay},
+  pdfauthor={Alex Rubinsteyn*, Tavi Nathanson, Julia Kodysh, B. Arman Aksoy, Tim O'Donnell, Jeff Hammerbacher}
+]{hyperref}
+
+\setmainfont{Palatino}[Ligatures=TeX]
+\setsansfont{Helvetica Neue}[Scale=0.92]
+\setmonofont{Menlo}[Scale=0.78]
+
+\definecolor{ink}{HTML}{141414}
+\definecolor{accent}{HTML}{1B4F72}
+\definecolor{muted}{HTML}{525860}
+\definecolor{codeink}{HTML}{26323D}
+\definecolor{rulegray}{HTML}{D2D7DC}
+\definecolor{tint}{HTML}{F7F8FA}
+
+\color{ink}
+\setstretch{1.14}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.2pt}
+\setlength{\columnsep}{18pt}
+\emergencystretch=1.5em
+
+\newcommand{\code}[1]{\texttt{\color{codeink}#1}}
+
+\newcommand{\sectionkicker}[1]{%
+  \par\addvspace{12pt}%
+  \Needspace{8\baselineskip}%
+  \noindent\textsf{\textbf{\fontsize{7.2}{9}\selectfont\color{accent}#1}}\par\nobreak\vspace{1.5pt}%
+}
+\titleformat{\section}
+  {\sffamily\bfseries\fontsize{12.0}{15.0}\selectfont\color{ink}}
+  {}{0pt}{}
+\titlespacing*{\section}{0pt}{2pt}{4.5pt}
+
+\titleformat{\subsection}
+  {\sffamily\bfseries\fontsize{9.7}{13.0}\selectfont\color{ink}}
+  {}{0pt}{}
+\titlespacing*{\subsection}{0pt}{8.5pt}{3pt}
+
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.80}
+\captionsetup{
+  font={small,color=muted},
+  labelfont={sf,bf,color=ink},
+  labelsep=period,
+  justification=justified,
+  singlelinecheck=false,
+  skip=5pt
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\fontsize{8.2}{10}\selectfont\color{muted}\textit{Rubinsteyn et al. $\cdot$ Topiary (Supplementary Information)}}
+\fancyhead[R]{\fontsize{7.5}{10}\selectfont\color{muted}\textsf{Supplement $\cdot$ December 2026}}
+\fancyfoot[C]{\fontsize{8.6}{10}\selectfont\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrulewidth}{0pt}
+
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \fancyfoot[C]{\fontsize{8.6}{10}\selectfont\color{muted}\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+
+\begin{document}
+\thispagestyle{plain}
+
+{\raggedright
+\noindent\textsf{\textbf{\fontsize{7.8}{10}\selectfont\color{accent}SUPPLEMENTARY INFORMATION $\cdot$ PREPRINT}}\par\vspace{4pt}
+\noindent\textsf{\textbf{\fontsize{16.0}{20.0}\selectfont\color{ink}Topiary: Declarative Multi-Modal Epitope Prediction, Self-Proteome Evidence, and Reproducible Policy Replay}}\par\vspace{4pt}
+\noindent\textit{\fontsize{10.4}{13.8}\selectfont\color{muted}Unified variant-to-epitope scoring, a 19-kind ranking DSL, and offline OncoRef cross-reactivity auditing across human, murine, and canine cohorts}\par\vspace{7pt}
+\noindent\textsf{\textbf{\fontsize{9.5}{13}\selectfont\color{ink}Alex Rubinsteyn*, Tavi Nathanson, Julia Kodysh, B. Arman Aksoy, Tim O'Donnell, Jeff Hammerbacher}}\par\vspace{2pt}
+\noindent\textit{\fontsize{8.5}{11.6}\selectfont\color{muted}OpenVax; Personalized Immunotherapy Research Lab (PIRL), Lineberger Comprehensive Cancer Center, University of North Carolina at Chapel Hill, Chapel Hill, NC, USA $\cdot$ *Correspondence: alex.rubinsteyn@unc.edu}\par\vspace{5pt}
+\noindent\textsf{\fontsize{8.0}{10.5}\selectfont\color{muted}Supplementary Methods and Tables S1--S3 $\cdot$ Topiary v5.129.1 $\cdot$ \href{https://github.com/openvax/topiary}{github.com/openvax/topiary}}\par\vspace{6pt}
+}
+\noindent\textcolor{ink}{\rule{\textwidth}{0.65pt}}\par\vspace{10pt}
+
+
+
+
+\setcounter{figure}{0}
+\setcounter{table}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\FloatBarrier
+
+\sectionkicker{SUPPLEMENTARY INFORMATION}
+
+\section*{Supplementary Information}
+
+\subsection*{Supplementary Note S1: SelectionPolicy Digest and Predictor-Free Replay}
+
+Each \code{SelectionPolicy} encodes its name, \code{filter\_\allowbreak{}by} and \code{score\_\allowbreak{}by} expressions, sort direction, optional strata, ordered \code{SelectionCriterion} rules (\code{eligibility} or \code{flag}), and pinned \code{default\_\allowbreak{}methods} / \code{default\_\allowbreak{}versions}. Writing an evaluated \code{TopiaryResult} with \code{to\_\allowbreak{}tsv()} or \code{to\_\allowbreak{}csv()} embeds the normalized policy JSON and its SHA-256 digest in \code{\#} header lines. Calling \code{replay\_\allowbreak{}selection\_\allowbreak{}policy()} reconstructs the exact policy from disk and re-evaluates all occurrence scores, ranks, and eligibility decisions without instantiating any MHC predictor (\code{pd.\allowbreak{}testing.\allowbreak{}assert\_\allowbreak{}series\_\allowbreak{}equal(.\allowbreak{}.\allowbreak{}.\allowbreak{}, check\_\allowbreak{}exact=True)} across both TSV and CSV in Module 3).
+
+
+\subsection*{Supplementary Note S2: MHC-Dependence Resolution Priority}
+
+Topiary resolves MHC dependence for every prediction kind through a single public function (\code{mhc\_\allowbreak{}dependence}) consulting four sources in strict order: (1) per-model \code{kind\_\allowbreak{}support()} metadata, (2) presence of a genotype \code{allele\_\allowbreak{}set} column in the rows, (3) the centralized 23-kind \code{KIND\_\allowbreak{}MHC\_\allowbreak{}DEPENDENCE} table (covering all 19 canonical DSL \code{KindAccessor} singletons plus matrix-specific pharmacokinetic half-lives), and (4) row inspection solely for unknown third-party kinds. Blank alleles on allele-scoped kinds emit explicit warnings rather than silently broadcasting values across unrelated alleles.
+
+
+\begin{table}[tbp]
+\centering
+\caption{Multi-modal \code{SelectionPolicy} configurations evaluated in Module 3.}
+\label{tab:S1}
+\vspace{2pt}
+{\scriptsize
+\renewcommand{\arraystretch}{1.20}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{\textsf{Policy}} & \textbf{\textsf{SHA-256 Prefix}} & \textbf{\textsf{Top-Ranked Peptide (Score)}} & \textbf{\textsf{Lowest-Ranked Peptide (Score)}} & \textbf{\textsf{Replay}} \\
+\midrule
+\code{affinity-\allowbreak{}only} & \code{f764c3715217} & \code{NLTHVLYPV} (13.73 nM) & \code{VVGADGVGK} (126.93 nM) & Bit-exact \\
+\code{presentation-\allowbreak{}weighted} & \code{429122713369} & \code{GILGFVFTL} (0.8588) & \code{CYCWEAKCP} (0.3714) & Bit-exact \\
+\code{multi-\allowbreak{}modal-\allowbreak{}clean} & \code{5e48110bd902} & \code{GILGFVFTL} (0.7605) & \code{CYCWEAKCP} (-0.3250, ineligible) & Bit-exact \\
+\bottomrule
+\end{tabularx}}
+\vspace{3pt}
+\parbox{\textwidth}{\footnotesize\textit{\code{CYCWEAKCP} ranks \#2 under \code{affinity-\allowbreak{}only} (22.00 nM) and drops to \#7 under \code{presentation-\allowbreak{}weighted} and \code{multi-\allowbreak{}modal-\allowbreak{}clean}, where it is also marked ineligible by \code{no\_\allowbreak{}difficult\_\allowbreak{}cterm}.}}
+\end{table}
+
+\begin{table}[tbp]
+\centering
+\caption{Variant consequence, cis-MNV collapse, and external reader benchmarks (Modules 2 and 3).}
+\label{tab:S2}
+\vspace{2pt}
+{\footnotesize
+\renewcommand{\arraystretch}{1.20}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{\textsf{Experiment / Reader}} & \textbf{\textsf{Configuration}} & \textbf{\textsf{Fragments / Rows}} & \textbf{\textsf{Key Outcome}} \\
+\midrule
+COLO829 \textit{PTBP3} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 18/18 ghost 9-mers eliminated (\code{p.\allowbreak{}P43F}) \\
+COLO829 \textit{KATNA1} CC>TT & Unphased vs. \code{collapse\_\allowbreak{}cis=True} & 2 -> 1 fragment & 18 -> 9 unique 9-mers; 9 ghost 9-mers eliminated (\code{p.\allowbreak{}P241L}) \\
+NMD complete-CDS & \code{annotate\_\allowbreak{}noncanonical\_\allowbreak{}coding} False vs. True & 0 -> 1 fragment & 0 -> 6 predictions recovered (\code{p.\allowbreak{}A6V}) \\
+\code{read\_\allowbreak{}pvacseq()} & \code{all\_\allowbreak{}epitopes} / \code{aggregated} fixtures & 8 / 10 rows & Shared normalization helper; canonical alleles and kinds \\
+\code{read\_\allowbreak{}lens()} & Auto-detected \code{v1.\allowbreak{}9} fixture & 29 rows & Multi-source somatic, CTA, ERV, and viral rows preserved \\
+\code{read\_\allowbreak{}exacto()} & Exacto TSV fixture & 228 rows (228 frags) & Typed \code{ProteinFragment} provenance preserved \\
+\bottomrule
+\end{tabularx}}
+\end{table}
+
+\begin{table}[tbp]
+\centering
+\caption{Attached self-presentation evidence tiers (\code{attach\_\allowbreak{}self\_\allowbreak{}evidence}, Module 4).}
+\label{tab:S3}
+\vspace{2pt}
+{\scriptsize
+\renewcommand{\arraystretch}{1.20}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{\textsf{Peptide}} & \textbf{\textsf{Allele}} & \textbf{\textsf{OncoRef Roles}} & \textbf{\textsf{Confirmed Same-Allele MS}} & \textbf{\textsf{Predicted Same-Allele MS}} & \textbf{\textsf{In-Scope Matches}} \\
+\midrule
+\code{GILGFVFTL} & \code{HLA-\allowbreak{}A*02:01} & — & False & False & 0 \\
+\code{VVGADGVGK} & \code{HLA-\allowbreak{}A*11:01} & — & False & False & 0 \\
+\code{KVLEHVVRV} & \code{HLA-\allowbreak{}A*02:01} & \code{allow} & False & False & 0 \\
+\code{NLTHVLYPV} & \code{HLA-\allowbreak{}A*02:01} & \code{allow}, \code{review} & False & True & 4 \\
+\code{KIFGSLAFL} & \code{HLA-\allowbreak{}A*02:01} & \code{exclude} & True & False & 21 \\
+\code{ESDPIVAQY} & \code{HLA-\allowbreak{}A*01:01} & \code{exclude} & True & False & 12 \\
+\bottomrule
+\end{tabularx}}
+\vspace{3pt}
+\parbox{\textwidth}{\footnotesize\textit{All attached boolean and count columns round-tripped losslessly through TSV and filtered identically with string DSL expressions.}}
+\end{table}
+
+\end{document}
