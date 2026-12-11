@@ -2,15 +2,11 @@
 
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
-<p class="report-authors">Alex Rubinsteyn<sup>1,*</sup>, Tavi Nathanson<sup>2</sup>, Julia Kodysh<sup>2</sup>, B. Arman Aksoy<sup>1</sup>, Tim O'Donnell<sup>2</sup>, and Jeff Hammerbacher<sup>2</sup></p>
-
-<p class="report-affiliations"><sup>1</sup>University of North Carolina at Chapel Hill &amp; OpenVax &nbsp;&middot;&nbsp; <sup>2</sup>Icahn School of Medicine at Mount Sinai &amp; OpenVax &nbsp;&middot;&nbsp; <sup>*</sup>Correspondence: <a href="mailto:alex@openvax.org">alex@openvax.org</a></p>
-
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v5.129.4 (Python 3.11+, pandas 3.x)</span>
+<span><strong>Software:</strong> Topiary v5.129.5 (Python 3.11+, pandas 3.x)</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
-<span><strong>Preprint Snapshot:</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
+<span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
 <span><strong>Benchmarks:</strong> <a href="https://github.com/openvax/topiary/blob/master/examples/technical-report/benchmark_results.json">benchmark_results.json</a></span>
 </div>
 
@@ -40,7 +36,7 @@ Topiary started in 2015 as a thin wrapper connecting Varcode variant effects to 
 
 Topiary splits epitope prediction into four stages: input normalization (`ProteinFragment`), predictor execution and caching (`TopiaryPredictor`, `CachedPredictor`), annotation and ranking (`SelfProteome`, ranking expressions, `SelectionPolicy`), and tabular output (`TopiaryResult`).
 
-![Figure 1](assets/technical-report/figures/fig1_topiary_architecture.svg)
+![Figure 1](assets/technical-report/figures/fig1_workflow.svg)
 
 <p class="figure-caption"><strong>Figure 1. Overview of the Topiary workflow.</strong> Somatic variants, tumor RNA assemblies, protein sequences, and external reports (pVACseq, LENS, Exacto) are translated into candidate peptides, scored across MHC predictors, annotated against the reference proteome and with sequence properties, and filtered or ranked into TSV, CSV, or HTML tables.</p>
 
@@ -76,9 +72,13 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 
 Module 1 evaluated 15 viral, somatic, and CTA epitopes across human (HLA), mouse (H2), and dog (DLA) alleles with live NetMHCpan 4.2c (`-BA` and `EL`) and MHCflurry 2.5.38.
 
-![Figure 2](assets/technical-report/figures/fig2_multipredictor_multispecies.svg)
+![Figure 2](assets/technical-report/figures/fig2_species_affinity.svg)
 
-<p class="figure-caption"><strong>Figure 2. Predicted binding affinity across species and mutant-versus-wild-type contrast (Module 1).</strong> <strong>A</strong>, NetMHCpan 4.2c IC<sub>50</sub> (nM, log scale; lower indicates tighter binding; dashed lines at 50 nM and 500 nM) across 15 curated epitopes spanning human (HLA), mouse (H2), and dog (DLA) alleles. <strong>B</strong>, Paired mutant (<code>affinity.value</code>) and wild-type (<code>wt.affinity.value</code>) IC<sub>50</sub> values for the eight somatic epitopes.</p>
+<p class="figure-caption"><strong>Figure 2. Predicted MHC binding affinity by species and antigen source (Module 1).</strong> NetMHCpan 4.2c IC<sub>50</sub> (nM, log scale; lower indicates tighter binding; reference lines at 50 nM and 500 nM) across 15 epitopes grouped vertically by species (Human HLA, Mouse H2, Dog DLA) and colored strictly by antigen source (viral/model antigen, somatic mutation, or cancer-testis antigen).</p>
+
+![Figure 3](assets/technical-report/figures/fig3_mutant_vs_wt.svg)
+
+<p class="figure-caption"><strong>Figure 3. Mutant versus wild-type MHC binding affinity across somatic epitopes (Module 1).</strong> Paired NetMHCpan 4.2c IC<sub>50</sub> values for wild-type (open circles) and mutant (filled circles) peptides across human, mouse, and canine epitopes. Pairs where the mutant binds at least 1.5&times; tighter than wild-type (<code>ARHGAP5 T437I</code>, 10.45&times;; <code>KRAS G12D</code>/<code>HLA-C*08:02</code>, 5.89&times;) are highlighted in teal.</p>
 
 ### Findings
 
@@ -93,18 +93,18 @@ Module 1 evaluated 15 viral, somatic, and CTA epitopes across human (HLA), mouse
 | Human | Flu M1 | Viral | `HLA-A*02:01` | `GILGFVFTL` | 10.68 | 0.9225 | 25.84 | 0.8500 | — |
 | Human | CMV pp65 | Viral | `HLA-B*07:02` | `TPRVTGGGAM` | 4.74 | 0.9614 | 14.43 | 0.9418 | — |
 | Human | HPV16 E7 | Viral | `HLA-C*03:04` | `RAHYNIVTF` | 38.55 | 0.8705 | 35.53 | 0.9658 | — |
-| Human | KRAS G12D | Somatic | `HLA-A*11:01` | `VVGADGVGK` (`VVGAGGVGK`) | 426.56 | 0.2588 | 126.93 | 0.7272 | 0.63× |
+| Human | KRAS G12D | Somatic | `HLA-A*11:01` | `VVGADGVGK` (`VVGAGGVGK`) | 426.56 | 0.2588 | 126.93 | 0.7272 | 0.60× |
 | Human | KRAS G12D (C08) | Somatic | `HLA-C*08:02` | `GADGVGKSA` (`GAGGVGKSA`) | 5,398.34 | 0.0853 | 108.83 | 0.5347 | 5.89× (33.7× MF) |
-| Human | BRAF V600E | Somatic | `HLA-A*03:01` | `KIGDFGLATEK` (`KIGDFGLATVK`) | 133.99 | 0.3082 | 47.31 | 0.2330 | 0.96× |
+| Human | BRAF V600E | Somatic | `HLA-A*03:01` | `KIGDFGLATEK` (`KIGDFGLATVK`) | 133.99 | 0.3082 | 47.31 | 0.2330 | 0.79× |
 | Human | ARHGAP5 T437I | Somatic | `HLA-B*08:01` | `EMKEKFKKI` (`EMKEKFKKT`) | 82.47 | 0.8797 | 54.04 | 0.8054 | 10.45× |
 | Human | PRAME 435 | CTA | `HLA-A*02:01` | `NLTHVLYPV` | 6.66 | 0.9482 | 13.73 | 0.9301 | — |
 | Human | MAGEA4 230 | CTA | `HLA-A*02:01` | `KVLEHVVRV` | 13.34 | 0.9875 | 46.84 | 0.7131 | — |
 | Human | CTAG1B 157 | CTA | `HLA-A*02:01` | `SLLMWITQC` | 4,321.97 | 0.2248 | 375.32 | 0.1388 | — |
-| Mouse | OVA 257 | Viral/Model | `H2-K*b` | `SIINFEKL` | 26.80 | 0.9036 | — | — | — |
-| Mouse | B16 Phip T441N | Somatic | `H2-K*b` | `VIHAVNNM` (`VIHAVTNM`) | 470.34 | 0.2370 | — | — | 0.94× |
-| Mouse | B16 Wdr13 S460I | Somatic | `H2-D*b` | `SAPVLDVIV` (`SAPVLDVSV`) | 1,233.88 | 0.5373 | — | — | 0.95× |
-| Dog | WLOS TP53 mut1 | Somatic | `DLA-88*501:01` | `NSFEVCVCA` (`NSFEVRVCA`) | 8,572.35 | 0.0017 | — | — | 0.89× |
-| Dog | WLOS TP53 mut2 | Somatic | `DLA-88*034:01` | `KTYQGNYGF` (`KTYQGSYGF`) | 129.26 | 0.6579 | — | — | 1.19× |
+| Mouse | OVA 257 | Model | `H2-K*b` | `SIINFEKL` | 26.80 | 0.9036 | — | — | — |
+| Mouse | B16 Phip T441N | Somatic | `H2-K*b` | `VIHAVNNM` (`VIHAVTNM`) | 470.34 | 0.2370 | — | — | 0.52× |
+| Mouse | B16 Wdr13 S460I | Somatic | `H2-D*b` | `SAPVLDVIV` (`SAPVLDVSV`) | 1,233.88 | 0.5373 | — | — | 0.62× |
+| Dog | WLOS TP53 mut1 | Somatic | `DLA-88*501:01` | `NSFEVCVCA` (`NSFEVRVCA`) | 8,572.35 | 0.0017 | — | — | 1.10× |
+| Dog | WLOS TP53 mut2 | Somatic | `DLA-88*034:01` | `KTYQGNYGF` (`KTYQGSYGF`) | 129.26 | 0.6579 | — | — | 0.72× |
 
 ---
 
@@ -114,9 +114,9 @@ Module 1 evaluated 15 viral, somatic, and CTA epitopes across human (HLA), mouse
 
 Module 2 tested variant translation with Varcode 14.7.0 on GRCh38 (Ensembl 93) across five somatic hotspots (*KRAS* G12D/G12V, *BRAF* V600E, *TP53* R175H, *PIK3CA* H1047R), two COLO829 melanoma *cis* CC>TT dinucleotide loci (*PTBP3* and *KATNA1*), and a synthetic complete-CDS nonsense-mediated decay (NMD) transcript.
 
-![Figure 3](assets/technical-report/figures/fig3_phasing_and_policies.svg)
+![Figure 4](assets/technical-report/figures/fig4_cis_mnv_phasing.svg)
 
-<p class="figure-caption"><strong>Figure 3. Phased cis-MNV collapse and ranking-rule comparisons (Modules 2 &amp; 3).</strong> <strong>A</strong>, Unique mutant 9-mers produced at COLO829 melanoma <em>cis</em> dinucleotide loci (<em>PTBP3</em> and <em>KATNA1</em>) without phasing versus with <code>collapse_cis=True</code>, showing elimination of 18/18 ghost 9-mers in <em>PTBP3</em> and 9/18 in <em>KATNA1</em>. <strong>B</strong>, Candidate rank trajectories across seven peptides evaluated on the same prediction table under three <code>SelectionPolicy</code> definitions.</p>
+<p class="figure-caption"><strong>Figure 4. Eliminating ghost peptides by phasing cis dinucleotide variants in COLO829 (Module 2).</strong> Unique mutant 9-mers generated at <em>PTBP3</em> and <em>KATNA1</em> without phasing versus with <code>collapse_cis=True</code>, showing removal of 18/18 single-SNV ghost 9-mers in <em>PTBP3</em> (<code>p.P43L + p.P43S</code> &rarr; <code>p.P43F</code>) and 9/18 in <em>KATNA1</em> (<code>p.P241L + p.P241S</code> &rarr; <code>p.P241L</code>).</p>
 
 ### Findings
 
@@ -160,6 +160,10 @@ A `SelectionPolicy` bundles filter expressions, a scoring formula, sort directio
 - **`multi-modal-clean`:** Combined presentation, `peptide_view(foreignness.score)`, `peptide_view(processing.score)`, a `-0.15 * column(cysteine_count)` penalty, and a C-terminal eligibility rule (`column(difficult_cterm) == 0`). Top ranks were `#1 GILGFVFTL (0.7605)`, `#2 EMKEKFKKI (0.7555)`, and `#3 RAHYNIVTF (0.6885)`, while `CYCWEAKCP` dropped to `#7 (-0.3250)` and was marked ineligible. Comparing `affinity-only` against `multi-modal-clean` via `compare_policy_evaluations()` recorded 16 occurrence-level rank or score changes.
 - **Disk round-trip and replay:** Writing evaluated tables via `to_tsv()` and `to_csv()` and reloading via `replay_selection_policy()` reproduced every score and rank exactly without calling any predictor. Pivoting `to_wide().to_long()` also preserved list and dict annotation columns.
 
+![Figure 5](assets/technical-report/figures/fig5_ranking_policies.svg)
+
+<p class="figure-caption"><strong>Figure 5. Candidate rank changes under three scoring policies evaluated on the same prediction table (Module 3).</strong> Adding eluted-ligand presentation, foreignness, antigen processing, and synthesis-feasibility checks moves <code>GILGFVFTL</code> (Flu M1) and <code>EMKEKFKKI</code> (ARHGAP5 T437I) to ranks #1 and #2 while dropping the high-cysteine, C-terminal proline decoy (<code>CYCWEAKCP</code>) from #2 to #7 and marking it ineligible.</p>
+
 ---
 
 *Results*
@@ -168,9 +172,9 @@ A `SelectionPolicy` bundles filter expressions, a scoring formula, sort directio
 
 Binary proteome subtraction removes clinically useful CTAs (`PRAME`, `MAGEA4`, `CTAG1B`), while whitelisting CTA gene symbols ignores shared peptides encoded by paralogs or normal-tissue proteins. `SelfProteome.from_oncoref_bundle()` instead indexes a verified offline OncoRef sequence bundle and retains every matching protein origin together with its safety role (`exclude`, `review`, or `allow`).
 
-![Figure 4](assets/technical-report/figures/fig4_oncoref_self_proteome.svg)
+![Figure 6](assets/technical-report/figures/fig6_oncoref_self_proteome.svg)
 
-<p class="figure-caption"><strong>Figure 4. Exact 9-mer matches across the 12,107,129-peptide human OncoRef bundle by safety role (Module 4).</strong> Viral and somatic neoantigens have zero matches; unsafe normal-tissue epitopes (<em>TTN</em>, <em>ERBB2</em>, <em>ALB</em>) match under all scopes; safe CTAs (<code>MAGEA4</code>, <code>CTAG1B</code>) have zero precautionary hits; and <code>PRAME 435</code> (<code>NLTHVLYPV</code>) exposes four <code>review</code> origins from a paralogous locus (<code>ENSG00000275013</code>) alongside five <code>allow</code> origins from <em>PRAME</em>.</p>
+<p class="figure-caption"><strong>Figure 6. Exact 9-mer matches across the 12,107,129-peptide human OncoRef bundle by safety role (Module 4).</strong> Viral and somatic neoantigens have zero matches; unsafe normal-tissue epitopes (<em>TTN</em>, <em>ERBB2</em>, <em>ALB</em>) match under all scopes; safe CTAs (<code>MAGEA4</code>, <code>CTAG1B</code>) have zero precautionary hits; and <code>PRAME 435</code> (<code>NLTHVLYPV</code>) exposes four <code>review</code> origins from a paralogous locus (<code>ENSG00000275013</code>) alongside five <code>allow</code> origins from <em>PRAME</em>.</p>
 
 ### Findings on the 12.1M-Peptide Human OncoRef Bundle
 
@@ -203,11 +207,7 @@ Loading the current human OncoRef bundle (12,107,129 unique 9-mers; 539.4 s sing
 
 ## Caching and Peptide Properties
 
-Module 5 measured two runtime paths used heavily during iterative ranking and downstream vaccine scoring: replaying stored predictions via `CachedPredictor` and computing sequence-derived peptide properties via `peptide_properties()`.
-
-![Figure 5](assets/technical-report/figures/fig5_cache_and_scalar_perf.svg)
-
-<p class="figure-caption"><strong>Figure 5. Runtime for cached prediction replay and peptide property calculation (Module 5).</strong> <strong>A</strong>, Wall-clock time for scoring 20 30-aa protein windows across two HLA alleles (1,760 multi-kind rows) with live MHCflurry 2.5.38 versus <code>CachedPredictor</code>. <strong>B</strong>, Time per peptide (log scale) across 1,000 peptides (15 manufacturability properties) for single-row DataFrame calls, scalar <code>peptide_properties()</code>, and batched <code>add_peptide_properties()</code>.</p>
+Module 5 measured two runtime paths used heavily during iterative ranking and downstream vaccine scoring: replaying stored predictions via `CachedPredictor` and computing sequence-derived peptide properties via `peptide_properties()` (Table 5).
 
 ### Findings
 
@@ -284,7 +284,7 @@ Separating antigen representation, predictor execution, self-proteome annotation
 
 ### Reproducible Benchmark Script
 
-All measurements and SVG figures in this report are produced by [`examples/technical-report/run_benchmarks.py`](https://github.com/openvax/topiary/blob/master/examples/technical-report/run_benchmarks.py), writing JSON results to [`examples/technical-report/benchmark_results.json`](https://github.com/openvax/topiary/blob/master/examples/technical-report/benchmark_results.json) and five vector SVGs to `docs/assets/technical-report/figures/fig{1..5}_*.svg`. An `--offline-smoke` flag runs all five modules and figure generators with `RandomBindingPredictor` and a compact verified synthetic OncoRef bundle for CI (`tests/test_technical_report_benchmarks.py`).
+All measurements and SVG figures in this report are produced by [`examples/technical-report/run_benchmarks.py`](https://github.com/openvax/topiary/blob/master/examples/technical-report/run_benchmarks.py), writing JSON results to [`examples/technical-report/benchmark_results.json`](https://github.com/openvax/topiary/blob/master/examples/technical-report/benchmark_results.json) and six single-panel vector SVGs to `docs/assets/technical-report/figures/fig{1..6}_*.svg`. An `--offline-smoke` flag runs all five modules and figure generators with `RandomBindingPredictor` and a compact verified synthetic OncoRef bundle for CI (`tests/test_technical_report_benchmarks.py`).
 
 ### Benchmark Modules
 

@@ -31,15 +31,19 @@ Topiary is the epitope prediction and ranking package in the OpenVax ecosystem. 
 
 Topiary organizes epitope analysis into four steps: reading antigen inputs into `ProteinFragment` records, running or replaying MHC predictors, annotating self-proteome matches and peptide properties, and filtering or ranking candidates into a `TopiaryResult` table (Fig. 1). Allele names are parsed with `mhcgnomes` rather than string prefixes, so human (HLA), mouse (H2), dog (DLA), and non-human primate alleles follow the same code path. Every prediction kind carries an explicit MHC scope (`single_allele`, `haplotype`, or `none`) so allele-free scores such as antigen processing or foreignness combine cleanly with per-allele binding scores.
 
-![Figure 1](figures/fig1_topiary_architecture.pdf)
+![Figure 1](figures/fig1_workflow.pdf)
 
 *Figure 1. Overview of the Topiary workflow. Variants, tumor RNA assemblies, protein sequences, or external reports (pVACseq, LENS, Exacto) are translated into candidate peptides, scored with MHC predictors, annotated against the reference proteome and with sequence properties, and filtered or ranked into TSV, CSV, or HTML tables.*
 
-To verify multi-predictor scoring, cross-species allele handling, and wild-type contrast, we scored 15 viral, somatic, and CTA epitopes across human (HLA), mouse (H2), and dog (DLA) alleles with NetMHCpan 4.2c and MHCflurry 2.5.38 (Fig. 2, Table 1). Both predictors agreed on canonical strong binders such as Influenza M1 `GILGFVFTL` (10.68 nM NetMHCpan vs. 25.84 nM MHCflurry on `HLA-A*02:01`), CMV pp65 `TPRVTGGGAM` (4.74 vs. 14.43 nM on `HLA-B*07:02`), and `PRAME 435` `NLTHVLYPV` (6.66 vs. 13.73 nM). They diverged sharply on two clinically relevant non-canonical binders: *KRAS* G12D / `HLA-C*08:02` (`GADGVGKSA`) [6] scored 108.83 nM under MHCflurry (33.7× tighter than wild-type `GAGGVGKSA` at 3,672.09 nM) versus 5,398.34 nM under NetMHCpan (5.89× tighter than wild-type), and NY-ESO-1 (`CTAG1B 157`, `SLLMWITQC`) scored 375.32 nM under MHCflurry versus 4,321.97 nM under NetMHCpan. On `ARHGAP5 T437I` (`EMKEKFKKI`, `HLA-B*08:01`), NetMHCpan predicted a 10.45× mutant-over-wild-type affinity gain (82.47 vs. 861.80 nM). In mouse and dog, the same pipeline scored OVA `SIINFEKL` (26.80 nM on `H2-K*b`), B16 `Phip T441N` (470.34 nM on `H2-K*b`), and canine osteosarcoma *TP53* `KTYQGNYGF` (129.26 nM, 0.018% rank, EL 0.6579 on `DLA-88*034:01`). Filtering with Python expressions (`Affinity <= 500`, `wt.Affinity.value > Affinity.value`) and their string equivalents produced identical tables across all 19 supported prediction kinds.
+To verify multi-predictor scoring, cross-species allele handling, and wild-type contrast, we scored 15 viral, somatic, and CTA epitopes across human (HLA), mouse (H2), and dog (DLA) alleles with NetMHCpan 4.2c and MHCflurry 2.5.38 (Figs. 2 and 3, Table 1). Both predictors agreed on canonical strong binders such as Influenza M1 `GILGFVFTL` (10.68 nM NetMHCpan vs. 25.84 nM MHCflurry on `HLA-A*02:01`), CMV pp65 `TPRVTGGGAM` (4.74 vs. 14.43 nM on `HLA-B*07:02`), and `PRAME 435` `NLTHVLYPV` (6.66 vs. 13.73 nM). They diverged sharply on two clinically relevant non-canonical binders: *KRAS* G12D / `HLA-C*08:02` (`GADGVGKSA`) [6] scored 108.83 nM under MHCflurry (33.7× tighter than wild-type `GAGGVGKSA` at 3,672.09 nM) versus 5,398.34 nM under NetMHCpan (5.89× tighter than wild-type), and NY-ESO-1 (`CTAG1B 157`, `SLLMWITQC`) scored 375.32 nM under MHCflurry versus 4,321.97 nM under NetMHCpan. On `ARHGAP5 T437I` (`EMKEKFKKI`, `HLA-B*08:01`), NetMHCpan predicted a 10.45× mutant-over-wild-type affinity gain (82.47 vs. 861.80 nM). In mouse and dog, the same pipeline scored OVA `SIINFEKL` (26.80 nM on `H2-K*b`), B16 `Phip T441N` (470.34 nM on `H2-K*b`), and canine osteosarcoma *TP53* `KTYQGNYGF` (129.26 nM, 0.018% rank, EL 0.6579 on `DLA-88*034:01`). Filtering with Python expressions (`Affinity <= 500`, `wt.Affinity.value > Affinity.value`) and their string equivalents produced identical tables across all 19 supported prediction kinds.
 
-![Figure 2](figures/fig2_multipredictor_multispecies.pdf)
+![Figure 2](figures/fig2_species_affinity.pdf)
 
-*Figure 2. Multi-species binding affinity and mutant-versus-wild-type contrast. (A) NetMHCpan 4.2c IC50 (nM, log scale) across 15 human (HLA), mouse (H2), and dog (DLA) epitopes, with 50 nM and 500 nM reference lines. (B) Paired mutant (`affinity.value`) and wild-type (`wt.affinity.value`) IC50 values for the eight somatic epitopes.*
+*Figure 2. Predicted MHC binding affinity grouped by species and colored by antigen source. NetMHCpan 4.2c IC50 (nM, log scale; 50 nM and 500 nM reference lines) across 15 epitopes in human (HLA), mouse (H2), and dog (DLA), with colors indicating viral/model antigens, somatic mutations, or cancer-testis antigens.*
+
+![Figure 3](figures/fig3_mutant_vs_wt.pdf)
+
+*Figure 3. Paired mutant versus wild-type MHC binding affinity across the eight somatic epitopes. Open circles show wild-type IC50 and filled circles show mutant IC50 (NetMHCpan 4.2c); pairs with at least 1.5x tighter mutant binding (`ARHGAP5 T437I`, 10.45x; `KRAS G12D`/`HLA-C*08:02`, 5.89x) are highlighted in teal.*
 
 **Table 1.** Predicted MHC binding affinity for representative human, mouse, and canine epitopes (NetMHCpan 4.2c and MHCflurry 2.5.38).
 
@@ -47,36 +51,40 @@ To verify multi-predictor scoring, cross-species allele handling, and wild-type 
 |---|---|---|---|---:|---:|---:|
 | Human | Flu M1 (Viral) | `HLA-A*02:01` | `GILGFVFTL` | 10.68 | 25.84 | — |
 | Human | CMV pp65 (Viral) | `HLA-B*07:02` | `TPRVTGGGAM` | 4.74 | 14.43 | — |
-| Human | KRAS G12D | `HLA-A*11:01` | `VVGADGVGK` | 426.56 | 126.93 | 0.63× |
+| Human | KRAS G12D | `HLA-A*11:01` | `VVGADGVGK` | 426.56 | 126.93 | 0.60× |
 | Human | KRAS G12D (C08) | `HLA-C*08:02` | `GADGVGKSA` | 5,398.34 | 108.83 | 5.89× (33.7× MF) |
 | Human | ARHGAP5 T437I | `HLA-B*08:01` | `EMKEKFKKI` | 82.47 | 54.04 | 10.45× |
 | Human | PRAME 435 (CTA) | `HLA-A*02:01` | `NLTHVLYPV` | 6.66 | 13.73 | — |
 | Human | CTAG1B 157 (CTA) | `HLA-A*02:01` | `SLLMWITQC` | 4,321.97 | 375.32 | — |
-| Mouse | OVA 257 | `H2-K*b` | `SIINFEKL` | 26.80 | — | — |
-| Mouse | B16 Phip T441N | `H2-K*b` | `VIHAVNNM` | 470.34 | — | 0.94× |
-| Dog | WLOS TP53 mut2 | `DLA-88*034:01` | `KTYQGNYGF` | 129.26 | — | 1.19× |
+| Mouse | OVA 257 (Model) | `H2-K*b` | `SIINFEKL` | 26.80 | — | — |
+| Mouse | B16 Phip T441N | `H2-K*b` | `VIHAVNNM` | 470.34 | — | 0.52× |
+| Dog | WLOS TP53 mut2 | `DLA-88*034:01` | `KTYQGNYGF` | 129.26 | — | 0.72× |
 
 *The full 15-epitope table (including BRAF V600E, HPV16 E7, MAGEA4 230, B16 Wdr13 S460I, and WLOS TP53 mut1) is stored in `examples/technical-report/benchmark_results.json`.*
 
 ### Phased variants, external reports, and saved ranking rules
 
-To test variant translation, we ran Topiary with Varcode on GRCh38 (Ensembl 93) across five oncogenic hotspots (*KRAS* G12D/G12V, *BRAF* V600E, *TP53* R175H, *PIK3CA* H1047R), two COLO829 melanoma cis CC>TT dinucleotide loci (*PTBP3* and *KATNA1*), and a synthetic complete-CDS nonsense-mediated decay (NMD) transcript (Fig. 3A). Without phasing, COLO829 *PTBP3* (`chr9:112292241 G>A` and `chr9:112292242 G>A`) yielded two separate single-SNV proteins (`p.P43L` and `p.P43S`) and 18 mutant 9-mers, none of which exist in the actual tumor sequence. Turning on `collapse_cis=True` produced the single joint effect (`p.P43F`, 9 unique 9-mers), removing all 18 ghost peptides. On COLO829 *KATNA1* (`chr6:147463684 G>A` and `chr6:147463685 G>A`), phasing collapsed two fragments (`p.P241L`, `p.P241S`, 18 9-mers) into one (`p.P241L`, 9 9-mers), removing 9 ghost peptides. When a joint haplotype cannot be resolved, Topiary fails closed rather than falling back to superseded single-variant fragments. For transcripts annotated as NMD with a complete coding sequence, Topiary skips them by default (0 predictions) and recovers coding fragments (`p.A6V`, 6 predictions) when `annotate_noncanonical_coding=True` is set.
+To test variant translation, we ran Topiary with Varcode on GRCh38 (Ensembl 93) across five oncogenic hotspots (*KRAS* G12D/G12V, *BRAF* V600E, *TP53* R175H, *PIK3CA* H1047R), two COLO829 melanoma cis CC>TT dinucleotide loci (*PTBP3* and *KATNA1*), and a synthetic complete-CDS nonsense-mediated decay (NMD) transcript (Fig. 4). Without phasing, COLO829 *PTBP3* (`chr9:112292241 G>A` and `chr9:112292242 G>A`) yielded two separate single-SNV proteins (`p.P43L` and `p.P43S`) and 18 mutant 9-mers, none of which exist in the actual tumor sequence. Turning on `collapse_cis=True` produced the single joint effect (`p.P43F`, 9 unique 9-mers), removing all 18 ghost peptides. On COLO829 *KATNA1* (`chr6:147463684 G>A` and `chr6:147463685 G>A`), phasing collapsed two fragments (`p.P241L`, `p.P241S`, 18 9-mers) into one (`p.P241L`, 9 9-mers), removing 9 ghost peptides. When a joint haplotype cannot be resolved, Topiary fails closed rather than falling back to superseded single-variant fragments. For transcripts annotated as NMD with a complete coding sequence, Topiary skips them by default (0 predictions) and recovers coding fragments (`p.A6V`, 6 predictions) when `annotate_noncanonical_coding=True` is set.
+
+![Figure 4](figures/fig4_cis_mnv_phasing.pdf)
+
+*Figure 4. Eliminating ghost peptides by phasing cis dinucleotide variants in COLO829. Unique mutant 9-mers generated at `PTBP3` and `KATNA1` without phasing versus with `collapse_cis=True`, removing 18/18 ghost 9-mers in `PTBP3` and 9/18 in `KATNA1`.*
 
 Topiary also reads tables from external pipelines into the same `TopiaryResult` schema. On committed test fixtures, `read_pvacseq()` normalized both `all_epitopes` (8 rows) and `aggregated` (10 rows) formats, `read_lens()` auto-detected schema `v1.9` (29 rows across somatic, CTA, ERV, and viral sources), and `read_exacto()` imported 228 rows and 228 `ProteinFragment` records.
 
-Ranking configurations can be bundled into a `SelectionPolicy` containing filter rules, a scoring formula, optional eligibility checks, and pinned predictor versions. On a seven-peptide test panel that included a high-cysteine, poorly presented peptide ending in proline (`CYCWEAKCP`, IC50 22 nM, presentation 0.12), ranking by affinity alone placed `CYCWEAKCP` second, ahead of Influenza M1 (`GILGFVFTL`, fourth). Switching to a presentation-weighted score or a combined presentation, foreignness, processing, and synthesis-feasibility policy promoted `GILGFVFTL` (#1) and `EMKEKFKKI` (#2) while dropping `CYCWEAKCP` to last place and marking it ineligible (Fig. 3B, Supplementary Table S1). Saving evaluated results to TSV or CSV embeds the policy definition and its SHA-256 digest in file headers; reloading with `replay_selection_policy()` reproduced every score and rank identically without calling any predictor.
+Ranking configurations can be bundled into a `SelectionPolicy` containing filter rules, a scoring formula, optional eligibility checks, and pinned predictor versions. On a seven-peptide test panel that included a high-cysteine, poorly presented peptide ending in proline (`CYCWEAKCP`, IC50 22 nM, presentation 0.12), ranking by affinity alone placed `CYCWEAKCP` second, ahead of Influenza M1 (`GILGFVFTL`, fourth). Switching to a presentation-weighted score or a combined presentation, foreignness, processing, and synthesis-feasibility policy promoted `GILGFVFTL` (#1) and `EMKEKFKKI` (#2) while dropping `CYCWEAKCP` to last place and marking it ineligible (Fig. 5, Supplementary Table S1). Saving evaluated results to TSV or CSV embeds the policy definition and its SHA-256 digest in file headers; reloading with `replay_selection_policy()` reproduced every score and rank identically without calling any predictor.
 
-![Figure 3](figures/fig3_phasing_and_policies.pdf)
+![Figure 5](figures/fig5_ranking_policies.pdf)
 
-*Figure 3. Phased variant collapse and ranking-rule comparisons. (A) Unique mutant 9-mers at COLO829 melanoma cis dinucleotide loci (*PTBP3* and *KATNA1*) without phasing versus with `collapse_cis=True`, showing elimination of 18/18 and 9/18 single-SNV ghost 9-mers. (B) Rank changes across seven peptides evaluated on the same prediction table under three `SelectionPolicy` definitions.*
+*Figure 5. Candidate rank changes under three `SelectionPolicy` definitions evaluated on the same prediction table. Incorporating presentation, foreignness, processing, and synthesis checks moves `GILGFVFTL` and `EMKEKFKKI` to the top two ranks while demoting `CYCWEAKCP` to last place and marking it ineligible.*
 
 ### Self-proteome annotation
 
-Rather than deleting any peptide that matches a reference human protein, `SelfProteome.from_oncoref_bundle()` indexes a verified offline OncoRef sequence bundle and records every matching protein origin together with its safety role (`exclude`, `review`, or `allow`). We indexed the full human OncoRef bundle (12,107,129 unique 9-mers; 539 s single-core cold build) and queried 10 epitopes under three role scopes: `exclude` only (unsafe normal tissues), `exclude + review` (the precautionary default), and all human proteins (Fig. 4, Table 2).
+Rather than deleting any peptide that matches a reference human protein, `SelfProteome.from_oncoref_bundle()` indexes a verified offline OncoRef sequence bundle and records every matching protein origin together with its safety role (`exclude`, `review`, or `allow`). We indexed the full human OncoRef bundle (12,107,129 unique 9-mers; 539 s single-core cold build) and queried 10 epitopes under three role scopes: `exclude` only (unsafe normal tissues), `exclude + review` (the precautionary default), and all human proteins (Fig. 6, Table 2).
 
-![Figure 4](figures/fig4_oncoref_self_proteome.pdf)
+![Figure 6](figures/fig6_oncoref_self_proteome.pdf)
 
-*Figure 4. Exact 9-mer matches across the 12.1M-peptide human OncoRef bundle under three role scopes. Viral and somatic epitopes have zero matches; unsafe normal-tissue epitopes (*TTN*, *ERBB2*, *ALB*) are flagged under all scopes; safe CTAs (`MAGEA4`, `CTAG1B`) have zero precautionary hits; and `PRAME 435` (`NLTHVLYPV`) surfaces four `review` matches from a paralogous locus (`ENSG00000275013`) alongside five `allow` matches from *PRAME*.*
+*Figure 6. Exact 9-mer matches across the 12.1M-peptide human OncoRef bundle under three role scopes. Viral and somatic epitopes have zero matches; unsafe normal-tissue epitopes (*TTN*, *ERBB2*, *ALB*) are flagged under all scopes; safe CTAs (`MAGEA4`, `CTAG1B`) have zero precautionary hits; and `PRAME 435` (`NLTHVLYPV`) surfaces four `review` matches from a paralogous locus (`ENSG00000275013`) alongside five `allow` matches from *PRAME*.*
 
 Viral (`GILGFVFTL`, `RAHYNIVTF`) and somatic (`VVGADGVGK`, `EMKEKFKKI`) epitopes had zero matches. Unsafe normal-tissue epitopes, including cardiac *TTN* (`ESDPIVAQY`, 12 origins) [7], *ERBB2* E75 (`KIFGSLAFL`, 21 origins), and liver *ALB* (`LVNEVTEFA`, 48 origins), were flagged under every scope. Two clean CTAs, `MAGEA4 230` (`KVLEHVVRV`, 29 `allow` origins across 2 genes) and `CTAG1B 157` (`SLLMWITQC`, 3 `allow` origins across 3 genes), had zero precautionary hits while remaining visible when querying the full proteome for central-tolerance analysis.
 
@@ -98,13 +106,9 @@ By contrast, `PRAME 435` (`NLTHVLYPV`) matched 9 origins across 2 genes: 5 `allo
 
 ### Prediction caching and peptide properties
 
-Re-running ranking rules or overlapping protein windows should not require re-calling neural MHC predictors, but naive caches easily mix incompatible predictor versions or flanking contexts. Topiary's `CachedPredictor` keys stored predictions on peptide sequence, allele, kind, flanking residues, chemical modifications, and predictor `(name, version)`, and rejects conflicting values for the same key. On 20 random 30-aa protein windows scored across two HLA alleles (1,760 multi-kind rows), `CachedPredictor` returned all rows in 158.7 ms versus 1,107.8 ms for already-warmed live MHCflurry 2.5.38 (7.0× faster), while catching 2/2 injected conflicting rows (Fig. 5A, Table 3).
+Re-running ranking rules or overlapping protein windows should not require re-calling neural MHC predictors, but naive caches easily mix incompatible predictor versions or flanking contexts. Topiary's `CachedPredictor` keys stored predictions on peptide sequence, allele, kind, flanking residues, chemical modifications, and predictor `(name, version)`, and rejects conflicting values for the same key. On 20 random 30-aa protein windows scored across two HLA alleles (1,760 multi-kind rows), `CachedPredictor` returned all rows in 158.7 ms versus 1,107.8 ms for already-warmed live MHCflurry 2.5.38 (7.0× faster), while catching 2/2 injected conflicting rows (Table 3).
 
-Topiary also implements 18 sequence-derived biophysical, synthesis-manufacturability, and TCR-facing descriptors [9-11] with no external dependencies, available as DataFrame columns (`add_peptide_properties()`) or directly on a single string (`peptide_properties()`). Across 1,000 random 8–25 aa peptides (15 manufacturability metrics), `peptide_properties()` ran in 15.3 µs per peptide (9.65 µs across all 18 properties), matching batched DataFrame throughput (11.1 µs/peptide) without DataFrame construction overhead when called inside per-candidate loops such as Vaxrank's vaccine scoring (Fig. 5B, Table 3). All 18 properties agreed exactly between scalar and DataFrame calls across 50 test peptides.
-
-![Figure 5](figures/fig5_cache_and_scalar_perf.pdf)
-
-*Figure 5. Runtime for cached prediction replay and peptide property calculation. (A) Wall-clock time for scoring 20 30-aa protein windows across two HLA alleles (1,760 multi-kind rows) with live MHCflurry 2.5.38 versus `CachedPredictor`. (B) Time per peptide (log scale) across 1,000 peptides (15 manufacturability properties) for single-row DataFrame calls, scalar `peptide_properties()`, and batched `add_peptide_properties()`.*
+Topiary also implements 18 sequence-derived biophysical, synthesis-manufacturability, and TCR-facing descriptors [9-11] with no external dependencies, available as DataFrame columns (`add_peptide_properties()`) or directly on a single string (`peptide_properties()`). Across 1,000 random 8–25 aa peptides (15 manufacturability metrics), `peptide_properties()` ran in 15.3 µs per peptide (9.65 µs across all 18 properties), matching batched DataFrame throughput (11.1 µs/peptide) without DataFrame construction overhead when called inside per-candidate loops such as Vaxrank's vaccine scoring (Table 3). All 18 properties agreed exactly between scalar and DataFrame calls across 50 test peptides.
 
 **Table 3.** Runtime benchmarks for `CachedPredictor` and `peptide_properties()`.
 
@@ -151,7 +155,7 @@ Building an in-memory 9-mer index over all 12.1M human OncoRef peptides currentl
 
 ### Software versions
 
-Topiary (`v5.129.4`) runs on Python 3.11+ with `pandas 3.x` under the Apache-2.0 license (`https://github.com/openvax/topiary`). Live benchmarks used `mhctools 4.15.1`, `mhcgnomes 3.103.6`, `mhcflurry 2.5.38`, `NetMHCpan 4.2c`, `varcode 14.7.0`, `pyensembl 2.44.7` (GRCh38 Ensembl 93), `isovar 1.107.9`, `oncoref 1.65.0`, `weirdo 2.9.5`, `pandas 3.1.2`, and `numpy 2.5.5`.
+Topiary (`v5.129.5`) runs on Python 3.11+ with `pandas 3.x` under the Apache-2.0 license (`https://github.com/openvax/topiary`). Live benchmarks used `mhctools 4.15.1`, `mhcgnomes 3.103.6`, `mhcflurry 2.5.38`, `NetMHCpan 4.2c`, `varcode 14.7.0`, `pyensembl 2.44.7` (GRCh38 Ensembl 93), `isovar 1.107.9`, `oncoref 1.65.0`, `weirdo 2.9.5`, `pandas 3.1.2`, and `numpy 2.5.5`.
 
 ### Reproducibility
 
