@@ -176,6 +176,8 @@ class CachedPredictor:
             self.predictor_version = None
             self._index: dict[tuple, int] = {}
             self._prefix_index: dict[tuple, list[int]] = {}
+            self._records: list[dict[Any, Any]] | None = None
+            self._alleles_cache: list[str] | None = None
             return
 
         self._df = self._normalize(df)
@@ -194,6 +196,8 @@ class CachedPredictor:
         self.prediction_method_name, self.predictor_version = \
             self._unique_version_pair(self._df)
         self._index, self._prefix_index = self._build_index(self._df)
+        self._records = None
+        self._alleles_cache = None
 
     # --- normalization + invariants ---------------------------------
 
@@ -652,7 +656,9 @@ class CachedPredictor:
         return tuple(self.kind_support())
 
     def _cache_alleles(self):
-        return sorted(set(self._df["allele"].unique().tolist()))
+        if self._alleles_cache is None:
+            self._alleles_cache = sorted(set(self._df["allele"].unique().tolist()))
+        return self._alleles_cache
 
     @staticmethod
     def _row_mhc_scope(row):
@@ -782,7 +788,11 @@ class CachedPredictor:
         row_positions = self._prefix_index.get(prefix, [])
         if not row_positions:
             return []
-        return self._df.iloc[row_positions].to_dict("records")
+        records = self._records
+        if records is None:
+            records = self._df.to_dict("records")
+            self._records = records
+        return [dict(records[pos]) for pos in row_positions]
 
     def _cache_kinds(self):
         """Distinct kinds present in the cache, sorted.
@@ -994,6 +1004,8 @@ class CachedPredictor:
                 if not novel.empty:
                     self._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
                     self._index, self._prefix_index = self._build_index(self._df)
+                    self._records = None
+                    self._alleles_cache = None
             output, missing = lookup()
         if missing:
             raise CachedPredictorCoverageError(
@@ -1164,6 +1176,8 @@ class CachedPredictor:
             for row, key in zip(normalized.to_dict("records"), self._row_keys_from_frame(normalized))]]
         trial._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
         trial._index, trial._prefix_index = self._build_index(trial._df)
+        trial._records = None
+        trial._alleles_cache = None
         result, remaining, remaining_counts = trial._scan_cached_occurrences(positions, name_to_sequence)
         actual = {_coverage_key(row, row["source_sequence_name"], row["offset"]) for row in result}
         _raise_on_uncovered_occurrences(result, remaining, remaining_counts)
@@ -1182,6 +1196,7 @@ class CachedPredictor:
                                for column in measurements) for old in original[key]):
                     raise ValueError("Protein fallback conflicts with an existing occurrence prediction")
         self._df, self._index, self._prefix_index = trial._df, trial._index, trial._prefix_index
+        self._records, self._alleles_cache = trial._records, trial._alleles_cache
         self.prediction_method_name, self.predictor_version = trial.prediction_method_name, trial.predictor_version
         return pd.DataFrame(result, columns=list(PROTEIN_SCAN_COLUMNS))
 
@@ -1312,6 +1327,8 @@ class CachedPredictor:
                 [self._df, novel_rows], ignore_index=True,
             )
         self._index, self._prefix_index = self._build_index(self._df)
+        self._records = None
+        self._alleles_cache = None
 
     @staticmethod
     def _conform_predictor_output(df: pd.DataFrame) -> pd.DataFrame:

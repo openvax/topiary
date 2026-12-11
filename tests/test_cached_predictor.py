@@ -1308,3 +1308,33 @@ def test_predictions_to_dataframe_preserves_typed_quantities():
     assert aff["measurement_context"]["unit"] == "nM"
     assert aff["value"] == 120.0
     assert aff["affinity"] == 120.0
+
+
+def test_lookup_record_cache_isolation_and_fallback_invalidation():
+    """Regression for #679: cached record dicts must not leak caller mutations
+    and must invalidate cleanly when fallback merges new rows."""
+    seed = _df([_row(peptide="SIINFEKLA", affinity=120.0)])
+
+    class _StubFallback:
+        alleles = ["HLA-A*02:01"]
+        default_peptide_lengths = [9]
+
+        def predict_peptides_dataframe(self, peptides):
+            return _df([_row(peptide=p, affinity=45.0) for p in peptides])
+
+    cache = CachedPredictor(seed, fallback=_StubFallback())
+    first = cache._lookup_by_prefix("SIINFEKLA", "HLA-A*02:01", 9)
+    assert len(first) == 1
+    assert first[0]["affinity"] == 120.0
+    # Mutating a returned dict must not corrupt the cached record snapshot.
+    first[0]["affinity"] = -1.0
+    second = cache._lookup_by_prefix("SIINFEKLA", "HLA-A*02:01", 9)
+    assert second[0]["affinity"] == 120.0
+
+    # Fallback merge must invalidate _records and _alleles_cache so newly
+    # resolved peptides are immediately visible on subsequent lookups.
+    out = cache.predict_peptides_dataframe(["SIINFEKLA", "GILGFVFTL"])
+    assert set(out["peptide"]) == {"SIINFEKLA", "GILGFVFTL"}
+    merged = cache._lookup_by_prefix("GILGFVFTL", "HLA-A*02:01", 9)
+    assert len(merged) == 1
+    assert merged[0]["affinity"] == 45.0
