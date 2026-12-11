@@ -99,7 +99,7 @@
 \noindent\textit{\fontsize{10.4}{13.8}\selectfont\color{muted}Unified variant-to-epitope scoring, a 19-kind ranking DSL, and offline OncoRef cross-reactivity auditing across human, murine, and canine cohorts}\par\vspace{7pt}
 \noindent\textsf{\textbf{\fontsize{9.5}{13}\selectfont\color{ink}Alex Rubinsteyn*, Tavi Nathanson, Julia Kodysh, B. Arman Aksoy, Tim O'Donnell, Jeff Hammerbacher}}\par\vspace{2pt}
 \noindent\textit{\fontsize{8.5}{11.6}\selectfont\color{muted}OpenVax; Personalized Immunotherapy Research Lab (PIRL), Lineberger Comprehensive Cancer Center, University of North Carolina at Chapel Hill, Chapel Hill, NC, USA $\cdot$ *Correspondence: alex.rubinsteyn@unc.edu}\par\vspace{5pt}
-\noindent\textsf{\fontsize{8.0}{10.5}\selectfont\color{muted}Topiary v5.129.1 $\cdot$ December 2026 $\cdot$ Code \& reproducible benchmarks: \href{https://github.com/openvax/topiary}{github.com/openvax/topiary}}\par\vspace{6pt}
+\noindent\textsf{\fontsize{8.0}{10.5}\selectfont\color{muted}Topiary v5.129.3 $\cdot$ December 2026 $\cdot$ Code \& reproducible benchmarks: \href{https://github.com/openvax/topiary}{github.com/openvax/topiary}}\par\vspace{6pt}
 }
 \noindent\textcolor{ink}{\rule{\textwidth}{0.65pt}}\par\vspace{10pt}
 
@@ -128,13 +128,13 @@ Computational selection of peptide epitopes for cancer vaccines, T-cell receptor
 
 \section*{Introduction}
 
-Personalized cancer immunotherapy, off-the-shelf tumor-associated antigen vaccines, and comparative veterinary oncology depend on prioritizing short peptides presented by major histocompatibility complex (MHC) molecules [1-3]. Although individual predictors for peptide-MHC binding affinity, eluted-ligand presentation, antigen processing, and foreignness have matured substantially, end-to-end epitope prioritization remains brittle whenever heterogeneous tools must be composed into an auditable workflow [\hyperlink{ref-4}{4}, \hyperlink{ref-5}{5}].
+Personalized cancer immunotherapy, off-the-shelf tumor-associated antigen vaccines, and comparative veterinary oncology depend on prioritizing short peptides presented by major histocompatibility complex (MHC) molecules [1-3]. Consortium benchmarking by TESLA [\hyperlink{ref-12}{12}] demonstrated that T-cell immunogenicity is jointly governed by pMHC binding affinity, complex stability [\hyperlink{ref-24}{24}], tumor expression, differential mutant-versus-wild-type binding (agretopicity / DAI) [\hyperlink{ref-20}{20}], and pathogen similarity (foreignness) [\hyperlink{ref-21}{21}]—while simultaneously revealing wide discordance across predictors such as NetMHCpan [\hyperlink{ref-3}{3}], MHCflurry [\hyperlink{ref-2}{2}], MixMHCpred [\hyperlink{ref-25}{25}], PRIME [\hyperlink{ref-26}{26}], BigMHC [\hyperlink{ref-27}{27}], and proteasomal cleavage models [\hyperlink{ref-28}{28}]. Although end-to-end pipelines and feature annotators including pVACtools [\hyperlink{ref-4}{4}], LENS [\hyperlink{ref-5}{5}], NeoFox [\hyperlink{ref-14}{14}], antigen.garnish [\hyperlink{ref-15}{15}], MuPeXI [\hyperlink{ref-16}{16}], NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}] address parts of this workflow, composing heterogeneous tools into an auditable, multi-species prioritization pass remains brittle.
 
 
-Four recurring failure modes motivate Topiary's architecture. First, somatic variant callers emit adjacent cis multi-nucleotide variants (MNVs) such as UV-induced CC>TT dinucleotide substitutions as separate VCF records; translating each SNV independently emits nonexistent "ghost" mutant peptides while omitting the true joint translation. Second, multi-modal prediction tables mix per-allele affinity (\code{pMHC\_\allowbreak{}affinity}), genotype-level presentation (\code{pMHC\_\allowbreak{}presentation}), and allele-free readouts (\code{antigen\_\allowbreak{}processing}, \code{foreignness}, cleavage, pharmacokinetics); naive table joins either drop allele-free scores or erroneously broadcast missing-allele rows across every allele. Third, binary subtraction of the reference human proteome discards clinically actionable cancer-testis antigens (\code{PRAME}, \code{MAGEA4}, \code{CTAG1B}), whereas uncritical CTA whitelisting can overlook peptide sharing with somatic paralogs or vital-organ proteins associated with severe clinical toxicity [\hyperlink{ref-6}{6}, \hyperlink{ref-7}{7}]. Fourth, ranking formulas and threshold scripts drift silently across predictor versions unless scoring policies and provenance are serialized alongside predictions.
+Four recurring failure modes motivate Topiary's architecture. First, somatic variant callers emit adjacent cis multi-nucleotide variants (MNVs) such as UV-induced CC>TT dinucleotide substitutions as separate VCF records; translating each SNV independently misclassifies coding consequences [\hyperlink{ref-13}{13}], emitting nonexistent "ghost" mutant peptides while omitting the true joint translation. Second, multi-modal prediction tables mix per-allele affinity (\code{pMHC\_\allowbreak{}affinity}), genotype-level presentation (\code{pMHC\_\allowbreak{}presentation}), and allele-free readouts (\code{antigen\_\allowbreak{}processing}, \code{foreignness}, cleavage, pharmacokinetics); naive table joins either drop allele-free scores or erroneously broadcast missing-allele rows across every allele. Third, binary subtraction of the reference human proteome discards clinically actionable cancer-testis antigens (\code{PRAME}, \code{MAGEA4}, \code{CTAG1B}), whereas uncritical CTA whitelisting can overlook peptide sharing with somatic paralogs or vital-organ proteins associated with fatal clinical cross-reactivity—notably MAGE-A3 TCR cross-reactivity against cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}] and brain-expressed \textit{MAGE-A12} [\hyperlink{ref-23}{23}]. Fourth, ranking formulas and threshold scripts drift silently across predictor versions unless scoring policies and provenance are serialized alongside predictions.
 
 
-Topiary addresses these challenges as the central typed epitope-prediction and ranking engine of the OpenVax stack, bridging upstream sequence, variant, and reference-proteome packages (\code{pyensembl}, \code{varcode}, \code{isovar}, \code{mhctools}, \code{mhcgnomes}, \code{oncoref}, \code{weirdo}) with downstream vaccine design (\code{vaxrank}) [\hyperlink{ref-1}{1}]. Here we describe Topiary's design and evaluate five core capabilities on a reproducible benchmark suite (\code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}run\_\allowbreak{}benchmarks.\allowbreak{}py}).
+Topiary addresses these challenges as the central typed epitope-prediction and ranking engine of the OpenVax stack, bridging upstream sequence, variant, and reference-proteome packages (\code{pyensembl}, \code{varcode}, \code{isovar}, \code{mhctools}, \code{mhcgnomes}, \code{oncoref}, \code{weirdo}) with downstream vaccine design (\code{vaxrank}) [\hyperlink{ref-1}{1}]. Here we describe Topiary's design, contrast it with related epitope prioritization frameworks, and evaluate five core capabilities on a reproducible benchmark suite (\code{examples/\allowbreak{}technical-\allowbreak{}report/\allowbreak{}run\_\allowbreak{}benchmarks.\allowbreak{}py}).
 
 
 \sectionkicker{RESULTS}
@@ -283,8 +283,41 @@ Batched \code{add\_\allowbreak{}peptide\_\allowbreak{}properties()} & 1,000 pept
 
 \section*{Discussion}
 
-Topiary demonstrates that turning epitope prioritization from ad-hoc glue code into a typed, declarative system improves both scientific accuracy and operational reproducibility. Preserving full genomic origins and OncoRef safety roles rather than performing binary proteome subtraction directly resolves the tension between retaining therapeutic CTAs and catching shared paralog liabilities such as \code{PRAME 435} / \code{ENSG00000275013}. Similarly, fail-closed \textit{cis}-MNV collapse eliminates whole classes of nonexistent ghost peptides in UV-mutated tumors, while SHA-256-fingerprinted \code{SelectionPolicy} replay guarantees that archived clinical or cohort rankings remain reproducible even as underlying MHC predictors evolve.
+Topiary demonstrates that turning epitope prioritization from ad-hoc glue code into a typed, declarative system improves both scientific accuracy and operational reproducibility. Preserving full genomic origins and OncoRef safety roles rather than performing binary proteome subtraction directly resolves the tension between retaining therapeutic CTAs and catching shared paralog or vital-organ liabilities such as \code{PRAME 435} / \code{ENSG00000275013}, cardiac \textit{TTN} [\hyperlink{ref-7}{7}, \hyperlink{ref-22}{22}], or \textit{MAGE-A12} [\hyperlink{ref-23}{23}]. Similarly, fail-closed \textit{cis}-MNV collapse eliminates whole classes of nonexistent ghost peptides in UV-mutated tumors, while SHA-256-fingerprinted \code{SelectionPolicy} replay guarantees that archived clinical or cohort rankings remain reproducible even as underlying MHC predictors evolve.
 
+
+\subsection*{Comparison with Related Frameworks}
+
+Existing neoantigen tools span complementary architectural layers (Table 4). Nextflow orchestrators such as LENS [\hyperlink{ref-5}{5}] and NextNEOpi [\hyperlink{ref-17}{17}] excel at automating raw sequencing through HLA typing, variant calling, and multi-antigen discovery (including ERVs, fusions, and viral antigens in LENS), while pVACtools [\hyperlink{ref-4}{4}] provides a mature VEP-based clinical suite with proximal variant phasing and tiered reporting (\code{Pass}, \code{Relaxed}, \code{Low}), and IEDB-AR [\hyperlink{ref-19}{19}] offers interactive web/REST access to reference predictors. In the post-prediction annotation space, NeoFox [\hyperlink{ref-14}{14}] standardizes \textasciitilde{}16 literature features (binding, DAI [\hyperlink{ref-20}{20}], self-dissimilarity, pathogen recognition potential [\hyperlink{ref-21}{21}]) in Python, antigen.garnish [\hyperlink{ref-15}{15}] brings multi-predictor ensembles and IEDB foreignness to R, and MuPeXI [\hyperlink{ref-16}{16}] and Neopepsee [\hyperlink{ref-18}{18}] couple single-SNV sequence extraction to fixed priority or machine-learning scores.
+
+
+Topiary complements rather than replaces upstream workflow orchestrators and individual pMHC models [2, 3, 24-28]. Its distinct contribution is a composable Python library and CLI combining: (i) cross-pipeline ingestion (\code{read\_\allowbreak{}pvacseq}, \code{read\_\allowbreak{}lens}, \code{read\_\allowbreak{}exacto}) into one typed long/wide table; (ii) native cross-species MHC normalization via \code{mhcgnomes} (HLA, H2, DLA); (iii) a 19-kind Python/string ranking DSL with explicit \code{single\_\allowbreak{}allele} / \code{haplotype} / \code{none} projection and bit-exact SHA-256 \code{SelectionPolicy} replay; (iv) fail-closed \code{varcode 14.\allowbreak{}7} \textit{cis}-MNV collapse and opt-in noncanonical coding; and (v) non-destructive OncoRef role-aware self-proteome and MS presentation-tier auditing [\hyperlink{ref-8}{8}] paired with a version- and flank-locked \code{CachedPredictor}.
+
+
+\begin{table}[tbp]
+\centering
+\caption{Architectural comparison of Topiary with related neoantigen prioritization frameworks.}
+\label{tab:4}
+\vspace{2pt}
+{\scriptsize
+\renewcommand{\arraystretch}{1.20}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{\textsf{Framework}} & \textbf{\textsf{Primary Scope}} & \textbf{\textsf{Ranking \& Replay}} & \textbf{\textsf{Cross-Pipeline Input}} & \textbf{\textsf{Self-Proteome Safety}} & \textbf{\textsf{Species / Cache}} \\
+\midrule
+\textbf{Topiary} & Python library, DSL \& CLI & 19-kind AST/string DSL; SHA-256 bit-exact replay & Native (\code{pVACseq}, \code{LENS}, \code{Exacto}) & Non-destructive OncoRef roles + MS tiers & HLA/H2/DLA; version- \& flank-locked cache \\
+\textbf{pVACtools} [\hyperlink{ref-4}{4}] & Clinical VEP-to-epitope suite & Fixed threshold tiers (\code{Pass}/\code{Relaxed}) & pVACtools outputs & Reference match flag & Human-centered; no unified cache API \\
+\textbf{LENS} [\hyperlink{ref-5}{5}] & Multi-antigen Nextflow pipeline & Workflow tables \& annotations & LENS workflow & Reference filtering & Human HLA; Nextflow task cache \\
+\textbf{NeoFox} [\hyperlink{ref-14}{14}] & Python feature annotator & Fixed \textasciitilde{}16 literature features & Tabular neoantigens & Self-dissimilarity \& foreignness & Human HLA; no cache API \\
+\textbf{antigen.garnish} [\hyperlink{ref-15}{15}] & Multi-predictor R package & Ensemble + foreignness composite & VCF / peptide tables & Dissimilarity \& IEDB BLAST & Human \& mouse; no cache API \\
+\textbf{MuPeXI} [\hyperlink{ref-16}{16}] & VCF-to-priority wrapper & Fixed priority score (NetMHCpan) & VCF only & Normal-peptide similarity & Human HLA; no cache API \\
+\bottomrule
+\end{tabularx}}
+\vspace{3pt}
+\parbox{\textwidth}{\footnotesize\textit{Expanded comparison including NextNEOpi [\hyperlink{ref-17}{17}], Neopepsee [\hyperlink{ref-18}{18}], and IEDB-AR [\hyperlink{ref-19}{19}] is provided in the Living Technical Report (\code{docs/\allowbreak{}technical-\allowbreak{}report.\allowbreak{}md}).}}
+\end{table}
+
+\subsection*{Limitations}
 
 Key limitations remain. Building an in-memory 12.1M-9-mer human \code{SelfProteome} from raw OncoRef bundle sequences takes \textasciitilde{}9 minutes on a single core; pre-indexed memory-mapped k-mer stores are a priority for future releases. Computational MHC binding and presentation scores remain surrogates rather than direct measurements of T-cell immunogenicity, and proprietary predictors (such as DTU Health Tech's NetMHCpan suite) require external licensing outside Topiary's Apache-2.0 distribution.
 
@@ -295,7 +328,7 @@ Key limitations remain. Building an in-memory 12.1M-9-mer human \code{SelfProteo
 
 \subsection*{Implementation and Software Stack}
 
-Topiary (\code{v5.\allowbreak{}129.\allowbreak{}1}) is implemented in Python 3.11+ with \code{pandas 3.\allowbreak{}x} and distributed under the Apache-2.0 license at \code{https:/\allowbreak{}/\allowbreak{}github.\allowbreak{}com/\allowbreak{}openvax/\allowbreak{}topiary}. Live benchmarks were executed with \code{mhctools 4.\allowbreak{}15.\allowbreak{}1}, \code{mhcgnomes 3.\allowbreak{}103.\allowbreak{}6}, \code{mhcflurry 2.\allowbreak{}5.\allowbreak{}38}, \code{NetMHCpan 4.\allowbreak{}2c}, \code{varcode 14.\allowbreak{}7.\allowbreak{}0}, \code{pyensembl 2.\allowbreak{}44.\allowbreak{}7} (GRCh38 Ensembl 93), \code{isovar 1.\allowbreak{}107.\allowbreak{}9}, \code{oncoref 1.\allowbreak{}65.\allowbreak{}0}, \code{weirdo 2.\allowbreak{}9.\allowbreak{}5}, \code{pandas 3.\allowbreak{}1.\allowbreak{}2}, and \code{numpy 2.\allowbreak{}5.\allowbreak{}5}.
+Topiary (\code{v5.\allowbreak{}129.\allowbreak{}3}) is implemented in Python 3.11+ with \code{pandas 3.\allowbreak{}x} and distributed under the Apache-2.0 license at \code{https:/\allowbreak{}/\allowbreak{}github.\allowbreak{}com/\allowbreak{}openvax/\allowbreak{}topiary}. Live benchmarks were executed with \code{mhctools 4.\allowbreak{}15.\allowbreak{}1}, \code{mhcgnomes 3.\allowbreak{}103.\allowbreak{}6}, \code{mhcflurry 2.\allowbreak{}5.\allowbreak{}38}, \code{NetMHCpan 4.\allowbreak{}2c}, \code{varcode 14.\allowbreak{}7.\allowbreak{}0}, \code{pyensembl 2.\allowbreak{}44.\allowbreak{}7} (GRCh38 Ensembl 93), \code{isovar 1.\allowbreak{}107.\allowbreak{}9}, \code{oncoref 1.\allowbreak{}65.\allowbreak{}0}, \code{weirdo 2.\allowbreak{}9.\allowbreak{}5}, \code{pandas 3.\allowbreak{}1.\allowbreak{}2}, and \code{numpy 2.\allowbreak{}5.\allowbreak{}5}.
 
 
 \subsection*{Reproducible Benchmark Execution}
@@ -332,6 +365,40 @@ All five benchmark modules and vector figures are generated directly by \code{ex
 \item \hypertarget{ref-10}{}Kyte, J., \& Doolittle, R. F. (1982). A simple method for displaying the hydropathic character of a protein. \textit{Journal of Molecular Biology}, 157(1), 105-132.
 
 \item \hypertarget{ref-11}{}Calis, J. J. A., Maybeno, M., Greenbaum, J. A., Weiskopf, D., De Silva, A. D., Sette, A., et al. (2013). Properties of MHC class I presented peptides that enhance immunogenicity. \textit{PLoS Computational Biology}, 9(10), e1003266.
+
+\item \hypertarget{ref-12}{}Wells, D. K., van Buuren, M. M., Dang, K. K., Hubbard-Lucey, V. M., Sheehan, K. C. F., Campbell, K. M., et al. (2020). Key parameters of tumor epitope immunogenicity revealed through a consortium approach improve neoantigen prediction. \textit{Cell}, 183(3), 818-834.e13.
+
+\item \hypertarget{ref-13}{}Wang, Q., Pierce-Hoffman, E., Cummings, B. B., Alföldi, J., Francioli, L. C., Gauthier, L. D., et al. (2020). Landscape of multi-nucleotide variants in 125,748 human exomes and 15,708 genomes. \textit{Nature Communications}, 11, 2539.
+
+\item \hypertarget{ref-14}{}Lang, F., Riesgo-Ferreiro, P., Löwer, M., Sahin, U., \& Schrörs, B. (2021). NeoFox: annotating neoantigen candidates with neoantigen features. \textit{Bioinformatics}, 37(22), 4246-4247.
+
+\item \hypertarget{ref-15}{}Richman, L. P., Vonderheide, R. H., \& Rech, A. J. (2019). Neoantigen dissimilarity to the self-proteome predicts immunogenicity and response to immune checkpoint blockade. \textit{Cell Systems}, 9(4), 375-382.e4.
+
+\item \hypertarget{ref-16}{}Bjerregaard, A.-M., Nielsen, M., Hadrup, S. R., Szallasi, Z., \& Eklund, A. C. (2017). MuPeXI: prediction of neo-epitopes from tumor sequencing data. \textit{Cancer Immunology, Immunotherapy}, 66(9), 1123-1130.
+
+\item \hypertarget{ref-17}{}Rieder, D., Fotakis, G., Ausserhofer, M., René, G., Paster, W., Trajanoski, Z., \& Finotello, F. (2022). nextNEOpi: a comprehensive pipeline for computational neoantigen prediction. \textit{Bioinformatics}, 38(4), 1131-1132.
+
+\item \hypertarget{ref-18}{}Kim, S., Kim, H. S., Kim, E., Lee, M. G., Shin, E.-C., Paik, S., \& Kim, S. (2018). Neopepsee: accurate genome-level prediction of neoantigens by harnessing sequence and amino acid immunogenicity information. \textit{Annals of Oncology}, 29(4), 1030-1036.
+
+\item \hypertarget{ref-19}{}Dhanda, S. K., Mahajan, S., Paul, S., Yan, Z., Kim, H., Jespersen, M. C., et al. (2019). IEDB-AR: immune epitope database-analysis resource in 2019. \textit{Nucleic Acids Research}, 47(W1), W502-W506.
+
+\item \hypertarget{ref-20}{}Duan, F., Duitama, J., Al Seesi, S., Ayres, C. M., Corcelli, S. A., Pawashe, A. P., et al. (2014). Genomic and bioinformatic profiling of mutational neoepitopes reveals new rules to predict anticancer immunogenicity. \textit{Journal of Experimental Medicine}, 211(11), 2231-2248.
+
+\item \hypertarget{ref-21}{}Łuksza, M., Riaz, N., Makarov, V., Balachandran, V. P., Hellmann, M. D., Solovyov, A., et al. (2017). A neoantigen fitness model predicts tumour response to checkpoint blockade immunotherapy. \textit{Nature}, 551(7681), 517-520.
+
+\item \hypertarget{ref-22}{}Cameron, B. J., Gerry, A. B., Dukes, J., Harper, J. V., Kannan, V., Bianchi, F. C., et al. (2013). Identification of a Titin-derived HLA-A1-presented peptide as a cross-reactive target for engineered MAGE A3-directed T cells. \textit{Science Translational Medicine}, 5(197), 197ra103.
+
+\item \hypertarget{ref-23}{}Morgan, R. A., Chinnasamy, N., Abate-Daga, D., Gros, A., Robbins, P. F., Zheng, Z., et al. (2013). Cancer regression and neurological toxicity following anti-MAGE-A3 TCR gene therapy. \textit{Journal of Immunotherapy}, 36(2), 133-151.
+
+\item \hypertarget{ref-24}{}Rasmussen, M., Fenoy, E., Harndahl, M., Kristensen, A. B., Nielsen, I. K., Nielsen, M., \& Buus, S. (2016). Pan-specific prediction of peptide-MHC class I complex stability, a correlate of T cell immunogenicity. \textit{The Journal of Immunology}, 197(4), 1517-1524.
+
+\item \hypertarget{ref-25}{}Gfeller, D., Guillaume, P., Michaux, J., Pak, H.-S., Daniel, R. T., Racle, J., et al. (2018). The length distribution and multiple specificity of naturally presented HLA-I ligands. \textit{The Journal of Immunology}, 201(12), 3705-3716.
+
+\item \hypertarget{ref-26}{}Schmidt, J., Smith, A. R., Magnin, M., Racle, J., Devlin, J. R., Bobisse, S., et al. (2021). Prediction of neo-epitope immunogenicity reveals TCR recognition determinants and provides insight into immunoediting. \textit{Cell Reports Medicine}, 2(2), 100194.
+
+\item \hypertarget{ref-27}{}Albert, B. A., Yang, Y., Shao, X. M., Singh, D., Smith, K. N., Anagnostou, V., \& Karchin, R. (2023). Deep neural networks predict class I major histocompatibility complex epitope presentation and transfer learn neoepitope immunogenicity. \textit{Nature Machine Intelligence}, 5(8), 861-872.
+
+\item \hypertarget{ref-28}{}Weeder, B. R., Wood, M. A., Li, E., Nellore, A., \& Thompson, R. F. (2021). pepsickle rapidly and accurately predicts proteasomal cleavage sites for improved neoantigen identification. \textit{Bioinformatics}, 37(21), 3723-3733.
 
 \end{enumerate}
 
