@@ -443,31 +443,55 @@ def _provenance_key_column(df):
 
 
 def _write_provenance_sidecar(df, path, provenance_columns):
-    """Write deduplicated per-variant provenance JSON once per variant (#570)."""
+    """Write deduplicated per-variant provenance JSON once per variant (#570, #690).
+
+    Identical normalized records under the same key are deduplicated to one
+    entry. Conflicting records under the same key — or a missing-key fallback
+    row index that collides with a real key — raise ``ValueError`` identifying
+    the key and both rows before creating or replacing *path*.
+    """
     import pandas as pd
 
     from ..serialization import normalize_python_types
 
     key_col = _provenance_key_column(df)
     records = {}
+    first_row_for_key = {}
+    key_from_fallback = {}
     for row_idx, row in df.iterrows():
         entry = {}
         for col in provenance_columns:
             value = row[col]
-            if isinstance(value, (dict, list)) or pd.notna(value):
+            if isinstance(value, (dict, list, tuple)) or bool(pd.notna(value)):
                 entry[col] = value
         if not entry:
             continue
+        normalized_entry = normalize_python_types(entry)
         if key_col is not None and pd.notna(row[key_col]):
             key = str(row[key_col])
+            is_fallback = False
         else:
             key = str(row_idx)
-        if key not in records:
-            records[key] = entry
-    Path(path).write_text(
-        json.dumps(normalize_python_types(records), indent=2) + "\n",
-        encoding="utf-8",
-    )
+            is_fallback = True
+        if key in records:
+            prev_row = first_row_for_key[key]
+            if key_from_fallback[key] != is_fallback:
+                raise ValueError(
+                    f"Provenance sidecar key collision for {key!r} "
+                    f"(rows {prev_row!r} and {row_idx!r}): a {key_col!r} value "
+                    f"collides with a fallback row index for a missing {key_col!r}."
+                )
+            if records[key] != normalized_entry:
+                raise ValueError(
+                    f"Conflicting provenance records for key {key!r} "
+                    f"(rows {prev_row!r} and {row_idx!r})."
+                )
+            continue
+        records[key] = normalized_entry
+        first_row_for_key[key] = row_idx
+        key_from_fallback[key] = is_fallback
+    payload = json.dumps(records, indent=2) + "\n"
+    Path(path).write_text(payload, encoding="utf-8")
 
 
 def _provenance_columns_to_drop(df, args):

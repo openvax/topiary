@@ -514,6 +514,79 @@ class TestTsvIo:
         for a, b in zip(frags, streamed):
             assert a == b
 
+    @pytest.mark.parametrize("text", ["NAT", "NAN", "NONE", "NULL"])
+    def test_literal_null_like_sequences_survive_tsv_roundtrip(self, tmp_path, text):
+        """Valid amino-acid strings like NAN/NAT are not erased as null (#688)."""
+        frags = [
+            ProteinFragment(
+                fragment_id=f"seq_{text}",
+                sequence=text,
+                reference_sequence=text,
+                germline_sequence=text,
+            ),
+            # Genuine blanks remain empty/None as controls.
+            ProteinFragment(
+                fragment_id="blank_control",
+                sequence="",
+                reference_sequence=None,
+                germline_sequence=None,
+            ),
+        ]
+        path = tmp_path / f"frags_{text}.tsv"
+        write_fragments(frags, path)
+
+        for loaded in (read_fragments(path), list(iter_fragments(path))):
+            assert len(loaded) == 2
+            lit, blank = loaded
+            assert lit.sequence == text
+            assert lit.reference_sequence == text
+            assert lit.germline_sequence == text
+            assert blank.sequence == ""
+            assert blank.reference_sequence is None
+            assert blank.germline_sequence is None
+
+    def test_fragment_export_rejects_colliding_json_annotation_keys(self, tmp_path):
+        """Colliding stringified keys raise before opening output; distinct mixed keys round-trip (#689)."""
+        # Non-colliding mixed keys still export and reload cleanly.
+        ok_frag = ProteinFragment(
+            fragment_id="mixed_ok",
+            sequence="SIINFEKL",
+            annotations={1: "one", "2": "two", "nested": [{True: "yes", "other": 3}]},
+        )
+        ok_path = tmp_path / "ok.tsv"
+        write_fragments([ok_frag], ok_path)
+        reloaded = read_fragments(ok_path)[0]
+        assert reloaded.annotations == {
+            "1": "one",
+            "2": "two",
+            "nested": [{"true": "yes", "other": 3}],
+        }
+
+        # Top-level and nested collisions fail before creating or replacing the file.
+        for annotations in (
+            {1: "first", "1": "second"},
+            {"1": "second", 1: "first"},
+            {"nested": [{"deep": {True: "a", "true": "b"}}]},
+        ):
+            bad_frag = ProteinFragment(
+                fragment_id="colliding",
+                sequence="TEST",
+                annotations=annotations,
+            )
+            missing_path = tmp_path / "should_not_exist.tsv"
+            with pytest.raises(ValueError, match="JSON key collision"):
+                write_fragments([bad_frag], missing_path)
+            assert not missing_path.exists()
+
+            existing_path = tmp_path / "existing.tsv"
+            existing_path.write_text("sentinel\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="JSON key collision"):
+                write_fragments([bad_frag], existing_path)
+            assert existing_path.read_text(encoding="utf-8") == "sentinel\n"
+
+            with pytest.raises(ValueError, match="JSON key collision"):
+                bad_frag.to_json()
+
 
 # ---------------------------------------------------------------------------
 # Utility functions
