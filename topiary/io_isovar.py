@@ -127,13 +127,25 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         "unexplained_edit_count",
         "nc_orf_status",
         "nc_orf_candidate_count",
+        "sv_event_id",
+        "sv_type",
+        "sv_source_kind",
+        "sv_departure_relations",
+        "sv_gene_names",
+        "sv_limitations",
     ):
         if extracted[key] is not None:
-            annotations[key] = extracted[key]
+            annotations[key] = normalize_python_types(extracted[key])
+
+    source_type = (
+        "variant:sv_rna_assembled"
+        if extracted["is_sv_rna"]
+        else "variant:rna_assembled"
+    )
 
     return ProteinFragment(
         fragment_id=_fragment_id(variant_label, amino_acids),
-        source_type="variant:rna_assembled",
+        source_type=source_type,
         sequence=amino_acids,
         germline_sequence=extracted["germline_sequence"],
         target_intervals=None if start is None else [(start, end)],
@@ -389,7 +401,7 @@ def describe_isovar_result(isovar_result):
     rna_end = extracted["protein_sequence_mutation_end_idx"]
     dna_start = extracted["predicted_effect_aa_mutation_start_offset"]
     dna_end = extracted["predicted_effect_aa_mutation_end_offset"]
-    return normalize_python_types(dict(
+    described = dict(
         status=status,
         variant=str(variant) if variant is not None else None,
         reference_name=getattr(variant, "reference_name", None),
@@ -422,7 +434,18 @@ def describe_isovar_result(isovar_result):
         unexplained_edit_count=extracted["unexplained_edit_count"],
         nc_orf_status=extracted["nc_orf_status"],
         nc_orf_candidate_count=extracted["nc_orf_candidate_count"],
-    ))
+    )
+    if extracted["is_sv_rna"]:
+        described.update(
+            is_sv_rna=True,
+            sv_event_id=extracted["sv_event_id"],
+            sv_type=extracted["sv_type"],
+            sv_source_kind=extracted["sv_source_kind"],
+            sv_departure_relations=extracted["sv_departure_relations"],
+            sv_gene_names=extracted["sv_gene_names"],
+            sv_limitations=extracted["sv_limitations"],
+        )
+    return normalize_python_types(described)
 
 
 #: Isovar's native count attributes, in the order outcomes report them.
@@ -577,6 +600,63 @@ def _extract_isovar_result(result):
         if isinstance(nc_orf_result, dict) and nc_orf_candidates is not None
         else None
     )
+    sv_rna_result = getattr(result, "sv_rna_result", None)
+    translations = getattr(protein, "translations", None) or ()
+    sv_translations = [
+        tr for tr in translations if getattr(tr, "is_sv_translation", False)
+    ]
+    is_sv_rna = isinstance(sv_rna_result, dict) or bool(sv_translations)
+    sv_event_id = None
+    sv_type = None
+    sv_gene_names = None
+    sv_limitations = None
+    sv_source_kind = None
+    sv_departure_relations = None
+    if is_sv_rna:
+        if isinstance(sv_rna_result, dict):
+            raw_event_id = sv_rna_result.get("event_id")
+            if raw_event_id is not None and str(raw_event_id).strip():
+                sv_event_id = str(raw_event_id)
+            raw_sv_type = sv_rna_result.get("sv_type")
+            if raw_sv_type is not None and str(raw_sv_type).strip():
+                sv_type = str(raw_sv_type)
+            raw_genes = [
+                str(g) for g in (sv_rna_result.get("gene_names") or ()) if g
+            ]
+            if raw_genes:
+                sv_gene_names = raw_genes
+            raw_limits = [
+                str(item) for item in (sv_rna_result.get("limitations") or ()) if item
+            ]
+            if raw_limits:
+                sv_limitations = raw_limits
+        if sv_event_id is None:
+            for tr in sv_translations:
+                raw_tr_event = getattr(tr, "event_id", None)
+                if raw_tr_event is not None and str(raw_tr_event).strip():
+                    sv_event_id = str(raw_tr_event)
+                    break
+        if sv_type is None:
+            raw_variant_sv_type = getattr(getattr(result, "variant", None), "sv_type", None)
+            if raw_variant_sv_type is not None and str(raw_variant_sv_type).strip():
+                sv_type = str(raw_variant_sv_type)
+        for tr in sv_translations:
+            raw_kind = getattr(tr, "source_kind", None)
+            if raw_kind is not None and str(raw_kind).strip():
+                sv_source_kind = str(raw_kind)
+                break
+        relations = sorted({
+            str(rel)
+            for tr in sv_translations
+            for rel in (getattr(tr, "departure_relations", ()) or ())
+            if rel
+        })
+        if relations:
+            sv_departure_relations = relations
+
+    gene = getattr(protein, "gene_name", None) or None
+    if gene is None and sv_gene_names:
+        gene = "::".join(sv_gene_names)
     gene_id = getattr(effect, "gene_id", None)
     if gene_id is None:
         gene_id = getattr(result, "gene_id", None)
@@ -585,7 +665,7 @@ def _extract_isovar_result(result):
         protein_sequence=sequence,
         effect=getattr(effect, "short_description", None),
         effect_type=type(effect).__name__ if effect is not None else None,
-        gene=getattr(protein, "gene_name", None),
+        gene=gene,
         gene_id=gene_id,
         protein_sequence_mutation_start_idx=start,
         protein_sequence_mutation_end_idx=end,
@@ -606,6 +686,13 @@ def _extract_isovar_result(result):
         unexplained_edit_count=unexplained_edits,
         nc_orf_status=nc_orf_status,
         nc_orf_candidate_count=nc_orf_candidate_count,
+        is_sv_rna=is_sv_rna,
+        sv_event_id=sv_event_id,
+        sv_type=sv_type,
+        sv_source_kind=sv_source_kind,
+        sv_departure_relations=sv_departure_relations,
+        sv_gene_names=sv_gene_names,
+        sv_limitations=sv_limitations,
         filter_values=filters,
         passes_all_filters=passing,
     )
@@ -806,6 +893,10 @@ def fragments_from_variants(
     annotate_noncanonical_coding: bool = False,
     cryptic_splice_policy=None,
     include_nc_orf_candidates: bool = False,
+    sv_variants=None,
+    sv_source_profile: str = "standard",
+    sv_genome=None,
+    sv_options=None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -904,6 +995,21 @@ def fragments_from_variants(
         arm to collapse cis in-codon SNVs with ``varcode.combine_cis_snvs``
         and emit joint cis-haplotype fragments without duplicate unphased
         member fragments.
+    sv_variants : str, Path, or iterable of StructuralVariant / SVSourceRecord, optional
+        Structural variants (or path to an SV VCF/BEDPE/fusion table) forwarded
+        to ``isovar.run_isovar`` (Isovar >= 1.108.0) for RNA-backed SV
+        reconstruction alongside small variants. Emits
+        ``variant:sv_rna_assembled`` fragments carrying SV provenance.
+    sv_source_profile : str, optional
+        Input profile forwarded to ``isovar.run_isovar`` for *sv_variants*
+        (default ``"standard"``).
+    sv_genome : pyensembl.Genome or str, optional
+        Genome forwarded to ``isovar.run_isovar`` as ``sv_genome`` when
+        *sv_variants* need an explicit reference (e.g. SV-only runs with
+        ``variants=()``).
+    sv_options : dict, optional
+        Additional keyword options forwarded to ``isovar.run_isovar`` as
+        ``sv_options``.
     **isovar_kwargs
         Passed to ``run_isovar``, for example ``read_collector`` and
         ``filter_flags``. Creator options above are not passed here. Rejected when no
@@ -962,6 +1068,10 @@ def fragments_from_variants(
                 ("filter_thresholds", filter_thresholds),
                 ("protein_sequence_creator", protein_sequence_creator),
                 ("include_nc_orf_candidates", include_nc_orf_candidates or None),
+                ("sv_variants", sv_variants),
+                ("sv_source_profile", sv_source_profile if sv_source_profile != "standard" else None),
+                ("sv_genome", sv_genome),
+                ("sv_options", sv_options),
             ) if v is not None}
         )
         if rejected:
@@ -1034,6 +1144,27 @@ def fragments_from_variants(
         run_kwargs["germline_variants"] = (
             germline.variants if hasattr(germline, "variants") else germline
         )
+    if sv_variants is None:
+        dangling_sv = sorted(
+            name
+            for name, val in (
+                ("sv_source_profile", sv_source_profile if sv_source_profile != "standard" else None),
+                ("sv_genome", sv_genome),
+                ("sv_options", sv_options),
+            )
+            if val is not None
+        )
+        if dangling_sv:
+            raise ValueError(
+                f"{dangling_sv} require sv_variants to be supplied."
+            )
+    else:
+        run_kwargs["sv_variants"] = sv_variants
+        run_kwargs["sv_source_profile"] = sv_source_profile
+        if sv_genome is not None:
+            run_kwargs["sv_genome"] = sv_genome
+        if sv_options is not None:
+            run_kwargs["sv_options"] = sv_options
     results = isovar.run_isovar(
         variants=variants,
         alignment_file=alignment_file,
