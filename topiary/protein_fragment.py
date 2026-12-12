@@ -711,7 +711,12 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         """JSON string. Extra kwargs are forwarded to :func:`json.dumps`
         (e.g. ``indent=2`` for pretty-printing).
         """
-        return json.dumps(self.to_dict(), **kwargs)
+        payload = self.to_dict()
+        if not kwargs.get("skipkeys"):
+            from .io_protein_fragment import _stringify_json_keys
+
+            payload = _stringify_json_keys(payload)
+        return json.dumps(payload, **kwargs)
 
     @classmethod
     def from_json(cls, s: str) -> "ProteinFragment":

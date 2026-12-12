@@ -191,13 +191,23 @@ def test_fragment_json_text_preserves_mixed_key_sorting_semantics():
 
     cases = [
         {1: "one", "b": "bee", False: "f", None: "n", 1.5: "half", Code.TWO: "two", Label.TAG: "t"},
-        {1: "first", "1": "second"},
         {"nested": [{10: "x", "2": "y"}, (True, {None: 0, "a": 1})]},
         {float("nan"): "nan", float("inf"): "inf", float("-inf"): "ninf", -0.0: "negzero"},
     ]
     for case in cases:
         expected = json.dumps(json.loads(json.dumps(case)), sort_keys=True)
         assert _json_text(case) == expected
+
+    # Distinct keys that stringify to the same JSON object key must fail closed (#689).
+    for colliding in (
+        {1: "first", "1": "second"},
+        {"1": "second", 1: "first"},
+        {True: "a", "true": "b"},
+        {None: "a", "null": "b"},
+        {"nested": [{"inner": {1: "first", "1": "second"}}]},
+    ):
+        with pytest.raises(ValueError, match="JSON key collision"):
+            _json_text(colliding)
 
     with pytest.raises(TypeError, match="keys must be"):
         _json_text({(1, 2): "bad"})

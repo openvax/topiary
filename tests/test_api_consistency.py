@@ -1165,14 +1165,14 @@ DEPENDENCY_PATHS = (
         ("run_isovar", "ProteinSequenceCreator"),
         _check_isovar,
         "assembling protein fragments from RNA alignments",
-        "<2,>=1.108.0",
+        "<2,>=1.108.1",
     ),
     (
         "pirlygenes",
         ("pan_cancer_expression",),
         lambda: _check_pirlygenes("pan_cancer_expression"),
         "cancer-testis antigen and tissue-expression gene lists",
-        ">=6.4.0",
+        ">=6.4.10",
     ),
 )
 

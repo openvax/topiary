@@ -340,3 +340,69 @@ def test_output_provenance_writes_deduplicated_sidecar_json_once_per_variant(tmp
     assert set(sidecar) == {"chr7 g.1A>G", "chr12 g.2C>T"}
     assert sidecar["chr7 g.1A>G"]["varcode_candidate_selection"]["selected_alternative_index"] == 0
     assert sidecar["chr12 g.2C>T"]["varcode_candidate_selection"]["selected_alternative_index"] == 1
+
+
+def test_output_provenance_rejects_conflicting_records_in_either_row_order(tmp_path):
+    """Conflicting records under one key raise before replacing any file (#690)."""
+    import numpy as np
+    from topiary.cli.outputs import PROVENANCE_COLUMNS, _write_provenance_sidecar
+
+    # Equivalent normalized records (e.g. numpy vs Python ints) still deduplicate cleanly.
+    agreeing = pd.DataFrame({
+        "variant": ["v", "v"],
+        "varcode_candidate_selection": [{"id": np.int64(1)}, {"id": 1}],
+    })
+    agree_path = tmp_path / "agree.json"
+    _write_provenance_sidecar(agreeing, agree_path, PROVENANCE_COLUMNS)
+    assert agree_path.read_text(encoding="utf-8").strip().startswith("{")
+
+    # Conflicting records raise in both row orders without overwriting an existing file.
+    conflicting = pd.DataFrame({
+        "variant": ["v", "v"],
+        "varcode_candidate_selection": [{"id": "A"}, {"id": "B"}],
+    })
+    existing = tmp_path / "existing.json"
+    existing.write_text('{"sentinel": true}\n', encoding="utf-8")
+    for rows in (conflicting, conflicting.iloc[::-1]):
+        with pytest.raises(ValueError, match=r"Conflicting provenance records.*'v'.*rows"):
+            _write_provenance_sidecar(rows, existing, PROVENANCE_COLUMNS)
+        assert existing.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+
+    # Also verify write_outputs refuses without writing CSV or overwriting sidecar.
+    csv_path = tmp_path / "out.csv"
+    df_full = pd.DataFrame({
+        "peptide": ["SIINFEKL", "SIINFEKM"],
+        "allele": ["A0201", "A0201"],
+        "kind": ["pMHC_affinity", "pMHC_affinity"],
+        "value": [10.0, 20.0],
+        "score": [0.9, 0.8],
+        "percentile_rank": [0.5, 1.0],
+        "variant": ["v", "v"],
+        "varcode_candidate_selection": [{"id": "A"}, {"id": "B"}],
+    })
+    with pytest.raises(ValueError, match=r"Conflicting provenance records.*'v'"):
+        write_outputs(df_full, arg_parser.parse_args([
+            "--output-csv", str(csv_path),
+            "--output-provenance", str(existing),
+        ]))
+    assert not csv_path.exists()
+    assert existing.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+
+
+def test_output_provenance_rejects_fallback_index_collision_with_real_key(tmp_path):
+    """A missing variant's fallback index must not silently merge with a real key (#690)."""
+    from topiary.cli.outputs import PROVENANCE_COLUMNS, _write_provenance_sidecar
+
+    existing = tmp_path / "collision.json"
+    existing.write_text('{"sentinel": true}\n', encoding="utf-8")
+
+    # Row 0 has real variant "1"; row 1 has missing variant -> fallback key "1".
+    for payload_b in ({"id": "B"}, {"id": "A"}):
+        df = pd.DataFrame({
+            "variant": ["1", None],
+            "varcode_candidate_selection": [{"id": "A"}, payload_b],
+        })
+        for rows in (df, df.iloc[::-1]):
+            with pytest.raises(ValueError, match=r"key collision.*'1'.*fallback row index"):
+                _write_provenance_sidecar(rows, existing, PROVENANCE_COLUMNS)
+            assert existing.read_text(encoding="utf-8") == '{"sentinel": true}\n'

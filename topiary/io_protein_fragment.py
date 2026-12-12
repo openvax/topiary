@@ -27,6 +27,14 @@ _COLUMNS = [field.name for field in dataclasses.fields(ProteinFragment)]
 
 _COLUMN_SET = set(_COLUMNS)
 
+#: Sequence columns carry literal amino-acid strings where valid peptides such as
+#: ``"NAN"`` or ``"NAT"`` match pandas/generic null text spellings (#688).
+_SEQUENCE_COLUMNS = frozenset({
+    "sequence",
+    "reference_sequence",
+    "germline_sequence",
+})
+
 
 def _fragment_to_row(f: ProteinFragment) -> dict:
     """Convert a :class:`ProteinFragment` to a flat dict suitable for
@@ -61,8 +69,14 @@ def _stringify_json_key(key) -> str:
     )
 
 
-def _stringify_json_keys(value, _seen: set[int] | None = None):
-    """Recursively stringify dict keys using JSON's key-encoding rules."""
+def _stringify_json_keys(value, _seen: set[int] | None = None, _path: str = ""):
+    """Recursively stringify dict keys using JSON's key-encoding rules.
+
+    Raises ``ValueError`` when two distinct keys in the same mapping stringify
+    to the same JSON object key (e.g. ``{1: "a", "1": "b"}`` or
+    ``{True: "a", "true": "b"}``), rather than silently dropping one entry
+    (#689).
+    """
     if isinstance(value, dict):
         marker = id(value)
         seen = set() if _seen is None else _seen
@@ -70,10 +84,21 @@ def _stringify_json_keys(value, _seen: set[int] | None = None):
             raise ValueError("Circular reference detected")
         seen.add(marker)
         try:
-            return {
-                _stringify_json_key(k): _stringify_json_keys(v, seen)
-                for k, v in value.items()
-            }
+            result = {}
+            origin_keys = {}
+            for k, v in value.items():
+                str_key = _stringify_json_key(k)
+                if str_key in result:
+                    location = f" at {_path}" if _path else ""
+                    raise ValueError(
+                        f"JSON key collision{location}: keys "
+                        f"{origin_keys[str_key]!r} and {k!r} both serialize "
+                        f"to {str_key!r}."
+                    )
+                origin_keys[str_key] = k
+                child_path = f"{_path}.{str_key}" if _path else str_key
+                result[str_key] = _stringify_json_keys(v, seen, child_path)
+            return result
         finally:
             seen.remove(marker)
     if isinstance(value, (list, tuple)):
@@ -83,7 +108,12 @@ def _stringify_json_keys(value, _seen: set[int] | None = None):
             raise ValueError("Circular reference detected")
         seen.add(marker)
         try:
-            return [_stringify_json_keys(v, seen) for v in value]
+            return [
+                _stringify_json_keys(
+                    v, seen, f"{_path}[{idx}]" if _path else f"[{idx}]"
+                )
+                for idx, v in enumerate(value)
+            ]
         finally:
             seen.remove(marker)
     return value
@@ -114,6 +144,12 @@ def _row_to_fragment(row: dict) -> ProteinFragment:
             return None
         if isinstance(v, float) and pd.isna(v):
             return None
+        if col in _SEQUENCE_COLUMNS:
+            # Literal amino-acid sequences ("NAN", "NAT", etc.) must survive
+            # verbatim; only genuinely blank cells mean missing (#688).
+            if isinstance(v, str) and not v.strip():
+                return None
+            return v
         if isinstance(v, str) and not is_stated(v):
             return None
         return v
