@@ -863,19 +863,20 @@ class TestCtaSourcesAndTiers:
 
         canonical = _resolve_cta_gene_ids("human", "oncoref")
         assert _resolve_cta_gene_ids("human", cta_source) == canonical
-        # The canonical set is oncoref's current cta_selection direct CTA set
+        # The canonical set is oncoref's current screened direct CTA set
         # (category == "CTA" and shared_sequence == "allow"), matching Vaxrank.
-        import oncoref.cta_selection
+        import oncoref.antigens
+        from topiary.sources import _extract_gene_ids, _shared_sequence_roles
 
-        dispositions = oncoref.cta_selection.sequence_dispositions()
-        expected = self._disposition_gene_ids(
+        dispositions = oncoref.antigens.table("all", species="human")
+        roles = _shared_sequence_roles(dispositions)
+        expected = _extract_gene_ids(
             dispositions[
-                (dispositions["category"] == "CTA")
-                & (dispositions["shared_sequence"] == "allow")
-            ]
+                (dispositions["category"] == "CTA") & (roles == "allow")
+            ]["member_gene_ids"]
         )
-        unsafe = self._disposition_gene_ids(
-            dispositions[dispositions["category"] == "Unsafe"]
+        unsafe = _extract_gene_ids(
+            dispositions[dispositions["category"] == "Unsafe"]["member_gene_ids"]
         )
         assert canonical == expected
         assert "ENSG00000185686" in canonical  # PRAME
@@ -908,17 +909,18 @@ class TestCtaSourcesAndTiers:
     def test_the_tiers_nest_the_way_their_names_claim(self):
         """A wider tier cannot drop a gene a narrower one counted."""
         import oncoref.antigen_sets
-        import oncoref.cta_selection
+        import oncoref.antigens
         from topiary.self_proteome import _resolve_cta_gene_ids
+        from topiary.sources import _extract_gene_ids
 
         def tier(name):
             return _resolve_cta_gene_ids("human", "oncoref", name)
 
-        dispositions = oncoref.cta_selection.sequence_dispositions()
-        unsafe = self._disposition_gene_ids(
-            dispositions[dispositions["category"] == "Unsafe"]
+        dispositions = oncoref.antigens.table("all", species="human")
+        unsafe = _extract_gene_ids(
+            dispositions[dispositions["category"] == "Unsafe"]["member_gene_ids"]
         )
-        all_screened = self._disposition_gene_ids(dispositions)
+        all_screened = _extract_gene_ids(dispositions["member_gene_ids"])
 
         assert tier("default") < tier("filtered") < tier("unfiltered")
         assert tier("testis_restricted") <= tier("unfiltered")
@@ -1254,7 +1256,7 @@ class TestOncorefSequenceBundle:
                 "gene_ids": ["ENSMUSG00000000003"],
             },
         ])
-        fake_mod = SimpleNamespace(sequence_dispositions=lambda *, species="human": screened_mouse)
+        fake_mod = SimpleNamespace(table=lambda group="all", *, species="human": screened_mouse)
         monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_mod)
         assert cta_gene_ids("oncoref", tier="default", species="mouse") == {"ENSMUSG00000000001"}
         assert cta_gene_ids("oncoref", tier="filtered", species="mouse") == {

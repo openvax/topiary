@@ -505,9 +505,9 @@ def _check_pirlygenes(*required_callables):
 # oncoref is the single authority for cancer-testis antigen membership.
 # ``"pirlygenes"`` and ``"tsarina"`` are retained as compatibility aliases
 # pointing to ``"oncoref"`` so every spelling resolves through the same
-# versioned ``oncoref.cta_selection`` policy without drift (topiary#124, #649).
+# versioned ``oncoref.antigens`` policy without drift (topiary#124, #649, #686).
 _CTA_SOURCES = {
-    "oncoref": ("oncoref.cta", "cta"),
+    "oncoref": ("oncoref.antigens", "antigens"),
 }
 _CTA_SOURCE_ALIASES = {
     "pirlygenes": "oncoref",
@@ -521,10 +521,10 @@ _CTA_SOURCE_ALIASES = {
 # definition is expected would exclude the wrong genes from a self proteome.
 CTA_TIERS = {
     "default": "cta_selection_default",                        # category == "CTA" & shared_sequence == "allow"
-    "filtered": "cta_selection_filtered",                      # shared_sequence == "allow" (CTA + allowed Other)
-    "unfiltered": "unfiltered_gene_ids",                       # non-Unsafe | oncoref.cta.cta_unfiltered_gene_ids
-    "testis_restricted": "testis_restricted_gene_ids",         # oncoref.cta.cta_testis_restricted_gene_ids
-    "placental_restricted": "placental_restricted_gene_ids",   # oncoref.cta.cta_placental_restricted_gene_ids
+    "filtered": "cta_selection_filtered",                      # shared_sequence == "allow" (CTA + allowed non-Unsafe)
+    "unfiltered": "unfiltered_gene_ids",                       # all non-Unsafe entities in oncoref.antigens
+    "testis_restricted": "testis_restricted_gene_ids",         # oncoref.antigens.gene_ids("CTA", origin="germline")
+    "placental_restricted": "placental_restricted_gene_ids",   # oncoref.antigens.gene_ids("CTA", origin="placenta")
     "legacy": "legacy_antigen_set",                            # opt-in historical oncoref.antigen_sets CTA set
 }
 
@@ -538,8 +538,38 @@ def _extract_gene_ids(series):
         if isinstance(members, str):
             members = json.loads(members)
         for gene_id in members:
-            out.add(str(gene_id))
+            out.add(str(gene_id).split(".")[0])
     return out
+
+
+def _gene_id_series(table):
+    """Return the member gene-ID column from an OncoRef antigens or dispositions frame."""
+    if "member_gene_ids" in table.columns:
+        return table["member_gene_ids"]
+    return table["gene_ids"]
+
+
+def _shared_sequence_roles(table):
+    """Derive ``exclude``/``allow``/``review`` shared-sequence roles from ``oncoref.antigens``."""
+    import pandas as pd
+
+    if "shared_sequence" in table.columns:
+        return table["shared_sequence"]
+    roles = pd.Series("review", index=table.index, dtype="object")
+    is_unsafe = table["category"].eq("Unsafe").fillna(False)
+    assessed = (
+        table["assessment_status"].eq("screened").fillna(False)
+        if "assessment_status" in table.columns
+        else pd.Series(False, index=table.index, dtype=bool)
+    )
+    ident_ok = (
+        table["identity_translation_pass"].eq(True).fillna(False)
+        if "identity_translation_pass" in table.columns
+        else pd.Series(True, index=table.index, dtype=bool)
+    )
+    roles = roles.mask((~is_unsafe) & assessed & ident_ok, "allow")
+    roles = roles.mask(is_unsafe, "exclude")
+    return roles
 
 
 def cta_gene_ids(source=None, tier="default", species="human"):
@@ -559,16 +589,15 @@ def cta_gene_ids(source=None, tier="default", species="human"):
     tier : str
         Which membership counts as a CTA:
 
-        - ``"default"``: OncoRef's current ``cta_selection`` direct CTA set
-          (``category == "CTA"`` and ``shared_sequence == "allow"``; never
-          includes ``Unsafe`` genes).
-        - ``"filtered"``: OncoRef's current ``cta_selection`` shared-sequence
-          allowlist (``shared_sequence == "allow"``, covering ``CTA`` and
-          allowed ``Other`` entities; never includes ``Unsafe`` genes).
-        - ``"unfiltered"``: Non-``Unsafe`` ``cta_selection`` genes unioned
-          with ``oncoref.cta.cta_unfiltered_gene_ids()``.
+        - ``"default"``: OncoRef's current ``oncoref.antigens`` screened direct
+          CTA set (``category == "CTA"`` and ``shared_sequence == "allow"``;
+          never includes ``Unsafe`` genes).
+        - ``"filtered"``: OncoRef's current ``oncoref.antigens`` shared-sequence
+          allowlist (``shared_sequence == "allow"``, covering screened ``CTA``
+          and allowed non-``Unsafe`` entities; never includes ``Unsafe`` genes).
+        - ``"unfiltered"``: All non-``Unsafe`` entities in ``oncoref.antigens``.
         - ``"testis_restricted"`` / ``"placental_restricted"``: OncoRef's
-          tissue-restriction subsets.
+          germline and placental CTA origin subsets.
         - ``"legacy"``: Opt-in historical ``oncoref.antigen_sets.gene_ids("CTA")``.
 
         See :data:`CTA_TIERS`.
@@ -601,16 +630,16 @@ def cta_gene_ids(source=None, tier="default", species="human"):
         )
     if source == "oncoref":
         if tier in ("default", "filtered", "unfiltered"):
-            cta_selection = require_dependency(
-                "oncoref.cta_selection",
+            antigens = require_dependency(
+                "oncoref.antigens",
                 feature="cancer-testis antigen gene lists",
-                required_callables=("sequence_dispositions",),
+                required_callables=("table",),
             )
             if species == "human":
-                dispositions = cta_selection.sequence_dispositions()
+                dispositions = antigens.table("all", species="human")
             elif tier in ("default", "filtered"):
                 try:
-                    dispositions = cta_selection.sequence_dispositions(species=species)
+                    dispositions = antigens.table("all", species=species)
                 except (TypeError, ValueError) as exc:
                     raise ValueError(
                         f"Packaged cancer-testis antigen lists are human-only or unavailable "
@@ -633,29 +662,30 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                     f"cancer-testis antigen tier {tier!r} is human-only; got "
                     f"species={species!r}. Pass a species-appropriate set or callable."
                 )
+            roles = _shared_sequence_roles(dispositions)
             if tier == "default":
                 selected = dispositions[
-                    (dispositions["category"] == "CTA")
-                    & (dispositions["shared_sequence"] == "allow")
+                    (dispositions["category"] == "CTA") & (roles == "allow")
                 ]
-                return _extract_gene_ids(selected["gene_ids"])
+                return _extract_gene_ids(_gene_id_series(selected))
             if tier == "filtered":
-                selected = dispositions[dispositions["shared_sequence"] == "allow"]
-                return _extract_gene_ids(selected["gene_ids"])
-            non_unsafe = _extract_gene_ids(
-                dispositions[dispositions["category"] != "Unsafe"]["gene_ids"]
-            )
-            cta_module = require_dependency(
-                "oncoref.cta",
-                feature="cancer-testis antigen gene lists",
-                required_callables=("cta_unfiltered_gene_ids",),
-            )
-            return non_unsafe | {str(g) for g in cta_module.cta_unfiltered_gene_ids()}
+                selected = dispositions[roles == "allow"]
+                return _extract_gene_ids(_gene_id_series(selected))
+            non_unsafe = dispositions[dispositions["category"] != "Unsafe"]
+            return _extract_gene_ids(_gene_id_series(non_unsafe))
         if species != "human":
             raise ValueError(
                 f"cancer-testis antigen lists for tier={tier!r} are human-only; got "
                 f"species={species!r}. Pass a species-appropriate set or callable."
             )
+        if tier in ("testis_restricted", "placental_restricted"):
+            antigens = require_dependency(
+                "oncoref.antigens",
+                feature="cancer-testis antigen gene lists",
+                required_callables=("gene_ids",),
+            )
+            origin = "germline" if tier == "testis_restricted" else "placenta"
+            return {str(g) for g in antigens.gene_ids("CTA", species=species, origin=origin)}
         if tier == "legacy":
             antigen_sets = require_dependency(
                 "oncoref.antigen_sets",
@@ -663,16 +693,4 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 required_callables=("gene_ids",),
             )
             return {str(g) for g in antigen_sets.gene_ids("CTA")}
-    if species != "human":
-        raise ValueError(
-            f"cancer-testis antigen lists are human-only; got "
-            f"species={species!r}. Pass a species-appropriate set or callable."
-        )
-    module_name, prefix = _CTA_SOURCES[source]
-    attribute = f"{prefix}_{CTA_TIERS[tier]}"
-    module = require_dependency(
-        module_name,
-        feature="cancer-testis antigen gene lists",
-        required_callables=(attribute,),
-    )
-    return {str(g) for g in getattr(module, attribute)()}
+    raise ValueError(f"Unsupported CTA source: {source!r}.")
