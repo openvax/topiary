@@ -14,6 +14,8 @@ from coverage import Coverage, CoverageData
 def combine_coverage(directory, expected_count, output):
     """Validate the complete matrix, merge its line/branch data, then write XML."""
     paths = sorted(directory.glob("coverage-python-*/.coverage"))
+    if not paths and (directory / ".coverage").is_file():
+        paths = [directory / ".coverage"]
     if expected_count < 1 or len(paths) != expected_count:
         raise ValueError(
             f"Expected {expected_count} coverage artifacts, found {len(paths)} in {directory}"

@@ -35,7 +35,7 @@ jobs:
           python scripts/check_cpu_torch.py
           python -c "from mhctools import WEIRDO; print(WEIRDO().predictor_version)"
       - name: Exercise scoring, mixed ranking, and cache replay
-        run: ./test.sh -m weirdo --strict-markers
+        run: ./test.sh --no-cov -m weirdo --strict-markers
 
   vaxrank-candidate-workflow:
     runs-on: ubuntu-22.04
@@ -56,7 +56,7 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     outputs:
-      coverage-jobs: ${{ strategy.job-total }}
+      coverage-jobs: "1"
     env:
       HAS_NETMHC_TOKEN: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN != '' }}
       # Pin pyensembl's data directory rather than trusting its default.
@@ -189,9 +189,10 @@ jobs:
           python scripts/check_default_ensembl.py
       - name: Test with pytest
         env:
-          # Two 3.12/3.13 workers are repeatedly OOM-shut down during the reference-data tests.
-          TEST_SH_MAX: ${{ (matrix.python-version == '3.12' || matrix.python-version == '3.13') && '1' || '0' }}
+          # Cap CI workers at 2 across all Python legs (4 workers OOMs 14 GB runners on 3.11).
+          TEST_SH_MAX: "2"
           PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && '-v' || '' }}
+          COVERAGE_CORE: ${{ matrix.python-version == '3.14' && 'sysmon' || '' }}
         run: |
           if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
             export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
@@ -200,10 +201,14 @@ jobs:
             export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
             export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
           fi
+          cov_args=()
+          if [[ "${{ matrix.python-version }}" != "3.14" ]]; then
+            cov_args=(--no-cov)
+          fi
           if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
-            ./test.sh
+            ./test.sh "${cov_args[@]}"
           else
-            ./test.sh -m 'not netmhc' --strict-markers
+            ./test.sh "${cov_args[@]}" -m 'not netmhc' --strict-markers
           fi
       - name: Save verified Ensembl data for the installed wheel
         if: matrix.python-version == '3.12'
@@ -217,6 +222,7 @@ jobs:
           retention-days: 7
           overwrite: true
       - name: Save coverage for the upload job
+        if: matrix.python-version == '3.14'
         uses: actions/upload-artifact@v7
         with:
           name: coverage-python-${{ matrix.python-version }}-${{ strategy.job-index }}
@@ -268,7 +274,7 @@ jobs:
           key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
       - name: Test Isovar integration
         run: |
-          ./test.sh -m 'isovar or osteosarc' --strict-markers
+          ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
 
   installed-wheel:
     needs: build
@@ -329,7 +335,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Download successful matrix coverage
         uses: actions/download-artifact@v8
         with:

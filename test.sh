@@ -127,7 +127,11 @@ available_bytes() {
 }
 
 CPUS=$(cpu_count)
-CPU_CAP=$(cpu_cap "$CPUS")
+if [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]]; then
+    CPU_CAP=$CPUS
+else
+    CPU_CAP=$(cpu_cap "$CPUS")
+fi
 
 avail=""
 if avail=$(available_bytes 2>/dev/null) && [[ -n "$avail" ]]; then
@@ -229,6 +233,13 @@ os.write(fd, f"pid={owner} repo={repo} started={now}\n".encode())
 
 acquire_local_lock
 
+COV_FLAGS=(--cov=topiary/ --cov-report=term-missing)
+case " $* ${PYTEST_ADDOPTS:-} " in
+    *" --no-cov "*)
+        COV_FLAGS=()
+        ;;
+esac
+
 XDIST_FLAGS=()
 if "${PYTHON}" -c "import xdist" 2>/dev/null; then
     if [[ -z "$CALLER_N" ]]; then
@@ -241,10 +252,10 @@ if "${PYTHON}" -c "import xdist" 2>/dev/null; then
         esac
     fi
     log "python=${PYTHON} platform=${OS} cpus=${CPUS} cpu_cap=${CPU_CAP} ${mem_note} per_worker=${PER_WORKER_GB}GB"
-    log "workers=${CALLER_N:-$WORKERS} → pytest ${XDIST_FLAGS[*]} --cov=topiary/ --cov-report=term-missing tests $*"
+    log "workers=${CALLER_N:-$WORKERS} → pytest ${XDIST_FLAGS[*]} ${COV_FLAGS[*]} tests $*"
 else
     log "python=${PYTHON} platform=${OS} cpus=${CPUS} (pytest-xdist not installed; running serial)"
-    log "→ pytest --cov=topiary/ --cov-report=term-missing tests $*"
+    log "→ pytest ${COV_FLAGS[*]} tests $*"
 fi
 
 # Give this run its own pytest temp root (#295).
@@ -258,7 +269,7 @@ log "pytest temp root: ${PYTEST_DEBUG_TEMPROOT}"
 
 status=0
 "${PYTHON}" -m pytest \
-    "${XDIST_FLAGS[@]}" --cov=topiary/ --cov-report=term-missing tests "$@" \
+    "${XDIST_FLAGS[@]}" "${COV_FLAGS[@]}" tests "$@" \
     || status=$?
 
 if (( own_temproot )); then
