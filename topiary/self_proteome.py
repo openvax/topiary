@@ -11,8 +11,8 @@ Include modes
 - ``"non_cta"`` (default for human): remove cancer-testis-antigen genes.
   oncoref is the single authority (``cta_source="oncoref"`` is the human
   default, with ``"pirlygenes"`` and ``"tsarina"`` aliased to it), so all
-  three select the same ``oncoref.cta_selection`` table, and ``cta_tier=``
-  chooses which membership counts as a CTA.
+  three select the same ``oncoref.antigens`` target-selection catalog, and
+  ``cta_tier=`` chooses which membership counts as a CTA.
   Non-human species require an explicit ``cta_source=`` set or callable —
   oncoref's table is human-only today.
 - ``"protected_tissues"``: keep only genes expressed in named tissues

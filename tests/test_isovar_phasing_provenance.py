@@ -322,3 +322,195 @@ def test_nc_orf_fragments_and_describe_from_isovar_result(monkeypatch):
 
     with pytest.raises(TypeError, match="include_nc_orf_candidates"):
         fragments_from_variants(["v"], alignment_file=None, include_nc_orf_candidates=True)
+
+
+def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp_path):
+    """Isovar 1.108+ SV-RNA results produce variant:sv_rna_assembled fragments."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from isovar.isovar_result import IsovarResult
+    from isovar.protein_sequence import ProteinSequence
+    from isovar.read_evidence import ReadEvidence
+    from isovar.sv_integration import SVReferenceContext, SVTranslation
+    from mhctools import RandomBindingPredictor
+    from varcode.structural_variant import StructuralVariant
+
+    import topiary.io_isovar
+    from topiary import TopiaryPredictor, read_fragments, write_fragments
+
+    @dataclass(frozen=True)
+    class _Gene:
+        id: str
+        name: str
+
+    @dataclass(frozen=True)
+    class _Transcript:
+        id: str
+        name: str
+        gene: _Gene
+        gene_name: str
+        gene_id: str
+
+    sv = StructuralVariant(
+        contig="9",
+        start=130854000,
+        sv_type="BND",
+        mate_contig="22",
+        mate_start=23290400,
+        mate_orientation="+-",
+    )
+    read_ev = ReadEvidence(
+        trimmed_base1_start=130854000,
+        trimmed_ref="N",
+        trimmed_alt="<BND>",
+        ref_reads=(),
+        alt_reads=(),
+        other_reads=(),
+    )
+
+    # 1. Annotated fusion SV translation carrying transcript context.
+    gene = _Gene("ENSG00000186716", "BCR")
+    tx = _Transcript("ENST00000305877", "BCR-201", gene, "BCR", "ENSG00000186716")
+    annotated_tr = SVTranslation(
+        amino_acids="MKTVRQERLKSIVRILEDAAWQ",
+        contains_mutation=True,
+        mutation_start_idx=8,
+        mutation_end_idx=14,
+        ends_with_stop_codon=False,
+        frameshift=False,
+        cdna_sequence="ATG" * 22,
+        reads=(),
+        reference_context=SVReferenceContext(transcripts=(tx,)),
+        event_id="sv-bcr-abl1",
+        view_id="fusion_view_0",
+        path_id="path_0",
+        departure_relations=("chimeric_junction",),
+        source_kind="sv_rna_annotated",
+    )
+    annotated_ps = ProteinSequence.from_translations([annotated_tr])
+    sv_summary = {
+        "event_id": "sv-bcr-abl1",
+        "sv_type": "BND",
+        "gene_names": ["BCR", "ABL1"],
+        "limitations": ["short_flank"],
+        "views": [],
+        "exploratory_orfs": None,
+    }
+    annotated_result = IsovarResult(
+        variant=sv,
+        read_evidence=read_ev,
+        predicted_effect=None,
+        sorted_protein_sequences=[annotated_ps],
+        filter_values={"min_alt_rna_reads": True},
+        sv_rna_result=sv_summary,
+    )
+
+    described = describe_isovar_result(annotated_result)
+    assert described["is_sv_rna"] is True
+    assert described["sv_event_id"] == "sv-bcr-abl1"
+    assert described["sv_type"] == "BND"
+    assert described["sv_source_kind"] == "sv_rna_annotated"
+    assert described["sv_departure_relations"] == ["chimeric_junction"]
+    assert described["sv_gene_names"] == ["BCR", "ABL1"]
+    assert described["sv_limitations"] == ["short_flank"]
+
+    frag = fragment_from_isovar_result(annotated_result)
+    assert frag is not None
+    assert frag.source_type == "variant:sv_rna_assembled"
+    assert frag.variant == "BND(9:130854000 -> 22:23290400)"
+    assert frag.gene == "BCR"
+    assert frag.transcript_id == "ENST00000305877"
+    assert frag.target_intervals == [(8, 14)]
+    assert frag.annotations["sv_event_id"] == "sv-bcr-abl1"
+    assert frag.annotations["sv_type"] == "BND"
+    assert frag.annotations["sv_source_kind"] == "sv_rna_annotated"
+    assert frag.annotations["sv_departure_relations"] == ["chimeric_junction"]
+    assert frag.annotations["sv_gene_names"] == ["BCR", "ABL1"]
+    assert frag.annotations["sv_limitations"] == ["short_flank"]
+
+    # 2. Exploratory SV ORF (empty reference_context -> falls back to BCR::ABL1).
+    exploratory_tr = SVTranslation(
+        amino_acids="SIINFEKLAACDEFGHIKLM",
+        contains_mutation=True,
+        mutation_start_idx=0,
+        mutation_end_idx=20,
+        ends_with_stop_codon=False,
+        frameshift=True,
+        cdna_sequence="ATG" * 20,
+        reads=(),
+        reference_context=SVReferenceContext(transcripts=()),
+        event_id="sv-bcr-abl1",
+        view_id="fusion_view_1",
+        path_id="",
+        departure_relations=("exploratory_orf",),
+        source_kind="sv_rna_exploratory_orf",
+    )
+    exploratory_result = IsovarResult(
+        variant=sv,
+        read_evidence=read_ev,
+        predicted_effect=None,
+        sorted_protein_sequences=[ProteinSequence.from_translations([exploratory_tr])],
+        filter_values={"min_alt_rna_reads": True},
+        sv_rna_result=sv_summary,
+    )
+    exp_frag = fragment_from_isovar_result(exploratory_result)
+    assert exp_frag is not None
+    assert exp_frag.source_type == "variant:sv_rna_assembled"
+    assert exp_frag.gene == "BCR::ABL1"
+    assert exp_frag.annotations["sv_source_kind"] == "sv_rna_exploratory_orf"
+    assert exp_frag.annotations["sv_departure_relations"] == ["exploratory_orf"]
+
+    # 3. Forwarding through fragments_from_variants, TSV round-trip, and prediction.
+    captured = {}
+
+    class FakeCreator:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_isovar = SimpleNamespace(
+        __version__="1.108.0",
+        ProteinSequenceCreator=FakeCreator,
+        run_isovar=lambda **kwargs: (captured.update(kwargs) or [annotated_result]),
+    )
+    monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
+
+    emitted = fragments_from_variants(
+        [],
+        alignment_file=object(),
+        sv_variants=[sv],
+        sv_source_profile="fusion",
+        sv_genome="GRCh38",
+        sv_options={"include_exploratory_orfs": True},
+    )
+    assert len(emitted) == 1
+    assert emitted[0].source_type == "variant:sv_rna_assembled"
+    assert emitted[0].annotations["isovar_version"] == "1.108.0"
+    assert captured["sv_variants"] == [sv]
+    assert captured["sv_source_profile"] == "fusion"
+    assert captured["sv_genome"] == "GRCh38"
+    assert captured["sv_options"] == {"include_exploratory_orfs": True}
+
+    tsv_path = tmp_path / "sv_fragments.tsv"
+    write_fragments(emitted, tsv_path)
+    reloaded = read_fragments(tsv_path)
+    assert len(reloaded) == 1
+    assert reloaded[0].source_type == "variant:sv_rna_assembled"
+    assert reloaded[0].annotations["sv_event_id"] == "sv-bcr-abl1"
+    assert reloaded[0].annotations["sv_departure_relations"] == ["chimeric_junction"]
+
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])
+    )
+    df = predictor.predict_from_fragments(reloaded)
+    assert len(df) > 0
+    assert set(df["source_type"]) == {"variant:sv_rna_assembled"}
+    assert set(df["variant"]) == {"BND(9:130854000 -> 22:23290400)"}
+
+    # 4. Fail closed when SV options are misplaced.
+    with pytest.raises(TypeError, match="sv_variants"):
+        fragments_from_variants([], alignment_file=None, sv_variants=[sv])
+    with pytest.raises(ValueError, match="require sv_variants"):
+        fragments_from_variants([], alignment_file=object(), sv_source_profile="fusion")
+    with pytest.raises(ValueError, match="require sv_variants"):
+        fragments_from_variants([], alignment_file=object(), sv_options={"max_paths": 4})
