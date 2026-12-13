@@ -39,7 +39,7 @@ dependencies = [
     "serializable>=1.1.0,<2",
     "gtfparse>=3.4.4,<4.0.0",
     "mhcgnomes>=3.104.1",
-    "pyensembl>=2.24.1,<3.0.0",
+    "pyensembl>=2.45.0,<3.0.0",
     "datacache>=1.38.0,<2.0.0",
     # PEP 440 versions and validated package names for release preflight
     "packaging>=23.2",
