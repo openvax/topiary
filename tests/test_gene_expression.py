@@ -1,7 +1,7 @@
 """Tests for unit-typed load_gene_expression() and transcript-to-gene TPM roll-up (#693)."""
 
 import pytest
-from pyensembl import cached_release
+from pyensembl import Genome
 
 from topiary.rna import (
     GeneExpressionTable,
@@ -107,49 +107,62 @@ def test_gencode_pipe_headers_preserve_par_y_loci_and_sum_isoforms(tmp_path):
 
 
 def test_genome_bulk_rollup_on_real_ensembl_transcripts_and_quantifiers(tmp_path):
-    genome = cached_release(81)
-    tp53_gene = genome.genes_by_name("TP53")[0]
-    txs = tp53_gene.transcripts[:2]
-    assert len(txs) == 2
-
-    # Kallisto abundance.tsv
-    kal = tmp_path / "abundance.tsv"
-    kal.write_text(
-        "target_id\tlength\teff_length\test_counts\ttpm\n"
-        f"{txs[0].id}.9\t2000\t1800\t100\t12.5\n"
-        f"{txs[1].id}.4\t1500\t1300\t50\t7.5\n"
+    gtf = tmp_path / "mini_tp53.gtf"
+    gtf.write_text(
+        'chr17\tGENCODE\tgene\t7661779\t7687538\t.\t-\t.\tgene_id "ENSG00000141510.17"; gene_name "TP53";\n'
+        'chr17\tGENCODE\ttranscript\t7668402\t7687538\t.\t-\t.\tgene_id "ENSG00000141510.17"; transcript_id "ENST00000269305.9"; gene_name "TP53";\n'
+        'chr17\tGENCODE\ttranscript\t7661779\t7676594\t.\t-\t.\tgene_id "ENSG00000141510.17"; transcript_id "ENST00000413465.6"; gene_name "TP53";\n'
     )
-    res_kal = load_gene_expression(kal, genome=genome)
-    assert res_kal.source_format == "kallisto"
-    assert res_kal.rolled_up_from_transcripts is True
-    assert res_kal.df.to_dict("records") == [
-        {"gene_id": tp53_gene.id, "gene_symbol": "TP53", "value": 20.0}
-    ]
-
-    # piscem-infer table
-    piscem = tmp_path / "piscem_quant.tsv"
-    piscem.write_text(
-        "target_id\tlen\teff_len\tTPM\tNumReads\n"
-        f"{txs[0].id}\t2000\t1800\t5.0\t20\n"
-        f"{txs[1].id}\t1500\t1300\t15.0\t60\n"
+    genome = Genome(
+        reference_name="GRCh38",
+        annotation_name="test_tp53",
+        gtf_path_or_url=str(gtf),
+        cache_directory_path=str(tmp_path / "pyensembl_cache"),
     )
-    res_piscem = load_gene_expression(piscem, genome=genome)
-    assert res_piscem.source_format == "piscem"
-    assert res_piscem.df["value"].tolist() == [20.0]
+    genome.index()
+    try:
+        tx0, tx1 = "ENST00000269305", "ENST00000413465"
 
-    # oarfish .quant (counts-only rejected for require_unit="tpm", accepted for require_unit="counts")
-    oar = tmp_path / "sample.quant"
-    oar.write_text(
-        "tname\tlen\tnum_reads\n"
-        f"{txs[0].id}\t2000\t30\n"
-        f"{txs[1].id}\t1500\t70\n"
-    )
-    with pytest.raises(ValueError, match="counts"):
-        load_gene_expression(oar, genome=genome)
-    res_oar = load_gene_expression(oar, genome=genome, require_unit="counts")
-    assert res_oar.source_format == "oarfish"
-    assert res_oar.rolled_up_from_transcripts is True
-    assert res_oar.df["value"].tolist() == [100.0]
+        # Kallisto abundance.tsv
+        kal = tmp_path / "abundance.tsv"
+        kal.write_text(
+            "target_id\tlength\teff_length\test_counts\ttpm\n"
+            f"{tx0}.9\t2000\t1800\t100\t12.5\n"
+            f"{tx1}.6\t1500\t1300\t50\t7.5\n"
+        )
+        res_kal = load_gene_expression(kal, genome=genome)
+        assert res_kal.source_format == "kallisto"
+        assert res_kal.rolled_up_from_transcripts is True
+        assert res_kal.df.to_dict("records") == [
+            {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 20.0}
+        ]
+
+        # piscem-infer table
+        piscem = tmp_path / "piscem_quant.tsv"
+        piscem.write_text(
+            "target_id\tlen\teff_len\tTPM\tNumReads\n"
+            f"{tx0}\t2000\t1800\t5.0\t20\n"
+            f"{tx1}\t1500\t1300\t15.0\t60\n"
+        )
+        res_piscem = load_gene_expression(piscem, genome=genome)
+        assert res_piscem.source_format == "piscem"
+        assert res_piscem.df["value"].tolist() == [20.0]
+
+        # oarfish .quant (counts-only rejected for require_unit="tpm", accepted for require_unit="counts")
+        oar = tmp_path / "sample.quant"
+        oar.write_text(
+            "tname\tlen\tnum_reads\n"
+            f"{tx0}\t2000\t30\n"
+            f"{tx1}\t1500\t70\n"
+        )
+        with pytest.raises(ValueError, match="counts"):
+            load_gene_expression(oar, genome=genome)
+        res_oar = load_gene_expression(oar, genome=genome, require_unit="counts")
+        assert res_oar.source_format == "oarfish"
+        assert res_oar.rolled_up_from_transcripts is True
+        assert res_oar.df["value"].tolist() == [100.0]
+    finally:
+        genome.close()
 
 
 def test_unmapped_transcripts_fail_loudly_with_diagnostics_or_record_when_allowed(tmp_path):
