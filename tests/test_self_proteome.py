@@ -1262,3 +1262,18 @@ class TestOncorefSequenceBundle:
         assert cta_gene_ids("oncoref", tier="filtered", species="mouse") == {
             "ENSMUSG00000000001", "ENSMUSG00000000002",
         }
+
+    def test_extract_gene_ids_preserves_gencode_par_y_suffix(self):
+        """Stripping Ensembl versions must not collapse _PAR_Y onto chrX."""
+        from topiary.sources import _extract_gene_ids
+
+        extracted = _extract_gene_ids([
+            '["ENSG00000182378.14", "ENSG00000182378.14_PAR_Y"]',
+            ["ENSG00000185686.9", "ENSG00000169093_PAR_Y"],
+        ])
+        assert extracted == {
+            "ENSG00000182378",
+            "ENSG00000182378_PAR_Y",
+            "ENSG00000185686",
+            "ENSG00000169093_PAR_Y",
+        }

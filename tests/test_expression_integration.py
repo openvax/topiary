@@ -250,3 +250,61 @@ def test_gene_expression_name_is_a_prefix_not_a_column_name():
     )
     assert "gene_tpm_tpm" in result.columns
     assert "gene_tpm" not in result.columns
+
+
+def test_transcript_expression_dict_sums_duplicates_independently_of_row_order():
+    from topiary._predictor_frames import _transcript_expression_dict_from_data
+
+    expr_df = pd.DataFrame({
+        "transcript_id": ["ENST00000288602", "ENST00000288602", "ENST00000269305"],
+        "TPM": [10.0, 25.5, 4.0],
+    })
+    fwd = _transcript_expression_dict_from_data({
+        "transcript": [("tx", "transcript_id", expr_df)]
+    })
+    rev = _transcript_expression_dict_from_data({
+        "transcript": [("tx", "transcript_id", expr_df.iloc[::-1].reset_index(drop=True))]
+    })
+    assert fwd == {"ENST00000288602": 35.5, "ENST00000269305": 4.0}
+    assert rev == fwd
+
+
+def test_attach_expression_rejects_case_colliding_columns():
+    df = _make_prediction_df()
+    expr_df = pd.DataFrame({
+        "gene_id": ["ENSG00000157764"],
+        "TPM": [42.5],
+        "tpm": [1.0],
+    })
+    with pytest.raises(ValueError, match="column name collision.*'gene_tpm'"):
+        _attach_expression_data(
+            df,
+            {"gene": [("gene", "gene_id", expr_df)], "transcript": [], "variant": []},
+        )
+
+
+def test_attach_expression_rejects_conflicting_non_numeric_duplicate_rows():
+    df = _make_prediction_df()
+    agreeing = pd.DataFrame({
+        "gene_id": ["ENSG00000157764", "ENSG00000157764"],
+        "TPM": [10.0, 32.5],
+        "biotype": ["protein_coding", "protein_coding"],
+    })
+    joined = _attach_expression_data(
+        df,
+        {"gene": [("gene", "gene_id", agreeing)], "transcript": [], "variant": []},
+    )
+    assert joined.iloc[0]["gene_tpm"] == 42.5
+    assert joined.iloc[0]["gene_biotype"] == "protein_coding"
+
+    conflicting = pd.DataFrame({
+        "gene_id": ["ENSG00000157764", "ENSG00000157764"],
+        "TPM": [10.0, 32.5],
+        "biotype": ["protein_coding", "lncRNA"],
+    })
+    for rows in (conflicting, conflicting.iloc[::-1]):
+        with pytest.raises(ValueError, match="Conflicting non-numeric gene-level expression"):
+            _attach_expression_data(
+                df,
+                {"gene": [("gene", "gene_id", rows)], "transcript": [], "variant": []},
+            )

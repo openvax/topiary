@@ -260,3 +260,12 @@ def test_load_gtf_expression_missing_custom_feature_col_raises():
         load_transcript_fpkm_dict_from_gtf(
             path, feature_column_name="nonexistent_feature"
         )
+
+
+def test_load_expression_rejects_duplicate_or_id_value_columns(tmp_path):
+    path = tmp_path / "expr.tsv"
+    path.write_text("gene_id\tTPM\tFPKM\nENSG1\t10.0\t5.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate value column 'TPM'"):
+        load_expression(str(path), id_col="gene_id", val_cols=["TPM", "TPM"])
+    with pytest.raises(ValueError, match="cannot be the same as ID column"):
+        load_expression(str(path), id_col="gene_id", val_cols=["gene_id"])

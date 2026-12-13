@@ -142,7 +142,9 @@ _MHCTOOLS_COLUMNS = _PRED_COLUMNS
 def _transcript_expression_dict_from_data(expression_data):
     """Extract a transcript_id -> expression dict from new-style expression data.
 
-    Uses the first transcript-level source's first value column.
+    Uses the first transcript-level source's first value column, summing
+    numeric duplicate IDs so transcript selection matches
+    :func:`_attach_expression_data` and is independent of input row order.
     Returns None if no transcript expression data is available.
     """
     transcript_sources = expression_data.get("transcript", [])
@@ -152,7 +154,32 @@ def _transcript_expression_dict_from_data(expression_data):
     value_cols = [c for c in df.columns if c != id_col]
     if not value_cols:
         return None
-    return dict(zip(df[id_col], df[value_cols[0]]))
+    val_col = value_cols[0]
+    if df[id_col].duplicated().any():
+        values = pd.to_numeric(df[val_col], errors="coerce")
+        summed = (
+            pd.DataFrame({id_col: df[id_col], val_col: values})
+            .groupby(id_col, sort=False)[val_col]
+            .sum(min_count=1)
+        )
+        return summed.to_dict()
+    return dict(zip(df[id_col], df[val_col]))
+
+
+def _unique_non_null(series, *, level, join_col, col_name):
+    """Return the unique non-null value across duplicate rows, or raise on conflict."""
+    non_null = [v for v in series if pd.notna(v)]
+    if not non_null:
+        return None
+    first = non_null[0]
+    for other in non_null[1:]:
+        if other != first:
+            raise ValueError(
+                f"Conflicting non-numeric {level}-level expression values in "
+                f"column {col_name!r} for duplicate {join_col!r} key "
+                f"{series.name!r}: {first!r} vs {other!r}."
+            )
+    return first
 
 
 def _attach_expression_data(df, expression_data):
@@ -175,10 +202,21 @@ def _attach_expression_data(df, expression_data):
                     level, join_col, sorted(df.columns.tolist()),
                 )
                 continue
+            if expr_df.columns.duplicated().any():
+                dupes = sorted(set(expr_df.columns[expr_df.columns.duplicated()]))
+                raise ValueError(
+                    f"Duplicate column name(s) in {level}-level expression table: {dupes}"
+                )
+            if id_col != join_col and join_col in expr_df.columns:
+                raise ValueError(
+                    f"{level}-level expression table already contains {join_col!r} "
+                    f"alongside id column {id_col!r}."
+                )
             # Rename ID column in expression data to match the join column
             merge_df = expr_df.rename(columns={id_col: join_col})
             # Aggregate duplicate join keys — sum numeric columns so that
-            # e.g. multiple transcripts per gene have their TPM summed.
+            # e.g. multiple transcripts per gene have their TPM summed, and
+            # fail closed if non-numeric columns disagree across duplicate keys.
             if merge_df[join_col].duplicated().any():
                 n_dupes = merge_df[join_col].duplicated().sum()
                 logging.warning(
@@ -187,27 +225,43 @@ def _attach_expression_data(df, expression_data):
                     level, name_prefix or "unnamed", n_dupes,
                     join_col, join_col,
                 )
-                numeric_cols = merge_df.select_dtypes(include="number").columns
-                agg = {c: "sum" for c in numeric_cols}
+                numeric_cols = list(merge_df.select_dtypes(include="number").columns)
                 non_numeric = [
                     c for c in merge_df.columns
                     if c != join_col and c not in numeric_cols
                 ]
+                agg: dict = {c: "sum" for c in numeric_cols}
                 for c in non_numeric:
-                    agg[c] = "first"
+                    agg[c] = (
+                        lambda s, col_name=c: _unique_non_null(
+                            s, level=level, join_col=join_col, col_name=col_name,
+                        )
+                    )
                 merge_df = merge_df.groupby(join_col, sort=False).agg(agg).reset_index()
             # Prefix value columns with name_prefix if provided.
             # Column names are lowercased so that e.g. Salmon's "TPM"
             # becomes "gene_tpm", matching the documented ranking syntax.
             if name_prefix:
+                rename_map: dict = {}
+                target_origins: dict[str, str] = {join_col: join_col}
                 for col in merge_df.columns:
-                    if col != join_col:
-                        col_lower = col.lower()
-                        if col_lower.startswith(name_prefix):
-                            new_name = col_lower
-                        else:
-                            new_name = f"{name_prefix}_{col_lower}"
-                        merge_df = merge_df.rename(columns={col: new_name})
+                    if col == join_col:
+                        continue
+                    col_lower = col.lower()
+                    if col_lower.startswith(name_prefix):
+                        new_name = col_lower
+                    else:
+                        new_name = f"{name_prefix}_{col_lower}"
+                    if new_name in target_origins:
+                        raise ValueError(
+                            f"Expression column name collision for {level}-level "
+                            f"table ({name_prefix!r}): columns "
+                            f"{target_origins[new_name]!r} and {col!r} both map "
+                            f"to {new_name!r}."
+                        )
+                    target_origins[new_name] = col
+                    rename_map[col] = new_name
+                merge_df = merge_df.rename(columns=rename_map)
             # Left join — keep all prediction rows, fill missing with NaN
             n_before = len(df)
             df = df.merge(merge_df, on=join_col, how="left")

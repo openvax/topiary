@@ -530,15 +530,22 @@ CTA_TIERS = {
 
 
 def _extract_gene_ids(series):
-    """Extract normalized string gene IDs from an OncoRef gene_ids column."""
+    """Extract normalized string gene IDs from an OncoRef gene_ids column.
+
+    Strips numeric Ensembl version suffixes (``ENSG00000182378.14`` →
+    ``ENSG00000182378``) while preserving GENCODE pseudoautosomal Y suffixes
+    (``ENSG00000182378.14_PAR_Y`` → ``ENSG00000182378_PAR_Y``) so Y-linked PAR
+    copies never collapse onto the unsuffixed X-linked gene ID.
+    """
     import json
+    import re
 
     out: set[str] = set()
     for members in series:
         if isinstance(members, str):
             members = json.loads(members)
         for gene_id in members:
-            out.add(str(gene_id).split(".")[0])
+            out.add(re.sub(r"\.\d+(?=$|_PAR_Y$)", "", str(gene_id)))
     return out
 
 
