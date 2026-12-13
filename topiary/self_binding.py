@@ -3,7 +3,6 @@
 import math
 from numbers import Real
 from typing import Any
-import warnings
 
 import pandas as pd
 
@@ -23,12 +22,12 @@ def _binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
     Parameters
     ----------
     reference, peptides, alleles, max_mismatches, max_edits, excluded_gene_ids, observations
-        Arguments to :func:`match_self_peptides`. Every query occurrence and
+        Arguments to :meth:`SelfProteome.match_candidates`. Every query occurrence and
         reference origin survives. Use an unfiltered reference and explicit
         exclusions when shared CTA/non-CTA origins must remain distinguishable.
     predictions : DataFrame or iterable of mappings
         Supplied predictions for both queries and nearby self peptides, using
-        the schema of ``match_self_peptides``. No model is run. Conflicting or
+        the schema of :meth:`SelfProteome.match_candidates`. No model is run. Conflicting or
         missing selected measurements remain unknown, never a negative result.
     prediction_method_name, predictor_version : str
         Required, stated, exact model identity. Different models and versions
@@ -179,44 +178,6 @@ def _binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
             prediction_method_name=prediction_method_name, predictor_version=predictor_version,
             kind=kind, binding_metric=binding_metric, lower_is_better=lower_is_better,
             measurement_context=measurement_context, value_unit=value_unit)})
-
-
-def binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
-                                prediction_method_name, predictor_version,
-                                kind="pMHC_affinity", binding_metric="percentile_rank",
-                                lower_is_better=None, measurement_context=None,
-                                value_unit=None, max_mismatches=0, max_edits=None,
-                                excluded_gene_ids=(), in_scope_roles=None, observations=None):
-    """Deprecated alias for :meth:`SelfProteome.binding_evidence`.
-
-    .. deprecated:: 5.129.0
-        Use ``reference.binding_evidence(...)`` instead. Will be removed in
-        topiary 6.0.
-    """
-    warnings.warn(
-        "binding_aware_self_evidence() is deprecated; use "
-        "reference.binding_evidence(...) instead. It will be removed in topiary 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _binding_aware_self_evidence(
-        reference,
-        peptides,
-        alleles=alleles,
-        predictions=predictions,
-        prediction_method_name=prediction_method_name,
-        predictor_version=predictor_version,
-        kind=kind,
-        binding_metric=binding_metric,
-        lower_is_better=lower_is_better,
-        measurement_context=measurement_context,
-        value_unit=value_unit,
-        max_mismatches=max_mismatches,
-        max_edits=max_edits,
-        excluded_gene_ids=excluded_gene_ids,
-        in_scope_roles=in_scope_roles,
-        observations=observations,
-    )
 
 
 def _measurement(records, metric):

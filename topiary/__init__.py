@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "5.130.2"
+__version__ = "6.0.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -59,7 +59,6 @@ if TYPE_CHECKING:
         resolve_selection_policy as resolve_selection_policy,
         read_selection_policy as read_selection_policy,
         write_selection_policy as write_selection_policy,
-        rank_with_policy as rank_with_policy,
     )
     from .reconciliation import (
         reconcile_evidence as reconcile_evidence,
@@ -201,7 +200,6 @@ if TYPE_CHECKING:
         peptide_properties as peptide_properties,
     )
     from .sources import (
-        best_protein_transcript as best_protein_transcript,
         ensembl_genome as ensembl_genome,
         representative_transcript as representative_transcript,
     )
@@ -270,11 +268,8 @@ if TYPE_CHECKING:
     )
     from .self_proteome import SelfProteome as SelfProteome
     from .self_evidence import (
-        attach_self_evidence as attach_self_evidence,
-        match_self_peptides as match_self_peptides,
         self_matches_in_windows as self_matches_in_windows,
     )
-    from .self_binding import binding_aware_self_evidence as binding_aware_self_evidence
     from .io import (
         Metadata as Metadata,
         model_version_str as model_version_str,
@@ -369,7 +364,6 @@ if TYPE_CHECKING:
     )
 
 LAZY_EXPORTS = {
-    'best_protein_transcript': ('.sources', 'best_protein_transcript'),
     'representative_transcript': ('.sources', 'representative_transcript'),
     'ensembl_genome': ('.sources', 'ensembl_genome'),
     'PROTEIN_SCAN_METADATA_COLUMNS': ('.wide', 'PROTEIN_SCAN_METADATA_COLUMNS'),
@@ -416,7 +410,6 @@ LAZY_EXPORTS = {
     'resolve_selection_policy': ('.selection_policy', 'resolve_selection_policy'),
     'read_selection_policy': ('.selection_policy', 'read_selection_policy'),
     'write_selection_policy': ('.selection_policy', 'write_selection_policy'),
-    'rank_with_policy': ('.selection_policy', 'rank_with_policy'),
     'rescore_candidates': ('.candidates', 'rescore_candidates'),
     'predict_peptide_occurrences': ('.peptide_occurrences', 'predict_peptide_occurrences'),
     'prediction_mhc_scope': ('.ranking', 'prediction_mhc_scope'),
@@ -458,8 +451,6 @@ LAZY_EXPORTS = {
     'PredictorSetupError': ('.cached', 'PredictorSetupError'),
     'mhcflurry_composite_version': ('.cached', 'mhcflurry_composite_version'),
     'SelfProteome': ('.self_proteome', 'SelfProteome'),
-    'attach_self_evidence': ('.self_evidence', 'attach_self_evidence'),
-    'match_self_peptides': ('.self_evidence', 'match_self_peptides'),
     'self_matches_in_windows': ('.self_evidence', 'self_matches_in_windows'),
     'Affinity': ('.ranking', 'Affinity'),
     'BinOp': ('.ranking', 'BinOp'),
@@ -564,7 +555,6 @@ LAZY_EXPORTS = {
     'self_nearest': ('.ranking', 'self_nearest'),
     'self_mimic': ('.ranking', 'self_mimic'),
     'self_strongest_nearby': ('.ranking', 'self_strongest_nearby'),
-    'binding_aware_self_evidence': ('.self_binding', 'binding_aware_self_evidence'),
     'self_scope': ('.ranking', 'self_scope'),
     'shuffled': ('.ranking', 'shuffled'),
     'wt': ('.ranking', 'wt'),

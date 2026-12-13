@@ -809,7 +809,7 @@ class TopiaryPredictor:
         The similarity columns identify one reference peptide; this adds
         a model prediction at the same allele. Neither comparison proves
         tissue presentation, TCR recognition or absence of biological risk.
-        Use binding_aware_self_evidence for all bounded candidates and origins
+        Use SelfProteome.binding_evidence for all bounded candidates and origins
         under an explicit measurement selection and coverage contract.
 
         Runs a second prediction pass, as ``predict_wt`` does, and joins

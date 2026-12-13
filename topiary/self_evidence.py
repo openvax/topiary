@@ -4,7 +4,6 @@ from copy import deepcopy
 import hashlib
 import json
 from collections import defaultdict
-import warnings
 
 from .alleles import _canonical_allele_or_missing
 import numpy as np
@@ -232,7 +231,7 @@ def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None
         Window ID to complete proposed sequence. IDs and sequences must be
         nonempty strings. Repeated peptides and every source offset survive.
     reference : SelfProteome
-        Corpus passed to :func:`match_self_peptides` without further filtering.
+        Corpus passed to :meth:`SelfProteome.match_candidates` without further filtering.
     peptide_lengths : iterable of int
         Explicit positive lengths to enumerate. Missing reference lengths
         remain unassessed; they are never silently removed from the request.
@@ -240,7 +239,7 @@ def self_matches_in_windows(windows, reference, *, peptide_lengths, alleles=None
         Explicit alleles for each window. An absent/empty entry produces
         unknown allele context; another window's genotype is never borrowed.
     excluded_gene_ids, observations, predictions
-        Passed to :func:`match_self_peptides` with its evidence semantics.
+        Passed to :meth:`SelfProteome.match_candidates` with its evidence semantics.
 
     Returns
     -------
@@ -327,8 +326,9 @@ def _summarize_self_evidence(self_evidence):
         raise ValueError("self_evidence has duplicate column names")
     if "self_search" not in self_evidence.extra or not isinstance(self_evidence.extra["self_search"], dict):
         raise ValueError(
-            "self_evidence must be a TopiaryResult produced by match_self_peptides, "
-            "self_matches_in_windows, or binding_aware_self_evidence"
+            "self_evidence must be a TopiaryResult produced by "
+            "SelfProteome.match_candidates, self_matches_in_windows, or "
+            "SelfProteome.binding_evidence"
         )
     is_binding = "self_nearest_candidates" in ev_df.columns
     if is_binding:
@@ -463,40 +463,13 @@ def _summarize_self_evidence(self_evidence):
     return by_key, out_columns, is_binding
 
 
-def match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=None, alleles=None,
-                        excluded_gene_ids=(), in_scope_roles=None, observations=None, predictions=None):
-    """Deprecated alias for :meth:`SelfProteome.match_candidates`.
-
-    .. deprecated:: 5.129.0
-        Use ``reference.match_candidates(...)`` instead. Will be removed in
-        topiary 6.0.
-    """
-    warnings.warn(
-        "match_self_peptides() is deprecated; use reference.match_candidates(...) "
-        "instead. It will be removed in topiary 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _match_self_peptides(
-        reference,
-        peptides,
-        max_mismatches=max_mismatches,
-        max_edits=max_edits,
-        alleles=alleles,
-        excluded_gene_ids=excluded_gene_ids,
-        in_scope_roles=in_scope_roles,
-        observations=observations,
-        predictions=predictions,
-    )
-
-
 def _attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
     """Internal implementation for :meth:`TopiaryResult.attach_self_evidence`.
 
-    Joins per-``(peptide, allele)`` summaries from :func:`match_self_peptides`,
-    :func:`self_matches_in_windows`, or :func:`binding_aware_self_evidence`
-    onto ``result`` without altering row order, existing predictions, or
-    legacy ``self_nearest_*`` columns (#224).
+    Joins per-``(peptide, allele)`` summaries from
+    :meth:`SelfProteome.match_candidates`, :func:`self_matches_in_windows`, or
+    :meth:`SelfProteome.binding_evidence` onto ``result`` without altering row
+    order, existing predictions, or legacy ``self_nearest_*`` columns (#224).
 
     Unmatched prediction rows (including alleles not evaluated in
     ``self_evidence``) receive missing values, never fabricated zeros or
@@ -519,8 +492,9 @@ def _attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -
     result : TopiaryResult
         Prediction table in long or wide form with a ``peptide`` column.
     self_evidence : TopiaryResult
-        Output of :func:`match_self_peptides`, :func:`self_matches_in_windows`,
-        or :func:`binding_aware_self_evidence`.
+        Output of :meth:`SelfProteome.match_candidates`,
+        :func:`self_matches_in_windows`, or
+        :meth:`SelfProteome.binding_evidence`.
 
     Returns
     -------
@@ -583,23 +557,6 @@ def _attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -
         filter_by_ast=result.filter_by_ast,
         sort_by_ast=result.sort_by_ast,
     )
-
-
-def attach_self_evidence(result: TopiaryResult, self_evidence: TopiaryResult) -> TopiaryResult:
-    """Deprecated alias for :meth:`TopiaryResult.attach_self_evidence`.
-
-    .. deprecated:: 5.129.0
-        Use ``result.attach_self_evidence(self_evidence)`` instead. Will be
-        removed in topiary 6.0.
-    """
-    warnings.warn(
-        "attach_self_evidence() is deprecated; use "
-        "result.attach_self_evidence(self_evidence) instead. "
-        "It will be removed in topiary 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _attach_self_evidence(result, self_evidence)
 
 
 def _digest(value):

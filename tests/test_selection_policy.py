@@ -11,7 +11,7 @@ import yaml
 
 from topiary import (
     SelectionPolicy, combine_sources, read_selection_policy, write_selection_policy,
-    resolve_selection_policy, rank_with_policy,
+    resolve_selection_policy, evaluate_selection_policy, select_policy_representatives,
 )
 from .test_candidate_tables import source
 from .test_api_consistency import SELECTION_POLICY_PATHS, POLICY_MAPPING_PATHS
@@ -121,10 +121,8 @@ default_versions: []
     no_filter = resolve_selection_policy(dict(composed, filter_by=None))
     assert no_filter.filter_by is None
     evidence = combine_sources({"one": source()}, sample_name="patient")
-    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-        assert len(rank_with_policy(evidence, policy).df) == 1
-    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-        assert len(rank_with_policy(evidence, no_filter).df) == 2
+    assert len(select_policy_representatives(evaluate_selection_policy(evidence, policy))) == 1
+    assert len(select_policy_representatives(evaluate_selection_policy(evidence, no_filter))) == 2
     path = tmp_path / "policy.json"
     write_selection_policy(policy, path)
     for decode in (json.loads, yaml.safe_load):
@@ -133,10 +131,8 @@ default_versions: []
             restored = resolve(definition)
             assert restored.to_dict() == policy.to_dict()
             assert restored.sha256 == read_selection_policy(path).sha256
-            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-                left = rank_with_policy(evidence, restored).df
-            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-                right = rank_with_policy(evidence, policy).df
+            left = select_policy_representatives(evaluate_selection_policy(evidence, restored))
+            right = select_policy_representatives(evaluate_selection_policy(evidence, policy))
             pd.testing.assert_frame_equal(left, right)
 
 
@@ -157,21 +153,21 @@ def test_derivation_and_execution_provenance_are_distinct_and_detached(tmp_path)
     evidence = combine_sources({"one": original}, sample_name="patient")
     policy = SelectionPolicy("openvax-v1", "affinity.value")
     provenance = {"base_sha256": "base-digest", "overrides": [{"file": "overrides.yaml", "sha256": "file-digest"}]}
-    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-        ranked = rank_with_policy(evidence, policy, provenance=provenance)
-    record = deepcopy(ranked.extra["selection_policy"])
+    evaluation = evaluate_selection_policy(evidence, policy, provenance=provenance)
+    ranked = evaluation.evidence
+    record = deepcopy(ranked.extra["policy_evaluation"])
     provenance["overrides"].clear()
     assert record["provenance"]["overrides"]
     assert record["sha256"] == policy.sha256
     assert record["definition"] == policy.to_dict()
-    assert record["execution"]["topiary_version"] == __version__
-    assert record["execution"]["prediction_inventory"][0]["predictor_version"] is None
+    assert record["topiary_version"] == __version__
+    assert record["input_topiary_version"] == "historical"
     assert "execution" not in policy.to_dict()
     for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         path = tmp_path / ("ranked." + suffix)
         writer(ranked, path)
-        assert reader(path).extra["selection_policy"] == record
-    assert "selection_policy" not in evidence.extra
+        assert reader(path).extra["policy_evaluation"] == record
+    assert "policy_evaluation" not in evidence.extra
 
 
 @pytest.mark.parametrize("configuration,field", [
@@ -205,7 +201,7 @@ def test_profile_and_direct_ranker_agree(case, settings):
     profile = SelectionPolicy("test-v1", "affinity.value", **settings)
     direct, replay = SELECTION_POLICY_PATHS
     calls = (lambda: direct(evidence, profile.score_by, **settings),
-             lambda: replay(evidence, profile).df)
+             lambda: replay(evidence, profile))
     outputs, errors = [], []
     for call in calls:
         try:
@@ -213,9 +209,16 @@ def test_profile_and_direct_ranker_agree(case, settings):
             errors.append(None)
         except ValueError as error:
             errors.append((type(error), str(error)))
-    assert errors[0] == errors[1]
-    if outputs:
-        pd.testing.assert_frame_equal(*outputs)
+    assert (errors[0] is None) == (errors[1] is None), errors
+    if len(outputs) == 2:
+        direct_df, replay_df = outputs
+        assert direct_df["candidate_id"].tolist() == replay_df["candidate_id"].tolist()
+        assert direct_df["peptide"].tolist() == replay_df["peptide"].tolist()
+        np.testing.assert_allclose(
+            direct_df["candidate_score"].to_numpy(dtype=float),
+            replay_df["score"].to_numpy(dtype=float),
+            equal_nan=True,
+        )
     pd.testing.assert_frame_equal(evidence.df, original)
 
 
@@ -234,7 +237,14 @@ def test_profile_model_and_version_selections_change_results():
         settings = dict(ascending=True, default_methods={"affinity": method},
                         default_versions={("affinity", method): version})
         profile = SelectionPolicy("selection", "affinity.value", **settings)
-        result = replay(evidence, profile)
-        pd.testing.assert_frame_equal(result.df, direct(evidence, profile.score_by, **settings))
-        orders.append(result.df.peptide.tolist())
+        replayed = replay(evidence, profile)
+        direct_df = direct(evidence, profile.score_by, **settings)
+        assert replayed["candidate_id"].tolist() == direct_df["candidate_id"].tolist()
+        assert replayed["peptide"].tolist() == direct_df["peptide"].tolist()
+        np.testing.assert_allclose(
+            replayed["score"].to_numpy(dtype=float),
+            direct_df["candidate_score"].to_numpy(dtype=float),
+            equal_nan=True,
+        )
+        orders.append(replayed.peptide.tolist())
     assert orders == [["SIINFEKL", "GILGFVFTL"], ["GILGFVFTL", "SIINFEKL"], ["GILGFVFTL", "SIINFEKL"]]

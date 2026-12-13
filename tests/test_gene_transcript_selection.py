@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from topiary import sources
-from topiary import best_protein_transcript
 
 
 def transcript(identifier, sequence, complete_start):
@@ -99,9 +98,6 @@ def test_top_level_selector_is_the_shared_source_selector(gene_sources):
     gene_sources.transcripts = [transcript("partial", "M" * 40, False), selected]
     assert representative_transcript is sources.representative_transcript
     assert representative_transcript(gene_sources.transcripts) is selected
-    assert best_protein_transcript is sources.best_protein_transcript
-    with pytest.warns(DeprecationWarning, match="representative_transcript"):
-        assert best_protein_transcript(gene_sources) is selected
 
 
 @pytest.mark.parametrize("source_flag", ["gene_names", "gene_ids", "cta"])

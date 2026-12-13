@@ -1,7 +1,6 @@
 """Portable selection policy definitions over Topiary's existing DSL."""
 
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -9,7 +8,6 @@ import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
-import warnings
 
 from .selection_criteria import SelectionCriterion, RankingTerm, resolve_selection_expression
 
@@ -368,85 +366,3 @@ def write_selection_policy(policy, path):
     text = json.dumps(policy.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
     with Path(path).open("x", encoding="utf-8") as stream:
         stream.write(text)
-
-
-def rank_with_policy(result, policy, *, provenance=None):
-    """Apply a saved policy to combined source candidates without prediction.
-
-    Parameters
-    ----------
-    result : TopiaryResult
-        Combined source evidence, as accepted by :func:`rank_candidates`.
-        It remains unchanged. Re-rank this full evidence to compare policies;
-        a previously filtered ranking cannot restore excluded observations.
-    policy : SelectionPolicy
-        Exact filter, score, selection, and ranking settings to apply.
-    provenance : mapping, optional
-        JSON-compatible authoring/override provenance, for example ordered
-        config file hashes and a base policy digest. It is copied into output
-        metadata, outside the effective policy digest. No provenance is inferred
-        from a surviving policy name. Unknown provenance remains None.
-
-    Returns
-    -------
-    TopiaryResult
-        The existing ranker's representative rows and candidate scores/ranks,
-        with source metadata, the full policy, its SHA-256, and the Topiary
-        execution version. Missing scores remain unranked. Empty inputs follow
-        the same validation and output rules as :func:`rank_candidates`.
-        CSV/TSV exports preserve the definition in ``extra['selection_policy']``.
-        This does not add the eligibility/reason view tracked in issue #366.
-    """
-    from . import __version__
-    from .candidates import rank_candidates
-    from .result import TopiaryResult
-    from .ranking import EvalContext, known_versions
-
-    warnings.warn(
-        "rank_with_policy() is deprecated; use evaluate_selection_policy() "
-        "(followed by select_policy_representatives()) or rank_candidates() "
-        "instead. It will be removed in topiary 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-
-    if not isinstance(policy, SelectionPolicy):
-        raise TypeError("policy must be a SelectionPolicy")
-    if not isinstance(result, TopiaryResult):
-        raise TypeError("result must be a TopiaryResult from combine_sources")
-    if policy.score_fill is not None or policy.min_score is not None or policy.criteria or policy.ranking_by:
-        raise ValueError("Occurrence score fill/gates require evaluate_selection_policy, then select_policy_representatives")
-    if provenance is not None and not isinstance(provenance, Mapping):
-        raise ValueError("provenance must be a JSON-compatible mapping or None")
-    derivation = None if provenance is None else json.loads(json.dumps(dict(provenance), allow_nan=False))
-    methods = None if policy.default_methods is None else dict(policy.default_methods)
-    versions = None if policy.default_versions is None else dict(policy.default_versions)
-    ranked = rank_candidates(
-        result, policy.score_by, filter_by=policy.filter_by, ascending=policy.ascending,
-        duplicates=policy.duplicates, strata=policy.strata,
-        default_methods=methods, default_versions=versions,
-    )
-    extra = deepcopy(result.extra)
-    inventory_columns = [c for c in ("source_label", "kind", "prediction_method_name",
-                                     "predictor_version", "prediction_run_name") if c in result.long_df]
-    inventory = result.long_df[inventory_columns].drop_duplicates().copy()
-    if "predictor_version" in inventory:
-        inventory["predictor_version"] = inventory.predictor_version.where(known_versions(inventory.predictor_version))
-    inventory = inventory.astype(object).where(inventory.notna(), None)
-    extra["selection_policy"] = {
-        "definition": policy.to_dict(), "sha256": policy.sha256,
-        "provenance": derivation,
-        "execution": {
-            "topiary_version": __version__, "operation": "rank_candidates",
-            "group_keys": list(EvalContext(result.long_df).group_keys),
-            "input_topiary_version": result.topiary_version,
-            "input_sources": list(result.sources), "input_models": dict(result.models),
-            "prediction_inventory": inventory.to_dict(orient="records"),
-            "kind_support": deepcopy(result._kind_support()),
-        },
-    }
-    return TopiaryResult(
-        ranked, topiary_version=__version__, form="long", sources=list(result.sources),
-        models=dict(result.models), filter_by_str=policy.filter_by,
-        sort_by_str=policy.score_by, extra=extra,
-    )

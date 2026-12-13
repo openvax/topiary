@@ -62,7 +62,7 @@ evaluates its policy subtree rather than duplicating it.)
 ```python
 from topiary import (
     SelectionPolicy, read_selection_policy, write_selection_policy,
-    rank_with_policy, read_tsv,
+    evaluate_selection_policy, select_policy_representatives, read_tsv,
 )
 
 # Illustrative settings, not a calibrated biological model.
@@ -72,11 +72,15 @@ policy = SelectionPolicy(
 )
 write_selection_policy(policy, "example-v1.json")  # refuses to overwrite
 combined.to_tsv("all-evidence.tsv")
-ranked = rank_with_policy(combined, policy)
+ranked = select_policy_representatives(
+    evaluate_selection_policy(combined, policy),
+)
 ranked.to_tsv("ranked.tsv")
 
-replayed = rank_with_policy(
-    read_tsv("all-evidence.tsv"), read_selection_policy("example-v1.json"),
+replayed = select_policy_representatives(
+    evaluate_selection_policy(
+        read_tsv("all-evidence.tsv"), read_selection_policy("example-v1.json"),
+    ),
 )
 ```
 
@@ -91,8 +95,7 @@ Key invariants:
   the digest.
 - **No implicit prediction or defaults**: `evaluate_selection_policy` (followed
   by `select_policy_representatives`) and `rank_candidates` are the canonical
-  entry points (`rank_with_policy` is deprecated and scheduled for removal in
-  6.0). Unknown filter results exclude groups; missing scores remain unranked;
+  entry points. Unknown filter results exclude groups; missing scores remain unranked;
   zeros remain zero. For input-dependent defaults, call
   `resolve_default_methods` / `resolve_default_versions` yourself before
   saving; source-local selections require separate policies or

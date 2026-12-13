@@ -38,7 +38,7 @@ from topiary.evidence import (
     attach_dna_evidence,
     attach_rna_evidence,
 )
-from topiary.rna import load_cufflinks_dataframe, load_cufflinks_dict, load_cufflinks_fpkm_dict
+from topiary.rna import load_cufflinks_dataframe
 from topiary.rna import load_transcript_fpkm_dict_from_gtf
 from topiary.rna.expression_loader import load_expression, load_expression_from_spec
 from topiary import (
@@ -50,13 +50,12 @@ from topiary import (
     to_tsv, to_csv, read_tsv, read_csv,
     read_isovar_hypotheses,
     read_isovar_patient_background_pairs,
-    combine_sources, rank_candidates, rank_with_policy, evaluate_scores,
+    combine_sources, rank_candidates, evaluate_scores,
     SelectionPolicy, resolve_selection_policy, evaluate_selection_policy,
+    select_policy_representatives,
     EvalContext, evaluate_filter, policy_coverage, compare_policy_evaluations,
     predict_peptide_occurrences,
-    match_self_peptides, self_matches_in_windows,
-    attach_self_evidence,
-    binding_aware_self_evidence,
+    self_matches_in_windows,
     Affinity, Column, apply_filter, apply_sort,
     Foreignness, peptide_view,
     parse as parse_dsl,
@@ -83,24 +82,13 @@ MODEL_SPEC_PATHS = (
 )
 
 
-def _expect_deprecated(fn, match):
-    def wrapper(*args, **kwargs):
-        with pytest.warns(DeprecationWarning, match=match):
-            return fn(*args, **kwargs)
-    wrapper.__name__ = getattr(fn, "__name__", "deprecated")
-    return wrapper
-
-
 SELF_MATCH_PATHS = (
-    _expect_deprecated(match_self_peptides, "match_self_peptides"),
     lambda reference, peptides, **options: reference.match_candidates(peptides, **options),
 )
 SELF_BINDING_PATHS = (
-    _expect_deprecated(binding_aware_self_evidence, "binding_aware_self_evidence"),
     lambda reference, peptides, **options: reference.binding_evidence(peptides, **options),
 )
 ATTACH_SELF_EVIDENCE_PATHS = (
-    _expect_deprecated(attach_self_evidence, "attach_self_evidence"),
     lambda result, self_evidence: result.attach_self_evidence(self_evidence),
 )
 SELF_WINDOW_PATHS = (
@@ -384,11 +372,9 @@ def test_human_reference_subsets_select_compartment_specific_genetic_codes(name,
         assert translate_sequence("ATATGA", table, to_stop=False) == expected
 
 
-# All four public Cufflinks readers must expose the same expression values.
+# Both public Cufflinks readers must expose the same expression values.
 CUFFLINKS_FPKM_PATHS = (
     ("dataframe", lambda *a, **kw: load_cufflinks_dataframe(*a, **kw).set_index("id").fpkm.to_dict()),
-    ("rows", _expect_deprecated(lambda *a, **kw: {key: row.fpkm for key, row in load_cufflinks_dict(*a, **kw).items()}, "load_cufflinks_dict")),
-    ("values", _expect_deprecated(load_cufflinks_fpkm_dict, "load_cufflinks_fpkm_dict")),
     ("expression", lambda path: load_expression(path).set_index("tracking_id")["FPKM"].to_dict()),
 )
 
@@ -498,7 +484,12 @@ CANDIDATE_SCORE_PATHS = (rank_candidates, evaluate_scores)
 
 # Named policy replay must preserve the existing candidate ranker's decisions.
 # Both receive the same settings in test_selection_policy.py.
-SELECTION_POLICY_PATHS = (rank_candidates, _expect_deprecated(rank_with_policy, "rank_with_policy"))
+SELECTION_POLICY_PATHS = (
+    rank_candidates,
+    lambda evidence, policy, **kw: select_policy_representatives(
+        evaluate_selection_policy(evidence, policy, **kw)
+    ),
+)
 
 # Complete definitions resolve identically whether decoded from a saved file
 # or encountered in an already-composed authoring configuration.
@@ -2297,7 +2288,7 @@ def test_isovar_result_and_effect_agree_on_effect_metadata():
 
 @pytest.mark.parametrize("in_scope_roles", [None, ("exclude",), ("exclude", "review", "allow")])
 def test_oncoref_bundle_roles_agree_across_self_evidence_apis(tmp_path, in_scope_roles):
-    """match_self_peptides, match_candidates, self_matches_in_windows, and binding_aware_self_evidence agree on roles (#124)."""
+    """match_candidates, self_matches_in_windows, and binding_evidence agree on roles (#124)."""
     from .test_self_proteome import TestOncorefSequenceBundle, _write_verified_oncoref_bundle
 
     bundle_dir = tmp_path / "bundle"
@@ -2306,18 +2297,13 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_apis(tmp_path, in_scope
         bundle_dir, peptide_lengths=[8], expected_id=bundle_id, require_current=False,
     )
     peptides = ["SIINFEKL", "GILGFVFT", "ELAGIGIL"]
-    match_results = [
-        door(ref, peptides, in_scope_roles=in_scope_roles)
-        for door in SELF_MATCH_PATHS
-    ]
-    pd.testing.assert_frame_equal(match_results[0].df, match_results[1].df)
-    assert match_results[0].extra == match_results[1].extra
+    match_result = SELF_MATCH_PATHS[0](ref, peptides, in_scope_roles=in_scope_roles)
 
     window_results = [
         door(ref, peptides, in_scope_roles=in_scope_roles)
         for door in SELF_WINDOW_PATHS
     ]
-    shared_cols = list(match_results[0].df.columns)
+    shared_cols = list(match_result.df.columns)
     pd.testing.assert_frame_equal(window_results[0].df[shared_cols], window_results[1].df[shared_cols])
 
     preds = [
@@ -2325,22 +2311,23 @@ def test_oncoref_bundle_roles_agree_across_self_evidence_apis(tmp_path, in_scope
              percentile_rank=0.5, prediction_method_name="synthetic", predictor_version="1")
         for p in peptides
     ]
-    binding_results = [
-        door(
-            ref, peptides, alleles=["HLA-A*02:01"] * 3, predictions=preds,
-            prediction_method_name="synthetic", predictor_version="1",
-            in_scope_roles=in_scope_roles,
-        )
-        for door in SELF_BINDING_PATHS
-    ]
-    pd.testing.assert_frame_equal(binding_results[0].df, binding_results[1].df)
-    assert binding_results[0].extra == binding_results[1].extra
+    binding_result = SELF_BINDING_PATHS[0](
+        ref, peptides, alleles=["HLA-A*02:01"] * 3, predictions=preds,
+        prediction_method_name="synthetic", predictor_version="1",
+        in_scope_roles=in_scope_roles,
+    )
+    assert binding_result.extra["self_search"]["in_scope_roles"] == match_result.extra["self_search"]["in_scope_roles"]
 
     pred_result = TopiaryResult(pd.DataFrame(preds))
-    for ev in (match_results[0], binding_results[0]):
-        attached = [door(pred_result, ev) for door in ATTACH_SELF_EVIDENCE_PATHS]
-        pd.testing.assert_frame_equal(attached[0].df, attached[1].df)
-        assert attached[0].extra == attached[1].extra
+    attached_match = ATTACH_SELF_EVIDENCE_PATHS[0](pred_result, match_result)
+    attached_binding = ATTACH_SELF_EVIDENCE_PATHS[0](pred_result, binding_result)
+    shared_role_cols = [
+        "peptide", "self_has_unsafe_match", "self_has_review_match",
+    ]
+    pd.testing.assert_frame_equal(
+        attached_match.df[shared_role_cols],
+        attached_binding.df[shared_role_cols],
+    )
 
 
 @pytest.mark.parametrize(
