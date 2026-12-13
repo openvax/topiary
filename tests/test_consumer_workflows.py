@@ -439,7 +439,8 @@ def test_categorical_policy_preserves_scores_selection_and_evidence_replay(tmp_p
 
 def test_negative_transform_limits_survive_saved_policy_replay(tmp_path):
     from topiary import (
-        Column, SelectionPolicy, combine_sources, rank_with_policy,
+        Column, SelectionPolicy, combine_sources,
+        evaluate_selection_policy, select_policy_representatives,
         read_selection_policy, write_selection_policy,
     )
     from .test_candidate_tables import source
@@ -455,17 +456,17 @@ def test_negative_transform_limits_survive_saved_policy_replay(tmp_path):
     pd.testing.assert_series_equal(
         evaluate_scores(evidence.df, parse(restored.score_by)), original, check_exact=True,
     )
-    with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-        ranked = rank_with_policy(evidence, restored)
-    assert ranked.df.peptide.tolist() == ["GILGFVFTL", "SIINFEKL"]
-    assert ranked.df.candidate_score.tolist() == [1., -1.]
+    ranked = select_policy_representatives(evaluate_selection_policy(evidence, restored))
+    assert ranked.peptide.tolist() == ["GILGFVFTL", "SIINFEKL"]
+    assert ranked.score.tolist() == [1., -1.]
     # The unbounded expression excludes the first occurrence instead.
     assert evidence.filter_by("review_score >= -1").df.peptide.tolist() == ["GILGFVFTL"]
 
 
 def test_rendered_expression_preserves_saved_policy_scores_and_selection(tmp_path):
     from topiary import (
-        Column, SelectionPolicy, combine_sources, rank_with_policy,
+        Column, SelectionPolicy, combine_sources,
+        evaluate_selection_policy, select_policy_representatives,
         read_selection_policy, write_selection_policy,
     )
     from .test_candidate_tables import source
@@ -491,16 +492,16 @@ def test_rendered_expression_preserves_saved_policy_scores_and_selection(tmp_pat
             evaluate_scores(evidence.df, parse(restored.score_by)), expected,
             check_exact=True,
         )
-        with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-            ranked = rank_with_policy(evidence, restored)
-        assert ranked.df.peptide.tolist() == ["GILGFVFTL"]
-        assert ranked.df.candidate_score.tolist() == [10.]
+        ranked = select_policy_representatives(evaluate_selection_policy(evidence, restored))
+        assert ranked.peptide.tolist() == ["GILGFVFTL"]
+        assert ranked.score.tolist() == [10.]
 
 
 @pytest.mark.parametrize("form", ["long", "wide"])
 def test_saved_profiles_replay_exact_scores_and_change_selection(tmp_path, form):
     from topiary import (
-        SelectionPolicy, combine_sources, rank_with_policy,
+        SelectionPolicy, combine_sources,
+        evaluate_selection_policy, select_policy_representatives,
         read_selection_policy, write_selection_policy,
     )
     from .test_candidate_tables import source
@@ -529,46 +530,37 @@ def test_saved_profiles_replay_exact_scores_and_change_selection(tmp_path, form)
         paths.append(path)
     expected = []
     for profile in profiles:
-        with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-            expected.append(rank_with_policy(combined, profile))
-    assert [r.df.peptide.tolist() for r in expected] == [
+        ev = evaluate_selection_policy(combined, profile)
+        expected.append((ev, select_policy_representatives(ev)))
+    assert [reps.peptide.tolist() for _, reps in expected] == [
         ["SIINFEKL", "GILGFVFTL"], ["GILGFVFTL", "SIINFEKL"], ["SIINFEKL"],
     ]
     pd.testing.assert_frame_equal(combined.df, before)
-    assert "selection_policy" not in combined.extra
-    columns = ["candidate_id", "candidate_score", "candidate_rank", "ranking_status", "candidate_observations"]
+    assert "policy_evaluation" not in combined.extra
+    columns = ["candidate_id", "peptide", "score", "eligible", "reason"]
     for suffix, writer, method, reader in DELIMITED_IO_PATHS:
         evidence_path = tmp_path / ("evidence." + suffix)
         writer(combined if form == "long" else combined.to_wide(), evidence_path)
         restored = reader(evidence_path)
-        for path, original in zip(paths, expected):
+        for path, (orig_eval, orig_reps) in zip(paths, expected):
             profile = read_selection_policy(path)
-            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-                ranked = rank_with_policy(restored, profile)
-            pd.testing.assert_frame_equal(ranked.df[columns], original.df[columns], check_exact=True)
+            replayed_eval = evaluate_selection_policy(restored, profile)
+            replayed_reps = select_policy_representatives(replayed_eval)
+            pd.testing.assert_frame_equal(replayed_reps[columns], orig_reps[columns], check_exact=True)
             output_path = tmp_path / (profile.name + "." + suffix)
-            method(ranked if form == "long" else ranked.to_wide(), output_path)
+            ev_result = replayed_eval.evidence
+            method(ev_result if form == "long" else ev_result.to_wide(), output_path)
             saved = reader(output_path).to_long()
-            # Wide IO records the models actually present in this narrower
-            # view; the full policy and original-source provenance survive.
-            for key in ("selection_policy", "combined_sources"):
-                assert saved.extra[key] == ranked.extra[key]
-            assert saved.topiary_version == ranked.topiary_version
-            assert saved.filter_by_str == profile.filter_by
-            assert saved.sort_by_str == profile.score_by
-            record = saved.extra["selection_policy"]
+            for key in ("policy_evaluation", "combined_sources"):
+                assert saved.extra[key] == ev_result.extra[key]
+            assert saved.topiary_version == ev_result.topiary_version
+            record = saved.extra["policy_evaluation"]
             assert record["definition"] == profile.to_dict()
             assert record["sha256"] == profile.sha256
-            assert record["execution"]["topiary_version"] == ranked.topiary_version
-            # Loading the definition from the ranked export is sufficient to
-            # replay against the full evidence; filtered exports cannot recover it.
-            embedded = SelectionPolicy.from_dict(saved.extra["selection_policy"]["definition"])
-            with pytest.warns(DeprecationWarning, match="rank_with_policy"):
-                reranked = rank_with_policy(restored, embedded)
-            pd.testing.assert_frame_equal(reranked.df[columns], original.df[columns], check_exact=True)
-            actual = saved.df.set_index("candidate_id").candidate_score.sort_index()
-            wanted = original.df.set_index("candidate_id").candidate_score.sort_index()
-            pd.testing.assert_series_equal(actual, wanted, check_exact=True)
+            assert record["topiary_version"] == ev_result.topiary_version
+            embedded = SelectionPolicy.from_dict(record["definition"])
+            reranked_reps = select_policy_representatives(evaluate_selection_policy(restored, embedded))
+            pd.testing.assert_frame_equal(reranked_reps[columns], orig_reps[columns], check_exact=True)
 
 
 

@@ -21,6 +21,10 @@ from .criterion_evaluation import evaluate_selection_criteria
 
 _DECISION_COLUMNS = ["occurrence_id", "evidence_rows", "supporting_rows", "filter_value",
                      "filter_retained", "raw_score", "score", "eligible", "reason"]
+_PRESERVED_IDENTITY_COLUMNS = (
+    "candidate_id", "candidate_mhc_class", "candidate_sample",
+    "source_observation_id", "source_label",
+)
 
 
 def _json_value(value):
@@ -200,7 +204,7 @@ def _partition_decisions(frame, positions, context, policy, partition):
         record = dict(identity)
         # Preserve source identity/annotations which are constant in a group.
         local = frame.loc[rows if rows else support]
-        for column in ("candidate_id", "candidate_mhc_class", "candidate_sample", "source_observation_id", "source_label"):
+        for column in _PRESERVED_IDENTITY_COLUMNS:
             if not rows and column in {"candidate_id", "candidate_mhc_class"}:
                 # Supporting rows may name several other alleles. The projected
                 # candidate's identity is derived from its own allele below.
@@ -309,7 +313,10 @@ def evaluate_selection_policy(result, policy, *, group_keys=None, alleles=None,
         decisions.extend(_partition_decisions(part, positions, context, policy, label))
     occurrences = pd.DataFrame(decisions)
     if not decisions:
-        columns = list(dict.fromkeys([*(group_keys or EvalContext(frame).group_keys), *_DECISION_COLUMNS]))
+        preserved = [col for col in _PRESERVED_IDENTITY_COLUMNS if col in frame]
+        columns = list(dict.fromkeys([
+            *(group_keys or EvalContext(frame).group_keys), *preserved, *_DECISION_COLUMNS,
+        ]))
         occurrences = pd.DataFrame(columns=columns).astype({"eligible": bool, "filter_retained": bool})
     extra = deepcopy(result.extra)
     extra["policy_evaluation"] = dict(

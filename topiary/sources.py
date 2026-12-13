@@ -29,7 +29,6 @@ proteome, transcript choices and peptide coordinates all move between releases.
 """
 
 import logging
-import warnings
 
 import pyensembl
 
@@ -121,7 +120,7 @@ def ensembl_proteome(release=None, species="human"):
 def sequences_from_gene_names(gene_names, release=None, species="human"):
     """Protein sequences for a list of gene names.
 
-    For each gene, uses the shared :func:`best_protein_transcript` selector.
+    For each gene, uses the shared :func:`representative_transcript` selector.
 
     Parameters
     ----------
@@ -148,7 +147,7 @@ def sequences_from_gene_names(gene_names, release=None, species="human"):
 def sequences_from_gene_ids(gene_ids, release=None, species="human"):
     """Protein sequences for a list of Ensembl gene IDs.
 
-    Uses the shared :func:`best_protein_transcript` selector.
+    Uses the shared :func:`representative_transcript` selector.
 
     Parameters
     ----------
@@ -403,35 +402,6 @@ def representative_transcript(transcripts):
     translated = sorted(
         (t for t in transcripts if t.protein_sequence), key=lambda t: t.id)
     return max(translated, key=rank) if translated else None
-
-
-def best_protein_transcript(gene):
-    """The transcript whose translation stands for a gene's protein.
-
-    .. deprecated:: 5.129.0
-        Use :func:`representative_transcript` directly
-        (``representative_transcript(gene.transcripts)``). Will be removed in
-        topiary 6.0.
-
-    Parameters
-    ----------
-    gene : pyensembl.Gene
-        The gene whose protein is wanted.
-
-    Returns
-    -------
-    pyensembl.Transcript or None
-        The chosen transcript, or ``None`` when the gene translates no
-        transcript at all.
-    """
-    warnings.warn(
-        "best_protein_transcript(gene) is deprecated; use "
-        "representative_transcript(gene.transcripts) instead. "
-        "It will be removed in topiary 6.0.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return representative_transcript(gene.transcripts)
 
 
 # ---------------------------------------------------------------------------

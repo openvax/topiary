@@ -219,14 +219,14 @@ def test_load_from_spec_with_name():
     assert list(df.columns) == ["Name", "TPM"]
 
 
-def test_load_cufflinks_drops_fail_and_hidata_matching_legacy_reader():
-    from topiary.rna.cufflinks import load_cufflinks_fpkm_dict
+def test_load_cufflinks_drops_fail_and_hidata_matching_dataframe_reader():
+    from topiary.rna.cufflinks import load_cufflinks_dataframe
 
     path = os.path.join(DATA_DIR, "genes.fpkm_tracking")
     df = load_expression(path)
     loaded = dict(zip(df["tracking_id"], df["FPKM"]))
-    with pytest.warns(DeprecationWarning, match="load_cufflinks_fpkm_dict"):
-        expected = load_cufflinks_fpkm_dict(path)
+    expected_df = load_cufflinks_dataframe(path)
+    expected = dict(zip(expected_df["id"], expected_df["fpkm"]))
     assert loaded == expected
     assert "CUFF.6" not in loaded  # FAIL
     assert "CUFF.8" not in loaded  # HIDATA

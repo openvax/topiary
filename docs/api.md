@@ -98,9 +98,7 @@ window position. `TopiaryResult.attach_self_evidence(self_evidence)` joins
 per-`(peptide, allele)` summaries — including independent MS presentation-tier
 flags, `oncoref` role flags, structured `self_nearest_candidates`, and any
 binding-conditioned `self_mimic_*` / `self_strongest_nearby_*` columns — onto a
-prediction `TopiaryResult` for DSL filtering and ranking. (The older free
-functions `match_self_peptides`, `binding_aware_self_evidence`, and
-`attach_self_evidence` are deprecated aliases scheduled for removal in 6.0.) Results use
+prediction `TopiaryResult` for DSL filtering and ranking. Results use
 ordinary typed CSV/TSV, with explicit coverage and evidence identity.
 See [self evidence](self_proteome.md#all-match-evidence) for the input schemas,
 policy composition and interpretation of missing results.
@@ -548,10 +546,11 @@ authoring defaults after a consumer has composed its overrides;
 `SelectionPolicy.from_dict(mapping)` strictly reloads a complete definition.
 `to_dict()` and `sha256` expose the effective settings and content identity.
 `read_selection_policy(path)` / `write_selection_policy(policy, path)` provide
-JSON IO; writes refuse existing files. `rank_with_policy(result, policy,
-provenance=None)` wraps `rank_candidates` and returns a `TopiaryResult` carrying
-the effective definition and separate provenance/execution metadata. See the
-[policy workflow and consumer boundary](combined-sources.md#named-selection-policies).
+JSON IO; writes refuse existing files. `evaluate_selection_policy(result,
+policy, provenance=None)` (followed by `select_policy_representatives`) and
+`rank_candidates` evaluate a `SelectionPolicy` and return a `TopiaryResult`
+carrying the effective definition and separate provenance/execution metadata.
+See the [policy workflow and consumer boundary](combined-sources.md#named-selection-policies).
 
 `apply_filter`, `apply_sort` and `evaluate_scores` share five keyword-only
 options, all forwarded to `EvalContext`:
@@ -726,8 +725,7 @@ Gene-name, gene-ID, CTA (`cta_gene_ids` via OncoRef), and tissue sources pick
 one representative protein per gene via `representative_transcript(gene.transcripts)`
 (and over candidate subsets for `--protein-change`): complete coding translations
 first, then standard amino acids only, then length, then transcript-ID order
-(genes without a protein return `None` / are omitted). (`best_protein_transcript(gene)`
-is a deprecated wrapper scheduled for removal in 6.0.) Explicit transcript
+(genes without a protein return `None` / are omitted). Explicit transcript
 requests return the requested sequences, while `ensembl_proteome()` and
 `non_cta_sequences()` enumerate all proteins.
 

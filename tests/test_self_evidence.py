@@ -307,7 +307,7 @@ def test_attach_self_evidence_allele_agnostic_and_validation_errors():
     with pytest.raises(ValueError, match="already exist"):
         attached.attach_self_evidence(ev)
     # Non-self-evidence TopiaryResult refused.
-    with pytest.raises(ValueError, match="match_self_peptides"):
+    with pytest.raises(ValueError, match="match_candidates"):
         TopiaryResult(pred_df).attach_self_evidence(TopiaryResult(pred_df))
     # Empty predictions remain empty with schema columns attached.
     empty = TopiaryResult(pred_df.iloc[:0]).attach_self_evidence(ev)

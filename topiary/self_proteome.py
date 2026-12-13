@@ -217,7 +217,8 @@ class SelfProteome:
         max_mismatches : int
             Nonnegative same-length Hamming radius. Defaults to exact matches.
         max_edits : int or None
-            Explicit Levenshtein radius, as in :func:`match_self_peptides`.
+            Explicit Levenshtein radius (substitutions, insertions, and
+            deletions).
         alleles : iterable of str or None, optional
             One explicit allele per query; missing remains unknown.
         excluded_gene_ids : iterable of str
@@ -227,13 +228,12 @@ class SelfProteome:
             (``"exclude"``, ``"review"``, ``"allow"``), which origin roles count
             as ``self_in_scope=True``. Defaults to ``("exclude", "review")``.
         observations, predictions : DataFrame or iterable of mappings, optional
-            Supplied evidence with the schema of :func:`topiary.match_self_peptides`.
+            Supplied self-presentation evidence records.
 
         Returns
         -------
         TopiaryResult
-            All matches, source origins, supplied evidence and coverage reasons,
-            through the shared :func:`topiary.match_self_peptides` implementation.
+            All matches, source origins, supplied evidence and coverage reasons.
             Empty input returns an empty schema. A missing match never establishes
             absence of risk. Structured evidence survives ordinary CSV/TSV IO.
         """
@@ -252,8 +252,7 @@ class SelfProteome:
             Query sequences, preserving order and repeats.
         **options
             Explicit alleles, supplied predictions, model/version/endpoint,
-            metric and bounded search arguments accepted by
-            :func:`topiary.binding_aware_self_evidence`.
+            metric and bounded search arguments.
 
         Returns
         -------
@@ -674,8 +673,8 @@ class SelfProteome:
         origin retains its ``oncoref`` ``shared_sequence`` role
         (``"exclude"``, ``"review"``, or ``"allow"``) and record-level role
         (``exclude > review > allow`` precedence), so downstream
-        :func:`topiary.match_self_peptides` and
-        :func:`topiary.binding_aware_self_evidence` preserve both unsafe and
+        :meth:`SelfProteome.match_candidates` and
+        :meth:`SelfProteome.binding_evidence` preserve both unsafe and
         cleared origins without erasing provenance.
 
         Parameters
