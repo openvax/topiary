@@ -305,7 +305,7 @@ def _infer_sep(filepath):
 
 
 def _check_columns(df, filepath, id_col, val_cols):
-    """Validate that required columns exist in the DataFrame."""
+    """Validate that required columns exist and are unambiguous."""
     if id_col not in df.columns:
         available = sorted(df.columns.tolist())
         raise ValueError(
@@ -313,6 +313,7 @@ def _check_columns(df, filepath, id_col, val_cols):
             f"Available: {available}"
         )
     if isinstance(val_cols, list):
+        seen: set[str] = set()
         for vc in val_cols:
             if vc not in df.columns:
                 available = sorted(df.columns.tolist())
@@ -320,6 +321,16 @@ def _check_columns(df, filepath, id_col, val_cols):
                     f"Value column {vc!r} not found in {filepath}. "
                     f"Available: {available}"
                 )
+            if vc == id_col:
+                raise ValueError(
+                    f"Value column {vc!r} cannot be the same as ID column "
+                    f"{id_col!r} in {filepath}."
+                )
+            if vc in seen:
+                raise ValueError(
+                    f"Duplicate value column {vc!r} requested for {filepath}."
+                )
+            seen.add(vc)
 
 
 def parse_expression_spec(spec):

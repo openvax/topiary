@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v5.129.5 (Python 3.11+, pandas 3.x)</span>
+<span><strong>Software:</strong> Topiary v5.130.2 (2026-12-13; Python 3.11+, pandas 3.x)</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -46,6 +46,7 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 - **Explicit MHC dependence per prediction kind:** `pMHC_affinity` and `pMHC_stability` are per-allele (`single_allele`), `pMHC_presentation` can be `single_allele` (NetMHCpan EL) or genotype-level (`haplotype` with an `allele_set`, as in MHCflurry), and `antigen_processing`, `foreignness`, cleavage, and pharmacokinetic readouts are allele-free (`none`). Topiary centralizes this mapping in `KIND_MHC_DEPENDENCE` and `mhc_dependence()`, consulting model `kind_support()`, row `allele_set`, and the default table in order so allele-scoped rows with missing alleles are never silently broadcast across other alleles.
 - **Consistent missing-value handling:** Missing cells turn into `"nan"`, `"None"`, or `"<NA>"` after CSV export or string conversion. Topiary checks statedness through one helper (`is_stated()` / `stated_values()`) so blank metadata is never treated as a named predictor version.
 - **Long and wide table forms:** `TopiaryResult` stores one row per `(peptide, allele, kind, prediction_method_name, predictor_version)`, pivots cleanly between long and wide layouts (`to_wide()`, `to_long()`), and preserves list/dict annotations and policy metadata in `#` header lines of TSV and CSV files.
+- **RNA-backed structural variants and fail-closed I/O (v5.130.x):** `fragments_from_variants()` forwards structural variants (`sv_variants`, `sv_source_profile`, `sv_genome`, `sv_options`) to Isovar (`>=1.108`), emitting `variant:sv_rna_assembled` fragments with fusion/event provenance while keeping non-SV outcome schemas unchanged. CTA membership queries `oncoref.antigens` directly (preserving GENCODE `_PAR_Y` suffixes), and fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting duplicate provenance or metadata rows.
 
 **Table 1. Software versions used in the live benchmark (`examples/technical-report/benchmark_results.json`).**
 
