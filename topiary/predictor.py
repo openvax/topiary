@@ -52,7 +52,10 @@ from ._predictor_specs import (
     _model_metadata_versions,
     _resolve_model_name as _resolve_model_name,
     _unique_model_keys,
+    is_whole_peptide_epitope_model,
+    model_accepts_peptide_length,
     model_from_spec,
+    model_scan_peptide_lengths,
 )
 from ._predictor_frames import (
     _MUTATION_END_KEY as _MUTATION_END_KEY,
@@ -281,11 +284,11 @@ class TopiaryPredictor:
             self.models.append(model_from_spec(m, alleles))
         self._model_keys = _unique_model_keys(self.models)
 
-        # Whole-peptide models have no scanning window or flanking requirement.
+        # Whole-construct/PK models have no scanning window or flanking requirement;
+        # epitope-level whole-peptide models contribute their declared scan lengths.
         all_lengths: set[int] = set()
         for m in self.models:
-            lengths = getattr(m, "default_peptide_lengths", ())
-            all_lengths.update(lengths if lengths is not None else ())
+            all_lengths.update(model_scan_peptide_lengths(m))
         self.padding_around_mutation = check_padding_around_mutation(
             given_padding=padding_around_mutation,
             epitope_lengths=sorted(all_lengths),
@@ -465,27 +468,155 @@ class TopiaryPredictor:
 
     def _predict_raw(self, name_to_sequence_dict):
         """Run models and format output, without applying filter/ranking."""
-        for model in self.models:
-            if not callable(getattr(model, "predict_proteins_dataframe", None)):
+        protein_entries = []
+        epitope_peptide_entries = []
+        for idx, (model, model_key) in enumerate(zip(self.models, self._model_keys)):
+            if callable(getattr(model, "predict_proteins_dataframe", None)):
+                protein_entries.append((idx, model, model_key))
+            elif is_whole_peptide_epitope_model(model):
+                epitope_peptide_entries.append((idx, model, model_key))
+            else:
                 raise ValueError(
                     f"{type(model).__name__} scores whole peptides, not protein "
                     "windows. Use predict_from_named_peptides with the complete "
                     "peptides to score."
                 )
+
+        direct_scan_lengths: list[int] = []
+        if not protein_entries and epitope_peptide_entries:
+            length_set: set[int] = set()
+            for _idx, model, _model_key in epitope_peptide_entries:
+                length_set.update(model_scan_peptide_lengths(model))
+            direct_scan_lengths = sorted(length_set)
+            if not direct_scan_lengths:
+                names = ", ".join(type(m).__name__ for _, m, _ in epitope_peptide_entries)
+                raise ValueError(
+                    f"Cannot scan protein sequences with whole-peptide epitope "
+                    f"model(s) ({names}) without peptide lengths. Set "
+                    "default_peptide_lengths on the model or pair it with a "
+                    "protein-window model."
+                )
+
         name_to_sequence_dict = filter_protein_sequences(
             name_to_sequence_dict, allow_x=self.protein_x_policy != "skip")
         if not name_to_sequence_dict:
             return from_predictions([])
-        dfs = []
-        for model, model_key in zip(self.models, self._model_keys):
-            dfs.append(
-                self._predict_raw_for_model(
-                    model, name_to_sequence_dict, model_key=model_key
-                )
+
+        results_by_index: dict[int, pd.DataFrame] = {}
+        for idx, model, model_key in protein_entries:
+            results_by_index[idx] = self._predict_raw_for_model(
+                model, name_to_sequence_dict, model_key=model_key
             )
-        if not dfs:
+
+        if epitope_peptide_entries:
+            if protein_entries:
+                occurrences_df = self._candidate_occurrences_from_frames(
+                    [results_by_index[idx] for idx, _, _ in protein_entries]
+                )
+            else:
+                occurrences_df = self._slice_candidate_occurrences(
+                    name_to_sequence_dict, direct_scan_lengths
+                )
+            for idx, model, model_key in epitope_peptide_entries:
+                results_by_index[idx] = self._predict_staged_epitopes_for_model(
+                    model, occurrences_df, model_key=model_key, stage="protein"
+                )
+
+        ordered_dfs = [results_by_index[i] for i in range(len(self.models))]
+        if not ordered_dfs:
             return pd.DataFrame()
-        return concat_frames(dfs)
+        return concat_frames(ordered_dfs)
+
+    def _candidate_occurrences_from_frames(self, frames):
+        """Extract unique candidate peptide occurrences from protein-window frames."""
+        cols = ["source_sequence_name", "peptide_offset", "peptide", "peptide_length"]
+        non_empty = [
+            f[cols] for f in frames
+            if not f.empty and all(c in f.columns for c in cols)
+        ]
+        if not non_empty:
+            return pd.DataFrame(columns=cols)
+        occ = pd.concat(non_empty, ignore_index=True).drop_duplicates(subset=cols)
+        if self.protein_x_policy == "windows":
+            occ = occ[~occ["peptide"].astype(str).str.upper().str.contains("X", regex=False)]
+        return occ.reset_index(drop=True)
+
+    def _slice_candidate_occurrences(self, name_to_sequence_dict, peptide_lengths):
+        """Slice sliding peptide windows directly when all models are whole-peptide epitope models."""
+        rows = []
+        skip_x = self.protein_x_policy == "windows"
+        for name, sequence in name_to_sequence_dict.items():
+            seq_str = str(sequence)
+            seq_len = len(seq_str)
+            for length in peptide_lengths:
+                if length <= 0 or length > seq_len:
+                    continue
+                for offset in range(seq_len - length + 1):
+                    peptide = seq_str[offset : offset + length].upper()
+                    if skip_x and "X" in peptide:
+                        continue
+                    rows.append({
+                        "source_sequence_name": name,
+                        "peptide_offset": offset,
+                        "peptide": peptide,
+                        "peptide_length": length,
+                    })
+        if not rows:
+            return pd.DataFrame(
+                columns=["source_sequence_name", "peptide_offset", "peptide", "peptide_length"]
+            )
+        return pd.DataFrame(rows)
+
+    def _predict_staged_epitopes_for_model(
+        self, model, occurrences_df, model_key=None, stage="protein"
+    ):
+        """Score staged candidate peptide occurrences with a whole-peptide epitope model."""
+        if occurrences_df.empty:
+            return from_predictions([])
+        accepted_mask = occurrences_df["peptide_length"].map(
+            lambda length: model_accepts_peptide_length(model, int(length))
+        )
+        filtered_occ = occurrences_df.loc[accepted_mask].reset_index(drop=True)
+        if filtered_occ.empty:
+            return from_predictions([])
+
+        def _predict_batch(peptide_map):
+            peptides = list(peptide_map.values())
+            if callable(getattr(model, "predict_dataframe", None)):
+                model_df = model.predict_dataframe(peptides)
+            else:
+                model_df = model.predict_peptides_dataframe(peptides)
+            if model_df.empty:
+                return model_df.copy()
+            expanded_df = model_df.drop(
+                columns=["source_sequence_name", "offset", "peptide_offset", "peptide_length"],
+                errors="ignore",
+            ).merge(
+                filtered_occ[["source_sequence_name", "peptide_offset", "peptide", "peptide_length"]],
+                on="peptide",
+                how="inner",
+            )
+            return self._attach_model_key(
+                self._attach_allele_set(
+                    self._format_prediction_df(expanded_df), model
+                ),
+                model_key,
+            )
+
+        unique_peptides = filtered_occ["peptide"].drop_duplicates().tolist()
+        result = predict_with_cache_miss_report(
+            _predict_batch,
+            {peptide: peptide for peptide in unique_peptides},
+            on_miss=self.cache_miss_handler,
+            context=self._cache_miss_context(model, model_key, stage),
+        )
+        if result.empty:
+            empty = from_predictions([])
+            for column in result:
+                if column not in empty:
+                    empty[column] = result[column]
+            return empty
+        return result
 
     def _predict_raw_for_model(self, model, name_to_sequence_dict, model_key=None, stage="protein"):
         """Run one model on proteins, preserving source-sequence context."""
@@ -845,11 +976,10 @@ class TopiaryPredictor:
             candidates = df
             if _MODEL_KEY_COLUMN in df.columns:
                 candidates = df[df[_MODEL_KEY_COLUMN].eq(model_key)]
-            lengths = set(model.default_peptide_lengths)
             peptides = sorted({
                 str(peptide)
                 for peptide in candidates["self_nearest_peptide"].dropna()
-                if len(str(peptide)) in lengths
+                if model_accepts_peptide_length(model, len(str(peptide)))
             })
             if not peptides:
                 continue
@@ -950,29 +1080,43 @@ class TopiaryPredictor:
                 model_candidates = model_candidates[
                     model_candidates[_MODEL_KEY_COLUMN].eq(model_key)
                 ]
-            model_lengths = set(model.default_peptide_lengths)
-            model_peptides = sorted(set(
-                model_candidates.loc[
-                    model_candidates["wt_peptide_length"].isin(model_lengths),
-                    "wt_peptide",
-                ].astype(str)
-            ))
-            if not model_peptides:
-                continue
-            fragment_ids = model_candidates.loc[
-                model_candidates["wt_peptide_length"].isin(model_lengths),
-                "fragment_id",
-            ].drop_duplicates()
-            baseline_sequences = {
-                fid: baseline_by_fragment_id[fid]
-                for fid in fragment_ids
-                if fid in baseline_by_fragment_id
-            }
-            if not baseline_sequences:
-                continue
-            model_raw = self._predict_raw_for_model(
-                model, baseline_sequences, model_key=model_key, stage="wildtype"
+            accepted_wt = model_candidates["wt_peptide_length"].map(
+                lambda length: model_accepts_peptide_length(model, int(length))
             )
+            eligible_wt = model_candidates.loc[accepted_wt]
+            if eligible_wt.empty:
+                continue
+            if is_whole_peptide_epitope_model(model):
+                wt_occurrences = (
+                    eligible_wt[
+                        ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide", "wt_peptide_length"]
+                    ]
+                    .drop_duplicates()
+                    .rename(
+                        columns={
+                            "fragment_id": "source_sequence_name",
+                            _WT_OFFSET_COLUMN: "peptide_offset",
+                            "wt_peptide": "peptide",
+                            "wt_peptide_length": "peptide_length",
+                        }
+                    )
+                    .reset_index(drop=True)
+                )
+                model_raw = self._predict_staged_epitopes_for_model(
+                    model, wt_occurrences, model_key=model_key, stage="wildtype"
+                )
+            else:
+                fragment_ids = eligible_wt["fragment_id"].drop_duplicates()
+                baseline_sequences = {
+                    fid: baseline_by_fragment_id[fid]
+                    for fid in fragment_ids
+                    if fid in baseline_by_fragment_id
+                }
+                if not baseline_sequences:
+                    continue
+                model_raw = self._predict_raw_for_model(
+                    model, baseline_sequences, model_key=model_key, stage="wildtype"
+                )
             if not model_raw.empty:
                 wt_raw_dfs.append(model_raw)
         if not wt_raw_dfs:
