@@ -17,6 +17,7 @@ from topiary import osteosarc_fixture_paths
 
 ROOT = Path(__file__).parent / "data"
 SHARED_BUNDLE = "openvax-v1"
+T2_PANEL_PREFIX = "25.03.23.rna.ucla.2025.01.resection.tcga.d32.protocolAligned.sorted."
 SHARED_READS = (
     "isovar_repeats/reads.bam",
     "osteosarc/bulk_star_t0.sam.gz",
@@ -62,3 +63,10 @@ def sid_read(name):
     import osteosarc
 
     return Path(osteosarc.bundle_file(SHARED_BUNDLE, "topiary/" + name))
+
+
+def sid_t2_panel_read(panel_id):
+    """Allele-balanced, template-complete T2 RNA BAM for *panel_id* from openvax-v1."""
+    import osteosarc
+
+    return Path(osteosarc.bundle_file(SHARED_BUNDLE, T2_PANEL_PREFIX + panel_id))
