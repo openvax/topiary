@@ -1,5 +1,7 @@
 """Tests for unit-typed load_gene_expression() and transcript-to-gene TPM roll-up (#693)."""
 
+import gzip
+
 import pytest
 from pyensembl import Genome
 
@@ -214,4 +216,116 @@ def test_gene_level_preserves_par_y_leading_zeros_and_blank_companion_ids(tmp_pa
         {"gene_id": "12", "gene_symbol": "TWO", "value": 28.0},
         {"gene_id": "", "gene_symbol": "THREE", "value": 20.0},
         {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 15.0},
+    ]
+
+
+def test_gzip_compressed_tables_and_magic_header_sniffing(tmp_path):
+    # Gzipped CSV (.csv.gz)
+    csv_gz = tmp_path / "expr.csv.gz"
+    with gzip.open(csv_gz, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id,gene_symbol,TPM\nENSG00000141510.17,TP53,45.5\n")
+    res_csv = load_gene_expression(csv_gz)
+    assert res_csv.unit == "tpm"
+    assert res_csv.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 45.5}
+    ]
+
+    # Gzipped Salmon (.sf.gz) with GENCODE pipe headers
+    sf_gz = tmp_path / "quant.sf.gz"
+    with gzip.open(sf_gz, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "Name\tLength\tEffectiveLength\tTPM\tNumReads\n"
+            "ENST00000269305.9|ENSG00000141510.17|-|-|TP53-201|TP53|2500|protein_coding|\t2500\t2200\t12.5\t40\n"
+            "ENST00000413465.6|ENSG00000141510.17|-|-|TP53-202|TP53|1800|protein_coding|\t1800\t1500\t7.5\t20\n"
+        )
+    res_sf = load_gene_expression(sf_gz)
+    assert res_sf.source_format == "salmon"
+    assert res_sf.rolled_up_from_transcripts is True
+    assert res_sf.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 20.0}
+    ]
+
+    # Gzipped file without .gz extension (sniffed via magic bytes)
+    no_ext_gz = tmp_path / "compressed.tsv"
+    with gzip.open(no_ext_gz, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id\tTPM\nENSG00000141510.17\t19.0\n")
+    res_magic = load_gene_expression(no_ext_gz)
+    assert res_magic.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 19.0}
+    ]
+
+    # Gzipped oarfish (.quant.gz)
+    oar_gz = tmp_path / "sample.quant.gz"
+    with gzip.open(oar_gz, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "tname\tlen\tnum_reads\n"
+            "ENST00000269305.9|ENSG00000141510.17|-|-|TP53-201|TP53|2500|protein_coding|\t2500\t35\n"
+        )
+    res_oar = load_gene_expression(oar_gz, require_unit="counts")
+    assert res_oar.source_format == "oarfish"
+    assert res_oar.df["value"].tolist() == [35.0]
+
+    # Duplicate exact header detection works on gzipped files too
+    dup_gz = tmp_path / "dup.tsv.gz"
+    with gzip.open(dup_gz, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id\tTPM\tTPM\nENSG00000141510\t10\t20\n")
+    with pytest.raises(ValueError, match="Duplicate exact column header"):
+        load_gene_expression(dup_gz)
+
+
+def test_quoted_csv_headers_and_duplicate_detection(tmp_path):
+    # A quoted header containing a comma must not be split incorrectly
+    quoted = tmp_path / "quoted.csv"
+    quoted.write_text(
+        'gene_id,"note, comment",TPM\n'
+        'ENSG00000141510.17,"has, comma",33.0\n'
+    )
+    res = load_gene_expression(quoted)
+    assert res.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 33.0}
+    ]
+
+    # Quoted duplicate exact headers must still be rejected
+    dup = tmp_path / "quoted_dup.csv"
+    dup.write_text('"gene_id","TPM","TPM"\n"ENSG00000141510",10,20\n')
+    with pytest.raises(ValueError, match="Duplicate exact column header"):
+        load_gene_expression(dup)
+
+
+def test_stringtie_gtf_and_gtf_gz_preserve_gene_attrs_and_fpkm_selection(tmp_path):
+    gtf_text = (
+        'chr17\tStringTie\ttranscript\t7668402\t7687538\t1000\t-\t.\t'
+        'gene_id "MSTRG.1"; transcript_id "MSTRG.1.1"; reference_id "ENST00000269305.9"; '
+        'ref_gene_id "ENSG00000141510.17"; ref_gene_name "TP53"; FPKM "4.5"; TPM "12.5";\n'
+        'chr17\tStringTie\ttranscript\t7661779\t7676594\t1000\t-\t.\t'
+        'gene_id "MSTRG.1"; transcript_id "MSTRG.1.2"; reference_id "ENST00000413465.6"; '
+        'ref_gene_id "ENSG00000141510.17"; ref_gene_name "TP53"; FPKM "2.5"; TPM "7.5";\n'
+    )
+    gtf = tmp_path / "stringtie.gtf"
+    gtf.write_text(gtf_text)
+
+    # Default TPM roll-up uses ref_gene_id and ref_gene_name without needing genome=
+    res_tpm = load_gene_expression(gtf)
+    assert res_tpm.source_format == "stringtie_gtf"
+    assert res_tpm.unit == "tpm"
+    assert res_tpm.rolled_up_from_transcripts is True
+    assert res_tpm.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 20.0}
+    ]
+
+    # Explicit FPKM selection works even when TPM is also present in the GTF
+    res_fpkm = load_gene_expression(gtf, value_column="FPKM", require_unit="fpkm")
+    assert res_fpkm.unit == "fpkm"
+    assert res_fpkm.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 7.0}
+    ]
+
+    # Gzipped StringTie GTF (.gtf.gz) works identically
+    gtf_gz = tmp_path / "stringtie.gtf.gz"
+    with gzip.open(gtf_gz, "wt", encoding="utf-8") as fh:
+        fh.write(gtf_text)
+    res_gz = load_gene_expression(gtf_gz)
+    assert res_gz.source_format == "stringtie_gtf"
+    assert res_gz.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 20.0}
     ]

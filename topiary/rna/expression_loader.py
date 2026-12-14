@@ -55,6 +55,8 @@ def detect_format(filepath):
     Returns a format key from _FORMAT_DEFAULTS, or None for generic files.
     """
     basename = os.path.basename(filepath).lower()
+    if basename.endswith(".gz"):
+        basename = basename[:-3]
 
     if basename.endswith(".sf"):
         return "salmon"

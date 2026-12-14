@@ -799,3 +799,18 @@ Groups: `"core"`, `"manufacturability"`, `"immunogenicity"`. See [Peptide Proper
 
 See [the complete source-policy workflow](combined-sources.md#named-criteria-and-audit-decisions)
 for schema compatibility, source-local defaults, unknown handling and persistence.
+
+## RNA expression loaders (`topiary.rna`)
+
+| Function / Class | Returns |
+|------------------|---------|
+| `load_gene_expression(path, *, require_unit="tpm", id_column=None, value_column=None, genome=None, allow_unmapped=False)` | `GeneExpressionTable` (`df` with `gene_id`, `gene_symbol`, `value`, plus `unit`, `source_format`, `rolled_up_from_transcripts`, `unmapped_transcript_count`, `unmapped_tpm_mass`) |
+| `classify_expression_unit(column_name)` | `"tpm"`, `"ntpm"`, `"fpkm"`, `"rpkm"`, `"cpm"`, `"counts"`, `"log_expression"`, `"zscore"`, or `None` |
+| `resolve_column(columns, requested, *, candidates=(), role="column", path="")` | Exact-first column match; raises `ValueError` on duplicate or case-colliding headers |
+| `detect_expression_format(filepath, columns)` | `"salmon"`, `"kallisto"`, `"piscem"`, `"oarfish"`, `"rsem_gene"`, `"rsem_transcript"`, `"stringtie_gtf"`, `"cufflinks"`, or `"generic"` |
+| `load_expression(filepath, id_col=None, val_cols=None)` | Raw `DataFrame` with original ID and value columns |
+
+`load_gene_expression()` reads plain and gzip-compressed bulk RNA expression tables
+(Salmon, Kallisto, piscem, oarfish, RSEM, StringTie GTF, Cufflinks, and generic TSV/CSV),
+enforces linear TPM by default (`require_unit="tpm"`), preserves GENCODE `_PAR_Y` suffixes
+and verbatim numeric-looking IDs, and sums transcript-level isoforms additively per gene.

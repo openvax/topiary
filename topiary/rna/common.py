@@ -12,7 +12,23 @@
 
 """Shared delimiter-inference and column-validation helpers for RNA loaders."""
 
+import gzip
 import re
+
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def is_gzip_file(filename) -> bool:
+    """Return True if *filename* starts with the 2-byte gzip magic header."""
+    with open(filename, "rb") as f:
+        return f.read(2) == _GZIP_MAGIC
+
+
+def open_text_maybe_gzip(filename):
+    """Open *filename* for UTF-8 text reading, transparently handling gzip."""
+    if is_gzip_file(filename):
+        return gzip.open(filename, "rt", encoding="utf-8", newline="")
+    return open(filename, "r", encoding="utf-8", newline="")
 
 
 def infer_delimiter(filename, comment_char="#", n_lines=3):
@@ -26,7 +42,7 @@ def infer_delimiter(filename, comment_char="#", n_lines=3):
     minimum file length: a header alone can identify the separator.
     """
     lines: list[str] = []
-    with open(filename, "r") as f:
+    with open_text_maybe_gzip(filename) as f:
         for line in f:
             if line.startswith(comment_char) or not line.strip():
                 continue
