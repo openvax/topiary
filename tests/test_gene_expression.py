@@ -1,6 +1,8 @@
 """Tests for unit-typed load_gene_expression() and transcript-to-gene TPM roll-up (#693)."""
 
+import bz2
 import gzip
+import lzma
 
 import pytest
 from pyensembl import Genome
@@ -328,4 +330,153 @@ def test_stringtie_gtf_and_gtf_gz_preserve_gene_attrs_and_fpkm_selection(tmp_pat
     assert res_gz.source_format == "stringtie_gtf"
     assert res_gz.df.to_dict("records") == [
         {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 20.0}
+    ]
+
+
+def test_bz2_and_xz_compressed_tables(tmp_path):
+    bz2_path = tmp_path / "expr.tsv.bz2"
+    with bz2.open(bz2_path, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id\tgene_symbol\tTPM\nENSG00000141510.17\tTP53\t18.5\n")
+    res_bz2 = load_gene_expression(bz2_path)
+    assert res_bz2.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 18.5}
+    ]
+
+    xz_path = tmp_path / "expr.csv.xz"
+    with lzma.open(xz_path, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id,gene_symbol,TPM\nENSG00000141510.17,TP53,27.0\n")
+    res_xz = load_gene_expression(xz_path)
+    assert res_xz.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 27.0}
+    ]
+
+
+def test_custom_linear_tpm_headers_ntpm_sets_and_explicit_overrides_697(tmp_path):
+    # General linear *_tpm / tpm_* headers classify as "tpm"
+    for col in ("patient_rna_tpm", "tumor_rna_tpm", "bulk_tpm", "sample1_tpm", "tpm_tumor"):
+        assert classify_expression_unit(col) == "tpm"
+    # Derived or non-linear headers must NOT classify as linear "tpm"
+    assert classify_expression_unit("patient_log2_tpm") == "log_expression"
+    assert classify_expression_unit("tpm_log2fc") == "log_expression"
+    assert classify_expression_unit("patient_tpm_zscore") == "zscore"
+    assert classify_expression_unit("patient_ntpm") == "ntpm"
+    assert classify_expression_unit("tpm_rank") is None
+    assert classify_expression_unit("tpm_ratio") is None
+    assert classify_expression_unit("tpm_fold_change") is None
+
+    # Auto-detection picks a unique custom linear TPM column alongside non-TPM columns
+    multi = tmp_path / "multi_custom.csv"
+    multi.write_text(
+        "gene_symbol,NumReads,log2_tpm,patient_rna_tpm\n"
+        "TP53,5000,5.4,41.0\n"
+    )
+    res_multi = load_gene_expression(multi)
+    assert res_multi.unit == "tpm"
+    assert res_multi.id_column == "gene_symbol"
+    assert res_multi.value_column == "patient_rna_tpm"
+    assert res_multi.df["value"].tolist() == [41.0]
+
+    # Explicit custom unrecognized value_column is allowed under require_unit="tpm"
+    custom = tmp_path / "custom.csv"
+    custom.write_text("feature,abund\nKRAS,31.0\n")
+    res_custom = load_gene_expression(custom, id_column="feature", value_column="abund")
+    assert res_custom.unit == "unknown"
+    assert res_custom.id_column == "feature"
+    assert res_custom.value_column == "abund"
+    assert res_custom.df.to_dict("records") == [
+        {"gene_id": "KRAS", "gene_symbol": "", "value": 31.0}
+    ]
+
+    # Explicit known conflicting value_column is still rejected under require_unit="tpm"
+    with pytest.raises(ValueError, match="counts"):
+        load_gene_expression(multi, value_column="NumReads")
+    with pytest.raises(ValueError, match="log_expression"):
+        load_gene_expression(multi, value_column="log2_tpm")
+
+    # require_unit accepts a collection such as ("tpm", "ntpm")
+    ntpm_file = tmp_path / "ntpm.tsv"
+    ntpm_file.write_text("gene_id\tnTPM\nENSG00000141510.17\t55.0\n")
+    with pytest.raises(ValueError, match="ntpm"):
+        load_gene_expression(ntpm_file, require_unit="tpm")
+    res_ntpm = load_gene_expression(ntpm_file, require_unit=("tpm", "ntpm"))
+    assert res_ntpm.unit == "ntpm"
+    assert res_ntpm.id_column == "gene_id"
+    assert res_ntpm.value_column == "nTPM"
+    assert res_ntpm.df["value"].tolist() == [55.0]
+
+    # Both TPM and nTPM in the same table with require_unit=("tpm", "ntpm") is ambiguous
+    both = tmp_path / "both.tsv"
+    both.write_text("gene_id\tTPM\tnTPM\nENSG00000141510.17\t10\t20\n")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        load_gene_expression(both, require_unit=("tpm", "ntpm"))
+    assert load_gene_expression(both, require_unit="tpm").value_column == "TPM"
+
+
+def test_negative_values_dropped_for_non_negative_units_and_kept_for_log_zscore_697(tmp_path):
+    # Gene-level linear TPM drops negative values
+    gene_neg = tmp_path / "gene_neg.tsv"
+    gene_neg.write_text(
+        "gene_id\tgene_symbol\tTPM\n"
+        "ENSG00000141510.17\tTP53\t12.0\n"
+        "ENSG00000133703.13\tKRAS\t-5.0\n"
+        "ENSG00000157764.14\tBRAF\t0.0\n"
+    )
+    res_gene = load_gene_expression(gene_neg)
+    assert res_gene.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 12.0},
+        {"gene_id": "ENSG00000157764", "gene_symbol": "BRAF", "value": 0.0},
+    ]
+
+    # Transcript-level roll-up drops negative isoform values rather than subtracting them
+    tx_neg = tmp_path / "tx_neg.tsv"
+    tx_neg.write_text(
+        "target_id\tgene_id\tgene_symbol\ttpm\n"
+        "ENST00000269305.9\tENSG00000141510.17\tTP53\t10.0\n"
+        "ENST00000413465.6\tENSG00000141510.17\tTP53\t-4.0\n"
+    )
+    res_tx = load_gene_expression(tx_neg)
+    assert res_tx.rolled_up_from_transcripts is True
+    assert res_tx.id_column == "target_id"
+    assert res_tx.value_column == "tpm"
+    assert res_tx.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "TP53", "value": 10.0}
+    ]
+
+    # Log-transformed and z-score tables preserve negative values
+    z_file = tmp_path / "zscore.tsv"
+    z_file.write_text("gene_id\tz_score\nENSG00000141510\t-2.5\nENSG00000133703\t1.5\n")
+    res_z = load_gene_expression(z_file, require_unit="zscore")
+    assert res_z.df["value"].tolist() == [-2.5, 1.5]
+
+
+def test_literal_missing_tokens_normalized_and_require_transcript_rollup_697(tmp_path):
+    na_file = tmp_path / "na_tokens.tsv"
+    na_file.write_text(
+        "gene_id\tgene_symbol\tTPM\n"
+        "ENSG00000141510.17\tNA\t15.0\n"
+        "N/A\tTP53\t22.0\n"
+        "nan\tNone\t99.0\n"
+        "null\t<NA>\t88.0\n"
+        "0012\t.\t4.0\n"
+    )
+    res = load_gene_expression(na_file)
+    assert res.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 15.0},
+        {"gene_id": "", "gene_symbol": "TP53", "value": 22.0},
+        {"gene_id": "0012", "gene_symbol": "", "value": 4.0},
+    ]
+
+    # require_transcript_rollup=True rejects gene-level tables and accepts transcript tables
+    with pytest.raises(ValueError, match="requires a transcript-level"):
+        load_gene_expression(na_file, require_transcript_rollup=True)
+
+    tx_file = tmp_path / "tx_ok.tsv"
+    tx_file.write_text(
+        "target_id\tgene_id\tgene_symbol\ttpm\n"
+        "ENST00000269305.9\tENSG00000141510.17\tNA\t10.0\n"
+    )
+    res_tx = load_gene_expression(tx_file, require_transcript_rollup=True)
+    assert res_tx.rolled_up_from_transcripts is True
+    assert res_tx.df.to_dict("records") == [
+        {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 10.0}
     ]
