@@ -35,12 +35,13 @@ Tests are offline and run no predictors or RNA reference downloads. They do
 not establish predictor accuracy or candidate suitability. Unrecorded predictor
 releases stay missing rather than being labeled as current.
 
-## Why historical RNA annotations are missing
+## Why historical RNA annotations are missing and filtered reports are empty
 
 The retained April 27 **variant input** (63 rows, also pinned here) already has
 literal `NA` for `trna_depth`, `trna_vaf`, `gene_expression` and
-`transcript_expression`. All original final reports share that absence. This
-is not a Topiary import loss, and does not mean RNA sequencing is unavailable.
+`transcript_expression`. All 131,209 rows across the 21 original final reports
+share that absence. This is not a Topiary import loss, and does not mean RNA
+sequencing is unavailable.
 
 The run's retained `log/inputs.yml` names pVACtools **5.3.0** and a VCF ending in
 `.vep.and.expression.vcf.gz`. That release's
@@ -50,12 +51,26 @@ and `GX`/`TX` matching gene/transcript identifiers for expression. It does not
 calculate these from BAMs. The [official input instructions](https://pvactools.readthedocs.io/en/stable/pvacseq/input_file_prep.html)
 describe upstream annotation.
 
-The exact original VCF was absent from the public manifest inspected on
-2026-09-17. Its filename does not establish that annotations were present,
-correctly tagged, or assigned to the selected sample. Distinguishing these
-causes requires that VCF and annotation logs. New T1/T2 evidence must remain
-sample-specific, not be backfilled into a historical specimen by gene name.
-Empty filtered reports do not establish which filters removed the rows.
+The dataset's own
+[`neoantigen_prediction/pvactools/README.md`](https://sid-sijbrandij-osteosarc-dataset.s3.us-west-2.amazonaws.com/neoantigen_prediction/pvactools/README.md)
+(published 2026-12-01, audited 2026-10-16 against the 2026-10-01 bucket listing)
+resolves the provenance of these archived runs:
+
+- **Input VCFs are unarchived**: Both the April 2025 `.vep.and.expression.vcf.gz`
+  and the phased proximal-variants VCF resided in an unarchived EC2 home directory
+  and are not in the public bucket (along with operator, curation criteria, and
+  VEP/Ensembl release metadata). Because `exclude_NAs` was `false`, no row was
+  filtered or ranked on RNA evidence.
+- **Why every `*.filtered.tsv` is header-only**: The April 2025 runs kept
+  pVACseq's default coverage filter (`tumor DNA VAF >= 0.25`). In this ~16%-purity
+  T2 sample (PURPLE estimate), all 20 represented variants have tumor DNA VAFs
+  between `0.049` and `0.174`, so the DNA VAF cutoff removed every row (`ZNF674`
+  `L182F` also fails normal VAF `0.037 > 0.02`).
+- **Superseded by 2026 runs**: `osteosarc.com` variant pages now use separate
+  2026 pVACtools **7.1.4** runs (`/variants/predictions/<date>/`, default snapshot
+  `2026-10-12`) with complete Class I and Class II allele sets. New T1/T2 RNA
+  evidence remains sample-specific (attached via the separate RNA overlay) and is
+  never backfilled into these historical 2025 fixture bytes.
 
 ## Regeneration
 

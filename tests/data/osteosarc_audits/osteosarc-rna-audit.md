@@ -10,9 +10,12 @@ The 21 archived final reports represent 20 genomic alleles. They lack RNA
 depth, RNA VAF and gene expression already in the source. The retained April 27
 variant input has 63 rows, all missing those annotations before prediction.
 RNA sequencing exists; those quantities were not populated into this historical
-prediction input. Recovering the original annotated VCF and checking sample
-FORMAT tags and gene/transcript matching is tracked in
-[Topiary #339](https://github.com/openvax/topiary/issues/339).
+prediction input. The upstream dataset audit published on 2026-12-01
+(`neoantigen_prediction/pvactools/README.md`) confirmed that the original April
+2025 EC2 input VCFs are not in the public bucket and that these runs are
+superseded by 2026 pVACtools 7.1.4 runs (resolving
+[Topiary #339](https://github.com/openvax/topiary/issues/339); see
+`tests/data/pvacseq/osteosarc/README.md`).
 See [pVACseq coverage](pvacseq.md) for the offline selected-column tests.
 New January-2025 RNA counts and expression can now be used alongside the
 historical predictions through the [separate RNA overlay](osteosarc-rna-overlay.md).
