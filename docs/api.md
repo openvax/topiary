@@ -804,13 +804,15 @@ for schema compatibility, source-local defaults, unknown handling and persistenc
 
 | Function / Class | Returns |
 |------------------|---------|
-| `load_gene_expression(path, *, require_unit="tpm", id_column=None, value_column=None, genome=None, allow_unmapped=False)` | `GeneExpressionTable` (`df` with `gene_id`, `gene_symbol`, `value`, plus `unit`, `source_format`, `rolled_up_from_transcripts`, `unmapped_transcript_count`, `unmapped_tpm_mass`) |
+| `load_gene_expression(path, *, require_unit="tpm", id_column=None, value_column=None, genome=None, allow_unmapped=False, require_transcript_rollup=False)` | `GeneExpressionTable` (`df` with `gene_id`, `gene_symbol`, `value`, plus `unit`, `source_format`, `rolled_up_from_transcripts`, `unmapped_transcript_count`, `unmapped_tpm_mass`, `id_column`, `value_column`) |
 | `classify_expression_unit(column_name)` | `"tpm"`, `"ntpm"`, `"fpkm"`, `"rpkm"`, `"cpm"`, `"counts"`, `"log_expression"`, `"zscore"`, or `None` |
 | `resolve_column(columns, requested, *, candidates=(), role="column", path="")` | Exact-first column match; raises `ValueError` on duplicate or case-colliding headers |
 | `detect_expression_format(filepath, columns)` | `"salmon"`, `"kallisto"`, `"piscem"`, `"oarfish"`, `"rsem_gene"`, `"rsem_transcript"`, `"stringtie_gtf"`, `"cufflinks"`, or `"generic"` |
 | `load_expression(filepath, id_col=None, val_cols=None)` | Raw `DataFrame` with original ID and value columns |
 
-`load_gene_expression()` reads plain and gzip-compressed bulk RNA expression tables
+`load_gene_expression()` reads plain and compressed (`.gz`, `.bz2`, `.xz`) bulk RNA expression tables
 (Salmon, Kallisto, piscem, oarfish, RSEM, StringTie GTF, Cufflinks, and generic TSV/CSV),
-enforces linear TPM by default (`require_unit="tpm"`), preserves GENCODE `_PAR_Y` suffixes
-and verbatim numeric-looking IDs, and sums transcript-level isoforms additively per gene.
+enforces linear TPM by default (`require_unit="tpm"` or a collection such as `("tpm", "ntpm")`),
+drops negative values under non-negative units, normalizes literal NA tokens in ID/symbol columns,
+preserves GENCODE `_PAR_Y` suffixes and verbatim numeric-looking IDs, and sums transcript-level
+isoforms additively per gene.

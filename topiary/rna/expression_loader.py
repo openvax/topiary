@@ -14,7 +14,7 @@ import zlib
 
 import pandas as pd
 
-from .common import infer_delimiter
+from .common import infer_delimiter, strip_compression_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +54,7 @@ def detect_format(filepath):
 
     Returns a format key from _FORMAT_DEFAULTS, or None for generic files.
     """
-    basename = os.path.basename(filepath).lower()
-    if basename.endswith(".gz"):
-        basename = basename[:-3]
+    basename = strip_compression_suffix(os.path.basename(filepath).lower())
 
     if basename.endswith(".sf"):
         return "salmon"

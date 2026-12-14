@@ -12,22 +12,54 @@
 
 """Shared delimiter-inference and column-validation helpers for RNA loaders."""
 
+import bz2
 import gzip
+import lzma
 import re
+from typing import Literal, Optional
 
 _GZIP_MAGIC = b"\x1f\x8b"
+_BZ2_MAGIC = b"BZh"
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_COMPRESSED_SUFFIXES = (".gz", ".bz2", ".xz", ".lzma")
+
+
+def detect_compression(filename) -> Optional[Literal["gzip", "bz2", "xz"]]:
+    """Detect gzip, bz2, or xz compression from file magic bytes."""
+    with open(filename, "rb") as f:
+        header = f.read(6)
+    if header.startswith(_GZIP_MAGIC):
+        return "gzip"
+    if header.startswith(_BZ2_MAGIC):
+        return "bz2"
+    if header.startswith(_XZ_MAGIC):
+        return "xz"
+    return None
+
+
+def strip_compression_suffix(name: str) -> str:
+    """Strip a single trailing compression suffix (``.gz``, ``.bz2``, ``.xz``, ``.lzma``)."""
+    lowered = name.lower()
+    for suffix in _COMPRESSED_SUFFIXES:
+        if lowered.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
 def is_gzip_file(filename) -> bool:
     """Return True if *filename* starts with the 2-byte gzip magic header."""
-    with open(filename, "rb") as f:
-        return f.read(2) == _GZIP_MAGIC
+    return detect_compression(filename) == "gzip"
 
 
-def open_text_maybe_gzip(filename):
-    """Open *filename* for UTF-8 text reading, transparently handling gzip."""
-    if is_gzip_file(filename):
+def open_text_auto(filename):
+    """Open *filename* for UTF-8 text reading, handling gzip, bz2, and xz transparently."""
+    kind = detect_compression(filename)
+    if kind == "gzip":
         return gzip.open(filename, "rt", encoding="utf-8", newline="")
+    if kind == "bz2":
+        return bz2.open(filename, "rt", encoding="utf-8", newline="")
+    if kind == "xz":
+        return lzma.open(filename, "rt", encoding="utf-8", newline="")
     return open(filename, "r", encoding="utf-8", newline="")
 
 
@@ -42,7 +74,7 @@ def infer_delimiter(filename, comment_char="#", n_lines=3):
     minimum file length: a header alone can identify the separator.
     """
     lines: list[str] = []
-    with open_text_maybe_gzip(filename) as f:
+    with open_text_auto(filename) as f:
         for line in f:
             if line.startswith(comment_char) or not line.strip():
                 continue

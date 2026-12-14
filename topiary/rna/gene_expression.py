@@ -14,7 +14,7 @@ piscem, oarfish, RSEM, StringTie GTF, Cufflinks, and generic TSV/CSV) with:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 import csv
 from dataclasses import dataclass
 import math
@@ -26,7 +26,7 @@ from typing import Any, Optional
 import pandas as pd
 from pyensembl import normalize_ensembl_id, parse_gencode_fasta_id
 
-from .common import is_gzip_file, open_text_maybe_gzip
+from .common import detect_compression, open_text_auto, strip_compression_suffix
 from .expression_loader import _infer_sep, detect_format
 
 
@@ -40,7 +40,8 @@ class GeneExpressionTable:
         DataFrame with canonical columns ``["gene_id", "gene_symbol", "value"]``.
     unit : str
         Classified expression unit (e.g. ``"tpm"``, ``"ntpm"``, ``"fpkm"``,
-        ``"rpkm"``, ``"cpm"``, ``"counts"``).
+        ``"rpkm"``, ``"cpm"``, ``"counts"``, or ``"unknown"`` for an explicit
+        unrecognized custom header).
     source_format : str
         Detected source format (``"salmon"``, ``"kallisto"``, ``"piscem"``,
         ``"oarfish"``, ``"rsem_gene"``, ``"rsem_transcript"``,
@@ -53,6 +54,10 @@ class GeneExpressionTable:
     unmapped_tpm_mass : float, optional
         Total expression mass dropped across unmapped transcript rows when
         ``allow_unmapped=True`` (default ``0.0``).
+    id_column : str, optional
+        Resolved primary identifier column name in the input table.
+    value_column : str, optional
+        Resolved expression value column name in the input table.
     """
 
     df: pd.DataFrame
@@ -61,31 +66,83 @@ class GeneExpressionTable:
     rolled_up_from_transcripts: bool
     unmapped_transcript_count: int = 0
     unmapped_tpm_mass: float = 0.0
+    id_column: str = ""
+    value_column: str = ""
 
 
 _LOG_UNIT_RE = re.compile(
-    r"^(?:log2?|log10|log1p|ln)(?:[_\s.-]*(?:tpm|ntpm|fpkm|rpkm|cpm|counts?|expr(?:ession)?|val(?:ue)?))?$|"
-    r"^(?:tpm|fpkm|rpkm|cpm|counts?|expr(?:ession)?)[_\s.-]*(?:log2?|log10|log1p)$"
+    r"^(?:[a-z0-9]+[_\s.-]+)*(?:log2?|log10|log1p|ln)"
+    r"(?:[_\s.-]*(?:tpm|ntpm|fpkm|rpkm|cpm|counts?|expr(?:ession)?|val(?:ue)?|fc))?$|"
+    r"^(?:[a-z0-9]+[_\s.-]+)*(?:tpm|ntpm|fpkm|rpkm|cpm|counts?|expr(?:ession)?)"
+    r"[_\s.-]*(?:log2?|log10|log1p|ln)(?:fc)?$"
 )
 _ZSCORE_UNIT_RE = re.compile(
-    r"^(?:z[_\s.-]?scores?|(?:tpm|expr(?:ession)?)[_\s.-]?z[_\s.-]?scores?)$"
+    r"^(?:[a-z0-9]+[_\s.-]+)*z[_\s.-]?scores?$|"
+    r"^(?:[a-z0-9]+[_\s.-]+)*(?:tpm|ntpm|expr(?:ession)?)[_\s.-]+z[_\s.-]?scores?$"
 )
-_NTPM_UNIT_RE = re.compile(r"^(?:n[_\s.-]?tpm|normalized[_\s.-]?tpm|nx)$")
+_NTPM_UNIT_RE = re.compile(
+    r"^(?:(?:[a-z0-9]+[_\s.-]+)*(?:n[_\s.-]?tpm|normalized[_\s.-]?tpm)|"
+    r"(?:n[_\s.-]?tpm|normalized[_\s.-]?tpm)(?:[_\s.-]+[a-z0-9]+)*|nx)$"
+)
+_NON_LINEAR_TPM_TOKENS = frozenset(
+    (
+        "rank",
+        "ratio",
+        "fc",
+        "fold",
+        "diff",
+        "delta",
+        "pct",
+        "percentile",
+        "pvalue",
+        "pval",
+        "qvalue",
+        "qval",
+        "padj",
+        "fdr",
+        "sd",
+        "std",
+        "var",
+        "sem",
+        "se",
+        "cv",
+        "flag",
+        "status",
+        "pass",
+        "log",
+        "log2",
+        "log10",
+        "log1p",
+        "ln",
+        "zscore",
+        "zscores",
+        "fpkm",
+        "rpkm",
+        "cpm",
+        "ntpm",
+        "count",
+        "counts",
+        "reads",
+        "numreads",
+    )
+)
 _TPM_UNIT_RE = re.compile(
-    r"^(?:tpm(?:[_\s.-](?:unstranded|clean|value|expr(?:ession)?|mean|median))?|"
-    r"(?:gene|transcript|tx|mean|median|expr(?:ession)?)[_\s.-]tpm)$"
+    r"^(?:tpm(?:[_\s.-]+[a-z0-9]+)*|(?:[a-z0-9]+[_\s.-]+)+tpm)$"
 )
 _FPKM_UNIT_RE = re.compile(
-    r"^(?:fpkm(?:[_\s.-](?:unstranded|uq(?:[_\s.-]unstranded)?))?|"
-    r"(?:gene|transcript|tx)[_\s.-]fpkm)$"
+    r"^(?:fpkm(?:[_\s.-]+(?:unstranded|uq(?:[_\s.-]+unstranded)?))?|"
+    r"(?:[a-z0-9]+[_\s.-]+)+fpkm)$"
 )
-_RPKM_UNIT_RE = re.compile(r"^(?:rpkm|(?:gene|transcript|tx)[_\s.-]rpkm)$")
-_CPM_UNIT_RE = re.compile(r"^(?:cpm|(?:tmm|gene|transcript|tx)[_\s.-]cpm)$")
+_RPKM_UNIT_RE = re.compile(r"^(?:rpkm|(?:[a-z0-9]+[_\s.-]+)+rpkm)$")
+_CPM_UNIT_RE = re.compile(r"^(?:cpm|(?:[a-z0-9]+[_\s.-]+)+cpm)$")
 _COUNTS_UNIT_RE = re.compile(
     r"^(?:num[_\s.-]?reads|est[_\s.-]?counts?|expected[_\s.-]?counts?|"
     r"(?:raw[_\s.-]?|read[_\s.-]?)?counts?|"
     r"unstranded|stranded[_\s.-]?(?:first|second))$"
 )
+
+_NON_NEGATIVE_UNITS = frozenset({"tpm", "ntpm", "fpkm", "rpkm", "cpm", "counts"})
+_MISSING_TEXT_TOKENS = frozenset({"na", "n/a", "nan", "none", "null", "<na>", "."})
 
 _ENSEMBL_TRANSCRIPT_ID_RE = re.compile(
     r"^ENS[A-Z]*T\d+(?:\.(?:0|[1-9][0-9]*))?(?:_PAR_Y)?$"
@@ -125,6 +182,7 @@ _TPM_VALUE_CANDIDATES = (
     "tpm_value",
     "mean_tpm",
     "median_tpm",
+    "bulk_tpm",
 )
 _ALL_VALUE_CANDIDATES = _TPM_VALUE_CANDIDATES + (
     "ntpm",
@@ -175,7 +233,10 @@ def classify_expression_unit(column_name: str) -> Optional[str]:
     if _NTPM_UNIT_RE.fullmatch(normalized):
         return "ntpm"
     if _TPM_UNIT_RE.fullmatch(normalized):
-        return "tpm"
+        tokens = [tok for tok in re.split(r"[_\s.-]+", normalized) if tok]
+        if not any(tok in _NON_LINEAR_TPM_TOKENS for tok in tokens):
+            return "tpm"
+        return None
     if _FPKM_UNIT_RE.fullmatch(normalized):
         return "fpkm"
     if _RPKM_UNIT_RE.fullmatch(normalized):
@@ -264,9 +325,7 @@ def resolve_column(
 def detect_expression_format(filepath: str | Path, columns: Sequence[str]) -> str:
     """Detect quantifier/table format from filename and parsed header columns."""
     path_str = str(filepath)
-    basename = os.path.basename(path_str).lower()
-    if basename.endswith(".gz"):
-        basename = basename[:-3]
+    basename = strip_compression_suffix(os.path.basename(path_str).lower())
     col_set = set(columns)
     lower_set = {c.strip().lower() for c in columns}
 
@@ -300,8 +359,7 @@ def detect_expression_format(filepath: str | Path, columns: Sequence[str]) -> st
 
 def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
     """Read raw table preserving identifier text verbatim (no numeric ID coercion)."""
-    basename = path.name.lower()
-    stripped_name = basename[:-3] if basename.endswith(".gz") else basename
+    stripped_name = strip_compression_suffix(path.name.lower())
     if stripped_name.endswith(".gtf"):
         import gtfparse
 
@@ -310,11 +368,12 @@ def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
             gtf_df = gtf_df[gtf_df["feature"] == "transcript"].copy()
         return gtf_df, "stringtie_gtf"
     sep = _infer_sep(str(path))
-    compression = "gzip" if is_gzip_file(path) else "infer"
+    detected_compression = detect_compression(path)
+    compression = detected_compression or "infer"
     # Detect duplicate exact headers loudly from the raw first header line
     # before pandas deduplicates identical names with .1 suffixes.
     if sep in ("\t", ","):
-        with open_text_maybe_gzip(path) as handle:
+        with open_text_auto(path) as handle:
             for line in handle:
                 if line.startswith("#") or not line.strip():
                     continue
@@ -372,78 +431,136 @@ def _looks_transcript_level(
     return tx_hits > 0 and tx_hits >= len(sample) / 2
 
 
+def _clean_text_cell(raw: Any) -> str:
+    if raw is None or (isinstance(raw, float) and not math.isfinite(raw)):
+        return ""
+    text = str(raw).strip()
+    if not text or text.lower() in _MISSING_TEXT_TOKENS:
+        return ""
+    return text
+
+
+def _normalize_required_units(
+    require_unit: Optional[str | Collection[str]],
+) -> Optional[frozenset[str]]:
+    if require_unit is None:
+        return None
+    if isinstance(require_unit, str):
+        cleaned = require_unit.strip().lower()
+        if not cleaned:
+            raise ValueError("require_unit cannot be an empty string")
+        return frozenset((cleaned,))
+    units = set()
+    for item in require_unit:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"Invalid unit in require_unit: {item!r}")
+        units.add(item.strip().lower())
+    if not units:
+        raise ValueError("require_unit collection cannot be empty")
+    return frozenset(units)
+
+
 def _select_value_column(
     columns: Sequence[str],
     value_column: Optional[str],
-    require_unit: Optional[str],
+    require_unit: Optional[str | Collection[str]],
     path: Path,
 ) -> tuple[str, str]:
+    required_units = _normalize_required_units(require_unit)
+
     if value_column is not None:
         resolved = resolve_column(
             columns, value_column, role="value column", path=path
         )
         assert resolved is not None
         unit = classify_expression_unit(resolved)
-    else:
-        candidates = (
-            _TPM_VALUE_CANDIDATES if require_unit == "tpm" else _ALL_VALUE_CANDIDATES
-        )
-        resolved = resolve_column(
-            columns, None, candidates=candidates, role="value column", path=path
-        )
-        if resolved is None:
-            # Check if the file has a recognized non-required unit column so we
-            # can emit a clear unit-mismatch error instead of "missing column".
-            other = resolve_column(
-                columns,
-                None,
-                candidates=_ALL_VALUE_CANDIDATES,
-                role="value column",
-                path=path,
-            )
-            if other is not None:
-                resolved = other
-                unit = classify_expression_unit(resolved)
-            else:
-                classified = [
-                    (c, classify_expression_unit(c))
-                    for c in columns
-                    if classify_expression_unit(c) is not None
-                ]
-                if len(classified) == 1:
-                    resolved, unit = classified[0]
-                elif len(classified) > 1:
-                    names = [c for c, _ in classified]
-                    raise ValueError(
-                        f"Ambiguous expression value columns in {path}: {names}. "
-                        "Pass value_column explicitly."
-                    )
-                else:
-                    raise ValueError(
-                        f"Could not detect an expression value column in {path}. "
-                        f"Available columns: {list(columns)}"
-                    )
-        else:
-            unit = classify_expression_unit(resolved)
-
-    if require_unit is not None:
-        if unit != require_unit:
-            detected_desc = unit if unit is not None else "unrecognized"
+        if required_units is not None and unit is not None and unit not in required_units:
             raise ValueError(
-                f"Expression column {resolved!r} in {path} has unit {detected_desc!r}, "
+                f"Expression column {resolved!r} in {path} has unit {unit!r}, "
                 f"but require_unit={require_unit!r} was requested."
             )
-    return resolved, unit or "unknown"
+        return resolved, unit or "unknown"
+
+    if required_units is not None:
+        matching = [
+            (c, u)
+            for c in columns
+            if (u := classify_expression_unit(c)) is not None and u in required_units
+        ]
+        if len(matching) == 1:
+            return matching[0]
+        if len(matching) > 1:
+            names = [c for c, _ in matching]
+            raise ValueError(
+                f"Ambiguous expression value columns in {path}: multiple columns "
+                f"match require_unit={require_unit!r}: {names}. "
+                "Pass value_column explicitly."
+            )
+        # No column matches required_units: check if any column has a conflicting
+        # recognized unit so we emit a clear unit-mismatch error.
+        other = resolve_column(
+            columns,
+            None,
+            candidates=_ALL_VALUE_CANDIDATES,
+            role="value column",
+            path=path,
+        )
+        if other is not None:
+            other_unit = classify_expression_unit(other)
+            detected_desc = other_unit if other_unit is not None else "unrecognized"
+            raise ValueError(
+                f"Expression column {other!r} in {path} has unit {detected_desc!r}, "
+                f"but require_unit={require_unit!r} was requested."
+            )
+        other_classified = [
+            (c, u)
+            for c in columns
+            if (u := classify_expression_unit(c)) is not None
+        ]
+        if other_classified:
+            col_name, other_unit = other_classified[0]
+            raise ValueError(
+                f"Expression column {col_name!r} in {path} has unit {other_unit!r}, "
+                f"but require_unit={require_unit!r} was requested."
+            )
+        raise ValueError(
+            f"Could not detect an expression value column in {path}. "
+            f"Available columns: {list(columns)}"
+        )
+
+    resolved = resolve_column(
+        columns, None, candidates=_ALL_VALUE_CANDIDATES, role="value column", path=path
+    )
+    if resolved is not None:
+        return resolved, classify_expression_unit(resolved) or "unknown"
+    classified = [
+        (c, u)
+        for c in columns
+        if (u := classify_expression_unit(c)) is not None
+    ]
+    if len(classified) == 1:
+        return classified[0]
+    if len(classified) > 1:
+        names = [c for c, _ in classified]
+        raise ValueError(
+            f"Ambiguous expression value columns in {path}: {names}. "
+            "Pass value_column explicitly."
+        )
+    raise ValueError(
+        f"Could not detect an expression value column in {path}. "
+        f"Available columns: {list(columns)}"
+    )
 
 
 def load_gene_expression(
     path: str | Path,
     *,
-    require_unit: Optional[str] = "tpm",
+    require_unit: Optional[str | Collection[str]] = "tpm",
     id_column: Optional[str] = None,
     value_column: Optional[str] = None,
     genome: Any = None,
     allow_unmapped: bool = False,
+    require_transcript_rollup: bool = False,
 ) -> GeneExpressionTable:
     """Load a gene-level or transcript-level expression table into canonical gene-level expression.
 
@@ -452,10 +569,14 @@ def load_gene_expression(
     path : str or Path
         Path to a gene-level or transcript-level expression table (Salmon,
         Kallisto, piscem, oarfish, RSEM, StringTie GTF, Cufflinks, or generic
-        TSV/CSV).
-    require_unit : str or None, optional
-        Required expression unit (default ``"tpm"`` for linear TPM). Pass
-        ``None`` to accept any unit without enforcing linear TPM.
+        TSV/CSV, plain or compressed with ``.gz`` / ``.bz2`` / ``.xz``).
+    require_unit : str, collection of str, or None, optional
+        Required expression unit or set of accepted units (default ``"tpm"``
+        for linear TPM; e.g. ``("tpm", "ntpm")`` to accept either TPM or nTPM).
+        When ``value_column`` is passed explicitly, known conflicting units
+        (e.g. ``counts``, ``fpkm``, ``rpkm``, ``cpm``, ``log_expression``,
+        ``zscore``) are still rejected while unrecognized custom headers are
+        allowed. Pass ``None`` to accept any unit without enforcement.
     id_column : str, optional
         Explicit identifier column name. Exact spelling matches first;
         ambiguous case-only collisions raise ``ValueError``.
@@ -471,12 +592,16 @@ def load_gene_expression(
         and dropped expression mass if any transcript rows cannot map to a
         gene. When ``True``, drop unmapped transcript rows and record their
         count and mass on the returned :class:`GeneExpressionTable`.
+    require_transcript_rollup : bool, optional
+        When ``True``, raise ``ValueError`` if the input table is loaded at
+        gene level instead of rolling up from transcripts (default ``False``).
 
     Returns
     -------
     GeneExpressionTable
         Canonical gene-level expression table with columns
-        ``["gene_id", "gene_symbol", "value"]``.
+        ``["gene_id", "gene_symbol", "value"]`` and resolved ``id_column`` /
+        ``value_column`` provenance.
     """
     filepath = Path(path)
     df, source_format = _read_raw_table(filepath)
@@ -530,6 +655,17 @@ def load_gene_expression(
         df,
         selected_id_col,
         explicit_tx_col if id_column is None or selected_id_col == explicit_tx_col else None,
+    )
+    if require_transcript_rollup and not is_transcript_table:
+        raise ValueError(
+            f"Transcript-to-gene roll-up for {filepath} requires a transcript-level "
+            f"expression table (detected format {source_format!r} was loaded at gene level)."
+        )
+
+    required_units = _normalize_required_units(require_unit)
+    enforce_non_negative = (
+        unit in _NON_NEGATIVE_UNITS
+        or (required_units is not None and required_units.issubset(_NON_NEGATIVE_UNITS))
     )
 
     numeric_values = pd.to_numeric(df[val_col], errors="coerce")
@@ -588,19 +724,21 @@ def load_gene_expression(
         val_list = numeric_values.tolist()
 
         for i, (raw_tid, val) in enumerate(zip(raw_tx_ids, val_list)):
-            tid_str = str(raw_tid).strip()
+            tid_str = _clean_text_cell(raw_tid)
             if val is None or not isinstance(val, (int, float)) or not math.isfinite(val):
                 continue
             fval = float(val)
+            if enforce_non_negative and fval < 0.0:
+                continue
 
             gid = ""
             sym = ""
             if raw_gene_ids is not None:
-                raw_g = str(raw_gene_ids[i]).strip()
+                raw_g = _clean_text_cell(raw_gene_ids[i])
                 if raw_g:
                     gid = normalize_ensembl_id(raw_g, preserve_par_y=True)
             if raw_symbols is not None:
-                sym = str(raw_symbols[i]).strip()
+                sym = _clean_text_cell(raw_symbols[i])
 
             if not gid:
                 gencode = parse_gencode_fasta_id(tid_str)
@@ -666,6 +804,8 @@ def load_gene_expression(
             rolled_up_from_transcripts=True,
             unmapped_transcript_count=unmapped_count,
             unmapped_tpm_mass=unmapped_mass,
+            id_column=tx_col,
+            value_column=val_col,
         )
 
     # Gene-level table: preserve rows that have EITHER gene_id OR gene_symbol,
@@ -695,11 +835,15 @@ def load_gene_expression(
     for raw_g, raw_s, val in zip(raw_gids, raw_syms, val_list):
         if val is None or not isinstance(val, (int, float)) or not math.isfinite(val):
             continue
-        gid = normalize_ensembl_id(str(raw_g).strip(), preserve_par_y=True) if raw_g else ""
-        sym = str(raw_s).strip() if raw_s else ""
+        fval = float(val)
+        if enforce_non_negative and fval < 0.0:
+            continue
+        cleaned_g = _clean_text_cell(raw_g)
+        gid = normalize_ensembl_id(cleaned_g, preserve_par_y=True) if cleaned_g else ""
+        sym = _clean_text_cell(raw_s)
         if not gid and not sym:
             continue
-        gene_rows.append((gid, sym, float(val)))
+        gene_rows.append((gid, sym, fval))
 
     out_df = pd.DataFrame(gene_rows, columns=["gene_id", "gene_symbol", "value"])
     if out_df.empty:
@@ -720,4 +864,6 @@ def load_gene_expression(
         unit=unit,
         source_format=source_format,
         rolled_up_from_transcripts=False,
+        id_column=selected_id_col,
+        value_column=val_col,
     )
