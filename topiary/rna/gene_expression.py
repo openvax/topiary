@@ -15,6 +15,7 @@ piscem, oarfish, RSEM, StringTie GTF, Cufflinks, and generic TSV/CSV) with:
 from __future__ import annotations
 
 from collections.abc import Sequence
+import csv
 from dataclasses import dataclass
 import math
 import os
@@ -25,7 +26,8 @@ from typing import Any, Optional
 import pandas as pd
 from pyensembl import normalize_ensembl_id, parse_gencode_fasta_id
 
-from .expression_loader import _infer_sep, detect_format, load_gtf_expression
+from .common import is_gzip_file, open_text_maybe_gzip
+from .expression_loader import _infer_sep, detect_format
 
 
 @dataclass(frozen=True)
@@ -91,12 +93,14 @@ _ENSEMBL_TRANSCRIPT_ID_RE = re.compile(
 
 _GENE_ID_CANDIDATES = (
     "ensembl_gene_id",
+    "ref_gene_id",
     "gene_id",
     "ensembl_id",
 )
 _GENE_SYMBOL_CANDIDATES = (
     "gene_symbol",
     "symbol",
+    "ref_gene_name",
     "gene_name",
     "hgnc_symbol",
     "gene",
@@ -261,6 +265,8 @@ def detect_expression_format(filepath: str | Path, columns: Sequence[str]) -> st
     """Detect quantifier/table format from filename and parsed header columns."""
     path_str = str(filepath)
     basename = os.path.basename(path_str).lower()
+    if basename.endswith(".gz"):
+        basename = basename[:-3]
     col_set = set(columns)
     lower_set = {c.strip().lower() for c in columns}
 
@@ -295,13 +301,38 @@ def detect_expression_format(filepath: str | Path, columns: Sequence[str]) -> st
 def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
     """Read raw table preserving identifier text verbatim (no numeric ID coercion)."""
     basename = path.name.lower()
-    if basename.endswith(".gtf"):
-        gtf_df = load_gtf_expression(str(path))
+    stripped_name = basename[:-3] if basename.endswith(".gz") else basename
+    if stripped_name.endswith(".gtf"):
+        import gtfparse
+
+        gtf_df = gtfparse.read_gtf(str(path), result_type="pandas")
+        if "feature" in gtf_df.columns:
+            gtf_df = gtf_df[gtf_df["feature"] == "transcript"].copy()
         return gtf_df, "stringtie_gtf"
     sep = _infer_sep(str(path))
-    raw_columns = pd.read_csv(
-        path, sep=sep, comment="#", nrows=0, dtype=str
-    ).columns.tolist()
+    compression = "gzip" if is_gzip_file(path) else "infer"
+    # Detect duplicate exact headers loudly from the raw first header line
+    # before pandas deduplicates identical names with .1 suffixes.
+    if sep in ("\t", ","):
+        with open_text_maybe_gzip(path) as handle:
+            for line in handle:
+                if line.startswith("#") or not line.strip():
+                    continue
+                header_cells = [
+                    cell.strip() for cell in next(csv.reader([line], delimiter=sep))
+                ]
+                seen_exact: set[str] = set()
+                dups: list[str] = []
+                for h in header_cells:
+                    if h in seen_exact:
+                        dups.append(h)
+                    else:
+                        seen_exact.add(h)
+                if dups:
+                    raise ValueError(
+                        f"Duplicate exact column header(s) {dups} in {path}"
+                    )
+                break
     # Read with dtype=str and keep_default_na=False so numeric-looking IDs
     # ("0012", "1" alongside blank "") never coerce to int/float and collide.
     df = pd.read_csv(
@@ -310,28 +341,8 @@ def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
         comment="#",
         dtype=str,
         keep_default_na=False,
+        compression=compression,
     )
-    # Restore exact header spellings in case pandas deduplicated identical names
-    # with .1 suffixes — detect duplicate headers loudly from the raw first line.
-    if sep in ("\t", ","):
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            for line in handle:
-                if line.startswith("#") or not line.strip():
-                    continue
-                header_cells = [cell.strip().strip('"') for cell in line.rstrip("\r\n").split(sep)]
-                if len(header_cells) == len(raw_columns):
-                    seen_exact: set[str] = set()
-                    dups: list[str] = []
-                    for h in header_cells:
-                        if h in seen_exact:
-                            dups.append(h)
-                        else:
-                            seen_exact.add(h)
-                    if dups:
-                        raise ValueError(
-                            f"Duplicate exact column header(s) {dups} in {path}"
-                        )
-                break
     source_format = detect_expression_format(path, df.columns.tolist())
     return df, source_format
 
@@ -491,6 +502,8 @@ def load_gene_expression(
             columns, id_column, role="ID column", path=filepath
         )
         assert selected_id_col is not None
+    elif source_format == "stringtie_gtf" and "reference_id" in columns:
+        selected_id_col = "reference_id"
     elif explicit_tx_col is not None:
         selected_id_col = explicit_tx_col
     elif source_format in ("salmon", "piscem") and name_col is not None:
@@ -524,7 +537,11 @@ def load_gene_expression(
     if is_transcript_table:
         tx_col = (
             selected_id_col
-            if (id_column is not None or explicit_tx_col is None)
+            if (
+                id_column is not None
+                or explicit_tx_col is None
+                or source_format == "stringtie_gtf"
+            )
             else explicit_tx_col
         )
         tx_to_gene: dict[str, tuple[str, str]] = {}
