@@ -80,10 +80,16 @@ Topiary now delegates catalogue parsing to `parse_variants`. Malformed VAF
 rows become `malformed_source_row` with original `parse_errors` diagnostics;
 later valid variants still run. Raw pinned inputs do not apply catalogue
 corrections implicitly. The shared source-resolution review in
-[Osteosarc #5](https://github.com/iskandr/osteosarc/issues/5) is complete in 0.1.2.
-Adopting its corrected catalogue outcomes and reviewing RNA/protein results
-remains tracked in [Topiary #347](https://github.com/openvax/topiary/issues/347).
-The bundled fixtures retain their original generation provenance and inputs.
+[Osteosarc #5](https://github.com/iskandr/osteosarc/issues/5) and subsequent
+`osteosarc.CORRECTIONS` resolved or adjudicated all ten incomplete entries from
+[Topiary #347](https://github.com/openvax/topiary/issues/347). Offline
+regressions in `tests/test_osteosarc_resolved_alleles.py` exercise all ten
+`#347` resolutions/caveats and cross-check all 174 ready audit loci against
+`openvax-v1`'s allele-balanced, template-complete T2 RNA panel ([Topiary #403](https://github.com/openvax/topiary/issues/403)),
+while `tests/test_osteosarc_all_variants.py` keeps the full-depth T2 BAM pinned
+so true VAF and alt-to-other filter ratios are preserved without downsampling
+distortion. The bundled fixtures retain their original generation provenance
+and inputs.
 
 ## Acquire, share, verify and reproduce
 
