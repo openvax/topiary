@@ -23,7 +23,7 @@ import numpy as np
 from mhctools.wrapper_base import AlleleFreePredictor
 
 from .io import model_version_str
-from .ranking import is_stated
+from .ranking import is_stated, kind_name
 
 
 def _stated_model_metadata_name(model):
@@ -309,3 +309,100 @@ def _describe_model_record(model_key, model):
         "protein_flank_lengths": flank_lengths,
         "kinds": kinds,
     }
+
+
+EPITOPE_WINDOW_KINDS = frozenset({
+    "pMHC_affinity",
+    "pMHC_presentation",
+    "pMHC_stability",
+    "pMHC_TCR_binding",
+    "immunogenicity",
+    "foreignness",
+    "antigen_processing",
+    "tap_transport",
+    "erap_trimming",
+})
+
+
+def model_declared_kinds(model) -> tuple[str, ...]:
+    """Return normalized canonical kind names declared by *model*."""
+    raw = getattr(model, "supported_kinds", None)
+    if raw is None:
+        support = getattr(model, "kind_support", None)
+        if callable(support):
+            reported = support()
+            if isinstance(reported, Mapping):
+                raw = tuple(reported.keys())
+    if raw is None:
+        return ()
+    return tuple(kind_name(k) for k in raw)
+
+
+def is_whole_peptide_epitope_model(model) -> bool:
+    """Return True if *model* scores epitope-level peptides without protein-window scanning.
+
+    Models with ``predict_proteins_dataframe`` return ``False`` (they scan
+    proteins natively). Whole-construct / pharmacokinetic / CPP models (e.g.
+    ``serum_half_life``, ``peptide_half_life``, ``cpp_classification``) also
+    return ``False`` so ``predict_from_named_sequences()`` continues to reject
+    them up front.
+    """
+    if callable(getattr(model, "predict_proteins_dataframe", None)):
+        return False
+    if not (
+        callable(getattr(model, "predict_dataframe", None))
+        or callable(getattr(model, "predict_peptides_dataframe", None))
+    ):
+        return False
+    kinds = model_declared_kinds(model)
+    return bool(kinds) and set(kinds).issubset(EPITOPE_WINDOW_KINDS)
+
+
+def model_peptide_length_bounds(model) -> tuple[int | None, int | None]:
+    """Return ``(min_peptide_length, max_peptide_length)`` declared by *model*."""
+    min_len = _model_integer(
+        getattr(model, "min_peptide_length", None), "min_peptide_length",
+        positive=True,
+    )
+    max_len = _model_integer(
+        getattr(model, "max_peptide_length", None), "max_peptide_length",
+        positive=True,
+    )
+    if min_len is None and max_len is None and "erap_trimming" in model_declared_kinds(model):
+        epitope_len = _model_integer(
+            getattr(model, "epitope_length", None), "epitope_length",
+            positive=True,
+        )
+        if epitope_len is not None:
+            min_len = max(9, epitope_len + 1)
+            max_len = 16
+    return min_len, max_len
+
+
+def model_accepts_peptide_length(model, length: int) -> bool:
+    """Return True if *length* falls within *model*'s supported peptide lengths."""
+    min_len, max_len = model_peptide_length_bounds(model)
+    if min_len is not None and length < min_len:
+        return False
+    if max_len is not None and length > max_len:
+        return False
+    default_lengths = getattr(model, "default_peptide_lengths", None)
+    if default_lengths is not None:
+        allowed = {int(x) for x in default_lengths}
+        if allowed and length not in allowed:
+            return False
+    return True
+
+
+def model_scan_peptide_lengths(model) -> list[int]:
+    """Return peptide lengths *model* can scan on its own (or empty if unspecified)."""
+    default_lengths = getattr(model, "default_peptide_lengths", None)
+    if default_lengths is not None:
+        lengths = sorted({int(x) for x in default_lengths})
+        if lengths:
+            return lengths
+    if is_whole_peptide_epitope_model(model):
+        min_len, max_len = model_peptide_length_bounds(model)
+        if min_len is not None and max_len is not None and min_len <= max_len:
+            return list(range(min_len, max_len + 1))
+    return []

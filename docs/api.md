@@ -149,7 +149,7 @@ without removing candidate predictions.
 
 | Method | Input | Behavior |
 |--------|-------|----------|
-| `predict_from_named_sequences(dict)` | `{name: sequence}` | Sliding-window scan |
+| `predict_from_named_sequences(dict)` | `{name: sequence}` | Sliding-window scan; automatically stages whole-peptide epitope models (`Calis`, `WEIRDO`, `BigMHC_IM`, `DeepTAP`, `ERAMER`, etc.) over scanned candidate windows within each model's supported length bounds while still rejecting whole-construct/PK/CPP models |
 | `predict_from_named_peptides(dict)` | `{name: peptide}` | Score as-is |
 | `predict_from_peptide_occurrences(table)` | `prediction_id`, peptide, optional source sequence/flanks/coordinates/annotations; unique by ID, peptide, offset and sample | Score exact occurrences with their context; no scanning. |
 | `predict_from_sequences(list)` | `[sequence, ...]` | Sliding-window scan |
