@@ -6,7 +6,9 @@ Prediction scores, historical missing values, original tiers and empty filtered
 reports are unchanged. No binding predictions are rerun.
 
 This implements [#342](https://github.com/openvax/topiary/issues/342).
-The question of why the old annotation step left fields empty remains
+The provenance of the historical April 2025 pVACseq inputs (now confirmed
+unarchived in the upstream 2026-12-01 dataset README) is documented in
+`tests/data/pvacseq/osteosarc/README.md` and
 [#339](https://github.com/openvax/topiary/issues/339).
 
 ## Inputs and interpretation
