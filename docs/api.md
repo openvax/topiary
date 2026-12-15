@@ -828,3 +828,14 @@ or an OncoRef human cancer-type cohort prior (`load_cohort_proxy_expression("SKC
 `field_provenance["gene_expression"] = "approximated"`) onto `ProteinFragment`s. `predict_from_fragments()`
 surfaces `gene_expression_provenance` and `gene_expression_source` alongside `gene_expression`, so DSL
 filters and rankings can keep observed patient RNA distinct from cohort proxy priors.
+
+## External reports (`LENS`, `pVACseq`, `Exacto`)
+
+| Function / Class | Returns |
+|------------------|---------|
+| `load_external_source(path, *, format=None, sample_name=None, tag=None, melt_algorithms=False, binding_metrics=None, sequence_mode="peptide")` | `ExternalSource` (`format`, `fragments`, normalized long-form `predictions` or `None`, `source_label`) |
+| `evaluate_external_source(source, predictor=None, *, policy="keep", use_flanks=True)` | Long-form `TopiaryResult` under `"keep"`, `"augment"`, or `"rescore"` on the exact reported peptide universe |
+| `fragments_from_lens(source, *, tag=None, sample_name=None, binding_metrics=None, sequence_mode="peptide")` | `list[ProteinFragment]` deduplicated across alleles with honest LENS RNA/expression provenance |
+| `fragments_from_pvacseq(source, *, tag=None, sample_name=None)` | `list[ProteinFragment]` carrying reported peptides, `wt_peptide`, `target_intervals`, and DNA/RNA provenance |
+| `detect_external_source_format(path)` | `"lens"`, `"pvacseq"`, or `"exacto"` |
+| `read_lens(path, tag=None, *, form="wide", binding_metrics=None)` | `TopiaryResult` (`"wide"` default, or `"long"` to match `read_pvacseq()`) |

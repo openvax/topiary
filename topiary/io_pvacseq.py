@@ -988,3 +988,263 @@ def melt_pvacseq_algorithms(result: TopiaryResult) -> TopiaryResult:
         sources=result.sources,
         extra=new_extra,
     )
+
+
+def _pvacseq_scalar(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple, dict, set)):
+        return value
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else None
+    return value
+
+
+def _pvacseq_int(value) -> int | None:
+    scalar = _pvacseq_scalar(value)
+    if scalar is None or isinstance(scalar, bool):
+        return None
+    try:
+        return int(round(float(scalar)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _pvacseq_float(value) -> float | None:
+    scalar = _pvacseq_scalar(value)
+    if scalar is None or isinstance(scalar, bool):
+        return None
+    try:
+        parsed = float(scalar)
+    except (TypeError, ValueError):
+        return None
+    return parsed if pd.notna(parsed) else None
+
+
+def _pvacseq_target_intervals(row: dict, peptide_len: int) -> list[tuple[int, int]] | None:
+    raw_json = _pvacseq_scalar(row.get("mutation_intervals_in_peptide"))
+    if isinstance(raw_json, str):
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list) and parsed:
+            intervals = []
+            for pair in parsed:
+                if (
+                    isinstance(pair, (list, tuple))
+                    and len(pair) == 2
+                    and isinstance(pair[0], int)
+                    and isinstance(pair[1], int)
+                    and 0 <= pair[0] <= pair[1] <= peptide_len
+                ):
+                    intervals.append((pair[0], pair[1]))
+            if intervals:
+                return intervals
+    start = _pvacseq_int(row.get("mutation_start_in_peptide"))
+    end = _pvacseq_int(row.get("mutation_end_in_peptide"))
+    if start is not None and end is not None and 0 <= start <= end <= peptide_len:
+        return [(start, end)]
+    return None
+
+
+def fragments_from_pvacseq(
+    source,
+    *,
+    tag: str | None = None,
+    sample_name: str | None = None,
+):
+    """Extract :class:`~topiary.ProteinFragment` records from a pVACseq TSV or result.
+
+    Deduplicates candidate peptide occurrences across alleles and prediction
+    kinds so pVACseq outputs cohabit directly with native Isovar/Varcode
+    ``ProteinFragment`` pipelines (re-scoring, ``SelfProteome`` nearest-self
+    annotation, hybrid expression attachment, or Vaxrank handoff).
+
+    Parameters
+    ----------
+    source : str, Path, or TopiaryResult
+        Path to a pVACseq TSV (``all_epitopes.tsv`` or
+        ``all_epitopes.aggregated.tsv``) or a :class:`TopiaryResult` from
+        :func:`read_pvacseq`.
+    tag : str, optional
+        Source label passed to :func:`read_pvacseq` when *source* is a path.
+    sample_name : str, optional
+        Optional sample label applied to each returned fragment.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One fragment per distinct reported pVACseq peptide occurrence.
+    """
+    from .protein_fragment import (
+        APPROXIMATED,
+        MEASURED,
+        ProteinFragment,
+        fragments_for_sample,
+        make_fragment_id,
+    )
+    from .serialization import normalize_python_types
+
+    result = (
+        source
+        if isinstance(source, TopiaryResult)
+        else read_pvacseq(source, tag=tag)
+    )
+    df = result.long_df if result.form != "long" else result.df
+    if df.empty or "peptide" not in df.columns:
+        return []
+
+    pvacseq_format = result.extra.get("pvacseq_format")
+    skip_ann_cols = {
+        "peptide",
+        "peptide_offset",
+        "peptide_length",
+        "allele",
+        "mhc_class",
+        "kind",
+        "score",
+        "value",
+        "affinity",
+        "percentile_rank",
+        "prediction_method_name",
+        "predictor_version",
+        "wt_peptide",
+        "wt_peptide_length",
+        "wt_value",
+        "wt_affinity",
+        "wt_score",
+        "wt_percentile_rank",
+        "wt_prediction_method_name",
+        "wt_predictor_version",
+        "contains_mutant_residues",
+        "mutation_start_in_peptide",
+        "mutation_end_in_peptide",
+        "mutation_intervals_in_peptide",
+        "source_type",
+        "variant",
+        "effect",
+        "effect_type",
+        "gene",
+        "transcript",
+        "transcript_id",
+        "gene_expression",
+        "transcript_expression",
+        "n_rna_overlapping",
+        "n_rna_alt",
+        "n_rna_ref",
+    }
+
+    grouped_rows: dict[tuple, list[dict]] = {}
+    for row in df.to_dict("records"):
+        peptide = _pvacseq_scalar(row.get("peptide"))
+        if not isinstance(peptide, str):
+            continue
+        wt_peptide = _pvacseq_scalar(row.get("wt_peptide"))
+        transcript_id = _pvacseq_scalar(row.get("transcript")) or _pvacseq_scalar(
+            row.get("transcript_id")
+        )
+        key = (
+            _pvacseq_scalar(row.get("source_sequence_name")) or "",
+            peptide,
+            wt_peptide if isinstance(wt_peptide, str) else "",
+            _pvacseq_scalar(row.get("variant")) or "",
+            _pvacseq_scalar(row.get("gene")) or "",
+            transcript_id or "",
+            _pvacseq_int(row.get("mutation_start_in_peptide")),
+            _pvacseq_int(row.get("mutation_end_in_peptide")),
+        )
+        grouped_rows.setdefault(key, []).append(row)
+
+    fragments: list[ProteinFragment] = []
+    for key, rows in grouped_rows.items():
+        first = rows[0]
+        src_name, peptide, wt_peptide, variant, gene, transcript_id, _, _ = key
+        alleles = sorted({
+            a
+            for r in rows
+            if isinstance((a := _pvacseq_scalar(r.get("allele"))), str)
+        })
+        target_intervals = _pvacseq_target_intervals(first, len(peptide))
+
+        n_overlap = _pvacseq_int(first.get("n_rna_overlapping"))
+        n_alt = _pvacseq_int(first.get("n_rna_alt"))
+        n_ref = _pvacseq_int(first.get("n_rna_ref"))
+        provenance: dict[str, str] = {}
+        if n_overlap is not None:
+            provenance["n_rna_overlapping_reads"] = MEASURED
+        if n_alt is not None:
+            provenance["n_rna_alt_reads"] = APPROXIMATED
+        if n_ref is not None:
+            provenance["n_rna_ref_reads"] = APPROXIMATED
+
+        gene_expr = _pvacseq_float(first.get("gene_expression"))
+        tx_expr = _pvacseq_float(first.get("transcript_expression"))
+        if gene_expr is not None:
+            provenance["gene_expression"] = MEASURED
+        if tx_expr is not None:
+            provenance["transcript_expression"] = MEASURED
+
+        effect = _pvacseq_scalar(first.get("hgvsp")) or _pvacseq_scalar(
+            first.get("aa_change")
+        )
+
+        annotations: dict = {
+            "external_format": "pvacseq",
+            "sequence_source": PVACSEQ_EPITOPE,
+        }
+        if src_name:
+            annotations["source_sequence_name"] = src_name
+        if pvacseq_format is not None:
+            annotations["pvacseq_format"] = str(pvacseq_format)
+        if alleles:
+            annotations["reported_alleles"] = alleles
+
+        for col, raw_val in first.items():
+            col_str = str(col)
+            if col_str in skip_ann_cols or _ALGO_COL_RE.match(col_str):
+                continue
+            val = _pvacseq_scalar(raw_val)
+            if val is not None:
+                annotations[col_str] = normalize_python_types(val)
+
+        id_prefix = src_name or variant or gene or "pvacseq"
+        hash_payload = "|".join((
+            peptide,
+            wt_peptide,
+            variant,
+            gene,
+            transcript_id,
+            str(target_intervals),
+        ))
+        fragments.append(
+            ProteinFragment(
+                fragment_id=make_fragment_id(f"pvacseq:{id_prefix}", hash_payload),
+                source_type=_pvacseq_scalar(first.get("source_type")),
+                sequence=peptide,
+                reference_sequence=wt_peptide or None,
+                target_intervals=target_intervals,
+                variant=variant or None,
+                effect=effect if isinstance(effect, str) else None,
+                effect_type=_pvacseq_scalar(first.get("effect_type")),
+                gene=gene or None,
+                transcript_id=transcript_id or None,
+                gene_expression=gene_expr,
+                transcript_expression=tx_expr,
+                n_rna_overlapping_reads=n_overlap,
+                n_rna_alt_reads=n_alt,
+                n_rna_ref_reads=n_ref,
+                field_provenance=provenance,
+                annotations=annotations,
+            )
+        )
+
+    if sample_name is not None:
+        fragments = fragments_for_sample(fragments, sample_name)
+    return fragments

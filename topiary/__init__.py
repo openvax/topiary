@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.4.0"
+__version__ = "6.5.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -300,6 +300,7 @@ if TYPE_CHECKING:
     )
     from .io_lens import (
         detect_lens_version as detect_lens_version,
+        fragments_from_lens as fragments_from_lens,
         read_lens as read_lens,
     )
     from .io_isovar_hypotheses import (
@@ -313,8 +314,17 @@ if TYPE_CHECKING:
     from .isovar_rna_support import normalize_isovar_rna_support as normalize_isovar_rna_support
     from .io_pvacseq import (
         detect_pvacseq_format as detect_pvacseq_format,
+        fragments_from_pvacseq as fragments_from_pvacseq,
         melt_pvacseq_algorithms as melt_pvacseq_algorithms,
         read_pvacseq as read_pvacseq,
+    )
+    from .external_sources import (
+        EXTERNAL_FORMATS as EXTERNAL_FORMATS,
+        EXTERNAL_POLICIES as EXTERNAL_POLICIES,
+        ExternalSource as ExternalSource,
+        detect_external_source_format as detect_external_source_format,
+        evaluate_external_source as evaluate_external_source,
+        load_external_source as load_external_source,
     )
     from .evidence import (
         CDS_OVERLAP_READS as CDS_OVERLAP_READS,
@@ -606,8 +616,16 @@ LAZY_EXPORTS = {
     'join_annotations': ('.annotations', 'join_annotations'),
     'derive_mhc_class': ('.alleles', 'derive_mhc_class'),
     'detect_lens_version': ('.io_lens', 'detect_lens_version'),
+    'fragments_from_lens': ('.io_lens', 'fragments_from_lens'),
     'detect_pvacseq_format': ('.io_pvacseq', 'detect_pvacseq_format'),
+    'fragments_from_pvacseq': ('.io_pvacseq', 'fragments_from_pvacseq'),
     'melt_pvacseq_algorithms': ('.io_pvacseq', 'melt_pvacseq_algorithms'),
+    'EXTERNAL_FORMATS': ('.external_sources', 'EXTERNAL_FORMATS'),
+    'EXTERNAL_POLICIES': ('.external_sources', 'EXTERNAL_POLICIES'),
+    'ExternalSource': ('.external_sources', 'ExternalSource'),
+    'detect_external_source_format': ('.external_sources', 'detect_external_source_format'),
+    'evaluate_external_source': ('.external_sources', 'evaluate_external_source'),
+    'load_external_source': ('.external_sources', 'load_external_source'),
     'read_csv': ('.io', 'read_csv'),
     'read_lens': ('.io_lens', 'read_lens'),
     'read_pvacseq': ('.io_pvacseq', 'read_pvacseq'),
