@@ -1577,3 +1577,419 @@ def _fragment_id(variant, amino_acids):
     from .protein_fragment import make_fragment_id
     prefix = str(variant) if variant is not None else "isovar"
     return make_fragment_id(prefix=prefix, sequence=amino_acids)
+
+
+ISOVAR_KIND_TO_SOURCE_TYPE: dict[str, str] = {
+    "variant": "variant:rna_assembled",
+    "ncorf": "variant:ncorf_rna_assembled",
+    "sv": "variant:sv_rna_assembled",
+    "fusion": "sv:fusion_rna_assembled",
+    "viral": "viral:rna_assembled",
+    "antigen_isoform": "cta:isoform_rna_assembled",
+}
+
+
+def _format_candidate_variant_label(origin: dict) -> Optional[str]:
+    """Format a variant coordinate label from ``RNACandidate.origin`` when present."""
+    raw = origin.get("variant")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        return text or None
+    if isinstance(raw, dict):
+        contig = raw.get("contig")
+        start = raw.get("start")
+        ref = raw.get("ref")
+        alt = raw.get("alt")
+        if contig is not None and start is not None and ref is not None and alt is not None:
+            contig_s = str(contig)
+            if not contig_s.startswith("chr"):
+                contig_s = f"chr{contig_s}"
+            return f"{contig_s}:{start}:{ref}>{alt}"
+    return format_variant_label(raw)
+
+
+def fragment_from_rna_candidate(
+    candidate,
+    *,
+    sample_name: Optional[str] = None,
+    source_label: Optional[str] = None,
+    reference_name: Optional[str] = None,
+    default_species: Optional[str] = None,
+    gene_expression: Optional[float] = None,
+    transcript_expression: Optional[float] = None,
+) -> ProteinFragment:
+    """Convert one ``isovar.RNACandidate`` into a :class:`~topiary.ProteinFragment`.
+
+    Covers all six Isovar RNA target families (``variant``, ``ncorf``, ``sv``,
+    ``fusion``, ``viral``, ``antigen_isoform``) with uniform 0-based half-open
+    ``target_intervals``, translation-verified sequences, native ``measured``
+    RNA read/fragment support, and explicit partial/ambiguous provenance.
+
+    Parameters
+    ----------
+    candidate : isovar.RNACandidate
+        Unified RNA candidate from Isovar >= 1.119.0.
+    sample_name : str, optional
+        Sample label applied to the returned fragment.
+    source_label : str, optional
+        Isovar ``source`` identifier from the owning ``RNACandidateSet``.
+    reference_name : str, optional
+        Reference genome build name from the owning ``RNACandidateSet``.
+    default_species : str, optional
+        Fallback species from the owning ``RNACandidateSet`` when
+        ``candidate.species`` is ``None``.
+    gene_expression, transcript_expression : float, optional
+        Optional pre-resolved abundance scalars.
+
+    Returns
+    -------
+    ProteinFragment
+    """
+    from .protein_fragment import MEASURED, make_fragment_id
+
+    kind = str(getattr(candidate, "kind", ""))
+    if kind not in ISOVAR_KIND_TO_SOURCE_TYPE:
+        raise ValueError(
+            f"Unsupported RNACandidate.kind {kind!r}; expected one of "
+            f"{sorted(ISOVAR_KIND_TO_SOURCE_TYPE)}."
+        )
+    amino_acids = str(candidate.amino_acids)
+    if not amino_acids:
+        raise ValueError("RNACandidate.amino_acids must be a non-empty string.")
+
+    target_intervals = (
+        [tuple(int(x) for x in pair) for pair in candidate.target_intervals]
+        if candidate.target_intervals
+        else None
+    )
+
+    support = getattr(candidate, "rna_support", None)
+    support_reads = _as_count(getattr(support, "reads", None)) if support is not None else None
+    support_fragments = (
+        _as_count(getattr(support, "fragments", None)) if support is not None else None
+    )
+    support_extra = getattr(support, "extra", None) or {}
+    origin = dict(getattr(candidate, "origin", None) or {})
+
+    counts: dict[str, Optional[int]] = {
+        "n_rna_alt_reads_supporting_protein_sequence": support_reads,
+        "n_rna_alt_fragments_supporting_protein_sequence": support_fragments,
+    }
+    for src_key, dst_field in (
+        ("overlapping_reads", "n_rna_overlapping_reads"),
+        ("alt_reads", "n_rna_alt_reads"),
+        ("ref_reads", "n_rna_ref_reads"),
+        ("other_reads", "n_rna_other_reads"),
+        ("overlapping_fragments", "n_rna_overlapping_fragments"),
+        ("alt_fragments", "n_rna_alt_fragments"),
+        ("ref_fragments", "n_rna_ref_fragments"),
+        ("other_fragments", "n_rna_other_fragments"),
+    ):
+        val = _as_count(support_extra.get(src_key))
+        if val is not None:
+            counts[dst_field] = val
+
+    provenance: dict[str, str] = {
+        field_name: MEASURED
+        for field_name, value in counts.items()
+        if value is not None
+    }
+
+    gene_names = tuple(getattr(candidate, "gene_names", ()) or ())
+    gene_ids = tuple(getattr(candidate, "gene_ids", ()) or ())
+    transcript_ids = tuple(getattr(candidate, "transcript_ids", ()) or ())
+    species = getattr(candidate, "species", None) or default_species
+
+    variant_label = _format_candidate_variant_label(origin)
+
+    annotations: dict = {
+        "sequence_source": ISOVAR_ASSEMBLY,
+        "rna_evidence_method": RNA_ALIGNMENT,
+        "isovar_candidate_id": str(candidate.candidate_id),
+        "isovar_kind": kind,
+        "isovar_completeness": str(candidate.completeness),
+        "isovar_partial": bool(candidate.partial),
+        "isovar_ambiguous": bool(candidate.ambiguous),
+        "isovar_ends_with_stop_codon": bool(candidate.ends_with_stop_codon),
+        "isovar_translation_table": int(candidate.translation_table),
+        "nucleotide_sequence": str(candidate.nucleotide_sequence),
+    }
+    if candidate.starts_at_reference_start is not None:
+        annotations["isovar_starts_at_reference_start"] = bool(
+            candidate.starts_at_reference_start
+        )
+    if source_label:
+        annotations["isovar_source"] = str(source_label)
+    if reference_name:
+        annotations["reference_name"] = str(reference_name)
+    if species:
+        annotations["species"] = str(species)
+    if getattr(candidate, "orf_id", None):
+        annotations["orf_id"] = str(candidate.orf_id)
+    if gene_ids:
+        annotations["gene_ids"] = list(gene_ids)
+    if gene_names:
+        annotations["gene_names"] = list(gene_names)
+    if transcript_ids:
+        annotations["supporting_reference_transcripts"] = list(transcript_ids)
+    if getattr(candidate, "reasons", ()):
+        annotations["isovar_reasons"] = [str(r) for r in candidate.reasons]
+    if support is not None:
+        if getattr(support, "umis", None) is not None:
+            annotations["rna_support_umis"] = int(support.umis)
+        if getattr(support, "cells", None) is not None:
+            annotations["rna_support_cells"] = int(support.cells)
+        if getattr(support, "evidence_set_id", None):
+            annotations["rna_support_evidence_set_id"] = str(support.evidence_set_id)
+        if getattr(support, "scope", None):
+            annotations["rna_support_scope"] = str(support.scope)
+    coding_support = getattr(candidate, "coding_support", None)
+    if coding_support:
+        annotations["coding_support"] = normalize_python_types(coding_support)
+    if origin:
+        annotations["isovar_origin"] = normalize_python_types(origin)
+        raw_variant = origin.get("variant")
+        if isinstance(raw_variant, dict):
+            for coord_key in ("contig", "start", "ref", "alt", "reference_name"):
+                if raw_variant.get(coord_key) is not None:
+                    annotations[f"variant_{coord_key}"] = normalize_python_types(
+                        raw_variant[coord_key]
+                    )
+
+    return ProteinFragment(
+        fragment_id=make_fragment_id(
+            f"isovar:{kind}:{candidate.candidate_id}", amino_acids
+        ),
+        source_type=ISOVAR_KIND_TO_SOURCE_TYPE[kind],
+        sequence=amino_acids,
+        reference_sequence=getattr(candidate, "reference_protein", None),
+        germline_sequence=getattr(candidate, "counterfactual_protein", None),
+        target_intervals=target_intervals,
+        variant=variant_label,
+        gene=gene_names[0] if gene_names else None,
+        gene_id=gene_ids[0] if gene_ids else None,
+        transcript_id=transcript_ids[0] if transcript_ids else None,
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+        n_rna_overlapping_reads=counts.get("n_rna_overlapping_reads"),
+        n_rna_alt_reads=counts.get("n_rna_alt_reads"),
+        n_rna_ref_reads=counts.get("n_rna_ref_reads"),
+        n_rna_other_reads=counts.get("n_rna_other_reads"),
+        n_rna_alt_reads_supporting_protein_sequence=counts.get(
+            "n_rna_alt_reads_supporting_protein_sequence"
+        ),
+        n_rna_overlapping_fragments=counts.get("n_rna_overlapping_fragments"),
+        n_rna_alt_fragments=counts.get("n_rna_alt_fragments"),
+        n_rna_ref_fragments=counts.get("n_rna_ref_fragments"),
+        n_rna_other_fragments=counts.get("n_rna_other_fragments"),
+        n_rna_alt_fragments_supporting_protein_sequence=counts.get(
+            "n_rna_alt_fragments_supporting_protein_sequence"
+        ),
+        field_provenance=provenance,
+        annotations=annotations,
+        sample_name=require_sample_name(sample_name) if sample_name is not None else None,
+    )
+
+
+def fragments_from_isovar(
+    source,
+    *,
+    kinds=None,
+    allow_partial: bool = True,
+    allow_ambiguous: bool = True,
+    sample_name: Optional[str] = None,
+    source_label: Optional[str] = None,
+    gene_expression=None,
+    transcript_expression=None,
+) -> list[ProteinFragment]:
+    """Convert any unified or per-family Isovar output into :class:`ProteinFragment`s.
+
+    Accepts any input supported by Isovar >= 1.119.0's unified candidate
+    contract:
+
+    - An :class:`isovar.RNACandidateSet`
+    - A path to a canonical ``isovar.rna_candidates.v1`` JSON/JSON.gz file (or
+      any legacy Isovar JSON export accepted by :func:`isovar.load_rna_candidates`)
+    - A raw JSON dictionary accepted by :func:`isovar.candidates_from_result`
+    - A live ``isovar.IsovarResult`` or iterable of ``IsovarResult`` objects
+
+    Covers all six target families (``variant``, ``ncorf``, ``sv``, ``fusion``,
+    ``viral``, ``antigen_isoform``) through one codepath.
+
+    Parameters
+    ----------
+    source : RNACandidateSet, str, Path, Mapping, IsovarResult, or iterable
+        Isovar output or serialized file path.
+    kinds : iterable of str, optional
+        Optional subset of Isovar candidate kinds to retain (from
+        ``{"variant", "ncorf", "sv", "fusion", "viral", "antigen_isoform"}``).
+    allow_partial : bool, optional
+        Keep partial/truncated RNA candidates (default ``True``; provenance is
+        always carried in ``annotations["isovar_partial"]``).
+    allow_ambiguous : bool, optional
+        Keep ambiguous RNA candidates (default ``True``; provenance is always
+        carried in ``annotations["isovar_ambiguous"]``).
+    sample_name : str, optional
+        Override ``candidate_set.sample_id`` as the fragment ``sample_name``.
+    source_label : str, optional
+        Override ``candidate_set.source`` when converting live results that do
+        not carry a source name.
+    gene_expression : dict, BulkGeneExpressionLookup, CohortProxyExpressionLookup, or GeneExpressionTable, optional
+        Optional whole-gene expression to attach to emitted fragments.
+    transcript_expression : dict, optional
+        Optional ``{transcript_id: value}`` mapping attached to emitted fragments.
+
+    Returns
+    -------
+    list of ProteinFragment
+    """
+    from pathlib import Path
+
+    isovar = require_dependency(
+        "isovar",
+        feature="loading unified Isovar RNA candidates",
+        required_callables=("RNACandidateSet", "candidates_from_result", "load_rna_candidates"),
+    )
+
+    allowed_kinds: Optional[set[str]] = None
+    if kinds is not None:
+        allowed_kinds = {str(k) for k in kinds}
+        unknown = allowed_kinds - set(ISOVAR_KIND_TO_SOURCE_TYPE)
+        if unknown:
+            raise ValueError(
+                f"Unknown Isovar candidate kind(s) {sorted(unknown)}; expected subset of "
+                f"{sorted(ISOVAR_KIND_TO_SOURCE_TYPE)}."
+            )
+
+    if isinstance(source, isovar.RNACandidateSet):
+        candidate_set = source
+    elif isinstance(source, (str, Path)):
+        candidate_set = isovar.load_rna_candidates(
+            source,
+            sample_id=sample_name,
+            source_name=source_label,
+        )
+    else:
+        candidate_set = isovar.candidates_from_result(
+            source,
+            sample_id=sample_name,
+            source=source_label,
+        )
+
+    effective_sample = (
+        require_sample_name(sample_name)
+        if sample_name is not None
+        else (candidate_set.sample_id or None)
+    )
+    gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
+    tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
+
+    fragments: list[ProteinFragment] = []
+    for candidate in candidate_set:
+        if allowed_kinds is not None and candidate.kind not in allowed_kinds:
+            continue
+        if not allow_partial and candidate.partial:
+            continue
+        if not allow_ambiguous and candidate.ambiguous:
+            continue
+        first_gid = candidate.gene_ids[0] if candidate.gene_ids else None
+        first_tid = candidate.transcript_ids[0] if candidate.transcript_ids else None
+        fragments.append(
+            fragment_from_rna_candidate(
+                candidate,
+                sample_name=effective_sample,
+                source_label=candidate_set.source,
+                reference_name=candidate_set.reference_name,
+                default_species=candidate_set.species,
+                gene_expression=(
+                    gene_expr_dict.get(first_gid)
+                    if (gene_expr_dict and first_gid)
+                    else None
+                ),
+                transcript_expression=(
+                    tx_expr_dict.get(first_tid)
+                    if (tx_expr_dict and first_tid)
+                    else None
+                ),
+            )
+        )
+
+    if gene_expression is not None and not isinstance(gene_expression, dict):
+        from .rna.proxy_expression import attach_expression_to_fragments
+
+        fragments = attach_expression_to_fragments(fragments, gene_expression)
+
+    return fragments
+
+
+def reconstruct_isovar_fragments(
+    *,
+    sample_name: str,
+    source: str = "isovar",
+    alignment_file=None,
+    variants=None,
+    sv_variants=None,
+    nc_orf_catalog=None,
+    germline_variants=None,
+    variant_orf_inputs=(),
+    fusion_inputs=(),
+    viral_genome_fasta=None,
+    viral_contigs=None,
+    viral_reference_profile: Optional[str] = None,
+    viral_reference_name: Optional[str] = None,
+    isoform_targets=None,
+    read_collector=None,
+    protein_sequence_creator=None,
+    run_isovar_kwargs=None,
+    viral_kwargs=None,
+    isoform_kwargs=None,
+    kinds=None,
+    allow_partial: bool = True,
+    allow_ambiguous: bool = True,
+    gene_expression=None,
+    transcript_expression=None,
+) -> list[ProteinFragment]:
+    """Run :func:`isovar.reconstruct_candidates` across any target families and return fragments.
+
+    Single entry point for reconstructing RNA-backed ``ProteinFragment``s from
+    BAMs across canonical variants, ncORFs, structural variants, fusions,
+    viruses, and CTA/antigen isoforms.
+    """
+    isovar = require_dependency(
+        "isovar",
+        feature="reconstructing unified Isovar RNA candidates",
+        required_callables=("reconstruct_candidates",),
+    )
+    validated_sample = require_sample_name(sample_name)
+    candidate_set = isovar.reconstruct_candidates(
+        sample_id=validated_sample,
+        source=source,
+        alignment_file=alignment_file,
+        variants=variants,
+        sv_variants=sv_variants,
+        nc_orf_catalog=nc_orf_catalog,
+        germline_variants=germline_variants,
+        variant_orf_inputs=variant_orf_inputs,
+        fusion_inputs=fusion_inputs,
+        viral_genome_fasta=viral_genome_fasta,
+        viral_contigs=viral_contigs,
+        viral_reference_profile=viral_reference_profile,
+        viral_reference_name=viral_reference_name,
+        isoform_targets=isoform_targets,
+        read_collector=read_collector,
+        protein_sequence_creator=protein_sequence_creator,
+        run_isovar_kwargs=run_isovar_kwargs,
+        viral_kwargs=viral_kwargs,
+        isoform_kwargs=isoform_kwargs,
+    )
+    return fragments_from_isovar(
+        candidate_set,
+        kinds=kinds,
+        allow_partial=allow_partial,
+        allow_ambiguous=allow_ambiguous,
+        sample_name=validated_sample,
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+    )
