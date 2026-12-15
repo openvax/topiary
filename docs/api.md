@@ -837,6 +837,9 @@ filters and rankings can keep observed patient RNA distinct from cohort proxy pr
 
 | Function / Class | Returns |
 |------------------|---------|
+| `fragments_from_isovar(source, *, kinds=None, allow_partial=True, allow_ambiguous=True, sample_name=None, source_label=None, gene_expression=None, transcript_expression=None)` | `list[ProteinFragment]` from an `isovar.RNACandidateSet`, `isovar.rna_candidates.v1` JSON/JSON.gz, or live Isovar result across all 6 families (`variant`, `ncorf`, `sv`, `fusion`, `viral`, `antigen_isoform`) |
+| `reconstruct_isovar_fragments(*, sample_name, source="isovar", ...)` | Runs `isovar.reconstruct_candidates(...)` and returns unified `ProteinFragment`s across any combination of RNA target families |
+| `fragment_from_rna_candidate(candidate, ...)` | Converts one `isovar.RNACandidate` into a `ProteinFragment` |
 | `load_external_source(path, *, format=None, sample_name=None, tag=None, melt_algorithms=False, binding_metrics=None, sequence_mode="peptide")` | `ExternalSource` (`format`, `fragments`, normalized long-form `predictions` or `None`, `source_label`) |
 | `evaluate_external_source(source, predictor=None, *, policy="keep", use_flanks=True)` | Long-form `TopiaryResult` under `"keep"`, `"augment"`, or `"rescore"` on the exact reported peptide universe |
 | `fragments_from_lens(source, *, tag=None, sample_name=None, binding_metrics=None, sequence_mode="peptide")` | `list[ProteinFragment]` deduplicated across alleles with honest LENS RNA/expression provenance |
