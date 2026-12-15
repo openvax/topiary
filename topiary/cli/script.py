@@ -128,7 +128,9 @@ def _cache_report_path(args):
     for name, values in vars(args).items():
         if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
                          "transcript_expression", "variant_expression", "output_html",
-                         "output_provenance", "germline_vcf", "phase_vcf")
+                         "output_provenance", "output_fragments", "germline_vcf", "phase_vcf",
+                         "bam", "input_isovar", "input_external", "sv_variants",
+                         "nc_orf_catalog", "bulk_gene_expression")
                 or name.endswith(("_file", "_files", "_csv", "_fasta", "_path", "_directory"))):
             continue
         for item in values if isinstance(values, (list, tuple)) else [values]:
@@ -138,7 +140,7 @@ def _cache_report_path(args):
             # output paths must also be protected before those files exist.
             other = Path(item).expanduser()
             if other.is_file() or name in (
-                "output_csv", "output_html", "output_provenance", "mhc_cache_directory",
+                "output_csv", "output_html", "output_provenance", "output_fragments", "mhc_cache_directory",
             ):
                 other = other.resolve()
                 if (path == other or (path.exists() and other.exists() and path.samefile(other))
@@ -157,6 +159,7 @@ def _check_paths_before_predicting(args):
         ("--output-csv", args.output_csv),
         ("--output-html", args.output_html),
         ("--output-provenance", getattr(args, "output_provenance", None)),
+        ("--output-fragments", getattr(args, "output_fragments", None)),
     ):
         if not value or value == "-":
             continue
@@ -227,18 +230,25 @@ def main(args_list=None):
         # BrokenPipeError is an OSError, so it must stay the first clause.
         _exit_with_error(format_actionable_error(e))
 
-    from ..ranking import stated_values
-
-    counts = []
-    for column, label in (("peptide", "unique peptide"), ("allele", "named allele")):
-        count = df.loc[stated_values(df[column]), column].nunique() if column in df else 0
-        counts.append(f"{count} {label}{'' if count == 1 else 's'}")
-    print(
-        f"{len(df)} prediction row{'' if len(df) == 1 else 's'} "
-        f"({', '.join(counts)})", file=sys.stderr,
+    fragments_only = (
+        bool(getattr(args, "output_fragments", None))
+        and not cached_predictor_in_use(args)
+        and not getattr(args, "mhc_predictor", None)
+        and not getattr(args, "input_external", None)
     )
-    if df.empty:
-        print("No prediction rows to display or save.", file=sys.stderr)
+    if not (fragments_only and df.empty):
+        from ..ranking import stated_values
+
+        counts = []
+        for column, label in (("peptide", "unique peptide"), ("allele", "named allele")):
+            count = df.loc[stated_values(df[column]), column].nunique() if column in df else 0
+            counts.append(f"{count} {label}{'' if count == 1 else 's'}")
+        print(
+            f"{len(df)} prediction row{'' if len(df) == 1 else 's'} "
+            f"({', '.join(counts)})", file=sys.stderr,
+        )
+        if df.empty:
+            print("No prediction rows to display or save.", file=sys.stderr)
     if cache_misses:
         print(f"Partial result: {len(cache_misses)} model/input pair(s) skipped; "
               f"see {report_path}. Exit status 3.", file=sys.stderr)
