@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.3.1"
+__version__ = "6.4.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -200,8 +200,23 @@ if TYPE_CHECKING:
         peptide_properties as peptide_properties,
     )
     from .sources import (
+        cta_fragments as cta_fragments,
         ensembl_genome as ensembl_genome,
         representative_transcript as representative_transcript,
+    )
+    from .rna import (
+        HUMAN_TAXON_ID as HUMAN_TAXON_ID,
+        ONCOREF_COHORT_PROXY_SOURCE as ONCOREF_COHORT_PROXY_SOURCE,
+        PATIENT_BULK_RNA_SOURCE as PATIENT_BULK_RNA_SOURCE,
+        BulkGeneExpressionLookup as BulkGeneExpressionLookup,
+        CohortProxyExpressionLookup as CohortProxyExpressionLookup,
+        GeneExpressionLookupEntry as GeneExpressionLookupEntry,
+        GeneExpressionTable as GeneExpressionTable,
+        attach_expression_to_fragments as attach_expression_to_fragments,
+        load_bulk_gene_expression as load_bulk_gene_expression,
+        load_cohort_proxy_expression as load_cohort_proxy_expression,
+        load_gene_expression as load_gene_expression,
+        rollup_transcript_tpm_to_gene as rollup_transcript_tpm_to_gene,
     )
     from .sequence_helpers import (
         check_padding_around_mutation as check_padding_around_mutation,
@@ -650,6 +665,19 @@ LAZY_EXPORTS = {
     'TopiaryResult': ('.result', 'TopiaryResult'),
     'stack_results': ('.result', 'stack_results'),
     'combine_predictions': ('.result', 'combine_predictions'),
+    'cta_fragments': ('.sources', 'cta_fragments'),
+    'HUMAN_TAXON_ID': ('.rna', 'HUMAN_TAXON_ID'),
+    'ONCOREF_COHORT_PROXY_SOURCE': ('.rna', 'ONCOREF_COHORT_PROXY_SOURCE'),
+    'PATIENT_BULK_RNA_SOURCE': ('.rna', 'PATIENT_BULK_RNA_SOURCE'),
+    'BulkGeneExpressionLookup': ('.rna', 'BulkGeneExpressionLookup'),
+    'CohortProxyExpressionLookup': ('.rna', 'CohortProxyExpressionLookup'),
+    'GeneExpressionLookupEntry': ('.rna', 'GeneExpressionLookupEntry'),
+    'GeneExpressionTable': ('.rna', 'GeneExpressionTable'),
+    'attach_expression_to_fragments': ('.rna', 'attach_expression_to_fragments'),
+    'load_bulk_gene_expression': ('.rna', 'load_bulk_gene_expression'),
+    'load_cohort_proxy_expression': ('.rna', 'load_cohort_proxy_expression'),
+    'load_gene_expression': ('.rna', 'load_gene_expression'),
+    'rollup_transcript_tpm_to_gene': ('.rna', 'rollup_transcript_tpm_to_gene'),
 }
 
 __all__ = list(LAZY_EXPORTS)
