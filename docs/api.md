@@ -714,7 +714,8 @@ MT value.
 | `tissue_expressed_sequences(tissues)` | `{GENE\|TRANSCRIPT: seq}` |
 | `tissue_expressed_gene_ids(tissues)` | `set` of Ensembl gene IDs |
 | `cta_gene_ids(source, tier)` | `set` of CTA Ensembl gene IDs |
-| `cta_sequences()` | CTA protein sequences |
+| `cta_sequences(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False)` | CTA protein sequences, optionally gated by bulk or cohort-proxy expression |
+| `cta_fragments(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` (`source_type="cta"`) with optional attached expression and gating |
 | `ensembl_genome(release=None, species="human")` | Shared genome resolver, also exported from `topiary` |
 | `non_cta_sequences()` | Non-CTA protein sequences |
 | `ensembl_proteome()` | All Ensembl proteins |
@@ -805,6 +806,10 @@ for schema compatibility, source-local defaults, unknown handling and persistenc
 | Function / Class | Returns |
 |------------------|---------|
 | `load_gene_expression(path, *, require_unit="tpm", id_column=None, value_column=None, genome=None, allow_unmapped=False, require_transcript_rollup=False)` | `GeneExpressionTable` (`df` with `gene_id`, `gene_symbol`, `value`, plus `unit`, `source_format`, `rolled_up_from_transcripts`, `unmapped_transcript_count`, `unmapped_tpm_mass`, `id_column`, `value_column`) |
+| `load_bulk_gene_expression(path, *, id_column=None, value_column=None, genome=None, require_unit=("tpm", "ntpm"), require_transcript_rollup=False, allow_unmapped=False)` | `BulkGeneExpressionLookup` with `.lookup(gene_id=..., gene_name=...)` returning `measured` `GeneExpressionLookupEntry` |
+| `load_cohort_proxy_expression(cancer_type, *, species="human", host_taxon_id=None)` | `CohortProxyExpressionLookup` backed by OncoRef cancer cohorts; `.lookup(...)` returns `approximated` `GeneExpressionLookupEntry` |
+| `attach_expression_to_fragments(fragments, expression, *, overwrite=False)` | New `list[ProteinFragment]` with `gene_expression`, `field_provenance["gene_expression"]`, and `gene_expression_*` provenance annotations attached (never fabricates variant RNA reads) |
+| `rollup_transcript_tpm_to_gene(input_path, output_path, *, genome=None, id_column=None, value_column=None, allow_unmapped=False)` | Writes a rolled-up `gene_id`, `gene_symbol`, `tpm` TSV from transcript-level quantifiers |
 | `classify_expression_unit(column_name)` | `"tpm"`, `"ntpm"`, `"fpkm"`, `"rpkm"`, `"cpm"`, `"counts"`, `"log_expression"`, `"zscore"`, or `None` |
 | `resolve_column(columns, requested, *, candidates=(), role="column", path="")` | Exact-first column match; raises `ValueError` on duplicate or case-colliding headers |
 | `detect_expression_format(filepath, columns)` | `"salmon"`, `"kallisto"`, `"piscem"`, `"oarfish"`, `"rsem_gene"`, `"rsem_transcript"`, `"stringtie_gtf"`, `"cufflinks"`, or `"generic"` |
@@ -816,3 +821,10 @@ enforces linear TPM by default (`require_unit="tpm"` or a collection such as `("
 drops negative values under non-negative units, normalizes literal NA tokens in ID/symbol columns,
 preserves GENCODE `_PAR_Y` suffixes and verbatim numeric-looking IDs, and sums transcript-level
 isoforms additively per gene.
+
+For DNA-only or hybrid target workflows, `attach_expression_to_fragments()` joins either a patient bulk
+table (`BulkGeneExpressionLookup` / `GeneExpressionTable` -> `field_provenance["gene_expression"] = "measured"`)
+or an OncoRef human cancer-type cohort prior (`load_cohort_proxy_expression("SKCM")` ->
+`field_provenance["gene_expression"] = "approximated"`) onto `ProteinFragment`s. `predict_from_fragments()`
+surfaces `gene_expression_provenance` and `gene_expression_source` alongside `gene_expression`, so DSL
+filters and rankings can keep observed patient RNA distinct from cohort proxy priors.

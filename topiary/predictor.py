@@ -1336,6 +1336,9 @@ class TopiaryPredictor:
             values = _map_attr(attr)
             if values.notna().any():
                 df[attr] = values
+            prov_values = records.map(lambda f, a=attr: f.provenance_of(a))
+            if prov_values.notna().any():
+                df[f"{attr}_provenance"] = prov_values
 
         # RNA evidence, in whichever units the source reported. Each
         # column says what it holds; attach_rna_evidence_columns then

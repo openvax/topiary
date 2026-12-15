@@ -235,23 +235,171 @@ def sequences_from_transcript_names(transcript_names, release=None, species="hum
 # ---------------------------------------------------------------------------
 
 
-def cta_sequences(release=None):
+def cta_sequences(
+    release=None,
+    *,
+    tier="default",
+    expression=None,
+    min_expression=None,
+    allow_cohort_proxy=False,
+):
     """Protein sequences from cancer-testis antigen (CTA) genes.
 
-    Human only. Resolves CTA membership, then uses :func:`sequences_from_gene_ids`.
+    Human only. Resolves CTA membership via :func:`cta_gene_ids`, optionally
+    gates genes by patient bulk RNA (or explicitly opted-in OncoRef cohort
+    proxy) expression, and selects one :func:`representative_transcript` per
+    gene.
 
     Parameters
     ----------
     release : int, optional
         Ensembl release number. Defaults as described under "Which Ensembl
         release" in the module docstring.
+    tier : str, optional
+        OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
+    expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
+        Optional whole-gene expression source used to filter CTA genes.
+        Requires ``min_expression`` to be specified explicitly.
+    min_expression : float, optional
+        Minimum expression value (e.g. ``1.0`` TPM) required to retain a CTA
+        gene when ``expression`` is supplied.
+    allow_cohort_proxy : bool, optional
+        Cohort medians are not patient RNA measurements; gating CTA selection
+        with a :class:`~topiary.rna.CohortProxyExpressionLookup` raises
+        ``ValueError`` unless ``allow_cohort_proxy=True`` is passed explicitly.
 
     Returns
     -------
     dict : "GENE_NAME|TRANSCRIPT_ID" -> amino acid sequence
     """
-    gene_ids = cta_gene_ids()
+    if min_expression is not None and expression is None:
+        raise ValueError("min_expression requires expression to be supplied.")
+    if expression is not None and min_expression is None:
+        raise ValueError(
+            "Pass min_expression (for example min_expression=1.0) when "
+            "filtering cta_sequences() by expression."
+        )
+    if expression is not None:
+        fragments = cta_fragments(
+            release=release,
+            tier=tier,
+            expression=expression,
+            min_expression=min_expression,
+            allow_cohort_proxy=allow_cohort_proxy,
+        )
+        return {
+            f"{fragment.gene}|{fragment.transcript_id}": fragment.sequence
+            for fragment in fragments
+        }
+    gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
     return sequences_from_gene_ids(list(gene_ids), release=release) if gene_ids else {}
+
+
+def cta_fragments(
+    release=None,
+    *,
+    tier="default",
+    expression=None,
+    min_expression=None,
+    allow_cohort_proxy=False,
+    sample_name=None,
+):
+    """Build :class:`~topiary.ProteinFragment` records for OncoRef CTA genes.
+
+    Human only. Resolves CTA membership via :func:`cta_gene_ids` and selects
+    one :func:`representative_transcript` per gene. When ``expression`` is
+    provided, attaches whole-gene expression and provenance via
+    :func:`~topiary.rna.attach_expression_to_fragments`, and optionally filters
+    to fragments meeting ``gene_expression >= min_expression``.
+
+    Parameters
+    ----------
+    release : int, optional
+        Ensembl release number. Defaults as described under "Which Ensembl
+        release" in the module docstring.
+    tier : str, optional
+        OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
+    expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
+        Optional whole-gene expression source to attach to every CTA fragment.
+    min_expression : float, optional
+        Minimum ``gene_expression`` value required to keep a CTA fragment.
+        Requires ``expression``. When ``expression`` is a
+        :class:`~topiary.rna.CohortProxyExpressionLookup`, also requires
+        ``allow_cohort_proxy=True``.
+    allow_cohort_proxy : bool, optional
+        Must be ``True`` to gate CTA fragments with a
+        :class:`~topiary.rna.CohortProxyExpressionLookup`.
+    sample_name : str, optional
+        Optional sample label applied to each returned fragment.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One ``source_type="cta"`` fragment per retained CTA gene, ordered by
+        gene ID.
+    """
+    from .protein_fragment import ProteinFragment, fragments_for_sample, make_fragment_id
+    from .rna.proxy_expression import (
+        CohortProxyExpressionLookup,
+        attach_expression_to_fragments,
+        coerce_gene_expression_lookup,
+    )
+
+    if min_expression is not None and expression is None:
+        raise ValueError("min_expression requires expression to be supplied.")
+    lookup = coerce_gene_expression_lookup(expression) if expression is not None else None
+    if (
+        min_expression is not None
+        and isinstance(lookup, CohortProxyExpressionLookup)
+        and not allow_cohort_proxy
+    ):
+        raise ValueError(
+            "Gating CTA targets with OncoRef cohort proxy expression requires "
+            "allow_cohort_proxy=True; cohort medians are not patient RNA measurements."
+        )
+
+    gene_ids = sorted(cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier))
+    if not gene_ids:
+        return []
+    genome = ensembl_genome(release, "human")
+
+    fragments: list[ProteinFragment] = []
+    for gene_id in gene_ids:
+        try:
+            gene = genome.gene_by_id(gene_id)
+        except ValueError:
+            logging.warning("Gene %s not found in Ensembl %s", gene_id, genome)
+            continue
+        transcript = representative_transcript(gene.transcripts)
+        if transcript is None or not transcript.protein_sequence:
+            continue
+        seq = transcript.protein_sequence
+        fragments.append(
+            ProteinFragment(
+                fragment_id=make_fragment_id(f"cta:{gene.name}:{transcript.id}", seq),
+                source_type="cta",
+                sequence=seq,
+                gene=gene.name,
+                gene_id=gene.id,
+                transcript_id=transcript.id,
+                transcript_name=transcript.name,
+            )
+        )
+
+    if lookup is not None:
+        fragments = attach_expression_to_fragments(fragments, lookup)
+        if min_expression is not None:
+            threshold = float(min_expression)
+            fragments = [
+                fragment
+                for fragment in fragments
+                if fragment.gene_expression is not None
+                and fragment.gene_expression >= threshold
+            ]
+
+    if sample_name is not None:
+        fragments = fragments_for_sample(fragments, sample_name)
+    return fragments
 
 
 
