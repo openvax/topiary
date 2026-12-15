@@ -307,10 +307,11 @@ comparison.to_tsv("policy-comparison.tsv")
 
 ## Isovar hypotheses for comparison
 
-`read_isovar_hypotheses` loads `isovar.protein_hypotheses.v1` / `v2` JSON or
+`read_isovar_hypotheses` loads `isovar.protein_hypotheses.v2` JSON or
 JSON.gz exports (or `export_protein_hypotheses` dicts) without importing Isovar.
 Use JSON rather than the companion TSV, which omits evidence sets and full
-provenance.
+provenance. For unified target-ORF prediction across all 6 Isovar candidate
+families (`isovar.rna_candidates.v1`), use `fragments_from_isovar`.
 
 ```python
 from topiary import read_isovar_hypotheses, combine_sources, rank_candidates
@@ -338,11 +339,11 @@ ranked = rank_candidates(combined, "affinity.value", ascending=True)
   `combined.extra['combined_sources']['isovar']['extra']['isovar_hypotheses']`),
   round-tripping through Topiary CSV/TSV with literal strings like `"001"` and
   `"NA"` preserved.
-- **Read & label counts**: `protein_reads` / `translation_reads` (with legacy
-  `*_segments` aliases) and optional `*_umis` / `*_cells` carry separate
-  `*_umis_complete` / `*_cells_complete` flags (`None` = unassessed, `False` =
-  incomplete, `True` = complete) plus `*_unlabeled_reads` /
-  `*_unknown_library_reads`. Detailed `label_statuses` stay in metadata.
+- **Read & label counts**: `protein_reads` / `translation_reads` and optional
+  `*_umis` / `*_cells` carry separate `*_umis_complete` / `*_cells_complete`
+  flags (`None` = unassessed, `False` = incomplete, `True` = complete) plus
+  `*_unlabeled_reads` / `*_unknown_library_reads`. Detailed `label_statuses`
+  stay in metadata.
 
 Filter to complete UMI measurements with
 `combined.filter_by("protein_umis_complete & protein_umis >= 2")`, or union

@@ -181,40 +181,6 @@ def fragments_from_isovar_results(isovar_results):
     return fragments
 
 
-def _nc_orf_variant_descriptions(raw) -> Optional[list[str]]:
-    """Normalize phased variant entries from an Isovar ncORF candidate dict."""
-    if raw is None:
-        return None
-    descriptions: list[str] = []
-    for item in raw:
-        if isinstance(item, dict):
-            contig = item.get("contig")
-            start = item.get("start")
-            ref = item.get("ref")
-            alt = item.get("alt")
-            if contig is not None and start is not None and ref is not None and alt is not None:
-                descriptions.append(f"chr{contig} g.{start}{ref}>{alt}")
-            else:
-                descriptions.append(str(item.get("short_description", item)))
-        else:
-            descriptions.append(str(getattr(item, "short_description", item)))
-    return sorted(descriptions)
-
-
-def _nc_orf_protein_completeness(cand: dict) -> Optional[str]:
-    starts = cand.get("starts_at_reference_start")
-    stops = cand.get("ends_with_stop_codon")
-    if isinstance(starts, bool) and isinstance(stops, bool):
-        if starts and stops:
-            return "start_to_stop"
-        if starts:
-            return "start_only"
-        if stops:
-            return "stop_only"
-        return "internal"
-    return None
-
-
 def nc_orf_fragments_from_isovar_result(
     isovar_result,
     *,
@@ -284,10 +250,10 @@ def nc_orf_fragments_from_isovar_result(
 
         orf_id = cand.get("orf_id")
         model = models_by_id.get(cand.get("model_id")) or {}
-        phased_germline = _nc_orf_variant_descriptions(cand.get("phased_germline_variants"))
-        phased_co_somatic = _nc_orf_variant_descriptions(cand.get("phased_co_somatic_variants"))
+        phased_germline = _extract_variant_descriptions(cand.get("phased_germline_variants"))
+        phased_co_somatic = _extract_variant_descriptions(cand.get("phased_co_somatic_variants"))
         unexplained_edits = _as_count(cand.get("unexplained_edit_count"))
-        completeness = _nc_orf_protein_completeness(cand)
+        completeness = _extract_protein_completeness(cand)
 
         counterfactual = cand.get("reference_allele_counterfactual_protein")
         germline_sequence = (
@@ -471,8 +437,20 @@ _FRAGMENT_COUNT_SOURCES = {
 
 
 def _extract_protein_completeness(protein) -> Optional[str]:
-    """Read RNA protein start/stop completeness when Isovar exposes it."""
+    """Read RNA protein start/stop completeness from an Isovar protein or ncORF dict."""
     if protein is None:
+        return None
+    if isinstance(protein, dict):
+        starts = protein.get("starts_at_reference_start")
+        stops = protein.get("ends_with_stop_codon")
+        if isinstance(starts, bool) and isinstance(stops, bool):
+            if starts and stops:
+                return "start_to_stop"
+            if starts:
+                return "start_only"
+            if stops:
+                return "stop_only"
+            return "internal"
         return None
     explicit = getattr(protein, "protein_completeness", None)
     if explicit is not None:
@@ -493,10 +471,23 @@ def _extract_protein_completeness(protein) -> Optional[str]:
 
 
 def _extract_variant_descriptions(raw) -> Optional[list[str]]:
-    """Return sorted short descriptions for an iterable of phased variants, or None."""
+    """Return sorted short descriptions for an iterable of phased variants or dicts."""
     if raw is None:
         return None
-    return sorted(getattr(v, "short_description", str(v)) for v in raw)
+    descriptions: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            contig = item.get("contig")
+            start = item.get("start")
+            ref = item.get("ref")
+            alt = item.get("alt")
+            if contig is not None and start is not None and ref is not None and alt is not None:
+                descriptions.append(f"chr{contig} g.{start}{ref}>{alt}")
+            else:
+                descriptions.append(str(item.get("short_description", item)))
+        else:
+            descriptions.append(str(getattr(item, "short_description", item)))
+    return sorted(descriptions)
 
 
 def _extract_germline_sequence(
@@ -1306,21 +1297,12 @@ def fragments_from_variants(
                 f"without one there is no isovar run to configure. Drop "
                 f"them, or pass the alignment file.{extra_hint}"
             )
-        effects = (
-            _effects_for(
-                variants,
-                germline=germline,
-                phase_resolver=phase_resolver,
-                annotate_noncanonical_coding=annotate_noncanonical_coding,
-                cryptic_splice_policy=cryptic_splice_policy,
-            )
-            if (
-                germline is not None
-                or phase_resolver is not None
-                or annotate_noncanonical_coding
-                or cryptic_splice_policy is not None
-            )
-            else _effects_for(variants)
+        effects = _resolve_effects(
+            variants,
+            germline=germline,
+            phase_resolver=phase_resolver,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
+            cryptic_splice_policy=cryptic_splice_policy,
         )
         gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
         out_fragments = fragments_from_effects(
@@ -1340,10 +1322,7 @@ def fragments_from_variants(
                     transcript_expression=transcript_expression,
                 )
             )
-        if gene_expression is not None and not isinstance(gene_expression, dict):
-            from .rna.proxy_expression import attach_expression_to_fragments
-
-            out_fragments = attach_expression_to_fragments(out_fragments, gene_expression)
+        out_fragments = _attach_optional_gene_expression(out_fragments, gene_expression)
         return _labelled(out_fragments, sample_name)
 
     isovar = _check_isovar()
@@ -1421,13 +1400,14 @@ def fragments_from_variants(
         **run_kwargs,
     )
 
+    gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
     fragments = []
     unsupported = []
     for result in results:
         extracted = _extract_isovar_result(result)
         gene_expr = (
-            gene_expression.get(extracted["gene_id"])
-            if gene_expression else None
+            gene_expr_dict.get(extracted["gene_id"])
+            if gene_expr_dict else None
         )
         emitted_any = False
         # A result whose filter disposition is unknown is not shown to pass.
@@ -1455,29 +1435,55 @@ def fragments_from_variants(
 
     if unsupported and allow_reference_fallback:
         fallback_variants = [v for v in unsupported if v is not None]
-        fallback_effects = (
-            _effects_for(
-                fallback_variants,
-                germline=germline,
-                phase_resolver=phase_resolver,
-                annotate_noncanonical_coding=annotate_noncanonical_coding,
-                cryptic_splice_policy=cryptic_splice_policy,
-            )
-            if (
-                germline is not None
-                or phase_resolver is not None
-                or annotate_noncanonical_coding
-                or cryptic_splice_policy is not None
-            )
-            else _effects_for(fallback_variants)
+        fallback_effects = _resolve_effects(
+            fallback_variants,
+            germline=germline,
+            phase_resolver=phase_resolver,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
+            cryptic_splice_policy=cryptic_splice_policy,
         )
         fragments.extend(fragments_from_effects(
             fallback_effects,
             padding_around_mutation,
-            gene_expression=gene_expression,
+            gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
         ))
+    fragments = _attach_optional_gene_expression(fragments, gene_expression)
     return _labelled(fragments, sample_name)
+
+
+def _resolve_effects(
+    variants,
+    *,
+    germline=None,
+    phase_resolver=None,
+    annotate_noncanonical_coding: bool = False,
+    cryptic_splice_policy=None,
+):
+    """Call ``_effects_for`` without extra kwargs when no advanced options are set."""
+    if (
+        germline is not None
+        or phase_resolver is not None
+        or annotate_noncanonical_coding
+        or cryptic_splice_policy is not None
+    ):
+        return _effects_for(
+            variants,
+            germline=germline,
+            phase_resolver=phase_resolver,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
+            cryptic_splice_policy=cryptic_splice_policy,
+        )
+    return _effects_for(variants)
+
+
+def _attach_optional_gene_expression(fragments, gene_expression):
+    """Attach non-dict expression lookups (bulk or cohort proxy) uniformly."""
+    if gene_expression is None or isinstance(gene_expression, dict):
+        return fragments
+    from .rna.proxy_expression import attach_expression_to_fragments
+
+    return attach_expression_to_fragments(fragments, gene_expression)
 
 
 def _labelled(fragments, sample_name):

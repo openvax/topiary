@@ -25,9 +25,9 @@ python scripts/generate_isovar_export_fixtures.py /path/to/isovar-at-v1.37.0
   inputs for the two SV exports. Integration tests call the installed producer,
   then run Topiary's API and offline CLI and verify the serialized report.
 
-All export files are unmodified producer output. The v1 protein fixture remains
-at `../isovar_hypotheses.json` to verify compatibility. Tests drive both RNA
-readers through the same support-validation battery and exercise protein
-comparison import, filtering, CSV/TSV long/wide reload and unchanged candidate
-scoring. UMI/cell counts are never summed across hypotheses or interpreted as
-molecules.
+All export files are unmodified producer output. Legacy
+`isovar.protein_hypotheses.v1` support was retired in Topiary 6.9.0. Tests
+drive the RNA readers through the same support-validation battery and exercise
+protein comparison import, filtering, CSV/TSV long/wide reload and unchanged
+candidate scoring. UMI/cell counts are never summed across hypotheses or
+interpreted as molecules.
