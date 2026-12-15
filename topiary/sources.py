@@ -402,6 +402,310 @@ def cta_fragments(
     return fragments
 
 
+_ONCOREF_BUNDLE_POLICIES = frozenset({
+    "direct_cta",
+    "cancer_antigen",
+    "reproductive_antigen",
+    "allowed",
+})
+
+
+def fragments_from_oncoref_bundle(
+    bundle=None,
+    *,
+    expected_id=None,
+    require_current=False,
+    target_policy="direct_cta",
+    include_roles=("allow",),
+    expression=None,
+    min_expression=None,
+    allow_cohort_proxy=False,
+    sample_name=None,
+):
+    """Build :class:`~topiary.ProteinFragment` records from a verified OncoRef sequence bundle.
+
+    Works across any species supported by the supplied OncoRef
+    ``SequenceBundle`` (human, mouse, canine) rather than picking a single
+    Ensembl representative transcript. Records marked ``"exclude"`` (Unsafe)
+    are omitted by default.
+
+    Parameters
+    ----------
+    bundle : oncoref.sequence_bundle.SequenceBundle, str, Path, or None, optional
+        Verified OncoRef sequence bundle object, local bundle path, or ``None``
+        to load the cached default bundle via ``oncoref.sequence_bundle.load``.
+    expected_id : str, optional
+        Expected bundle identity string verified against ``bundle.identity``.
+    require_current : bool, optional
+        Forwarded to ``oncoref.sequence_bundle.load`` when loading by path/None.
+    target_policy : {"direct_cta", "cancer_antigen", "reproductive_antigen", "allowed"}, optional
+        Which OncoRef occurrence flag selects target fragments (default
+        ``"direct_cta"``, requiring ``direct_target_candidate=True``).
+    include_roles : iterable of str, optional
+        Allowed ``shared_sequence`` roles (default ``("allow",)``; never
+        includes ``"exclude"`` / Unsafe unless explicitly requested).
+    expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
+        Optional whole-gene expression source to attach via
+        :func:`~topiary.rna.attach_expression_to_fragments`.
+    min_expression : float, optional
+        Minimum ``gene_expression`` required to retain a fragment. Requires
+        ``expression``, and requires ``allow_cohort_proxy=True`` when gating
+        with a :class:`~topiary.rna.CohortProxyExpressionLookup`.
+    allow_cohort_proxy : bool, optional
+        Must be ``True`` to gate fragments with cohort proxy expression.
+    sample_name : str, optional
+        Optional sample label applied to each returned fragment.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One ``source_type="cta"`` fragment per selected bundle occurrence.
+    """
+    from .protein_fragment import ProteinFragment, fragments_for_sample, make_fragment_id
+    from .rna.proxy_expression import (
+        CohortProxyExpressionLookup,
+        attach_expression_to_fragments,
+        coerce_gene_expression_lookup,
+    )
+    from .self_proteome import _load_oncoref_bundle
+
+    if target_policy not in _ONCOREF_BUNDLE_POLICIES:
+        raise ValueError(
+            f"Unsupported target_policy {target_policy!r}; use one of "
+            f"{sorted(_ONCOREF_BUNDLE_POLICIES)}."
+        )
+    allowed_roles = frozenset(str(r) for r in include_roles)
+    if not allowed_roles:
+        raise ValueError("include_roles must be a non-empty collection of roles.")
+    if min_expression is not None and expression is None:
+        raise ValueError("min_expression requires expression to be supplied.")
+    lookup = coerce_gene_expression_lookup(expression) if expression is not None else None
+    if (
+        min_expression is not None
+        and isinstance(lookup, CohortProxyExpressionLookup)
+        and not allow_cohort_proxy
+    ):
+        raise ValueError(
+            "Gating OncoRef bundle targets with cohort proxy expression requires "
+            "allow_cohort_proxy=True; cohort medians are not patient RNA measurements."
+        )
+
+    loaded = _load_oncoref_bundle(
+        bundle,
+        expected_id=expected_id,
+        require_current=require_current,
+    )
+    bundle_id = str(getattr(loaded, "identity", ""))
+    manifest = getattr(loaded, "manifest", {}) or {}
+    species = str(manifest.get("species") or "")
+
+    policy_flag = {
+        "direct_cta": "direct_target_candidate",
+        "cancer_antigen": "cancer_antigen_candidate",
+        "reproductive_antigen": "reproductive_antigen_candidate",
+        "allowed": None,
+    }[target_policy]
+
+    fragments: list[ProteinFragment] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for record in loaded.records():
+        seq = record.get("sequence")
+        if not isinstance(seq, str) or not seq:
+            continue
+        rec_id = str(record.get("record_id") or "")
+        rec_role = str(record.get("shared_sequence") or "")
+        seq_sha256 = str(record.get("sequence_sha256") or "")
+        for occ in record.get("occurrences") or ():
+            occ_role = str(occ.get("shared_sequence") or rec_role)
+            if occ_role not in allowed_roles:
+                continue
+            if policy_flag is not None and not bool(occ.get(policy_flag)):
+                continue
+            gene_id = str(occ.get("gene_id") or "")
+            gene_name = str(
+                occ.get("gene_symbol")
+                or occ.get("gene_name")
+                or occ.get("symbol")
+                or gene_id
+            )
+            raw_tid = str(occ.get("transcript_id") or rec_id)
+            transcript_id = raw_tid.split(".", 1)[0] if raw_tid else ""
+            dedup_key = (rec_id, gene_id, transcript_id, seq)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            annotations: dict = {
+                "sequence_source": "oncoref_sequence_bundle",
+                "oncoref_bundle_id": bundle_id,
+                "oncoref_record_id": rec_id,
+                "oncoref_shared_sequence_role": occ_role,
+                "oncoref_target_policy": target_policy,
+            }
+            if species:
+                annotations["species"] = species
+            if seq_sha256:
+                annotations["oncoref_sequence_sha256"] = seq_sha256
+            decision_ids = occ.get("decision_ids")
+            if decision_ids:
+                annotations["oncoref_decision_ids"] = [str(d) for d in decision_ids]
+
+            prefix = f"oncoref:{gene_name or rec_id}"
+            if transcript_id:
+                prefix = f"{prefix}:{transcript_id}"
+            fragments.append(
+                ProteinFragment(
+                    fragment_id=make_fragment_id(prefix, f"{rec_id}|{gene_id}|{seq}"),
+                    source_type="cta",
+                    sequence=seq,
+                    gene=gene_name or None,
+                    gene_id=gene_id or None,
+                    transcript_id=transcript_id or None,
+                    annotations=annotations,
+                )
+            )
+
+    if lookup is not None:
+        fragments = attach_expression_to_fragments(fragments, lookup)
+        if min_expression is not None:
+            threshold = float(min_expression)
+            fragments = [
+                fragment
+                for fragment in fragments
+                if fragment.gene_expression is not None
+                and fragment.gene_expression >= threshold
+            ]
+
+    if sample_name is not None:
+        fragments = fragments_for_sample(fragments, sample_name)
+    return fragments
+
+
+def fragments_from_named_sequences(
+    sequences,
+    *,
+    source_type="synthetic",
+    sequence_source="direct_sequence",
+    species=None,
+    sample_name=None,
+    annotations=None,
+):
+    """Build provenance-bearing :class:`~topiary.ProteinFragment` records from named proteins.
+
+    Useful for viral protein panels (e.g. ``source_type="viral:hpv16"``),
+    synthetic antigens, allergens, or curated protein dictionaries that need to
+    compose with variant, ncORF, and CTA fragments in one prediction pipeline.
+
+    Parameters
+    ----------
+    sequences : Mapping[str, str]
+        Mapping of ``name -> amino_acid_sequence``.
+    source_type : str, optional
+        Biological origin label (e.g. ``"viral:hpv16"``, ``"cta"``,
+        ``"synthetic"``).
+    sequence_source : str, optional
+        Provenance string stored in ``annotations["sequence_source"]``.
+    species : str, optional
+        Optional species / pathogen label stored in ``annotations["species"]``.
+    sample_name : str, optional
+        Optional sample label applied to each returned fragment.
+    annotations : Mapping[str, Any], optional
+        Extra per-batch annotations merged onto every returned fragment.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One fragment per entry in ``sequences``, preserving insertion order.
+    """
+    from collections.abc import Mapping
+
+    from .protein_fragment import ProteinFragment, fragments_for_sample, make_fragment_id
+
+    if not isinstance(sequences, Mapping):
+        raise TypeError(
+            f"sequences must be a mapping of name -> amino acid sequence; "
+            f"got {type(sequences).__name__}."
+        )
+
+    extra_ann = dict(annotations or {})
+    fragments: list[ProteinFragment] = []
+    for raw_name, raw_seq in sequences.items():
+        name = str(raw_name).strip()
+        if not name:
+            raise ValueError("Sequence name must be a non-empty string.")
+        if not isinstance(raw_seq, str) or not raw_seq.strip():
+            raise ValueError(f"Sequence for {name!r} must be a non-empty string.")
+        seq = raw_seq.strip()
+        frag_ann = dict(extra_ann)
+        frag_ann["sequence_source"] = sequence_source
+        frag_ann["source_sequence_name"] = name
+        if species is not None:
+            frag_ann["species"] = str(species)
+        fragments.append(
+            ProteinFragment(
+                fragment_id=make_fragment_id(name, seq),
+                source_type=source_type,
+                sequence=seq,
+                annotations=frag_ann,
+            )
+        )
+
+    if sample_name is not None:
+        fragments = fragments_for_sample(fragments, sample_name)
+    return fragments
+
+
+def fragments_from_fasta(
+    path,
+    *,
+    source_type="synthetic",
+    sequence_source="fasta",
+    species=None,
+    sample_name=None,
+    annotations=None,
+):
+    """Build :class:`~topiary.ProteinFragment` records from a protein FASTA file.
+
+    Reads plain or gzip-compressed FASTA via :func:`topiary.inputs.read_fasta`
+    and delegates to :func:`fragments_from_named_sequences`.
+
+    Parameters
+    ----------
+    path : str or Path
+        Input protein FASTA file.
+    source_type : str, optional
+        Biological origin label (e.g. ``"viral:hpv16"``, ``"cta"``, ``"synthetic"``).
+    sequence_source : str, optional
+        Provenance string stored in ``annotations["sequence_source"]`` (default ``"fasta"``).
+    species : str, optional
+        Optional species / pathogen label.
+    sample_name : str, optional
+        Optional sample label applied to each fragment.
+    annotations : Mapping[str, Any], optional
+        Additional annotations attached to every fragment.
+
+    Returns
+    -------
+    list of ProteinFragment
+    """
+    from pathlib import Path
+
+    from .inputs import read_fasta
+
+    filepath = Path(path)
+    sequences = read_fasta(filepath)
+    merged = dict(annotations or {})
+    merged.setdefault("fasta_file", filepath.name)
+    return fragments_from_named_sequences(
+        sequences,
+        source_type=source_type,
+        sequence_source=sequence_source,
+        species=species,
+        sample_name=sample_name,
+        annotations=merged,
+    )
+
+
 
 def non_cta_sequences(release=None):
     """Protein sequences from all non-CTA genes.

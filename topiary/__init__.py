@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.5.0"
+__version__ = "6.6.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -202,6 +202,9 @@ if TYPE_CHECKING:
     from .sources import (
         cta_fragments as cta_fragments,
         ensembl_genome as ensembl_genome,
+        fragments_from_fasta as fragments_from_fasta,
+        fragments_from_named_sequences as fragments_from_named_sequences,
+        fragments_from_oncoref_bundle as fragments_from_oncoref_bundle,
         representative_transcript as representative_transcript,
     )
     from .rna import (
@@ -260,6 +263,7 @@ if TYPE_CHECKING:
         fragment_from_isovar_result as fragment_from_isovar_result,
         fragments_from_isovar_results as fragments_from_isovar_results,
         nc_orf_fragments_from_isovar_result as nc_orf_fragments_from_isovar_result,
+        fragments_from_ncorf_variants as fragments_from_ncorf_variants,
         fragments_from_effects as fragments_from_effects,
         fragments_from_variants as fragments_from_variants,
     )
@@ -601,6 +605,7 @@ LAZY_EXPORTS = {
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),
     'fragments_from_isovar_results': ('.io_isovar', 'fragments_from_isovar_results'),
     'nc_orf_fragments_from_isovar_result': ('.io_isovar', 'nc_orf_fragments_from_isovar_result'),
+    'fragments_from_ncorf_variants': ('.io_isovar', 'fragments_from_ncorf_variants'),
     'fragments_from_effects': ('.io_isovar', 'fragments_from_effects'),
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
     'DEFAULT_PROTEIN_SEQUENCE_LENGTH': ('.io_isovar', 'DEFAULT_PROTEIN_SEQUENCE_LENGTH'),
@@ -684,6 +689,9 @@ LAZY_EXPORTS = {
     'stack_results': ('.result', 'stack_results'),
     'combine_predictions': ('.result', 'combine_predictions'),
     'cta_fragments': ('.sources', 'cta_fragments'),
+    'fragments_from_fasta': ('.sources', 'fragments_from_fasta'),
+    'fragments_from_named_sequences': ('.sources', 'fragments_from_named_sequences'),
+    'fragments_from_oncoref_bundle': ('.sources', 'fragments_from_oncoref_bundle'),
     'HUMAN_TAXON_ID': ('.rna', 'HUMAN_TAXON_ID'),
     'ONCOREF_COHORT_PROXY_SOURCE': ('.rna', 'ONCOREF_COHORT_PROXY_SOURCE'),
     'PATIENT_BULK_RNA_SOURCE': ('.rna', 'PATIENT_BULK_RNA_SOURCE'),
