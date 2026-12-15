@@ -306,6 +306,7 @@ def read_lens(
     path,
     tag: str | None = None,
     *,
+    form: str = "wide",
     binding_metrics: Mapping[
         tuple[str, str], tuple[str, str] | None
     ] | None = None,
@@ -357,6 +358,8 @@ def read_lens(
         :class:`Metadata` carrying the detected LENS version and the
         (method → version) map for every binding model found.
     """
+    if form not in ("wide", "long"):
+        raise ValueError(f"form must be 'wide' or 'long'; got {form!r}.")
     path = Path(path)
     # Before the read, not after: the overrides depend on nothing in the
     # file, and a malformed one should not cost a full parse of a large
@@ -388,6 +391,7 @@ def read_lens(
             "SNV": "variant:snv", "INDEL": "variant:indel",
             "FUSION": "sv:fusion", "SPLICE": "splice",
             "ERV": "erv", "CTA": "cta", "CTA/SELF": "self", "SELF": "self",
+            "VIRAL": "viral",
         })
         df.loc[df["antigen_source"].eq("INDEL") & df["effect_type"].eq("FrameShift"),
                "source_type"] = "variant:frameshift"
@@ -455,7 +459,248 @@ def read_lens(
             if _BINDING_METRICS.get((tool, metric)) != spec
         }
 
-    return TopiaryResult(df, meta)
+    result = TopiaryResult(df, meta)
+    return result.to_long() if form == "long" else result
+
+
+def _lens_scalar(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple, dict, set)):
+        return value
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else None
+    return value
+
+
+def _lens_int(value) -> int | None:
+    scalar = _lens_scalar(value)
+    if scalar is None or isinstance(scalar, bool):
+        return None
+    try:
+        return int(round(float(scalar)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _lens_float(value) -> float | None:
+    scalar = _lens_scalar(value)
+    if scalar is None or isinstance(scalar, bool):
+        return None
+    try:
+        parsed = float(scalar)
+    except (TypeError, ValueError):
+        return None
+    return parsed if pd.notna(parsed) else None
+
+
+def fragments_from_lens(
+    source,
+    *,
+    tag: str | None = None,
+    sample_name: str | None = None,
+    binding_metrics: Mapping[
+        tuple[str, str], tuple[str, str] | None
+    ] | None = None,
+    sequence_mode: str = "peptide",
+):
+    """Extract :class:`~topiary.ProteinFragment` records from a LENS TSV or result.
+
+    Deduplicates candidate peptide/context occurrences across HLA alleles so
+    LENS targets cohabit directly with native Isovar/Varcode ``ProteinFragment``
+    pipelines (re-scoring, ``SelfProteome`` nearest-self annotation, hybrid
+    expression attachment, or Vaxrank handoff).
+
+    Parameters
+    ----------
+    source : str, Path, or TopiaryResult
+        Path to a LENS TSV report or a :class:`TopiaryResult` from :func:`read_lens`.
+    tag : str, optional
+        Source label passed to :func:`read_lens` when *source* is a path.
+    sample_name : str, optional
+        Optional sample label applied to each returned fragment.
+    binding_metrics : mapping, optional
+        Binding-column override mapping forwarded to :func:`read_lens`.
+    sequence_mode : {"peptide", "context"}, optional
+        ``"peptide"`` (default) stores the exact reported epitope as
+        ``ProteinFragment.sequence`` while preserving ``pep_context``,
+        ``n_flank``, and ``c_flank`` in ``annotations`` so rescoring does not
+        invent extra sliding windows. ``"context"`` uses ``pep_context`` when
+        present and records the peptide's unique span in ``target_intervals``.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One fragment per distinct reported LENS candidate occurrence.
+    """
+    from .protein_fragment import (
+        APPROXIMATED,
+        MEASURED,
+        ProteinFragment,
+        fragments_for_sample,
+        make_fragment_id,
+    )
+    from .serialization import normalize_python_types
+
+    if sequence_mode not in ("peptide", "context"):
+        raise ValueError(
+            f"sequence_mode must be 'peptide' or 'context'; got {sequence_mode!r}."
+        )
+
+    result = (
+        source
+        if isinstance(source, TopiaryResult)
+        else read_lens(source, tag=tag, binding_metrics=binding_metrics)
+    )
+    df = result.wide_df if result.form == "wide" else result.df
+    if df.empty or "peptide" not in df.columns:
+        return []
+
+    from .wide import WIDE_FIELDS
+
+    wide_metric_suffixes = tuple(f"_{field}" for field in WIDE_FIELDS)
+    lens_version = result.extra.get("lens_version")
+    skip_ann_cols = {
+        "peptide",
+        "allele",
+        "peptide_length",
+        "peptide_offset",
+        "source_type",
+        "variant",
+        "effect",
+        "effect_type",
+        "gene",
+        "gene_id",
+        "transcript_id",
+        "gene_expression",
+        "n_rna_overlapping",
+        "n_rna_alt",
+        "n_rna_ref",
+        "kind",
+        "score",
+        "value",
+        "affinity",
+        "percentile_rank",
+        "prediction_method_name",
+        "predictor_version",
+        "wt_value",
+        "wt_score",
+        "wt_affinity",
+        "wt_percentile_rank",
+        "wt_prediction_method_name",
+        "wt_predictor_version",
+    }
+    model_prefixes = tuple(f"{m}_" for m in (result.models or ()))
+
+    def _is_prediction_col(col: str) -> bool:
+        if col in skip_ann_cols:
+            return True
+        if model_prefixes and col.startswith(model_prefixes) and col.endswith(wide_metric_suffixes):
+            return True
+        return False
+
+    grouped_rows: dict[tuple, list[dict]] = {}
+    for row in df.to_dict("records"):
+        peptide = _lens_scalar(row.get("peptide"))
+        if not isinstance(peptide, str):
+            continue
+        pep_context = _lens_scalar(row.get("pep_context"))
+        ctx_str = pep_context if isinstance(pep_context, str) else ""
+        seq = ctx_str if (sequence_mode == "context" and ctx_str) else peptide
+        key = (
+            _lens_scalar(row.get("source_sequence_name")) or "",
+            seq,
+            peptide,
+            ctx_str,
+            _lens_scalar(row.get("variant")) or "",
+            _lens_scalar(row.get("gene")) or "",
+            _lens_scalar(row.get("transcript_id")) or "",
+        )
+        grouped_rows.setdefault(key, []).append(row)
+
+    fragments: list[ProteinFragment] = []
+    for key, rows in grouped_rows.items():
+        first = rows[0]
+        src_name, seq, peptide, ctx_str, variant, gene, transcript_id = key
+        alleles = sorted({
+            a
+            for r in rows
+            if isinstance((a := _lens_scalar(r.get("allele"))), str)
+        })
+
+        target_intervals = None
+        if sequence_mode == "context" and seq != peptide:
+            pos = seq.find(peptide)
+            if pos >= 0 and seq.find(peptide, pos + 1) < 0:
+                target_intervals = [(pos, pos + len(peptide))]
+
+        n_overlap = _lens_int(first.get("n_rna_overlapping"))
+        n_alt = _lens_int(first.get("n_rna_alt"))
+        n_ref = _lens_int(first.get("n_rna_ref"))
+        provenance: dict[str, str] = {}
+        if n_overlap is not None:
+            provenance["n_rna_overlapping_reads"] = MEASURED
+        if n_alt is not None:
+            provenance["n_rna_alt_reads"] = APPROXIMATED
+        if n_ref is not None:
+            provenance["n_rna_ref_reads"] = APPROXIMATED
+
+        gene_expr = _lens_float(first.get("gene_expression"))
+        if gene_expr is not None:
+            provenance["gene_expression"] = MEASURED
+
+        annotations: dict[str, Any] = {
+            "external_format": "lens",
+            "sequence_source": LENS_PEP_CONTEXT,
+        }
+        if src_name:
+            annotations["source_sequence_name"] = src_name
+        if lens_version is not None:
+            annotations["lens_version"] = str(lens_version)
+        if alleles:
+            annotations["reported_alleles"] = alleles
+        if sequence_mode == "context":
+            annotations["reported_peptide"] = peptide
+
+        for col, raw_val in first.items():
+            if _is_prediction_col(str(col)):
+                continue
+            val = _lens_scalar(raw_val)
+            if val is not None:
+                annotations[str(col)] = normalize_python_types(val)
+
+        id_prefix = src_name or gene or "lens"
+        hash_payload = "|".join((seq, peptide, ctx_str, variant, gene, transcript_id))
+        fragments.append(
+            ProteinFragment(
+                fragment_id=make_fragment_id(f"lens:{id_prefix}", hash_payload),
+                source_type=_lens_scalar(first.get("source_type")),
+                sequence=seq,
+                target_intervals=target_intervals,
+                variant=variant or None,
+                effect=_lens_scalar(first.get("effect")),
+                effect_type=_lens_scalar(first.get("effect_type")),
+                gene=gene or None,
+                gene_id=_lens_scalar(first.get("gene_id")),
+                transcript_id=transcript_id or None,
+                gene_expression=gene_expr,
+                n_rna_overlapping_reads=n_overlap,
+                n_rna_alt_reads=n_alt,
+                n_rna_ref_reads=n_ref,
+                field_provenance=provenance,
+                annotations=annotations,
+            )
+        )
+
+    if sample_name is not None:
+        fragments = fragments_for_sample(fragments, sample_name)
+    return fragments
 
 
 # =============================================================================
@@ -703,6 +948,7 @@ _ANTIGEN_SOURCE_FALLBACK = {
     "FUSION":   "Fusion",
     "ERV":      "ERV",
     "CTA/SELF": "Self",
+    "VIRAL":    "Viral",
 }
 
 
