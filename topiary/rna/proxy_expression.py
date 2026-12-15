@@ -767,7 +767,10 @@ def coerce_gene_expression_lookup(expression):
     :class:`BulkGeneExpressionLookup`, :class:`GeneExpressionTable`, or a plain
     ``Mapping[str, float]`` (gene ID or symbol -> TPM).
     """
-    if isinstance(expression, (CohortProxyExpressionLookup, BulkGeneExpressionLookup)):
+    if isinstance(
+        expression,
+        (CohortProxyExpressionLookup, BulkGeneExpressionLookup, _MappingGeneExpressionLookup),
+    ):
         return expression
     if isinstance(expression, GeneExpressionTable):
         return BulkGeneExpressionLookup.from_table(expression)

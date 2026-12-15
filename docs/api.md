@@ -716,6 +716,10 @@ MT value.
 | `cta_gene_ids(source, tier)` | `set` of CTA Ensembl gene IDs |
 | `cta_sequences(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False)` | CTA protein sequences, optionally gated by bulk or cohort-proxy expression |
 | `cta_fragments(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` (`source_type="cta"`) with optional attached expression and gating |
+| `fragments_from_oncoref_bundle(bundle=None, *, target_policy="direct_cta", include_roles=("allow",), expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` from a verified OncoRef `SequenceBundle` across human, mouse, or canine |
+| `fragments_from_ncorf_variants(variants, catalog, *, padding_around_mutation=None, epitope_lengths=(8, 9, 10, 11), gene_expression=None, transcript_expression=None, sample_name=None)` | DNA-only `variant:ncorf_reference` `ProteinFragment`s via `varcode.predict_orf_effects` without a BAM |
+| `fragments_from_named_sequences(sequences, *, source_type="synthetic", sequence_source="direct_sequence", species=None, sample_name=None, annotations=None)` | Provenance-bearing `ProteinFragment`s from named sequences (viral panels, synthetic targets, etc.) |
+| `fragments_from_fasta(path, *, source_type="synthetic", sequence_source="fasta", species=None, sample_name=None, annotations=None)` | Provenance-bearing `ProteinFragment`s loaded from plain or gzipped protein FASTA |
 | `ensembl_genome(release=None, species="human")` | Shared genome resolver, also exported from `topiary` |
 | `non_cta_sequences()` | Non-CTA protein sequences |
 | `ensembl_proteome()` | All Ensembl proteins |
