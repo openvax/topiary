@@ -158,7 +158,7 @@ topiary --ensembl-proteome --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
 topiary --cta --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'  # cancer-testis antigens
 ```
 
-`--cta` uses the included PirlyGenes integration. The same sources are available in Python
+`--cta` uses the OncoRef CTA selection (`oncoref`). The same sources are available in Python
 through `topiary.sources` — see the [quickstart](quickstart.md#ensembl-and-tissue-lookups).
 
 ### Source species, reference backgrounds and MHC
@@ -251,6 +251,62 @@ model that supports X, retaining strict producer errors. Use `windows` for the
 X-free override. Other residues, exact peptide/peptide-occurrence inputs and
 reference exclusion sets retain their existing validation and semantics.
 
+## Target ORFs, hybrid expression, and external reports
+
+Topiary can build, export, and score unified `ProteinFragment` targets across RNA-backed
+Isovar outputs, DNA-only variants/ncORFs, bulk/cohort expression, and external epitope
+reports (LENS, pVACseq, Exacto):
+
+```bash
+# Score precomputed Isovar candidates (variant, ncorf, sv, fusion, viral, antigen_isoform)
+topiary \
+  --input-isovar candidates.rna_candidates.v1.json.gz \
+  --isovar-kinds variant sv viral \
+  --sample-name PT01 \
+  --output-fragments targets.tsv \
+  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --output-csv predictions.csv
+
+# Reconstruct RNA-backed ORFs from variants + SV calls + tumor RNA BAM
+topiary \
+  --vcf somatic.vcf --sv-variants sv.vcf --bam tumor.rna.bam \
+  --nc-orf-catalog ncorfs.tsv.gz \
+  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --output-csv rna_predictions.csv
+
+# DNA-only variants with patient bulk TPM and human OncoRef cohort surrogate fallback
+topiary \
+  --vcf somatic.vcf \
+  --bulk-gene-expression salmon.quant.sf \
+  --cancer-type SKCM \
+  --filter-by "gene_expression >= 1.0" \
+  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --output-csv hybrid_predictions.csv
+```
+
+Patient bulk tables passed to `--bulk-gene-expression` stamp `gene_expression_provenance`
+as `"measured"`; human cohort medians from `--cancer-type` fill only genes still missing
+expression and stamp `"approximated"` so downstream filters can separate patient RNA from
+cohort priors.
+
+External reports cohabit with `ProteinFragment` via `--input-external` (`--external-format`
+auto-detects `lens`, `pvacseq`, or `exacto` from headers):
+
+```bash
+# Keep carried historical scores in normalized long form (no --mhc-predictor needed)
+topiary --input-external report.tsv --output-fragments fragments.tsv --output-csv carried.csv
+
+# Augment carried scores with an additional predictor, or rescore reported occurrences freshly
+topiary \
+  --input-external report.tsv \
+  --external-policy augment \
+  --mhc-predictor mhcflurry --mhc-alleles 'HLA-A*02:01' \
+  --output-csv augmented.csv
+```
+
+Passing `--output-fragments PATH` without `--mhc-predictor` runs fragment construction and
+writes the TSV cleanly without invoking an MHC predictor.
+
 ## Variant context and nearest-self annotation
 
 For VCF variant inputs, Topiary forwards cis phasing, patient germline baselines,
@@ -335,7 +391,7 @@ pathogen-specific selection:
 
 ```bash
 --exclude-ensembl                    # source annotation's Ensembl proteome
---exclude-non-cta                    # non-CTA proteins (requires pirlygenes)
+--exclude-non-cta                    # non-CTA proteins (requires oncoref)
 --exclude-tissues heart_muscle lung  # genes expressed in these tissues
 --exclude-fasta reference.fasta      # custom reference sequences
 --exclude-mode substring             # "substring" (default) or "exact"

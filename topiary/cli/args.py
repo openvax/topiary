@@ -38,6 +38,14 @@ from .rna import (
 from .sequence import add_sequence_args
 from .errors import add_error_args
 from .outputs import add_output_args, validate_output_column_args
+from .targets import (
+    add_target_space_args,
+    has_target_space_input,
+    mhc_source_optional,
+    run_unified_target_pipeline,
+    uses_unified_target_pipeline,
+    validate_target_space_args,
+)
 from .references import (
     exclusion_options,
     has_builtin_exclusions,
@@ -434,6 +442,7 @@ def create_arg_parser(
     if direct_inputs:
         _add_input_args(arg_parser)
         _add_nearest_self_args(arg_parser)
+        add_target_space_args(arg_parser)
     return arg_parser
 
 
@@ -731,6 +740,16 @@ def _validate_input_modes(args):
         incompatible_flags.append("--cryptic-splice")
     if getattr(args, "cryptic_splice_min_delta", None) is not None:
         incompatible_flags.append("--cryptic-splice-min-delta")
+    if getattr(args, "input_isovar", None):
+        incompatible_flags.append("--input-isovar")
+    if getattr(args, "input_external", None):
+        incompatible_flags.append("--input-external")
+    if getattr(args, "bam", None):
+        incompatible_flags.append("--bam")
+    if getattr(args, "sv_variants", None):
+        incompatible_flags.append("--sv-variants")
+    if getattr(args, "nc_orf_catalog", None):
+        incompatible_flags.append("--nc-orf-catalog")
 
     if incompatible_flags:
         raise CommandLineError(
@@ -895,6 +914,7 @@ def _has_prediction_input(args):
         getattr(args, "variant", None),
         getattr(args, "json_variants", None),
         getattr(args, "protein_change", None),
+        has_target_space_input(args),
     ])
 
 
@@ -912,7 +932,11 @@ def _validate_required_prediction_args(args):
             "the cache, or drop the cache flags to run the predictor."
         )
     missing = []
-    if not cached_predictor_in_use(args) and not getattr(args, "mhc_predictor", None):
+    if (
+        not cached_predictor_in_use(args)
+        and not getattr(args, "mhc_predictor", None)
+        and not mhc_source_optional(args)
+    ):
         missing.append(MHC_SOURCE_ERROR)
     if not _has_prediction_input(args):
         missing.append(INPUT_SOURCE_ERROR)
@@ -1018,11 +1042,18 @@ def predict_epitopes_from_args(args):
     _validate_input_modes(args)
     _validate_variant_context_args(args)
     _validate_nearest_self_args(args)
-    direct_input, is_peptides = _get_direct_input(args)
+    validate_target_space_args(args)
+    unified_mode = uses_unified_target_pipeline(args)
+    direct_input, is_peptides = (
+        (None, None)
+        if (getattr(args, "input_isovar", None) or getattr(args, "input_external", None)
+            or (unified_mode and getattr(args, "cta", False)))
+        else _get_direct_input(args)
+    )
     protein_change_effects = None
     variants = None
     expr_data = None
-    if direct_input is None:
+    if direct_input is None and not has_target_space_input(args) and not (unified_mode and getattr(args, "cta", False)):
         _require_variant_input(args)
         if getattr(args, "protein_change", None):
             protein_change_effects = protein_change_effects_from_args(args)
@@ -1038,6 +1069,18 @@ def predict_epitopes_from_args(args):
                 variant_args.genome = ensembl_genome(**source_options(args))
             variants = variant_collection_from_args(variant_args)
         expr_data = expression_data_from_args(args)
+    elif (
+        has_target_space_input(args)
+        and any(getattr(args, name, None) for name in ("vcf", "maf", "variant", "json_variants"))
+    ):
+        variant_args = args
+        if (getattr(args, "genome", None) is None
+                and getattr(args, "ensembl_release", None) is not None):
+            from copy import copy
+            from ..sources import ensembl_genome
+            variant_args = copy(args)
+            variant_args.genome = ensembl_genome(**source_options(args))
+        variants = variant_collection_from_args(variant_args)
 
     # Validate output column flags and predictor/allele compatibility before
     # loading heavy models or running predictions (#574).
@@ -1045,7 +1088,7 @@ def predict_epitopes_from_args(args):
         args,
         is_variant=(direct_input is None),
         expression_data=expr_data,
-        allow_extra_columns=cached_predictor_in_use(args),
+        allow_extra_columns=cached_predictor_in_use(args) or unified_mode,
     )
 
     # Read actual loaded annotations: --genome can be ignored by MAF, and VCF /
@@ -1064,30 +1107,55 @@ def predict_epitopes_from_args(args):
     validate_source_options(args, genomes)
     reference_options = exclusion_options(args, genomes)
 
-    if cached_predictor_in_use(args):
-        models = cached_predictor_from_args(args)
-    else:
-        _validate_predictor_alleles(args)
-        models = predictors_from_args(args)
+    has_mhc_source = cached_predictor_in_use(args) or bool(getattr(args, "mhc_predictor", None))
+    predictor = None
+    if has_mhc_source:
+        if cached_predictor_in_use(args):
+            models = cached_predictor_from_args(args)
+        else:
+            _validate_predictor_alleles(args)
+            models = predictors_from_args(args)
 
-    skip_errors = bool(
-        args.skip_variant_errors or getattr(args, "skip_errors", False)
-    )
-    self_proteome = _build_self_proteome(args, models, genomes)
-    predictor = resolve_runtime_symbol("TopiaryPredictor")(
-        models=models,
-        padding_around_mutation=args.padding_around_mutation,
-        filter_by=filter_by,
-        sort_by=sort_by,
-        sort_direction=sort_direction,
-        only_novel_epitopes=args.only_novel_epitopes,
-        raise_on_error=not skip_errors,
-        protein_x_policy=getattr(args, "protein_x_policy", "skip"),
-        self_proteome=self_proteome,
-        predict_self_nearest=getattr(args, "predict_self_nearest", False),
-        predict_wt=getattr(args, "predict_wt", False),
-        cache_miss_handler=cache_misses.append if report_cache_misses else None,
-    )
+        skip_errors = bool(
+            args.skip_variant_errors or getattr(args, "skip_errors", False)
+        )
+        self_proteome = _build_self_proteome(args, models, genomes)
+        predictor = resolve_runtime_symbol("TopiaryPredictor")(
+            models=models,
+            padding_around_mutation=args.padding_around_mutation,
+            filter_by=filter_by,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            only_novel_epitopes=args.only_novel_epitopes,
+            raise_on_error=not skip_errors,
+            protein_x_policy=getattr(args, "protein_x_policy", "skip"),
+            self_proteome=self_proteome,
+            predict_self_nearest=getattr(args, "predict_self_nearest", False),
+            predict_wt=getattr(args, "predict_wt", False),
+            cache_miss_handler=cache_misses.append if report_cache_misses else None,
+        )
+
+    if unified_mode:
+        variant_ctx = (
+            _build_variant_context(args, variants)
+            if variants is not None
+            else None
+        )
+        df = run_unified_target_pipeline(
+            args,
+            predictor=predictor,
+            filter_by=filter_by,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            variants=variants,
+            protein_change_effects=protein_change_effects,
+            variant_ctx=variant_ctx,
+            direct_input=direct_input,
+            is_peptides=is_peptides,
+        )
+        return finish(df)
+
+    assert predictor is not None
 
     if direct_input is not None:
         if not direct_input:

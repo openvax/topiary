@@ -1,0 +1,353 @@
+"""Unified CLI flags and execution helpers for RNA, DNA, hybrid expression, and external reports."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def add_target_space_args(arg_parser):
+    """Add unified target-ORF, hybrid expression, and external-report CLI flags."""
+    group = arg_parser.add_argument_group(
+        title="Target ORFs, Hybrid Expression & External Reports",
+        description=(
+            "RNA-backed Isovar inputs, DNA-only ncORFs, bulk/cohort-proxy expression, "
+            "LENS/pVACseq/Exacto ingestion, and ProteinFragment export"
+        ),
+    )
+    group.add_argument(
+        "--bam",
+        default=None,
+        help="Tumor RNA BAM/CRAM alignment for Isovar ORF assembly alongside variants or --sv-variants.",
+    )
+    group.add_argument(
+        "--input-isovar",
+        default=None,
+        help="Unified isovar.rna_candidates.v1 JSON/JSON.gz (or legacy Isovar JSON) file.",
+    )
+    group.add_argument(
+        "--isovar-kinds",
+        default=None,
+        nargs="+",
+        choices=("variant", "ncorf", "sv", "fusion", "viral", "antigen_isoform"),
+        help="Subset of Isovar candidate kinds to retain from --input-isovar.",
+    )
+    group.add_argument(
+        "--sv-variants",
+        default=None,
+        help="Structural variants (VCF/BEDPE/fusion table) for RNA-backed reconstruction (requires --bam).",
+    )
+    group.add_argument(
+        "--nc-orf-catalog",
+        default=None,
+        help="ORFdata ncORF/uORF catalog path for RNA-backed (with --bam) or DNA-only (without --bam) ncORF translation.",
+    )
+    group.add_argument(
+        "--sample-name",
+        default=None,
+        help="Sample label attached to emitted ProteinFragments and prediction rows.",
+    )
+    group.add_argument(
+        "--bulk-gene-expression",
+        default=None,
+        help="Patient bulk RNA expression table (Salmon, Kallisto, RSEM, StringTie GTF, TSV/CSV; measured linear TPM).",
+    )
+    group.add_argument(
+        "--cancer-type",
+        default=None,
+        help="Human OncoRef cancer code or alias (e.g. SKCM, melanoma, SARC_OS) for cohort surrogate expression (approximated).",
+    )
+    group.add_argument(
+        "--input-external",
+        default=None,
+        help="External epitope report (LENS, pVACseq, or Exacto TSV) cohabiting with ProteinFragment.",
+    )
+    group.add_argument(
+        "--external-format",
+        default=None,
+        choices=("lens", "pvacseq", "exacto"),
+        help="Explicit format for --input-external (auto-detected from headers when omitted).",
+    )
+    group.add_argument(
+        "--external-policy",
+        default=None,
+        choices=("keep", "augment", "rescore"),
+        help="Scoring policy for --input-external: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
+    )
+    group.add_argument(
+        "--output-fragments",
+        default=None,
+        help="Write constructed ProteinFragment records to this TSV path (can run standalone without --mhc-predictor).",
+    )
+    return group
+
+
+def has_target_space_input(args) -> bool:
+    """Return True if any unified target-space input flag was supplied."""
+    return any([
+        getattr(args, "input_isovar", None),
+        getattr(args, "input_external", None),
+        getattr(args, "sv_variants", None),
+    ])
+
+
+def uses_unified_target_pipeline(args) -> bool:
+    """Return True if the request should route through the ProteinFragment target pipeline."""
+    return any([
+        getattr(args, "input_isovar", None),
+        getattr(args, "input_external", None),
+        getattr(args, "bam", None),
+        getattr(args, "sv_variants", None),
+        getattr(args, "nc_orf_catalog", None),
+        getattr(args, "bulk_gene_expression", None),
+        getattr(args, "cancer_type", None),
+        getattr(args, "output_fragments", None),
+    ])
+
+
+def mhc_source_optional(args) -> bool:
+    """Return True when --mhc-predictor / cache flags are legitimately omitted."""
+    policy = getattr(args, "external_policy", None) or "keep"
+    if getattr(args, "input_external", None):
+        if policy in ("augment", "rescore"):
+            return False
+        return True
+    if getattr(args, "output_fragments", None):
+        return True
+    return False
+
+
+def validate_target_space_args(args) -> None:
+    """Validate flag combinations for unified target-space CLI options."""
+    if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
+        raise ValueError("--isovar-kinds requires --input-isovar.")
+    if getattr(args, "external_format", None) and not getattr(args, "input_external", None):
+        raise ValueError("--external-format requires --input-external.")
+    if getattr(args, "external_policy", None) and not getattr(args, "input_external", None):
+        raise ValueError("--external-policy requires --input-external.")
+    if getattr(args, "sv_variants", None) and not getattr(args, "bam", None):
+        raise ValueError("--sv-variants requires --bam for RNA-backed SV reconstruction.")
+    if getattr(args, "input_isovar", None) and getattr(args, "input_external", None):
+        raise ValueError("Pass either --input-isovar or --input-external, not both.")
+    if getattr(args, "input_isovar", None) or getattr(args, "input_external", None):
+        source_flag = "--input-isovar" if getattr(args, "input_isovar", None) else "--input-external"
+        conflicts = [
+            flag
+            for attr, flag in (
+                ("vcf", "--vcf"),
+                ("maf", "--maf"),
+                ("variant", "--variant"),
+                ("json_variants", "--json-variants"),
+                ("protein_change", "--protein-change"),
+                ("bam", "--bam"),
+                ("sv_variants", "--sv-variants"),
+                ("nc_orf_catalog", "--nc-orf-catalog"),
+            )
+            if getattr(args, attr, None)
+        ]
+        if conflicts:
+            raise ValueError(
+                f"{source_flag} cannot be combined with: {', '.join(conflicts)}."
+            )
+
+
+def _attach_cli_hybrid_expression(fragments: list, args) -> list:
+    """Attach optional --bulk-gene-expression (measured) and --cancer-type (approximated)."""
+    from ..rna.proxy_expression import (
+        attach_expression_to_fragments,
+        load_bulk_gene_expression,
+        load_cohort_proxy_expression,
+    )
+
+    bulk_path = getattr(args, "bulk_gene_expression", None)
+    if bulk_path:
+        bulk_lookup = load_bulk_gene_expression(bulk_path)
+        fragments = attach_expression_to_fragments(fragments, bulk_lookup)
+
+    cancer_type = getattr(args, "cancer_type", None)
+    if cancer_type:
+        species = getattr(args, "species", None) or "human"
+        cohort_lookup = load_cohort_proxy_expression(cancer_type, species=species)
+        # Preserve any already-attached measured patient bulk expression (overwrite=False).
+        fragments = attach_expression_to_fragments(fragments, cohort_lookup, overwrite=False)
+
+    return fragments
+
+
+def _maybe_write_fragments(fragments: list, args) -> None:
+    out_path = getattr(args, "output_fragments", None)
+    if not out_path:
+        return
+    import sys
+
+    from ..io_protein_fragment import write_fragments
+
+    print(
+        f"Saving {out_path} ({len(fragments)} fragment{'' if len(fragments) == 1 else 's'})...",
+        file=sys.stderr,
+    )
+    write_fragments(fragments, Path(out_path))
+
+
+def _sync_fragment_expression_columns(df: pd.DataFrame, fragments: list) -> pd.DataFrame:
+    """Propagate hybrid expression metadata from updated fragments onto carried rows."""
+    if df.empty or "fragment_id" not in df.columns or not fragments:
+        return df
+    expr_by_fid = {}
+    prov_by_fid = {}
+    for frag in fragments:
+        if frag.gene_expression is not None:
+            expr_by_fid[frag.fragment_id] = frag.gene_expression
+        prov = frag.provenance_of("gene_expression")
+        if prov is not None:
+            prov_by_fid[frag.fragment_id] = prov
+    if not expr_by_fid and not prov_by_fid:
+        return df
+    out = df.copy()
+    if expr_by_fid:
+        mapped_expr = out["fragment_id"].map(expr_by_fid)
+        if "gene_expression" in out.columns:
+            out["gene_expression"] = out["gene_expression"].where(
+                out["gene_expression"].notna(), mapped_expr
+            )
+        else:
+            out["gene_expression"] = mapped_expr
+    if prov_by_fid:
+        mapped_prov = out["fragment_id"].map(prov_by_fid)
+        if "gene_expression_provenance" in out.columns:
+            out["gene_expression_provenance"] = out["gene_expression_provenance"].where(
+                out["gene_expression_provenance"].notna(), mapped_prov
+            )
+        else:
+            out["gene_expression_provenance"] = mapped_prov
+    return out
+
+
+def run_unified_target_pipeline(
+    args,
+    *,
+    predictor: Any,
+    filter_by: Any,
+    sort_by: Any,
+    sort_direction: str,
+    variants: Any = None,
+    protein_change_effects: Any = None,
+    variant_ctx: dict[str, Any] | None = None,
+    direct_input: dict[str, str] | None = None,
+    is_peptides: bool | None = None,
+) -> pd.DataFrame:
+    """Execute unified fragment-based CLI modes (Isovar, DNA, hybrid expression, external)."""
+    import pandas as pd
+
+    from ..external_sources import ExternalSource, evaluate_external_source, load_external_source
+    from ..io_isovar import fragments_from_effects, fragments_from_isovar, fragments_from_variants
+    from ..ranking import apply_filter, apply_sort
+    from ..sources import cta_fragments, fragments_from_named_sequences
+    from .references import require_human, source_options
+
+    sample_name = getattr(args, "sample_name", None)
+    external_path = getattr(args, "input_external", None)
+    if external_path:
+        ext_src = load_external_source(
+            external_path,
+            format=getattr(args, "external_format", None),
+            sample_name=sample_name,
+        )
+        updated_fragments = _attach_cli_hybrid_expression(ext_src.fragments, args)
+        _maybe_write_fragments(updated_fragments, args)
+
+        policy = getattr(args, "external_policy", None) or "keep"
+        if updated_fragments != ext_src.fragments:
+            ext_src = ExternalSource(
+                format=ext_src.format,
+                fragments=updated_fragments,
+                predictions=ext_src.predictions,
+                source_label=ext_src.source_label,
+                path=ext_src.path,
+            )
+        result = evaluate_external_source(
+            ext_src,
+            predictor=predictor if policy != "keep" else None,
+            policy=policy,
+        )
+        df = _sync_fragment_expression_columns(result.df, updated_fragments)
+        if filter_by is not None and not df.empty:
+            df = apply_filter(df, filter_by)
+        if sort_by and not df.empty:
+            df = apply_sort(df, sort_by, sort_direction=sort_direction)
+        return df
+
+    isovar_path = getattr(args, "input_isovar", None)
+    if isovar_path:
+        fragments = fragments_from_isovar(
+            isovar_path,
+            kinds=getattr(args, "isovar_kinds", None),
+            sample_name=sample_name,
+        )
+    elif getattr(args, "cta", False):
+        options = source_options(args)
+        require_human(options, "--cta")
+        fragments = cta_fragments(
+            release=options["release"],
+            sample_name=sample_name,
+        )
+    elif direct_input is not None:
+        if is_peptides:
+            raise ValueError(
+                "--output-fragments / hybrid expression requires protein sequences, not --peptide-csv / --peptide-fasta."
+            )
+        fragments = fragments_from_named_sequences(
+            direct_input,
+            source_type="fasta" if getattr(args, "fasta", None) else "direct",
+            species=getattr(args, "species", None),
+            sample_name=sample_name,
+        )
+    else:
+        fragments = []
+        if protein_change_effects is not None:
+            from ..protein_fragment import fragments_for_sample
+
+            padding = getattr(args, "padding_around_mutation", None)
+            effect_frags = fragments_from_effects(
+                protein_change_effects,
+                padding_around_mutation=int(padding) if padding is not None else 8,
+            )
+            if sample_name is not None:
+                effect_frags = fragments_for_sample(effect_frags, sample_name)
+            fragments.extend(effect_frags)
+        bam_path = getattr(args, "bam", None)
+        sv_path = getattr(args, "sv_variants", None)
+        nc_catalog = getattr(args, "nc_orf_catalog", None)
+        if variants is not None or sv_path:
+            ctx = dict(variant_ctx or {})
+            alignment = None
+            try:
+                if bam_path:
+                    import pysam
+
+                    alignment = pysam.AlignmentFile(bam_path, "rb")
+                fragments.extend(
+                    fragments_from_variants(
+                        variants if variants is not None else (),
+                        alignment_file=alignment,
+                        padding_around_mutation=getattr(args, "padding_around_mutation", None),
+                        sample_name=sample_name,
+                        nc_orf_catalog=nc_catalog,
+                        include_nc_orf_candidates=bool(nc_catalog),
+                        sv_variants=sv_path,
+                        **ctx,
+                    )
+                )
+            finally:
+                if alignment is not None:
+                    alignment.close()
+
+    fragments = _attach_cli_hybrid_expression(fragments, args)
+    _maybe_write_fragments(fragments, args)
+
+    if predictor is None:
+        return pd.DataFrame()
+    return predictor.predict_from_fragments(fragments)
