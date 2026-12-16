@@ -318,7 +318,9 @@ def test_reconstruct_isovar_fragments_empty_request_returns_empty_list():
 
 
 def test_isovar_rna_candidate_top_level_exports():
-    assert isovar.__version__ >= "1.119.0"
+    from packaging.version import Version
+
+    assert Version(isovar.__version__) >= Version("1.122.0")
     for name in (
         "ISOVAR_KIND_TO_SOURCE_TYPE",
         "fragment_from_rna_candidate",
