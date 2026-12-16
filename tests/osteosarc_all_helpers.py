@@ -24,13 +24,40 @@ def strip_isovar_1105_provenance(record):
     return {k: v for k, v in record.items() if k not in ISOVAR_1105_PROVENANCE_KEYS}
 
 
-def expected_current_rna_outcome(historical):
-    """Retain pinned biology while checking Isovar 1.78's aggregate filter name.
+# Isovar 1.122.0 (openvax/isovar#825: splice-clip rescue, flank Q-trimming,
+# exon-edge anchoring) recovers additional real supporting reads on 5 loci in
+# the osteosarc T2 BAM without changing any sequence, filter, or status.
+# Maps (contig, start, ref, alt) -> {field: (isovar_1_59_value, isovar_1_122_value)}.
+ISOVAR_1_122_0_DELTAS = {
+    ("4", 73097139, "C", "T"): {
+        "protein_supporting_reads": (29, 31),
+        "protein_supporting_fragments": (23, 24),
+    },
+    ("14", 101980529, "G", "A"): {
+        "protein_supporting_reads": (98, 104),
+        "protein_supporting_fragments": (66, 68),
+    },
+    ("13", 29522401, "C", "T"): {
+        "protein_supporting_reads": (2, 4),
+    },
+    ("7", 98241128, "G", ""): {
+        "protein_supporting_reads": (22, 23),
+    },
+    ("14", 55627965, "", "TT"): {
+        "num_total_reads": (1040, 1041),
+        "num_ref_reads": (1040, 1041),
+    },
+}
 
-    Only the filter vocabulary changes. Every historical value, count, sequence
-    and outcome remains an assertion against the new annotator. This mapping is
-    specific to these fixtures; primary and aggregate flags need not agree for
-    other variants (notably an Intronic primary with a Deletion alternative).
+
+def expected_current_rna_outcome(historical):
+    """Retain pinned biology while checking Isovar 1.78's aggregate filter name
+    and Isovar 1.122's recovered read support on 5 T2 loci.
+
+    Every historical sequence, filter, and status remains an assertion against
+    the new annotator. This mapping is specific to these fixtures; primary and
+    aggregate flags need not agree for other variants (notably an Intronic
+    primary with a Deletion alternative).
     """
     result = dict(historical)
     old = "predicted_effect_modifies_protein_sequence"
@@ -40,6 +67,11 @@ def expected_current_rna_outcome(historical):
         for name, value in historical["filter_values"].items()}
     result["failed_filters"] = sorted(new if name == old else name
                                       for name in historical["failed_filters"])
+    key = (result.get("contig"), result.get("start"), result.get("ref"), result.get("alt"))
+    deltas = ISOVAR_1_122_0_DELTAS.get(key)
+    if deltas is not None and all(result.get(field) == before for field, (before, _) in deltas.items()):
+        for field, (_, after) in deltas.items():
+            result[field] = after
     return result
 
 

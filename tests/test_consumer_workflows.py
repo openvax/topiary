@@ -3103,7 +3103,10 @@ def test_osteosarc_peptide_size_and_floor_match_the_explicit_creator(
             length = 2 * peptide - 1 if floor == 2 else 16
             counts = (9, 6)
         else:
-            length, counts = 20, (11, 11)
+            # Isovar 1.122.0 flank Q-trimming extends the ONT DYNC1H1 consensus
+            # beyond the earlier 20-aa prefix while keeping 11 supporting reads.
+            length = {15: 21, 25: 25, 30: 24}[peptide]
+            counts = (11, 11)
         assert len(fragment.sequence) == length
         assert (fragment.n_rna_alt_reads_supporting_protein_sequence,
                 fragment.n_rna_alt_fragments_supporting_protein_sequence) == counts
@@ -3114,9 +3117,9 @@ def test_osteosarc_peptide_size_and_floor_match_the_explicit_creator(
 
 @pytest.mark.isovar
 @pytest.mark.parametrize("sample,gene,length", [
-    ("bulk_star_t0", "EXOC4", 49), ("ont_t1", "EXOC4", 25),
-    ("bulk_star_t0", "H1-2", None), ("ont_t1", "H1-2", 30),
-    ("bulk_star_t0", "GTF3C5", 49), ("ont_t1", "GTF3C5", 29),
+    ("bulk_star_t0", "EXOC4", 49), ("ont_t1", "EXOC4", 36),
+    ("bulk_star_t0", "H1-2", None), ("ont_t1", "H1-2", 36),
+    ("bulk_star_t0", "GTF3C5", 49), ("ont_t1", "GTF3C5", 30),
     ("bulk_star_t0", "PIP5K1A", None), ("ont_t1", "PIP5K1A", 46),
     ("bulk_star_t0", "MAP2", None), ("ont_t1", "MAP2", None),
 ])
@@ -3237,13 +3240,13 @@ def test_osteosarc_relative_support_changes_context_without_changing_allele_coun
         )
         assert_expected_fragment(fragment, osteosarc_rna[2]["DYNC1H1"])
         fragments.append(fragment)
-    assert [len(f.sequence) for f in fragments] == [20, 37, 49]
-    assert [f.n_rna_alt_fragments_supporting_protein_sequence for f in fragments] == [11, 9, 7]
+    assert [len(f.sequence) for f in fragments] == [25, 43, 49]
+    assert [f.n_rna_alt_fragments_supporting_protein_sequence for f in fragments] == [11, 10, 9]
     assert {f.n_rna_alt_fragments for f in fragments} == {16}
     assert {f.annotations["isovar_min_variant_sequence_coverage"] for f in fragments} == {2}
-    # The default is allowed to be too short for a full 25mer. Neither an
-    # implicit reference extension nor a relaxed budget manufactures one.
-    assert len(fragments[0].sequence) < 25
+    # The default is allowed to be shorter than the full 49-aa (2 * 25 - 1) context.
+    # Neither an implicit reference extension nor a relaxed budget manufactures one.
+    assert len(fragments[0].sequence) < 2 * 25 - 1
 
 
 @pytest.mark.isovar
@@ -3476,7 +3479,22 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
             strip_isovar_1105_provenance,
         )
         observed_desc = describe_isovar_result(upstream)
-        assert strip_isovar_1105_provenance(observed_desc) == expected_current_rna_outcome(translated["description"])
+        # Isovar 1.122.0 flank Q-trimming assembles the full 49-aa NTF3 context
+        # around the mutation (containing the historical 20-aa Isovar 1.21.0
+        # sequence verbatim at [14:34]) across 8 full-length supporting reads.
+        expected_seq = "NSLIIKLIQADILKNKLSKQMVDVSENYQSTLPKAEAPREPERGGPAKS"
+        assert expected_seq[14:34] == translated["description"]["protein_sequence"] == "NKLSKQMVDVSENYQSTLPK"
+        expected_desc = expected_current_rna_outcome(translated["description"])
+        expected_desc.update(
+            protein_sequence=expected_seq,
+            mutation_start=24,
+            mutation_end=25,
+            protein_sequence_mutation_start_idx=24,
+            protein_sequence_mutation_end_idx=25,
+            protein_supporting_reads=8,
+            protein_supporting_fragments=8,
+        )
+        assert strip_isovar_1105_provenance(observed_desc) == expected_desc
         assert observed_desc["protein_completeness"] in (
             "start_to_stop", "partial_start", "partial_end", "partial_both", "unknown",
         )
@@ -3506,7 +3524,8 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
             k: v for k, v in frag_dict["annotations"].items()
             if k not in ISOVAR_1105_PROVENANCE_KEYS and k not in _variant_coord_keys
         }
-        # Historical translation-v1.json predates #659 (effect metadata) and #664 (canonical variant label).
+        # Historical translation-v1.json predates #659 (effect metadata), #664
+        # (canonical variant label), and Isovar 1.122.0's full 49-aa NTF3 assembly.
         expected_fragment = dict(
             translated["fragment"],
             fragment_id=fragment.fragment_id,
@@ -3514,23 +3533,36 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
             effect=fragment.effect,
             effect_type=fragment.effect_type,
             gene_id=fragment.gene_id,
+            sequence=expected_seq,
+            target_intervals=[[24, 25]],
+            n_rna_alt_reads_supporting_protein_sequence=8,
+            n_rna_alt_fragments_supporting_protein_sequence=8,
         )
         assert frag_dict == expected_fragment
         assert fragment.annotations["protein_completeness"] == observed_desc["protein_completeness"]
         assert fragment.annotations["unexplained_edit_count"] == observed_desc["unexplained_edit_count"]
         # Original RNA resolves the adjacent substitution too: this is not
         # the protein obtained from applying only the nominated A>G to cDNA.
-        assert fragment.sequence == "NKLSKQMVDVSENYQSTLPK"
+        assert fragment.sequence == expected_seq
         path = tmp_path / (door.__name__ + ".tsv")
         write_fragments([fragment], path)
         restored, = read_fragments(path)
         assert restored.effect == "p.K69R"
         assert restored.effect_type == "Substitution"
         assert restored.gene_id == fragment.gene_id
-        predictor = CachedPredictor(pd.DataFrame(prediction["rows"]))
+        # Retain all historical synthetic scores (covering all 9 mutant 9-mers)
+        # and supply synthetic wild-type scores for the 29 newly assembled flanking 9-mers.
+        seen_peptides = {row["peptide"] for row in prediction["rows"]}
+        template = prediction["rows"][0]
+        cache_rows = list(prediction["rows"]) + [
+            dict(template, peptide=expected_seq[i:i + 9], affinity=1000.0, value=1000.0)
+            for i in range(len(expected_seq) - 8)
+            if expected_seq[i:i + 9] not in seen_peptides
+        ]
+        predictor = CachedPredictor(pd.DataFrame(cache_rows))
         frame = TopiaryPredictor(models=predictor, only_novel_epitopes=True).predict_from_fragments([restored])
         check_mutation_windows(frame, [restored])
-        assert sorted(frame.peptide_offset) == list(range(2, 11))
+        assert sorted(frame.peptide_offset) == list(range(16, 25))
         assert set(frame.prediction_method_name) == {"synthetic_fixture_affinity"}
         assert set(frame.predictor_version) == {"fixture-v1"}
         output = tmp_path / "predictions.tsv"
@@ -3543,13 +3575,13 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
         assert len(result.filter_by("n_rna_alt_reads >= 9")) == 9
         assert len(result.filter_by("n_rna_alt_reads >= 10")) == 0
         ranked = result.sort_by("affinity.value")
-        assert list(ranked.df.peptide_offset) == list(range(2, 11))
+        assert list(ranked.df.peptide_offset) == list(range(16, 25))
         assert len(result.filter_by("affinity.value <= 50")) == 3
         assert len(result.filter_by("affinity.value <= 80")) == 6
         answers.append(ranked.df.reset_index(drop=True))
         # A source hash does not grant coverage for another model version or
         # missing peptide/context. Cache misses must not turn into zero scores.
-        incomplete = CachedPredictor(pd.DataFrame(prediction["rows"][1:]))
+        incomplete = CachedPredictor(pd.DataFrame(cache_rows[1:]))
         with pytest.raises(CachedPredictorCoverageError):
             TopiaryPredictor(models=incomplete).predict_from_fragments([restored])
     pd.testing.assert_frame_equal(*answers)
