@@ -31,7 +31,8 @@ def add_expression_args(arg_parser):
         default=[],
         metavar="SPEC",
         help=(
-            "Gene-level expression file, joined on gene_id. "
+            "Gene-level expression file, joined on gene_id (also attaches measured linear TPM "
+            "in unified fragment/CTA/external modes). "
             "Example: --gene-expression salmon_quant.sf "
             "or --gene-expression gene:quant.sf:Name:TPM "
             "(either one adds the column 'gene_tpm')"

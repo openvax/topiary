@@ -1,10 +1,10 @@
-"""Unified ingestion and scoring of external epitope reports (LENS, pVACseq, Exacto).
+"""Unified ingestion and scoring of external epitope reports (LENS, pVACseq, Exacto, Topiary TSV).
 
 External reports cohabit with Topiary's :class:`~topiary.ProteinFragment`
 pipeline instead of living as disconnected sidecar tables:
 
-- :func:`load_external_source` parses a LENS, pVACseq, or Exacto file into an
-  :class:`ExternalSource` carrying both its extracted
+- :func:`load_external_source` parses a LENS, pVACseq, Exacto, or Topiary
+  prediction file into an :class:`ExternalSource` carrying both its extracted
   :class:`~topiary.ProteinFragment` records and (when the report includes
   precomputed scores) a normalized long-form :class:`~topiary.TopiaryResult`.
 - :func:`evaluate_external_source` executes one of three explicit scoring
@@ -21,14 +21,16 @@ pipeline instead of living as disconnected sidecar tables:
 from __future__ import annotations
 
 from collections import OrderedDict
+import csv
 from dataclasses import dataclass
+import gzip
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
 
 from .cached import CachedPredictor
-from .io import Metadata
+from .io import Metadata, read_csv, read_tsv
 from .io_exacto import read_exacto_fragments
 from .io_lens import detect_lens_version, fragments_from_lens, read_lens
 from .io_pvacseq import (
@@ -37,40 +39,73 @@ from .io_pvacseq import (
     melt_pvacseq_algorithms,
     read_pvacseq,
 )
-from .protein_fragment import ProteinFragment
+from .protein_fragment import ProteinFragment, make_fragment_id
 from .result import TopiaryResult
 from .wide import concat_frames
 
-EXTERNAL_FORMATS = frozenset({"lens", "pvacseq", "exacto"})
+EXTERNAL_FORMATS = frozenset({"lens", "pvacseq", "exacto", "topiary"})
 EXTERNAL_POLICIES = frozenset({"keep", "augment", "rescore"})
 
 
+def _read_external_header(filepath: Path) -> tuple[list[str], list[str], str]:
+    """Read leading ``#`` comment lines, header column names, and delimiter."""
+    from .io import _is_gzip_file
+
+    opener = (
+        (lambda p: gzip.open(p, "rt", encoding="utf-8", newline=""))
+        if _is_gzip_file(filepath)
+        else (lambda p: p.open("r", encoding="utf-8", newline=""))
+    )
+    comments: list[str] = []
+    header_line = ""
+    with opener(filepath) as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                comments.append(stripped)
+                continue
+            header_line = line
+            break
+    if not header_line:
+        return comments, [], "\t"
+    delimiter = "\t" if "\t" in header_line else ","
+    columns = next(csv.reader([header_line], delimiter=delimiter))
+    return comments, [c.strip() for c in columns], delimiter
+
+
+def _has_topiary_comment_header(comments: list[str]) -> bool:
+    return any(
+        line.startswith("#topiary_version=") or line.startswith("#form=")
+        for line in comments
+    )
+
+
 def detect_external_source_format(path: str | Path) -> str:
-    """Detect whether *path* is a LENS, pVACseq, or Exacto TSV report.
+    """Detect whether *path* is a LENS, pVACseq, Exacto, or Topiary prediction table.
 
     Parameters
     ----------
     path : str or Path
-        Input TSV (plain or gzip-compressed).
+        Input TSV/CSV (plain or gzip-compressed).
 
     Returns
     -------
     str
-        ``"pvacseq"``, ``"lens"``, or ``"exacto"``.
+        ``"pvacseq"``, ``"lens"``, ``"exacto"``, or ``"topiary"``.
 
     Raises
     ------
     ValueError
         If the file header does not match any supported external report format.
     """
-    from .io import _is_gzip_file
-
     filepath = Path(path)
-    compression = "gzip" if _is_gzip_file(filepath) else "infer"
-    header = pd.read_csv(filepath, sep="\t", nrows=0, compression=compression)
-    columns = list(header.columns)
+    comments, columns, _ = _read_external_header(filepath)
     col_set = set(columns)
 
+    if _has_topiary_comment_header(comments):
+        return "topiary"
     if detect_pvacseq_format(columns) is not None:
         return "pvacseq"
     if detect_lens_version(columns) is not None or (
@@ -83,10 +118,15 @@ def detect_external_source_format(path: str | Path) -> str:
         or {"peptide_id", "primary_structure_sequence"} <= col_set
     ):
         return "exacto"
+    if (
+        {"peptide", "kind", "prediction_method_name"} <= col_set
+        and bool({"value", "score", "percentile_rank"} & col_set)
+    ):
+        return "topiary"
 
     raise ValueError(
         f"Could not detect external report format for {filepath.name} "
-        f"(columns: {columns[:10]}). Pass format='lens', 'pvacseq', or 'exacto'."
+        f"(columns: {columns[:10]}). Expected LENS, pVACseq, Exacto, or Topiary TSV."
     )
 
 
@@ -117,6 +157,16 @@ def _fragment_key_for_row(row: dict, fmt: str) -> tuple:
             start_int,
             end_int,
         )
+    if fmt == "topiary":
+        return (
+            _clean(row.get("fragment_id")),
+            _clean(row.get("source_sequence_name")),
+            _clean(row.get("peptide")),
+            _clean(row.get("wt_peptide")),
+            _clean(row.get("variant")),
+            _clean(row.get("gene")),
+            _clean(row.get("transcript_id")),
+        )
     # LENS
     return (
         _clean(row.get("source_sequence_name")),
@@ -144,6 +194,17 @@ def _fragment_key_for_fragment(fragment: ProteinFragment, fmt: str) -> tuple:
             start,
             end,
         )
+    if fmt == "topiary":
+        orig_fid = str(fragment.annotations.get("source_fragment_id") or "").strip()
+        return (
+            orig_fid,
+            src_name,
+            peptide,
+            (fragment.reference_sequence or "").strip(),
+            (fragment.variant or "").strip(),
+            (fragment.gene or "").strip(),
+            (fragment.transcript_id or "").strip(),
+        )
     return (
         src_name,
         peptide,
@@ -152,6 +213,114 @@ def _fragment_key_for_fragment(fragment: ProteinFragment, fmt: str) -> tuple:
         (fragment.gene or "").strip(),
         (fragment.transcript_id or "").strip(),
     )
+
+
+def _fragments_from_topiary_result(
+    result: TopiaryResult,
+    *,
+    sample_name: Optional[str] = None,
+) -> list[ProteinFragment]:
+    """Extract deduplicated :class:`ProteinFragment` records from a Topiary table."""
+    long_df = result.long_df
+    if long_df.empty:
+        return []
+
+    def _opt_str(val) -> Optional[str]:
+        if val is None:
+            return None
+        try:
+            if pd.isna(val):
+                return None
+        except (TypeError, ValueError):
+            pass
+        text = str(val).strip()
+        return text if text and text.lower() != "nan" else None
+
+    def _opt_float(val) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            if pd.isna(val):
+                return None
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _opt_int(val) -> Optional[int]:
+        f = _opt_float(val)
+        return None if f is None else int(round(f))
+
+    fragments: list[ProteinFragment] = []
+    seen: set[tuple] = set()
+    for row in long_df.to_dict("records"):
+        peptide = _opt_str(row.get("peptide"))
+        if not peptide:
+            continue
+        key = _fragment_key_for_row(row, "topiary")
+        if key in seen:
+            continue
+        seen.add(key)
+
+        orig_fid = _opt_str(row.get("fragment_id"))
+        src_name = _opt_str(row.get("source_sequence_name"))
+        wt_peptide = _opt_str(row.get("wt_peptide"))
+        variant = _opt_str(row.get("variant"))
+        effect = _opt_str(row.get("effect"))
+        effect_type = _opt_str(row.get("effect_type"))
+        gene = _opt_str(row.get("gene"))
+        gene_id = _opt_str(row.get("gene_id"))
+        transcript_id = _opt_str(row.get("transcript_id"))
+        transcript_name = _opt_str(row.get("transcript_name"))
+        source_type = _opt_str(row.get("source_type")) or "external:topiary"
+        row_sample = sample_name if sample_name is not None else _opt_str(row.get("sample_name"))
+
+        annotations: dict = {
+            "external_format": "topiary",
+            "reported_peptide": peptide,
+        }
+        if src_name is not None:
+            annotations["source_sequence_name"] = src_name
+        if orig_fid is not None:
+            annotations["source_fragment_id"] = orig_fid
+        for flank_col in ("n_flank", "c_flank"):
+            val = row.get(flank_col)
+            if isinstance(val, str) and not pd.isna(val):
+                annotations[flank_col] = val
+
+        prov: dict[str, str] = {}
+        gene_expr = _opt_float(row.get("gene_expression"))
+        gene_expr_prov = _opt_str(row.get("gene_expression_provenance"))
+        if gene_expr is not None and gene_expr_prov is not None:
+            prov["gene_expression"] = gene_expr_prov
+
+        fid = orig_fid or make_fragment_id(
+            src_name or variant or gene or "topiary",
+            f"{peptide}|{wt_peptide or ''}|{transcript_id or ''}",
+        )
+        fragments.append(
+            ProteinFragment(
+                fragment_id=fid,
+                source_type=source_type,
+                sequence=peptide,
+                reference_sequence=wt_peptide,
+                variant=variant,
+                effect=effect,
+                effect_type=effect_type,
+                gene=gene,
+                gene_id=gene_id,
+                transcript_id=transcript_id,
+                transcript_name=transcript_name,
+                gene_expression=gene_expr,
+                transcript_expression=_opt_float(row.get("transcript_expression")),
+                n_rna_overlapping_reads=_opt_int(row.get("n_rna_overlapping_reads")),
+                n_rna_alt_reads=_opt_int(row.get("n_rna_alt_reads")),
+                n_rna_ref_reads=_opt_int(row.get("n_rna_ref_reads")),
+                field_provenance=prov,
+                annotations=annotations,
+                sample_name=row_sample,
+            )
+        )
+    return fragments
 
 
 def _attach_fragment_ids_to_predictions(
@@ -335,6 +504,27 @@ def load_external_source(
         label = raw.sources[0] if raw.sources else (tag or filepath.name)
         return ExternalSource(
             format="pvacseq",
+            fragments=fragments,
+            predictions=predictions,
+            source_label=label,
+            path=str(filepath),
+        )
+
+    if fmt == "topiary":
+        _, _, delimiter = _read_external_header(filepath)
+        raw = read_tsv(filepath) if delimiter == "\t" else read_csv(filepath)
+        long_result = raw.to_long()
+        fragments = _fragments_from_topiary_result(long_result, sample_name=sample_name)
+        predictions = _attach_fragment_ids_to_predictions(
+            long_result, fragments, "topiary", sample_name
+        )
+        label = (
+            tag
+            or (long_result.sources[0] if long_result.sources else None)
+            or f"topiary:{filepath.name}"
+        )
+        return ExternalSource(
+            format="topiary",
             fragments=fragments,
             predictions=predictions,
             source_label=label,

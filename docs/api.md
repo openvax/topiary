@@ -847,5 +847,5 @@ filters and rankings can keep observed patient RNA distinct from cohort proxy pr
 | `evaluate_external_source(source, predictor=None, *, policy="keep", use_flanks=True)` | Long-form `TopiaryResult` under `"keep"`, `"augment"`, or `"rescore"` on the exact reported peptide universe |
 | `fragments_from_lens(source, *, tag=None, sample_name=None, binding_metrics=None, sequence_mode="peptide")` | `list[ProteinFragment]` deduplicated across alleles with honest LENS RNA/expression provenance |
 | `fragments_from_pvacseq(source, *, tag=None, sample_name=None)` | `list[ProteinFragment]` carrying reported peptides, `wt_peptide`, `target_intervals`, and DNA/RNA provenance |
-| `detect_external_source_format(path)` | `"lens"`, `"pvacseq"`, or `"exacto"` |
+| `detect_external_source_format(path)` | `"lens"`, `"pvacseq"`, `"exacto"`, or `"topiary"` |
 | `read_lens(path, tag=None, *, form="wide", binding_metrics=None)` | `TopiaryResult` (`"wide"` default, or `"long"` to match `read_pvacseq()`) |
