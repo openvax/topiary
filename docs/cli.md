@@ -267,9 +267,9 @@ topiary \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --output-csv predictions.csv
 
-# Reconstruct RNA-backed ORFs from variants + SV calls + tumor RNA BAM + RNA fusions
+# Reconstruct RNA-backed ORFs from somatic + SV VCFs + tumor RNA BAM + RNA fusions
 topiary \
-  --vcf somatic.vcf --sv-variants sv.vcf --bam tumor.rna.bam \
+  --vcf somatic.vcf --vcf sv.vcf --bam tumor.rna.bam \
   --fusions arriba_fusions.tsv --min-fusion-reads 3 \
   --min-flank-aa 14 --reference-fallback rna_alt \
   --nc-orf-catalog ncorfs.tsv.gz \
@@ -339,7 +339,8 @@ topiary \
 ```
 
 Use `--phase-vcf` when phasing genotypes live in a separate VCF from `--vcf`
-(paired with `--phase-sample`).
+(paired with `--phase-sample`). `--germline-vcf` is repeatable (inherited from
+`varcode.cli`).
 
 For non-destructive nearest-self comparison (attaching `self_nearest_*` columns
 instead of dropping matching rows as `--exclude-*` does):

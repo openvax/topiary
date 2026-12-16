@@ -514,3 +514,45 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
         fragments_from_variants([], alignment_file=object(), sv_source_profile="fusion")
     with pytest.raises(ValueError, match="require sv_variants"):
         fragments_from_variants([], alignment_file=object(), sv_options={"max_paths": 4})
+
+
+def test_fragments_from_variants_auto_partitions_structural_variants(monkeypatch):
+    """Mixed VariantCollections automatically partition SVs for isovar.run_isovar (#722)."""
+    from types import SimpleNamespace
+
+    from varcode import StructuralVariant, Variant, VariantCollection
+
+    import topiary.io_isovar
+
+    small = Variant("7", 140753336, "A", "T", genome=None)
+    sv = StructuralVariant(
+        contig="9",
+        start=130854000,
+        end=130854000,
+        sv_type="BND",
+        mate_contig="22",
+        mate_start=23290400,
+        genome=None,
+    )
+    mixed = VariantCollection([small, sv])
+
+    captured = {}
+
+    class FakeCreator:
+        def __init__(self, **kwargs):
+            self.variant_sequence_assembly = True
+
+    fake_isovar = SimpleNamespace(
+        __version__="2.1.0",
+        ProteinSequenceCreator=FakeCreator,
+        run_isovar=lambda **kwargs: (captured.update(kwargs) or []),
+    )
+    monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
+
+    emitted = fragments_from_variants(mixed, alignment_file=object())
+    assert emitted == []
+    assert list(captured["variants"]) == [small]
+    assert list(captured["sv_variants"]) == [sv]
+
+    with pytest.raises(ValueError, match="either inside variants or as a separate sv_variants path"):
+        fragments_from_variants(mixed, alignment_file=object(), sv_variants="extra_sv.vcf")

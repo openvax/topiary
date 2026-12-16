@@ -1697,6 +1697,22 @@ def fragments_from_variants(
         run_kwargs["germline_variants"] = (
             germline.variants if hasattr(germline, "variants") else germline
         )
+    if hasattr(variants, "partition_structural_variants"):
+        small_variants, partitioned_svs = variants.partition_structural_variants()
+        if len(partitioned_svs) > 0:
+            variants = small_variants
+            if sv_variants is None:
+                sv_variants = partitioned_svs
+                if sv_genome is None and len(small_variants) == 0:
+                    sv_genome = getattr(partitioned_svs[0], "genome", None)
+            elif isinstance(sv_variants, str) or hasattr(sv_variants, "__fspath__"):
+                raise ValueError(
+                    "Pass structural variants either inside variants or as a separate "
+                    "sv_variants path, not both."
+                )
+            else:
+                sv_variants = [*partitioned_svs, *sv_variants]
+
     if sv_variants is None:
         dangling_sv = sorted(
             name

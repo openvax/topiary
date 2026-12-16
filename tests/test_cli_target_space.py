@@ -430,7 +430,7 @@ def test_cli_repeatable_isovar_fusions_and_external_inputs(tmp_path):
 @pytest.mark.parametrize(
     "argv,expected_substr",
     [
-        (["--sv-variants", "sv.vcf", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--sv-variants requires --bam"),
+        (["--sv-variants", "sv.vcf", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "unrecognized arguments"),
         (["--isovar-kinds", "variant", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--isovar-kinds requires --input-isovar"),
         (["--external-policy", "rescore", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--external-policy requires --external-input"),
         (["--input-isovar", "a.json", "--external-input", "b.tsv"], "not both"),
