@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.1.0,<3` and `osteosarc>=0.15.5,<0.16`.
+Topiary requires `isovar>=1.122.0,<3` and `osteosarc>=0.15.5,<0.16`.
 The Isovar minimum preserves Varcode 11 candidate alternatives and their
 patient baselines. It also includes the high-depth read-support optimization;
 it does not bound assembly time for every input. Historical shared bundles and
