@@ -267,12 +267,22 @@ topiary \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --output-csv predictions.csv
 
-# Reconstruct RNA-backed ORFs from variants + SV calls + tumor RNA BAM
+# Reconstruct RNA-backed ORFs from variants + SV calls + tumor RNA BAM + RNA fusions
 topiary \
   --vcf somatic.vcf --sv-variants sv.vcf --bam tumor.rna.bam \
+  --input-fusions arriba_fusions.tsv --min-fusion-reads 3 \
+  --extend-rna-flanks --min-flank-aa 14 --rna-alt-fallback \
   --nc-orf-catalog ncorfs.tsv.gz \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --mhc-epitope-lengths 8,9,10,11,12 \
   --output-csv rna_predictions.csv
+
+# Score standalone RNA fusions (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, or Isovar JSON)
+topiary \
+  --input-fusions star-fusion.coding_effect.tsv \
+  --output-fragments fusions.tsv \
+  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --output-csv fusion_predictions.csv
 
 # DNA-only variants with patient bulk TPM and human OncoRef cohort surrogate fallback
 topiary \

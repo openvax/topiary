@@ -744,6 +744,8 @@ def _validate_input_modes(args):
         incompatible_flags.append("--input-isovar")
     if getattr(args, "input_external", None):
         incompatible_flags.append("--input-external")
+    if getattr(args, "input_fusions", None):
+        incompatible_flags.append("--input-fusions")
     if getattr(args, "bam", None):
         incompatible_flags.append("--bam")
     if getattr(args, "sv_variants", None):
@@ -800,7 +802,7 @@ def _peptide_lengths_for_models(models):
         vals = getattr(model, "default_peptide_lengths", None)
         if vals:
             lengths.update(int(x) for x in vals)
-    return tuple(sorted(lengths)) if lengths else (8, 9, 10, 11)
+    return tuple(sorted(lengths)) if lengths else (8, 9, 10, 11, 12)
 
 
 def _build_self_proteome(args, models, genomes):
@@ -1047,6 +1049,7 @@ def predict_epitopes_from_args(args):
     direct_input, is_peptides = (
         (None, None)
         if (getattr(args, "input_isovar", None) or getattr(args, "input_external", None)
+            or getattr(args, "input_fusions", None)
             or (unified_mode and getattr(args, "cta", False)))
         else _get_direct_input(args)
     )
