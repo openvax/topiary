@@ -246,9 +246,13 @@ def test_fragments_from_isovar_covers_all_six_families_and_roundtrips_json_and_t
     assert cta_frag.gene == "PRAME"
     assert cta_frag.n_rna_alt_fragments_supporting_protein_sequence == 24
 
-    # 2. Canonical isovar.rna_candidates.v1 JSON.gz round-trip -> fragments_from_isovar(path)
+    # 2. Plain RNACandidateSet JSON.gz round-trip -> fragments_from_isovar(path)
     json_path = tmp_path / "candidates.json.gz"
     write_rna_candidates(candidate_set, json_path, write_tsv=False)
+    import gzip as gzip_mod
+    import json as json_mod
+    raw_payload = json_mod.loads(gzip_mod.decompress(json_path.read_bytes()))
+    assert "schema" not in raw_payload
     from_file = fragments_from_isovar(json_path)
     assert [f.fragment_id for f in from_file] == [f.fragment_id for f in fragments]
     assert [f.source_type for f in from_file] == [f.source_type for f in fragments]

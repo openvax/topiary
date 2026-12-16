@@ -122,7 +122,7 @@ def _write_isovar_v1_bundle(path: Path) -> Path:
 
 
 def test_cli_input_isovar_kinds_fragments_and_prediction(tmp_path):
-    iso_path = _write_isovar_v1_bundle(tmp_path / "candidates.rna_candidates.v1.json.gz")
+    iso_path = _write_isovar_v1_bundle(tmp_path / "candidates.rna_candidates.json.gz")
     out_frags = tmp_path / "fragments.tsv"
     out_csv = tmp_path / "preds.csv"
 
@@ -152,7 +152,7 @@ def test_cli_input_isovar_kinds_fragments_and_prediction(tmp_path):
 
 
 def test_cli_input_isovar_standalone_output_fragments_without_predictor(tmp_path, capsys):
-    iso_path = _write_isovar_v1_bundle(tmp_path / "candidates.rna_candidates.v1.json.gz")
+    iso_path = _write_isovar_v1_bundle(tmp_path / "candidates.rna_candidates.json.gz")
     out_frags = tmp_path / "fragments.tsv"
 
     rc = main(

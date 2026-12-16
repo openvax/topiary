@@ -311,7 +311,7 @@ comparison.to_tsv("policy-comparison.tsv")
 JSON.gz exports (or `export_protein_hypotheses` dicts) without importing Isovar.
 Use JSON rather than the companion TSV, which omits evidence sets and full
 provenance. For unified target-ORF prediction across all 6 Isovar candidate
-families (`isovar.rna_candidates.v1`), use `fragments_from_isovar`.
+families (via `isovar.RNACandidateSet`), use `fragments_from_isovar`.
 
 ```python
 from topiary import read_isovar_hypotheses, combine_sources, rank_candidates

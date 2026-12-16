@@ -306,7 +306,7 @@ def read_isovar_hypotheses(
         the mapping returned by ``isovar.export_protein_hypotheses``. Use the
         JSON export: its companion TSV omits evidence sets and other required
         provenance. For unified target-ORF prediction across all 6 Isovar
-        candidate families (``isovar.rna_candidates.v1``), use
+        candidate families (via ``isovar.RNACandidateSet``), use
         :func:`topiary.fragments_from_isovar`.
         An export with no hypotheses returns an empty table with the same
         columns, retaining its events and their outcomes in metadata.

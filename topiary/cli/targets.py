@@ -26,7 +26,7 @@ def add_target_space_args(arg_parser):
     group.add_argument(
         "--input-isovar",
         default=None,
-        help="Unified isovar.rna_candidates.v1 JSON/JSON.gz (or legacy Isovar JSON) file.",
+        help="Unified Isovar RNACandidateSet JSON/JSON.gz (or per-family Isovar JSON) file.",
     )
     group.add_argument(
         "--isovar-kinds",
