@@ -276,13 +276,7 @@ def _add_input_args(arg_parser):
 def _add_variant_context_args(arg_parser):
     group = arg_parser.add_argument_group(
         title="Variant Context",
-        description="Cis phasing, patient germline context, and varcode 14.7+ annotator options",
-    )
-    group.add_argument(
-        "--germline-vcf",
-        default=None,
-        help="Germline VCF file for varcode.GermlineContext so somatic effects "
-             "and WT comparators use the patient's germline protein baseline.",
+        description="Cis phasing and varcode 14.7+ annotator options",
     )
     group.add_argument(
         "--phase-sample",
@@ -427,7 +421,7 @@ def create_arg_parser(
         add_mhc_args(arg_parser, predictor_required=False)
         add_cached_predictor_args(arg_parser)
     if variants:
-        add_variant_args(arg_parser)
+        add_variant_args(arg_parser, include_germline=True)
         _add_variant_context_args(arg_parser)
     if protein_changes:
         add_protein_change_args(arg_parser)
@@ -750,8 +744,6 @@ def _validate_input_modes(args):
         incompatible_flags.append("--fusions")
     if getattr(args, "bam", None):
         incompatible_flags.append("--bam")
-    if getattr(args, "sv_variants", None):
-        incompatible_flags.append("--sv-variants")
     if getattr(args, "nc_orf_catalog", None):
         incompatible_flags.append("--nc-orf-catalog")
 
@@ -873,7 +865,8 @@ def _build_variant_context(args, variants):
     cryptic_splice_policy = None
 
     if germline_vcf or phase_sample or cryptic_splice or min_delta is not None:
-        from varcode import CrypticSplicePolicy, GermlineContext, VCFPhaseResolver, load_vcf
+        from varcode import CrypticSplicePolicy, VCFPhaseResolver, load_vcf
+        from varcode.cli import germline_context_from_args
 
         ref_genome = None
         if variants is not None and len(variants) > 0:
@@ -882,8 +875,7 @@ def _build_variant_context(args, variants):
             ref_genome = genome_from_args(args)
 
         if germline_vcf:
-            germline_variants = load_vcf(germline_vcf, genome=ref_genome)
-            germline = GermlineContext(germline_variants)
+            germline = germline_context_from_args(args, genome=ref_genome)
 
         if phase_sample:
             phase_vc = load_vcf(phase_vcf, genome=ref_genome) if phase_vcf else variants

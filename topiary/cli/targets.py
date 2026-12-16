@@ -21,7 +21,7 @@ def add_target_space_args(arg_parser):
     group.add_argument(
         "--bam",
         default=None,
-        help="Tumor RNA BAM/CRAM alignment for Isovar ORF assembly alongside variants or --sv-variants.",
+        help="Tumor RNA BAM/CRAM alignment for Isovar ORF assembly alongside genomic variants (--vcf / --maf / --variant, including SV VCFs).",
     )
     group.add_argument(
         "--input-isovar",
@@ -35,11 +35,6 @@ def add_target_space_args(arg_parser):
         nargs="+",
         choices=("variant", "ncorf", "sv", "fusion", "viral", "antigen_isoform"),
         help="Subset of Isovar candidate kinds to retain from --input-isovar.",
-    )
-    group.add_argument(
-        "--sv-variants",
-        default=None,
-        help="Structural variants (VCF/BEDPE/fusion table) for RNA-backed reconstruction (requires --bam).",
     )
     group.add_argument(
         "--nc-orf-catalog",
@@ -122,7 +117,6 @@ def has_target_space_input(args) -> bool:
         getattr(args, "input_isovar", None),
         getattr(args, "external_input", None),
         getattr(args, "fusions", None),
-        getattr(args, "sv_variants", None),
     ])
 
 
@@ -133,7 +127,6 @@ def uses_unified_target_pipeline(args) -> bool:
         getattr(args, "external_input", None),
         getattr(args, "fusions", None),
         getattr(args, "bam", None),
-        getattr(args, "sv_variants", None),
         getattr(args, "nc_orf_catalog", None),
         getattr(args, "cancer_type", None),
         getattr(args, "output_fragments", None),
@@ -161,8 +154,6 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--isovar-kinds requires --input-isovar.")
     if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):
         raise ValueError("--external-policy requires --external-input.")
-    if getattr(args, "sv_variants", None) and not getattr(args, "bam", None):
-        raise ValueError("--sv-variants requires --bam for RNA-backed SV reconstruction.")
     if getattr(args, "min_fusion_reads", None) is not None and not getattr(args, "fusions", None):
         raise ValueError("--min-fusion-reads requires --fusions.")
     if getattr(args, "fusion_padding", None) is not None and not getattr(args, "fusions", None):
@@ -190,7 +181,6 @@ def validate_target_space_args(args) -> None:
                 ("json_variants", "--json-variants"),
                 ("protein_change", "--protein-change"),
                 ("bam", "--bam"),
-                ("sv_variants", "--sv-variants"),
                 ("nc_orf_catalog", "--nc-orf-catalog"),
             )
             if getattr(args, attr, None)
@@ -392,9 +382,8 @@ def run_unified_target_pipeline(
                 effect_frags = fragments_for_sample(effect_frags, sample_name)
             fragments.extend(effect_frags)
         bam_path = getattr(args, "bam", None)
-        sv_path = getattr(args, "sv_variants", None)
         nc_catalog = getattr(args, "nc_orf_catalog", None)
-        if variants is not None or sv_path:
+        if variants is not None:
             ctx = dict(variant_ctx or {})
             alignment = None
             try:
@@ -404,13 +393,12 @@ def run_unified_target_pipeline(
                     alignment = pysam.AlignmentFile(bam_path, "rb")
                 fragments.extend(
                     fragments_from_variants(
-                        variants if variants is not None else (),
+                        variants,
                         alignment_file=alignment,
                         padding_around_mutation=getattr(args, "padding_around_mutation", None),
                         sample_name=sample_name,
                         nc_orf_catalog=nc_catalog,
                         include_nc_orf_candidates=bool(nc_catalog),
-                        sv_variants=sv_path,
                         reference_fallback=getattr(args, "reference_fallback", None) or "never",
                         min_rna_alt_reads=(
                             int(args.min_rna_alt_reads)

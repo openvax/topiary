@@ -196,6 +196,30 @@ def test_cli_phase_sample_and_germline_vcf_end_to_end(tmp_path, monkeypatch):
         ]
         assert not vi_rows.empty
         assert vi_rows["wt_peptide"].str.contains("V").all()
+
+        # Repeatable --germline-vcf inherited from varcode.cli merges multiple germline VCFs (#722).
+        germline_vcf_2 = _write_vcf(
+            tmp_path / "germline2.vcf",
+            ["1\t131\t.\tC\tT\t.\tPASS\t.\tGT\t1/1"],
+            sample="NORMAL",
+        )
+        parsed_multi = arg_parser.parse_args(
+            base_cli
+            + [
+                "--phase-sample", "TUMOR",
+                "--germline-vcf", str(germline_vcf),
+                "--germline-vcf", str(germline_vcf_2),
+            ]
+        )
+        assert parsed_multi.germline_vcf == [str(germline_vcf), str(germline_vcf_2)]
+        df_multi_germline = predict_epitopes_from_args(parsed_multi)
+        assert set(df_multi_germline["effect"]) == {"p.A6I"}
+        # Codon 4 (V) and codon 8 (V) from both germline VCFs appear together on mutant & WT peptides.
+        both_v_rows = df_multi_germline[
+            df_multi_germline["peptide"].str.count("V") >= 2
+        ]
+        assert not both_v_rows.empty
+        assert (both_v_rows["wt_peptide"].str.count("V") >= 2).all()
     finally:
         genome.close()
 

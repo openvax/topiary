@@ -5077,3 +5077,38 @@ def test_attached_self_presentation_tiers_drive_dsl_and_survive_tsv_roundtrip(tm
         # Policy D: keep strong binders without any in-scope self mimic (ELAGIGIL is allow-only CTA).
         cleared = table.filter_by("affinity <= 500 & self_mimic_status == 'no_match_within_scope'")
         assert cleared.df["peptide"].tolist() == ["ELAGIGIL"]
+
+
+def test_mhctools_panel_composes_through_topiary_predictor_and_dsl(tmp_path):
+    """mhctools 4.27+/4.28+ Panel composes binding + cleavage steps through TopiaryPredictor and TSV I/O."""
+    from mhctools import Panel, Pepsickle, RandomBindingPredictor
+    from topiary import read_tsv
+
+    panel = Panel(
+        [
+            ("binding", RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])),
+            ("cleavage", Pepsickle()),
+        ]
+    )
+    fragment = ProteinFragment(
+        fragment_id="panel_frag_1",
+        source_type="variant:rna_assembled",
+        sequence="MASIINFEKLGGGGG",
+        target_intervals=[(2, 10)],
+        gene="BRAF",
+        sample_name="PANEL_PT1",
+    )
+    predictor = TopiaryPredictor(models=panel, only_novel_epitopes=True)
+    df = predictor.predict_from_fragments([fragment])
+    assert not df.empty
+    assert set(df["kind"]) == {"pMHC_affinity", "proteasome_cleavage"}
+    assert set(df["prediction_method_name"]) == {"random", "pepsickle"}
+    assert df["overlaps_target"].all()
+
+    result = TopiaryResult(df)
+    out_tsv = tmp_path / "panel_preds.tsv"
+    result.to_tsv(out_tsv)
+    reloaded = read_tsv(out_tsv)
+    assert set(reloaded.df["kind"]) == {"pMHC_affinity", "proteasome_cleavage"}
+    ranked = reloaded.sort_by("affinity.value")
+    assert not ranked.df.empty

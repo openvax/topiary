@@ -487,6 +487,64 @@ def test_detect_fusion_format_sniffs_extensionless_json(tmp_path):
     assert detect_fusion_format(gz) == "isovar"
 
 
+def test_isovar_sv_retained_intron_candidate_recovers_stk3_epitope():
+    """Isovar 1.123+/2.x SV-proximal retained-intron candidate (HCC1395 STK3) preserves provenance."""
+    from isovar import RNACandidate, RNASupport
+    from topiary import fragment_from_rna_candidate
+
+    # Modeled on HCC1395 STK3 p.D317VfsTer64 (isovar#826) carrying MS hit YLSVILLKY.
+    codons = {
+        "A": "GCT", "C": "TGT", "D": "GAT", "E": "GAA", "F": "TTT",
+        "G": "GGT", "H": "CAT", "I": "ATT", "K": "AAA", "L": "CTG",
+        "M": "ATG", "N": "AAT", "P": "CCT", "Q": "CAA", "R": "CGT",
+        "S": "TCT", "T": "ACT", "V": "GTT", "W": "TGG", "Y": "TAT",
+    }
+    novel_tail = "VCNYLQKVDFFLLSYLSVILLKYIKSTYCFTIQVRYVFSLNLKIYLVCLICLLSFSDVLRISD"
+    prefix = "MKKKLLVLLVAAAGG"
+    seq = prefix + novel_tail
+    candidate = RNACandidate(
+        candidate_id="sv_stk3_irt",
+        kind="sv",
+        amino_acids=seq,
+        nucleotide_sequence="".join(codons[aa] for aa in seq) + "TAA",
+        target_intervals=((len(prefix), len(seq)),),
+        ends_with_stop_codon=True,
+        starts_at_reference_start=False,
+        completeness="partial",
+        partial=True,
+        ambiguous=False,
+        rna_support=RNASupport(reads=42, fragments=42),
+        gene_ids=("ENSG00000104375",),
+        gene_names=("STK3",),
+        transcript_ids=("ENST00000436522",),
+        species="human",
+        origin={
+            "event_id": "t(3;8)_stk3",
+            "sv_type": "BND",
+            "source_kind": "sv_rna_retained_intron",
+            "linkage_status": "regional_retained_intron",
+            "somatic_causation_proven": False,
+        },
+    )
+    fragment = fragment_from_rna_candidate(candidate, sample_name="HCC1395")
+    assert fragment.source_type == "variant:sv_rna_assembled"
+    assert fragment.n_rna_alt_fragments_supporting_protein_sequence == 42
+    assert fragment.annotations["isovar_origin"]["source_kind"] == "sv_rna_retained_intron"
+    assert fragment.annotations["isovar_origin"]["linkage_status"] == "regional_retained_intron"
+    assert fragment.annotations["isovar_origin"]["somatic_causation_proven"] is False
+
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(
+            alleles=["HLA-A*02:01"],
+            default_peptide_lengths=[9],
+        ),
+        only_novel_epitopes=True,
+    )
+    df = predictor.predict_from_fragments([fragment])
+    assert "YLSVILLKY" in set(df["peptide"])
+    assert df.loc[df["peptide"] == "YLSVILLKY", "overlaps_target"].all()
+
+
 def test_cli_fusions_end_to_end_and_validation(tmp_path, capsys):
     arriba_tsv = tmp_path / "fusions.tsv"
     arriba_tsv.write_text(

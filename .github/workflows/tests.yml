@@ -241,8 +241,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the Isovar 1.122 floor and the latest Isovar 2.x release
-        # with the same original-read consumer regressions.
+        # Exercise the Varcode 14.8 / Isovar 1.122 floor and the latest Isovar 2.x
+        # release with the same original-read consumer regressions.
         isovar: ["isovar==1.122.0", "isovar<3"]
     steps:
       - uses: actions/checkout@v7
