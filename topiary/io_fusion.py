@@ -45,9 +45,21 @@ def _clean_int(value: Any) -> Optional[int]:
 
 
 def _open_text(path: Path):
-    if path.suffix.lower() == ".gz":
+    from .io import _is_gzip_file
+
+    if path.suffix.lower() == ".gz" or _is_gzip_file(path):
         return gzip.open(path, "rt", encoding="utf-8", newline="")
     return path.open("r", encoding="utf-8", newline="")
+
+
+def _looks_like_json_file(path: Path) -> bool:
+    """Return True when *path* begins with a JSON object or array token."""
+    try:
+        with _open_text(path) as handle:
+            chunk = handle.read(4096).lstrip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(chunk) and chunk[0] in ("{", "[")
 
 
 def _read_tabular_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -78,7 +90,7 @@ def detect_fusion_format(source: str | Path) -> str:
     """
     path = Path(source)
     name_lower = path.name.lower()
-    if name_lower.endswith(".json") or name_lower.endswith(".json.gz"):
+    if name_lower.endswith(".json") or name_lower.endswith(".json.gz") or _looks_like_json_file(path):
         return "isovar"
 
     headers, _ = _read_tabular_rows(path)

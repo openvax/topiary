@@ -180,7 +180,7 @@ def test_cli_input_external_lens_keep_augment_rescore(tmp_path):
     out_frags = tmp_path / "lens_frags.tsv"
     rc_keep = main(
         [
-            "--input-external", str(LENS_SAMPLE),
+            "--external-input", str(LENS_SAMPLE),
             "--sample-name", "LENS_PT1",
             "--cancer-type", "SKCM",
             "--output-fragments", str(out_frags),
@@ -200,8 +200,7 @@ def test_cli_input_external_lens_keep_augment_rescore(tmp_path):
     out_aug = tmp_path / "augment.csv"
     rc_aug = main(
         [
-            "--input-external", str(LENS_SAMPLE),
-            "--external-format", "lens",
+            "--external-input", str(LENS_SAMPLE),
             "--external-policy", "augment",
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
@@ -216,7 +215,7 @@ def test_cli_input_external_lens_keep_augment_rescore(tmp_path):
     out_rescore = tmp_path / "rescore.csv"
     rc_rescore = main(
         [
-            "--input-external", str(LENS_SAMPLE),
+            "--external-input", str(LENS_SAMPLE),
             "--external-policy", "rescore",
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
@@ -236,7 +235,7 @@ def test_cli_input_external_pvacseq_keep_with_filter_and_cohort_proxy(tmp_path):
     assert (
         main(
             [
-                "--input-external", str(PVACSEQ_SAMPLE),
+                "--external-input", str(PVACSEQ_SAMPLE),
                 "--cancer-type", "SKCM",
                 "--output-csv", str(out_all),
             ]
@@ -246,7 +245,7 @@ def test_cli_input_external_pvacseq_keep_with_filter_and_cohort_proxy(tmp_path):
     assert (
         main(
             [
-                "--input-external", str(PVACSEQ_SAMPLE),
+                "--external-input", str(PVACSEQ_SAMPLE),
                 "--filter-by", "affinity.value <= 200",
                 "--output-csv", str(out_filt),
             ]
@@ -297,7 +296,7 @@ def test_cli_hybrid_expression_bulk_and_cancer_type_fallback(tmp_path):
 
     common = [
         "--input-isovar", str(iso_path),
-        "--bulk-gene-expression", str(bulk_tsv),
+        "--gene-expression", str(bulk_tsv),
         "--cancer-type", "SKCM",
         "--mhc-predictor", "random",
         "--mhc-alleles", "HLA-A*02:01",
@@ -347,17 +346,100 @@ def test_cli_fasta_standalone_output_fragments(tmp_path):
     assert frags[0].sample_name == "VIRAL_PT"
 
 
+def test_cli_repeatable_isovar_fusions_and_external_inputs(tmp_path):
+    # Repeatable --input-isovar + --fusions combine seamlessly.
+    cset_a = RNACandidateSet(
+        sample_id="PT_REP",
+        source="isovar",
+        candidates=(
+            _make_candidate(
+                candidate_id="var_a",
+                kind="variant",
+                amino_acids="MASIINFEKLGGGGG",
+                gene_names=("BRAF",),
+                target_intervals=((2, 10),),
+            ),
+        ),
+    )
+    cset_b = RNACandidateSet(
+        sample_id="PT_REP",
+        source="isovar",
+        candidates=(
+            _make_candidate(
+                candidate_id="viral_b",
+                kind="viral",
+                amino_acids="MLLVLLVLLVAAAGG",
+                gene_names=("HPV16_E7",),
+                target_intervals=((0, 15),),
+            ),
+        ),
+    )
+    iso_a = tmp_path / "a.json"
+    iso_b = tmp_path / "b.json"
+    write_rna_candidates(cset_a, iso_a)
+    write_rna_candidates(cset_b, iso_b)
+
+    fus_a = tmp_path / "arriba.tsv"
+    fus_a.write_text(
+        "#gene1\tgene2\tbreakpoint1\tbreakpoint2\treading_frame\tconfidence\t"
+        "split_reads1\tsplit_reads2\tdiscordant_mates\tpeptide_sequence\n"
+        "EIF3K\tCYP39A1\tchr19:38629972\tchr6:46639812\tin-frame\thigh\t62\t55\t32\t"
+        "KLAEMLGDLS|aGLKTRVFL*\n",
+        encoding="utf-8",
+    )
+    fus_b = tmp_path / "generic.tsv"
+    fus_b.write_text(
+        "gene1\tgene2\tpeptide_sequence\tsupporting_reads\n"
+        "BCR\tABL1\tMKKKLLVLLV|AAAGGQQQQ\t12\n",
+        encoding="utf-8",
+    )
+
+    out_frags = tmp_path / "combined_frags.tsv"
+    rc = main(
+        [
+            "--input-isovar", str(iso_a),
+            "--input-isovar", str(iso_b),
+            "--fusions", str(fus_a),
+            "--fusions", str(fus_b),
+            "--output-fragments", str(out_frags),
+        ]
+    )
+    assert rc == 0
+    frags = read_fragments(out_frags)
+    assert len(frags) == 4
+    assert {f.gene for f in frags} == {"BRAF", "HPV16_E7", "EIF3K--CYP39A1", "BCR--ABL1"}
+
+    # Repeatable --external-input merges LENS and pVACseq auto-detected reports.
+    out_ext = tmp_path / "combined_ext.csv"
+    out_ext_frags = tmp_path / "combined_ext_frags.tsv"
+    rc_ext = main(
+        [
+            "--external-input", str(LENS_SAMPLE),
+            "--external-input", str(PVACSEQ_SAMPLE),
+            "--output-fragments", str(out_ext_frags),
+            "--output-csv", str(out_ext),
+        ]
+    )
+    assert rc_ext == 0
+    ext_frags = read_fragments(out_ext_frags)
+    assert {"lens", "pvacseq"} <= {f.annotations.get("external_format") for f in ext_frags}
+    ext_df = pd.read_csv(out_ext)
+    assert not ext_df.empty
+
+
 @pytest.mark.parametrize(
     "argv,expected_substr",
     [
         (["--sv-variants", "sv.vcf", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--sv-variants requires --bam"),
         (["--isovar-kinds", "variant", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--isovar-kinds requires --input-isovar"),
-        (["--external-format", "lens", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--external-format requires --input-external"),
-        (["--external-policy", "rescore", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--external-policy requires --input-external"),
-        (["--input-isovar", "a.json", "--input-external", "b.tsv"], "not both"),
-        (["--input-external", str(LENS_SAMPLE), "--external-policy", "rescore"], "MHC"),
+        (["--external-policy", "rescore", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--external-policy requires --external-input"),
+        (["--input-isovar", "a.json", "--external-input", "b.tsv"], "not both"),
+        (["--external-input", str(LENS_SAMPLE), "--external-policy", "rescore"], "MHC"),
         (["--fasta", "x.fa", "--input-isovar", "a.json", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--input-isovar"),
         (["--input-isovar", "a.json", "--vcf", "somatic.vcf", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--vcf"),
+        (["--external-format", "lens", "--external-input", str(LENS_SAMPLE)], "unrecognized arguments"),
+        (["--fusion-format", "arriba", "--fusions", "f.tsv"], "unrecognized arguments"),
+        (["--bulk-gene-expression", "b.tsv", "--fasta", "x.fa"], "unrecognized arguments"),
     ],
 )
 def test_cli_target_space_invalid_flag_combinations(argv, expected_substr, capsys):

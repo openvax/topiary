@@ -255,10 +255,10 @@ reference exclusion sets retain their existing validation and semantics.
 
 Topiary can build, export, and score unified `ProteinFragment` targets across RNA-backed
 Isovar outputs, DNA-only variants/ncORFs, bulk/cohort expression, and external epitope
-reports (LENS, pVACseq, Exacto):
+reports (LENS, pVACseq, Exacto, Topiary TSV):
 
 ```bash
-# Score precomputed Isovar candidates (variant, ncorf, sv, fusion, viral, antigen_isoform)
+# Score precomputed Isovar candidates (variant, ncorf, sv, fusion, viral, antigen_isoform; repeatable)
 topiary \
   --input-isovar candidates.rna_candidates.json.gz \
   --isovar-kinds variant sv viral \
@@ -270,45 +270,45 @@ topiary \
 # Reconstruct RNA-backed ORFs from variants + SV calls + tumor RNA BAM + RNA fusions
 topiary \
   --vcf somatic.vcf --sv-variants sv.vcf --bam tumor.rna.bam \
-  --input-fusions arriba_fusions.tsv --min-fusion-reads 3 \
+  --fusions arriba_fusions.tsv --min-fusion-reads 3 \
   --min-flank-aa 14 --reference-fallback rna_alt \
   --nc-orf-catalog ncorfs.tsv.gz \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --mhc-epitope-lengths 8,9,10,11,12 \
   --output-csv rna_predictions.csv
 
-# Score standalone RNA fusions (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, or Isovar JSON)
+# Score standalone RNA fusions (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, or Isovar JSON; repeatable)
 topiary \
-  --input-fusions star-fusion.coding_effect.tsv \
+  --fusions star-fusion.coding_effect.tsv \
   --output-fragments fusions.tsv \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --output-csv fusion_predictions.csv
 
-# DNA-only variants with patient bulk TPM and human OncoRef cohort surrogate fallback
+# DNA-only variants or CTAs with patient bulk TPM and human OncoRef cohort surrogate fallback
 topiary \
   --vcf somatic.vcf \
-  --bulk-gene-expression salmon.quant.sf \
+  --gene-expression salmon.quant.sf \
   --cancer-type SKCM \
   --filter-by "gene_expression >= 1.0" \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --output-csv hybrid_predictions.csv
 ```
 
-Patient bulk tables passed to `--bulk-gene-expression` stamp `gene_expression_provenance`
-as `"measured"`; human cohort medians from `--cancer-type` fill only genes still missing
-expression and stamp `"approximated"` so downstream filters can separate patient RNA from
-cohort priors.
+Patient bulk tables passed to `--gene-expression` stamp `gene_expression_provenance`
+as `"measured"` in unified fragment modes; human cohort medians from `--cancer-type` fill
+only genes still missing expression and stamp `"approximated"` so downstream filters can
+separate patient RNA from cohort priors.
 
-External reports cohabit with `ProteinFragment` via `--input-external` (`--external-format`
-auto-detects `lens`, `pvacseq`, or `exacto` from headers):
+External reports cohabit with `ProteinFragment` via repeatable `--external-input`
+(format is auto-detected from headers across `lens`, `pvacseq`, `exacto`, and `topiary` TSV):
 
 ```bash
 # Keep carried historical scores in normalized long form (no --mhc-predictor needed)
-topiary --input-external report.tsv --output-fragments fragments.tsv --output-csv carried.csv
+topiary --external-input report.tsv --output-fragments fragments.tsv --output-csv carried.csv
 
 # Augment carried scores with an additional predictor, or rescore reported occurrences freshly
 topiary \
-  --input-external report.tsv \
+  --external-input report.tsv \
   --external-policy augment \
   --mhc-predictor mhcflurry --mhc-alleles 'HLA-A*02:01' \
   --output-csv augmented.csv

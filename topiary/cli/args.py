@@ -695,7 +695,7 @@ def _get_direct_input(args):
 
 def _validate_input_modes(args):
     """Reject incompatible combinations of direct and variant-style inputs."""
-    direct_input_flags = [
+    non_cta_direct_flags = [
         getattr(args, "peptide_csv", None),
         getattr(args, "sequence_csv", None),
         getattr(args, "fasta", None),
@@ -704,8 +704,8 @@ def _validate_input_modes(args):
         getattr(args, "gene_names", None),
         getattr(args, "gene_ids", None),
         getattr(args, "transcript_ids", None),
-        getattr(args, "cta", False),
     ]
+    direct_input_flags = [*non_cta_direct_flags, getattr(args, "cta", False)]
     if not any(direct_input_flags):
         return
 
@@ -722,7 +722,9 @@ def _validate_input_modes(args):
         incompatible_flags.append("--json-variants")
     if getattr(args, "protein_change", None):
         incompatible_flags.append("--protein-change")
-    if getattr(args, "gene_expression", None):
+    if getattr(args, "gene_expression", None) and (
+        not getattr(args, "cta", False) or any(non_cta_direct_flags)
+    ):
         incompatible_flags.append("--gene-expression")
     if getattr(args, "transcript_expression", None):
         incompatible_flags.append("--transcript-expression")
@@ -742,10 +744,10 @@ def _validate_input_modes(args):
         incompatible_flags.append("--cryptic-splice-min-delta")
     if getattr(args, "input_isovar", None):
         incompatible_flags.append("--input-isovar")
-    if getattr(args, "input_external", None):
-        incompatible_flags.append("--input-external")
-    if getattr(args, "input_fusions", None):
-        incompatible_flags.append("--input-fusions")
+    if getattr(args, "external_input", None):
+        incompatible_flags.append("--external-input")
+    if getattr(args, "fusions", None):
+        incompatible_flags.append("--fusions")
     if getattr(args, "bam", None):
         incompatible_flags.append("--bam")
     if getattr(args, "sv_variants", None):
@@ -1048,8 +1050,8 @@ def predict_epitopes_from_args(args):
     unified_mode = uses_unified_target_pipeline(args)
     direct_input, is_peptides = (
         (None, None)
-        if (getattr(args, "input_isovar", None) or getattr(args, "input_external", None)
-            or getattr(args, "input_fusions", None)
+        if (getattr(args, "input_isovar", None) or getattr(args, "external_input", None)
+            or getattr(args, "fusions", None)
             or (unified_mode and getattr(args, "cta", False)))
         else _get_direct_input(args)
     )

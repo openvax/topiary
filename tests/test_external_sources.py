@@ -34,7 +34,7 @@ PVAC_AGG = Path("tests/data/pvacseq/osteosarc/2025.04.27.mhc_class_i.aggregated.
 PVAC_EMPTY = Path("tests/data/pvacseq/osteosarc/2025.04.27.mhc_class_i.filtered.tsv")
 
 
-def test_detect_external_source_format_for_lens_pvacseq_and_exacto(tmp_path):
+def test_detect_external_source_format_for_lens_pvacseq_exacto_and_topiary(tmp_path):
     assert detect_external_source_format(LENS_V1_9) == "lens"
     assert detect_external_source_format(PVAC_ALL) == "pvacseq"
     assert detect_external_source_format(PVAC_AGG) == "pvacseq"
@@ -48,6 +48,40 @@ def test_detect_external_source_format_for_lens_pvacseq_and_exacto(tmp_path):
         encoding="utf-8",
     )
     assert detect_external_source_format(exacto_path) == "exacto"
+
+    # Topiary TSV with comment metadata block
+    topiary_meta_tsv = tmp_path / "topiary_meta.tsv"
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])
+    )
+    df = predictor.predict_from_named_sequences({"BRAF_V600E": "MASIINFEKLGGGGG"})
+    topiary.TopiaryResult(df).to_tsv(topiary_meta_tsv)
+    assert detect_external_source_format(topiary_meta_tsv) == "topiary"
+
+    # Header-only long-form Topiary TSV without comment block
+    topiary_plain_tsv = tmp_path / "topiary_plain.tsv"
+    topiary_plain_tsv.write_text(
+        "peptide\tallele\tkind\tprediction_method_name\tvalue\n"
+        "SIINFEKLA\tHLA-A*02:01\tpMHC_affinity\tmhcflurry\t42.0\n",
+        encoding="utf-8",
+    )
+    assert detect_external_source_format(topiary_plain_tsv) == "topiary"
+
+    # Load and evaluate a Topiary TSV through keep / augment / rescore
+    ext = load_external_source(topiary_plain_tsv, sample_name="TOP_PT1")
+    assert ext.format == "topiary"
+    assert len(ext.fragments) == 1
+    assert ext.fragments[0].sequence == "SIINFEKLA"
+    assert ext.fragments[0].sample_name == "TOP_PT1"
+    kept = evaluate_external_source(ext, policy="keep")
+    assert set(kept.df["prediction_method_name"]) == {"mhcflurry"}
+    assert kept.extra["external_format"] == "topiary"
+
+    aug = evaluate_external_source(ext, predictor=predictor, policy="augment")
+    assert set(aug.df["prediction_method_name"]) == {"mhcflurry", "random"}
+
+    rescored = evaluate_external_source(ext, predictor=predictor, policy="rescore")
+    assert set(rescored.df["prediction_method_name"]) == {"random"}
 
     unknown_path = tmp_path / "unknown.tsv"
     unknown_path.write_text("col_a\tcol_b\n1\t2\n", encoding="utf-8")

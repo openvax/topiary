@@ -25,8 +25,9 @@ def add_target_space_args(arg_parser):
     )
     group.add_argument(
         "--input-isovar",
-        default=None,
-        help="Unified Isovar RNACandidateSet JSON/JSON.gz (or per-family Isovar JSON) file.",
+        action="append",
+        default=[],
+        help="Unified Isovar RNACandidateSet JSON/JSON.gz (or per-family Isovar JSON) file (repeatable).",
     )
     group.add_argument(
         "--isovar-kinds",
@@ -51,54 +52,39 @@ def add_target_space_args(arg_parser):
         help="Sample label attached to emitted ProteinFragments and prediction rows.",
     )
     group.add_argument(
-        "--bulk-gene-expression",
-        default=None,
-        help="Patient bulk RNA expression table (Salmon, Kallisto, RSEM, StringTie GTF, TSV/CSV; measured linear TPM).",
-    )
-    group.add_argument(
         "--cancer-type",
         default=None,
         help="Human OncoRef cancer code or alias (e.g. SKCM, melanoma, SARC_OS) for cohort surrogate expression (approximated).",
     )
     group.add_argument(
-        "--input-external",
-        default=None,
-        help="External epitope report (LENS, pVACseq, or Exacto TSV) cohabiting with ProteinFragment.",
-    )
-    group.add_argument(
-        "--external-format",
-        default=None,
-        choices=("lens", "pvacseq", "exacto"),
-        help="Explicit format for --input-external (auto-detected from headers when omitted).",
+        "--external-input",
+        action="append",
+        default=[],
+        help="External epitope report (LENS, pVACseq, Exacto, or Topiary TSV; format auto-detected from headers; repeatable).",
     )
     group.add_argument(
         "--external-policy",
         default=None,
         choices=("keep", "augment", "rescore"),
-        help="Scoring policy for --input-external: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
+        help="Scoring policy for --external-input: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
     )
     group.add_argument(
-        "--input-fusions",
-        default=None,
-        help="RNA fusion caller table (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE TSV) or Isovar fusion JSON; may run standalone or alongside variants/--input-isovar.",
-    )
-    group.add_argument(
-        "--fusion-format",
-        default=None,
-        choices=("arriba", "star_fusion", "generic", "isovar"),
-        help="Explicit format for --input-fusions (auto-detected from headers/extension when omitted).",
+        "--fusions",
+        action="append",
+        default=[],
+        help="RNA fusion caller table (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE TSV) or Isovar fusion JSON (format auto-detected; repeatable; may run standalone or alongside variants/--input-isovar).",
     )
     group.add_argument(
         "--min-fusion-reads",
         default=None,
         type=int,
-        help="Minimum supporting junction/spanning read count required to retain a fusion from --input-fusions.",
+        help="Minimum supporting junction/spanning read count required to retain a fusion from --fusions.",
     )
     group.add_argument(
         "--fusion-padding",
         default=None,
         type=int,
-        help="Optional amino-acid flank padding around the fusion junction for --input-fusions.",
+        help="Optional amino-acid flank padding around the fusion junction for --fusions.",
     )
     group.add_argument(
         "--reference-fallback",
@@ -134,8 +120,8 @@ def has_target_space_input(args) -> bool:
     """Return True if any unified target-space input flag was supplied."""
     return any([
         getattr(args, "input_isovar", None),
-        getattr(args, "input_external", None),
-        getattr(args, "input_fusions", None),
+        getattr(args, "external_input", None),
+        getattr(args, "fusions", None),
         getattr(args, "sv_variants", None),
     ])
 
@@ -144,23 +130,23 @@ def uses_unified_target_pipeline(args) -> bool:
     """Return True if the request should route through the ProteinFragment target pipeline."""
     return any([
         getattr(args, "input_isovar", None),
-        getattr(args, "input_external", None),
-        getattr(args, "input_fusions", None),
+        getattr(args, "external_input", None),
+        getattr(args, "fusions", None),
         getattr(args, "bam", None),
         getattr(args, "sv_variants", None),
         getattr(args, "nc_orf_catalog", None),
-        getattr(args, "bulk_gene_expression", None),
         getattr(args, "cancer_type", None),
         getattr(args, "output_fragments", None),
         getattr(args, "reference_fallback", None),
         getattr(args, "min_flank_aa", None) is not None,
+        bool(getattr(args, "cta", False) and getattr(args, "gene_expression", None)),
     ])
 
 
 def mhc_source_optional(args) -> bool:
     """Return True when --mhc-predictor / cache flags are legitimately omitted."""
     policy = getattr(args, "external_policy", None) or "keep"
-    if getattr(args, "input_external", None):
+    if getattr(args, "external_input", None):
         if policy in ("augment", "rescore"):
             return False
         return True
@@ -173,18 +159,14 @@ def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
     if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
         raise ValueError("--isovar-kinds requires --input-isovar.")
-    if getattr(args, "external_format", None) and not getattr(args, "input_external", None):
-        raise ValueError("--external-format requires --input-external.")
-    if getattr(args, "external_policy", None) and not getattr(args, "input_external", None):
-        raise ValueError("--external-policy requires --input-external.")
+    if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):
+        raise ValueError("--external-policy requires --external-input.")
     if getattr(args, "sv_variants", None) and not getattr(args, "bam", None):
         raise ValueError("--sv-variants requires --bam for RNA-backed SV reconstruction.")
-    if getattr(args, "fusion_format", None) and not getattr(args, "input_fusions", None):
-        raise ValueError("--fusion-format requires --input-fusions.")
-    if getattr(args, "min_fusion_reads", None) is not None and not getattr(args, "input_fusions", None):
-        raise ValueError("--min-fusion-reads requires --input-fusions.")
-    if getattr(args, "fusion_padding", None) is not None and not getattr(args, "input_fusions", None):
-        raise ValueError("--fusion-padding requires --input-fusions.")
+    if getattr(args, "min_fusion_reads", None) is not None and not getattr(args, "fusions", None):
+        raise ValueError("--min-fusion-reads requires --fusions.")
+    if getattr(args, "fusion_padding", None) is not None and not getattr(args, "fusions", None):
+        raise ValueError("--fusion-padding requires --fusions.")
     if getattr(args, "reference_fallback", None) and not getattr(args, "bam", None):
         raise ValueError("--reference-fallback requires --bam.")
     if getattr(args, "min_rna_alt_reads", None) is not None and not getattr(
@@ -193,12 +175,12 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--min-rna-alt-reads requires --reference-fallback.")
     if getattr(args, "min_flank_aa", None) is not None and not getattr(args, "bam", None):
         raise ValueError("--min-flank-aa requires --bam.")
-    if getattr(args, "input_isovar", None) and getattr(args, "input_external", None):
-        raise ValueError("Pass either --input-isovar or --input-external, not both.")
-    if getattr(args, "input_external", None) and getattr(args, "input_fusions", None):
-        raise ValueError("--input-external cannot be combined with --input-fusions.")
-    if getattr(args, "input_isovar", None) or getattr(args, "input_external", None):
-        source_flag = "--input-isovar" if getattr(args, "input_isovar", None) else "--input-external"
+    if getattr(args, "input_isovar", None) and getattr(args, "external_input", None):
+        raise ValueError("Pass either --input-isovar or --external-input, not both.")
+    if getattr(args, "external_input", None) and getattr(args, "fusions", None):
+        raise ValueError("--external-input cannot be combined with --fusions.")
+    if getattr(args, "input_isovar", None) or getattr(args, "external_input", None):
+        source_flag = "--input-isovar" if getattr(args, "input_isovar", None) else "--external-input"
         conflicts = [
             flag
             for attr, flag in (
@@ -220,16 +202,21 @@ def validate_target_space_args(args) -> None:
 
 
 def _attach_cli_hybrid_expression(fragments: list, args) -> list:
-    """Attach optional --bulk-gene-expression (measured) and --cancer-type (approximated)."""
+    """Attach optional --gene-expression (measured) and --cancer-type (approximated)."""
+    from ..rna.expression_loader import parse_expression_spec
     from ..rna.proxy_expression import (
         attach_expression_to_fragments,
         load_bulk_gene_expression,
         load_cohort_proxy_expression,
     )
 
-    bulk_path = getattr(args, "bulk_gene_expression", None)
-    if bulk_path:
-        bulk_lookup = load_bulk_gene_expression(bulk_path)
+    for spec in getattr(args, "gene_expression", None) or ():
+        _, filepath, id_col, val_col = parse_expression_spec(spec)
+        bulk_lookup = load_bulk_gene_expression(
+            filepath,
+            id_column=id_col,
+            value_column=val_col,
+        )
         fragments = attach_expression_to_fragments(fragments, bulk_lookup)
 
     cancer_type = getattr(args, "cancer_type", None)
@@ -314,48 +301,62 @@ def run_unified_target_pipeline(
     from .references import require_human, source_options
 
     sample_name = getattr(args, "sample_name", None)
-    external_path = getattr(args, "input_external", None)
-    if external_path:
-        ext_src = load_external_source(
-            external_path,
-            format=getattr(args, "external_format", None),
-            sample_name=sample_name,
-        )
-        updated_fragments = _attach_cli_hybrid_expression(ext_src.fragments, args)
-        _maybe_write_fragments(updated_fragments, args)
+    external_paths = getattr(args, "external_input", None) or []
+    if isinstance(external_paths, (str, Path)):
+        external_paths = [external_paths]
+    if external_paths:
+        from ..wide import concat_frames
 
         policy = getattr(args, "external_policy", None) or "keep"
-        if updated_fragments != ext_src.fragments:
-            ext_src = ExternalSource(
-                format=ext_src.format,
-                fragments=updated_fragments,
-                predictions=ext_src.predictions,
-                source_label=ext_src.source_label,
-                path=ext_src.path,
+        all_updated_fragments: list = []
+        result_frames: list[pd.DataFrame] = []
+        for external_path in external_paths:
+            ext_src = load_external_source(
+                external_path,
+                sample_name=sample_name,
             )
-        result = evaluate_external_source(
-            ext_src,
-            predictor=predictor if policy != "keep" else None,
-            policy=policy,
-        )
-        df = _sync_fragment_expression_columns(result.df, updated_fragments)
+            updated_fragments = _attach_cli_hybrid_expression(ext_src.fragments, args)
+            all_updated_fragments.extend(updated_fragments)
+            if updated_fragments != ext_src.fragments:
+                ext_src = ExternalSource(
+                    format=ext_src.format,
+                    fragments=updated_fragments,
+                    predictions=ext_src.predictions,
+                    source_label=ext_src.source_label,
+                    path=ext_src.path,
+                )
+            result = evaluate_external_source(
+                ext_src,
+                predictor=predictor if policy != "keep" else None,
+                policy=policy,
+            )
+            synced = _sync_fragment_expression_columns(result.df, updated_fragments)
+            if not synced.empty:
+                result_frames.append(synced)
+        _maybe_write_fragments(all_updated_fragments, args)
+        df = concat_frames(result_frames) if result_frames else pd.DataFrame()
         if filter_by is not None and not df.empty:
             df = apply_filter(df, filter_by)
         if sort_by and not df.empty:
             df = apply_sort(df, sort_by, sort_direction=sort_direction)
         return df
 
-    isovar_path = getattr(args, "input_isovar", None)
-    fusions_path = getattr(args, "input_fusions", None)
+    isovar_paths = getattr(args, "input_isovar", None) or []
+    if isinstance(isovar_paths, (str, Path)):
+        isovar_paths = [isovar_paths]
+    fusion_paths = getattr(args, "fusions", None) or []
+    if isinstance(fusion_paths, (str, Path)):
+        fusion_paths = [fusion_paths]
     fragments: list = []
-    if isovar_path:
-        fragments.extend(
-            fragments_from_isovar(
-                isovar_path,
-                kinds=getattr(args, "isovar_kinds", None),
-                sample_name=sample_name,
+    if isovar_paths:
+        for isovar_path in isovar_paths:
+            fragments.extend(
+                fragments_from_isovar(
+                    isovar_path,
+                    kinds=getattr(args, "isovar_kinds", None),
+                    sample_name=sample_name,
+                )
             )
-        )
     elif getattr(args, "cta", False):
         options = source_options(args)
         require_human(options, "--cta")
@@ -424,18 +425,18 @@ def run_unified_target_pipeline(
                 if alignment is not None:
                     alignment.close()
 
-    if fusions_path:
+    if fusion_paths:
         from ..io_fusion import fragments_from_fusions
 
-        fragments.extend(
-            fragments_from_fusions(
-                fusions_path,
-                format=getattr(args, "fusion_format", None),
-                sample_name=sample_name,
-                min_supporting_reads=getattr(args, "min_fusion_reads", None),
-                padding_around_junction=getattr(args, "fusion_padding", None),
+        for fusions_path in fusion_paths:
+            fragments.extend(
+                fragments_from_fusions(
+                    fusions_path,
+                    sample_name=sample_name,
+                    min_supporting_reads=getattr(args, "min_fusion_reads", None),
+                    padding_around_junction=getattr(args, "fusion_padding", None),
+                )
             )
-        )
 
     fragments = _attach_cli_hybrid_expression(fragments, args)
     _maybe_write_fragments(fragments, args)

@@ -463,7 +463,7 @@ def test_rna_alt_fallback_rescues_colo829_nomo2_and_skips_zero_alt_reads(monkeyp
 
 
 # ---------------------------------------------------------------------------
-# 4. Class I 12-mer coverage + CLI --input-fusions end-to-end
+# 4. Class I 12-mer coverage + CLI --fusions end-to-end
 # ---------------------------------------------------------------------------
 
 
@@ -472,7 +472,22 @@ def test_default_class1_epitope_lengths_include_12mers():
     assert DEFAULT_PROTEIN_SEQUENCE_LENGTH == 23
 
 
-def test_cli_input_fusions_end_to_end_and_validation(tmp_path, capsys):
+def test_detect_fusion_format_sniffs_extensionless_json(tmp_path):
+    import gzip
+    import json
+
+    payload = {"candidates": []}
+    plain = tmp_path / "isovar_fusions_no_ext"
+    plain.write_text(json.dumps(payload), encoding="utf-8")
+    assert detect_fusion_format(plain) == "isovar"
+
+    gz = tmp_path / "isovar_fusions_gzipped_no_ext"
+    with gzip.open(gz, "wt", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    assert detect_fusion_format(gz) == "isovar"
+
+
+def test_cli_fusions_end_to_end_and_validation(tmp_path, capsys):
     arriba_tsv = tmp_path / "fusions.tsv"
     arriba_tsv.write_text(
         "#gene1\tgene2\tbreakpoint1\tbreakpoint2\ttranscript_id1\ttranscript_id2\t"
@@ -486,7 +501,7 @@ def test_cli_input_fusions_end_to_end_and_validation(tmp_path, capsys):
 
     rc = main(
         [
-            "--input-fusions", str(arriba_tsv),
+            "--fusions", str(arriba_tsv),
             "--min-fusion-reads", "10",
             "--sample-name", "HCC1395",
             "--output-fragments", str(out_frags),
@@ -510,7 +525,8 @@ def test_cli_input_fusions_end_to_end_and_validation(tmp_path, capsys):
         (["--min-flank-aa", "14", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--min-flank-aa requires --bam"),
         (["--reference-fallback", "rna_alt", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--reference-fallback requires --bam"),
         (["--min-rna-alt-reads", "3", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--min-rna-alt-reads requires --reference-fallback"),
-        (["--fusion-format", "arriba", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--fusion-format requires --input-fusions"),
+        (["--min-fusion-reads", "3", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--min-fusion-reads requires --fusions"),
+        (["--fusion-padding", "12", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--fusion-padding requires --fusions"),
     ):
         with pytest.raises(SystemExit) as exc:
             main(bad_argv)
