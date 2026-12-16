@@ -517,7 +517,7 @@ def run_module_2_variants_phasing_and_varcode147(offline_smoke: bool) -> dict[st
         pred_all = TopiaryPredictor(models=[model], only_novel_epitopes=False)
 
         for label, var, target_alleles in drivers:
-            frags = fragments_from_variants(VariantCollection([var]), padding_around_mutation=10)
+            frags = fragments_from_variants(VariantCollection([var]), padding_around_mutation=11)
             df_novel = pred_novel.predict_from_variants(VariantCollection([var]))
             df_all = pred_all.predict_from_variants(VariantCollection([var]))
             aff_novel = df_novel[(df_novel["kind"] == Kind.pMHC_affinity) & (df_novel["allele"].isin(target_alleles))]
@@ -553,8 +553,8 @@ def run_module_2_variants_phasing_and_varcode147(offline_smoke: bool) -> dict[st
         mnv_results = []
         for name, v1, v2 in mnv_cases:
             vc = VariantCollection([v1, v2])
-            unphased_frags = fragments_from_variants(vc, padding_around_mutation=10)
-            phased_frags = fragments_from_variants(vc, padding_around_mutation=10, phase_resolver=_AllCisResolver())
+            unphased_frags = fragments_from_variants(vc, padding_around_mutation=11)
+            phased_frags = fragments_from_variants(vc, padding_around_mutation=11, phase_resolver=_AllCisResolver())
             unphased_effects = sorted({f.effect for f in unphased_frags if f.effect})
             phased_effects = sorted({f.effect for f in phased_frags if f.effect})
             u_peps = _mutant_9mers(unphased_frags)

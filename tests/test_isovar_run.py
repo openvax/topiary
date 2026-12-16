@@ -105,12 +105,12 @@ def test_assembly_is_turned_on(isovar):
     assert isovar.calls[0]["protein_sequence_creator"].variant_sequence_assembly is True
 
 
-def test_default_ligand_objective_retains_the_historical_target(isovar):
+def test_default_ligand_objective_covers_class1_up_to_12mers(isovar):
     fragments_from_variants(["v"], alignment_file=object())
     creator = isovar.calls[0]["protein_sequence_creator"]
-    assert DEFAULT_PROTEIN_SEQUENCE_LENGTH == 21
-    assert creator.protein_sequence_length == 21
-    assert creator.protein_context_peptide_length == 11
+    assert DEFAULT_PROTEIN_SEQUENCE_LENGTH == 23
+    assert creator.protein_sequence_length == 23
+    assert creator.protein_context_peptide_length == 12
 
 
 @pytest.mark.parametrize("peptide", [15, 25, 30])
@@ -406,7 +406,7 @@ def test_rna_objective_does_not_change_reference_fallback_padding(monkeypatch):
         fragments_from_variants(
             ["v"], alignment_file=object(), allow_reference_fallback=True, **options,
         )
-    assert paddings == [10, 10, 10, 24, 14]
+    assert paddings == [11, 11, 11, 24, 14]
 
 
 def test_isovar_only_kwargs_are_refused_without_an_alignment_file():

@@ -21,7 +21,12 @@ from .protein_fragment import (
     require_sample_name,
     variant_coordinate_annotations,
 )
-from .evidence import ISOVAR_ASSEMBLY, RNA_ALIGNMENT
+from .evidence import (
+    ISOVAR_ASSEMBLY,
+    ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK,
+    PREDICTED_EFFECT_RNA_ALT_CONFIRMED,
+    RNA_ALIGNMENT,
+)
 from .dependencies import require_dependency
 from .serialization import normalize_python_types
 
@@ -40,11 +45,170 @@ def _check_isovar():
     )
 
 
+def _extend_rna_sequence_from_predicted_effect(
+    isovar_result,
+    amino_acids: str,
+    start: Optional[int],
+    end: Optional[int],
+    min_flank_aa: int,
+):
+    """Extend a truncated RNA-assembled SNV/indel window from ``predicted_effect``.
+
+    Verifies exact residue agreement on the mutation core and on each flank
+    being extended before splicing reference residues, so phased germline
+    variants on an unextended flank stay intact while divergent/frameshift
+    sequences are never silently spliced.
+    """
+    if isinstance(min_flank_aa, bool) or not isinstance(min_flank_aa, Integral) or min_flank_aa < 0:
+        raise ValueError(f"min_flank_aa must be a non-negative integer; got {min_flank_aa!r}.")
+    if start is None or end is None or not (0 <= start <= end <= len(amino_acids)):
+        return None
+    right_flank = len(amino_acids) - end
+    if start >= min_flank_aa and right_flank >= min_flank_aa:
+        return None
+
+    predicted_effect = getattr(isovar_result, "predicted_effect", None)
+    if predicted_effect is None:
+        return None
+    mut_prot = getattr(predicted_effect, "mutant_protein_sequence", None)
+    if not isinstance(mut_prot, str) or not mut_prot:
+        return None
+
+    from ._predictor_frames import _effect_protein_interval
+
+    interval = _effect_protein_interval(predicted_effect)
+    if interval is None:
+        return None
+    mut_start, mut_end = interval
+    first_stop = mut_prot.find("*")
+    if first_stop < 0:
+        first_stop = len(mut_prot)
+    if mut_end > first_stop or (mut_end - mut_start) != (end - start):
+        return None
+    if mut_prot[mut_start:mut_end] != amino_acids[start:end]:
+        return None
+
+    left_prefix = ""
+    if start < min_flank_aa:
+        eff_left = mut_start - start
+        if eff_left >= 0 and mut_prot[eff_left:mut_start] == amino_acids[:start]:
+            ext_left = max(0, mut_start - int(min_flank_aa))
+            left_prefix = mut_prot[ext_left:eff_left]
+
+    right_suffix = ""
+    if right_flank < min_flank_aa:
+        eff_right = mut_end + right_flank
+        if eff_right <= first_stop and mut_prot[mut_end:eff_right] == amino_acids[end:]:
+            ext_right = min(first_stop, mut_end + int(min_flank_aa))
+            right_suffix = mut_prot[eff_right:ext_right]
+
+    if not left_prefix and not right_suffix:
+        return None
+
+    extended_seq = left_prefix + amino_acids + right_suffix
+    offset = len(left_prefix)
+    rna_interval = [offset, offset + len(amino_acids)]
+    return extended_seq, start + offset, end + offset, rna_interval
+
+
+def _rna_alt_fallback_fragment(
+    isovar_result,
+    extracted: dict,
+    *,
+    gene_expression,
+    transcript_expression,
+    min_rna_alt_reads: int,
+    padding_around_mutation: int,
+) -> Optional[ProteinFragment]:
+    """Build a ``predicted_effect`` fragment when RNA alt reads exist but local assembly failed."""
+    if (
+        isinstance(min_rna_alt_reads, bool)
+        or not isinstance(min_rna_alt_reads, Integral)
+        or min_rna_alt_reads < 1
+    ):
+        raise ValueError(
+            f"min_rna_alt_reads must be a positive integer; got {min_rna_alt_reads!r}."
+        )
+    alt_reads = extracted["num_alt_reads"]
+    alt_frags = extracted["num_alt_fragments"]
+    observed_alt = alt_reads if alt_reads is not None else alt_frags
+    if observed_alt is None or observed_alt < min_rna_alt_reads:
+        return None
+
+    predicted_effect = getattr(isovar_result, "predicted_effect", None)
+    if predicted_effect is None:
+        return None
+
+    from ._predictor_frames import _effect_protein_interval, fragment_from_effect
+
+    if (
+        not getattr(predicted_effect, "mutant_protein_sequence", None)
+        or _effect_protein_interval(predicted_effect) is None
+    ):
+        return None
+
+    base = fragment_from_effect(
+        predicted_effect,
+        padding_around_mutation,
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+    )
+    if base is None:
+        return None
+
+    allele_count_fields = (
+        ("n_rna_alt_reads", "num_alt_reads"),
+        ("n_rna_alt_fragments", "num_alt_fragments"),
+        ("n_rna_ref_reads", "num_ref_reads"),
+        ("n_rna_ref_fragments", "num_ref_fragments"),
+        ("n_rna_other_reads", "num_other_reads"),
+        ("n_rna_other_fragments", "num_other_fragments"),
+        ("n_rna_overlapping_reads", "num_total_reads"),
+        ("n_rna_overlapping_fragments", "num_total_fragments"),
+    )
+    counts = {field: extracted[key] for field, key in allele_count_fields}
+    provenance = dict(base.field_provenance)
+    for name, value in counts.items():
+        if value is not None:
+            provenance[name] = "measured"
+
+    annotations = dict(base.annotations)
+    annotations["sequence_source"] = PREDICTED_EFFECT_RNA_ALT_CONFIRMED
+    annotations["rna_evidence_method"] = RNA_ALIGNMENT
+    annotations["rna_assembly_failed"] = True
+
+    return ProteinFragment(
+        fragment_id=base.fragment_id,
+        source_type="variant:rna_alt_confirmed",
+        sequence=base.sequence,
+        reference_sequence=base.reference_sequence,
+        germline_sequence=base.germline_sequence,
+        target_intervals=base.target_intervals,
+        variant=base.variant,
+        effect=base.effect,
+        effect_type=base.effect_type,
+        gene=base.gene,
+        gene_id=base.gene_id,
+        transcript_id=base.transcript_id,
+        transcript_name=base.transcript_name,
+        gene_expression=base.gene_expression,
+        transcript_expression=base.transcript_expression,
+        field_provenance=provenance,
+        annotations=annotations,
+        **counts,
+    )
+
+
 def fragment_from_isovar_result(
     isovar_result,
     *,
     gene_expression=None,
     transcript_expression=None,
+    extend_from_predicted_effect: bool = False,
+    min_flank_aa: int = 14,
+    fallback_to_predicted_effect_on_rna_alt: bool = False,
+    min_rna_alt_reads: int = 1,
+    fallback_padding_around_mutation: Optional[int] = None,
 ) -> Optional[ProteinFragment]:
     """Build a :class:`ProteinFragment` from one ``isovar.IsovarResult``.
 
@@ -66,13 +230,36 @@ def fragment_from_isovar_result(
     gene_expression, transcript_expression : float, optional
         Abundance to carry onto the fragment. Left ``None`` when the
         caller has none, which is not the same as zero.
+    extend_from_predicted_effect : bool, optional
+        When ``True``, if Isovar assembled a sequence whose left or right
+        flank around the mutation is shorter than ``min_flank_aa``, extend
+        the matching flank(s) from ``isovar_result.predicted_effect`` and
+        record ``sequence_source="isovar_assembly_with_reference_flank"``
+        plus ``rna_assembled_interval`` in annotations. Default ``False``.
+    min_flank_aa : int, optional
+        Minimum flanking residues on each side of the mutation when
+        ``extend_from_predicted_effect=True`` (default ``14``).
+    fallback_to_predicted_effect_on_rna_alt : bool, optional
+        When ``True`` and Isovar assembled no protein sequence despite
+        measuring at least ``min_rna_alt_reads`` RNA alt reads (or
+        fragments), build a ``source_type="variant:rna_alt_confirmed"``
+        fragment from ``isovar_result.predicted_effect`` carrying the
+        measured allele-level RNA counts and
+        ``sequence_source="predicted_effect_rna_alt_confirmed"``.
+        Default ``False``.
+    min_rna_alt_reads : int, optional
+        Minimum measured RNA alt read (or fragment) count required for
+        ``fallback_to_predicted_effect_on_rna_alt=True`` (default ``1``).
+    fallback_padding_around_mutation : int, optional
+        Flank padding used for the RNA-ALT fallback fragment (defaults to
+        ``max(min_flank_aa, 14)``).
 
     Returns
     -------
     ProteinFragment or None
         ``None`` when isovar assembled no protein sequence for the
-        variant — an absence, not an error: a variant with no RNA
-        support is a normal result.
+        variant (and RNA-ALT fallback did not apply) — an absence, not
+        an error: a variant with no RNA support is a normal result.
 
     Examples
     --------
@@ -82,15 +269,47 @@ def fragment_from_isovar_result(
     >>> fragments = [f for f in fragments if f is not None]  # doctest: +SKIP
     """
     return _fragment_from_extracted(
-        isovar_result, _extract_isovar_result(isovar_result),
-        gene_expression=gene_expression, transcript_expression=transcript_expression,
+        isovar_result,
+        _extract_isovar_result(isovar_result),
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+        extend_from_predicted_effect=extend_from_predicted_effect,
+        min_flank_aa=min_flank_aa,
+        fallback_to_predicted_effect_on_rna_alt=fallback_to_predicted_effect_on_rna_alt,
+        min_rna_alt_reads=min_rna_alt_reads,
+        fallback_padding_around_mutation=fallback_padding_around_mutation,
     )
 
 
-def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, transcript_expression):
+def _fragment_from_extracted(
+    isovar_result,
+    extracted,
+    *,
+    gene_expression,
+    transcript_expression,
+    extend_from_predicted_effect: bool = False,
+    min_flank_aa: int = 14,
+    fallback_to_predicted_effect_on_rna_alt: bool = False,
+    min_rna_alt_reads: int = 1,
+    fallback_padding_around_mutation: Optional[int] = None,
+):
     """The fragment for one result, from its already extracted values."""
     amino_acids = extracted["protein_sequence"]
     if amino_acids is None:
+        if fallback_to_predicted_effect_on_rna_alt:
+            pad = (
+                int(fallback_padding_around_mutation)
+                if fallback_padding_around_mutation is not None
+                else max(int(min_flank_aa), 14)
+            )
+            return _rna_alt_fallback_fragment(
+                isovar_result,
+                extracted,
+                gene_expression=gene_expression,
+                transcript_expression=transcript_expression,
+                min_rna_alt_reads=min_rna_alt_reads,
+                padding_around_mutation=pad,
+            )
         return None
 
     # isovar reports both units for every count, so carry both under
@@ -109,9 +328,24 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
     transcript_names = extracted["transcript_names"]
     variant = getattr(isovar_result, "variant", None)
     variant_label = format_variant_label(variant)
+    germline_sequence = extracted["germline_sequence"]
+    sequence_source = ISOVAR_ASSEMBLY
+    rna_assembled_interval = None
+    rna_assembled_sequence = None
+
+    if extend_from_predicted_effect and not extracted["is_sv_rna"]:
+        extended = _extend_rna_sequence_from_predicted_effect(
+            isovar_result, amino_acids, start, end, min_flank_aa
+        )
+        if extended is not None:
+            rna_assembled_sequence = amino_acids
+            amino_acids, start, end, rna_assembled_interval = extended
+            sequence_source = ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK
+            if germline_sequence is not None and len(germline_sequence) != len(amino_acids):
+                germline_sequence = None
 
     annotations: dict = {
-        "sequence_source": ISOVAR_ASSEMBLY,
+        "sequence_source": sequence_source,
         "rna_evidence_method": RNA_ALIGNMENT,
         # Every transcript consistent with the assembled sequence,
         # not just the one named above. A release mismatch that
@@ -119,6 +353,9 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         # than an empty list.
         "supporting_reference_transcripts": transcript_ids,
     }
+    if rna_assembled_interval is not None:
+        annotations["rna_assembled_interval"] = rna_assembled_interval
+        annotations["rna_assembled_sequence"] = rna_assembled_sequence
     annotations.update(variant_coordinate_annotations(variant))
     for key in (
         "protein_completeness",
@@ -147,7 +384,7 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
         fragment_id=_fragment_id(variant_label, amino_acids),
         source_type=source_type,
         sequence=amino_acids,
-        germline_sequence=extracted["germline_sequence"],
+        germline_sequence=germline_sequence,
         target_intervals=None if start is None else [(start, end)],
         variant=variant_label,
         effect=extracted["effect"],
@@ -166,7 +403,15 @@ def _fragment_from_extracted(isovar_result, extracted, *, gene_expression, trans
     )
 
 
-def fragments_from_isovar_results(isovar_results):
+def fragments_from_isovar_results(
+    isovar_results,
+    *,
+    extend_from_predicted_effect: bool = False,
+    min_flank_aa: int = 14,
+    fallback_to_predicted_effect_on_rna_alt: bool = False,
+    min_rna_alt_reads: int = 1,
+    fallback_padding_around_mutation: Optional[int] = None,
+):
     """Fragments for every result that assembled a protein sequence.
 
     Results with no RNA support are dropped rather than yielding
@@ -175,7 +420,14 @@ def fragments_from_isovar_results(isovar_results):
     """
     fragments = []
     for result in isovar_results:
-        fragment = fragment_from_isovar_result(result)
+        fragment = fragment_from_isovar_result(
+            result,
+            extend_from_predicted_effect=extend_from_predicted_effect,
+            min_flank_aa=min_flank_aa,
+            fallback_to_predicted_effect_on_rna_alt=fallback_to_predicted_effect_on_rna_alt,
+            min_rna_alt_reads=min_rna_alt_reads,
+            fallback_padding_around_mutation=fallback_padding_around_mutation,
+        )
         if fragment is not None:
             fragments.append(fragment)
     return fragments
@@ -689,11 +941,14 @@ def _extract_isovar_result(result):
     )
 
 
-#: Historical context length, retained for explicit callers and reference
-#: padding. The RNA default is now derived by Isovar from the desired peptide
-#: size: the default 11-aa ligand objective still requests 21 aa. Available
-#: RNA, mutation position and stop codons can limit the returned context.
-DEFAULT_PROTEIN_SEQUENCE_LENGTH = 21
+#: Default Class I HLA epitope lengths (8–12mers, capturing 12-mer neoantigens
+#: such as COLO829 CDKN2A and EPHB4 alongside 8–11mers; #719).
+DEFAULT_CLASS1_EPITOPE_LENGTHS = (8, 9, 10, 11, 12)
+
+#: Default context length for reference padding and explicit callers: 23 aa
+#: (11 aa on each side of a 1-aa SNV), sufficient for every 8–12mer placement.
+#: Available RNA, mutation position and stop codons can limit the returned context.
+DEFAULT_PROTEIN_SEQUENCE_LENGTH = 23
 
 
 def fragments_from_effects(
@@ -865,7 +1120,7 @@ def fragments_from_ncorf_variants(
     catalog,
     *,
     padding_around_mutation: Optional[int] = None,
-    epitope_lengths=(8, 9, 10, 11),
+    epitope_lengths=DEFAULT_CLASS1_EPITOPE_LENGTHS,
     gene_expression=None,
     transcript_expression=None,
     sample_name: Optional[str] = None,
@@ -1088,9 +1343,13 @@ def fragments_from_variants(
     min_variant_sequence_coverage: Optional[int] = None,
     protein_sequence_creator=None,
     padding_around_mutation: Optional[int] = None,
-    epitope_lengths=(8, 9, 10, 11),
+    epitope_lengths=DEFAULT_CLASS1_EPITOPE_LENGTHS,
     allow_reference_fallback: bool = False,
     require_passing_filters: bool = True,
+    extend_from_predicted_effect: bool = False,
+    min_flank_aa: int = 14,
+    fallback_to_predicted_effect_on_rna_alt: bool = False,
+    min_rna_alt_reads: int = 1,
     gene_expression=None,
     transcript_expression=None,
     transcript_id_whitelist=None,
@@ -1416,6 +1675,29 @@ def fragments_from_variants(
                 result, extracted,
                 gene_expression=gene_expr,
                 transcript_expression=None,
+                extend_from_predicted_effect=extend_from_predicted_effect,
+                min_flank_aa=min_flank_aa,
+                fallback_to_predicted_effect_on_rna_alt=fallback_to_predicted_effect_on_rna_alt,
+                min_rna_alt_reads=min_rna_alt_reads,
+                fallback_padding_around_mutation=max(padding_around_mutation, int(min_flank_aa)),
+            )
+            if fragment is not None:
+                fragment.annotations.update(reconstruction_annotations)
+                fragments.append(fragment)
+                emitted_any = True
+        elif (
+            fallback_to_predicted_effect_on_rna_alt
+            and extracted["protein_sequence"] is None
+        ):
+            # Local assembly failed (which causes Isovar's protein-support filter to fail),
+            # but measured allele-level RNA alt reads may still confirm variant expression.
+            fragment = _rna_alt_fallback_fragment(
+                result,
+                extracted,
+                gene_expression=gene_expr,
+                transcript_expression=None,
+                min_rna_alt_reads=min_rna_alt_reads,
+                padding_around_mutation=max(padding_around_mutation, int(min_flank_aa)),
             )
             if fragment is not None:
                 fragment.annotations.update(reconstruction_annotations)

@@ -293,14 +293,23 @@ def attach_rna_evidence_columns(df: pd.DataFrame) -> pd.DataFrame:
 #: variants and any phasing the reads support; a translated one carries
 #: the reference everywhere except the variant itself.
 ISOVAR_ASSEMBLY = "isovar_assembly"
+ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK = "isovar_assembly_with_reference_flank"
+PREDICTED_EFFECT_RNA_ALT_CONFIRMED = "predicted_effect_rna_alt_confirmed"
 VARCODE_TRANSLATION = "varcode_translation"
 LENS_PEP_CONTEXT = "lens_pep_context"
 PVACSEQ_EPITOPE = "pvacseq_epitope"
+FUSION_CALLER = "fusion_caller"
 CALLER_SUPPLIED = "caller_supplied"
 
 SEQUENCE_SOURCES = frozenset({
-    ISOVAR_ASSEMBLY, VARCODE_TRANSLATION, LENS_PEP_CONTEXT,
-    PVACSEQ_EPITOPE, CALLER_SUPPLIED,
+    ISOVAR_ASSEMBLY,
+    ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK,
+    PREDICTED_EFFECT_RNA_ALT_CONFIRMED,
+    VARCODE_TRANSLATION,
+    LENS_PEP_CONTEXT,
+    PVACSEQ_EPITOPE,
+    FUSION_CALLER,
+    CALLER_SUPPLIED,
 })
 
 

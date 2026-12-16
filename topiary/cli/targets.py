@@ -78,6 +78,53 @@ def add_target_space_args(arg_parser):
         help="Scoring policy for --input-external: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
     )
     group.add_argument(
+        "--input-fusions",
+        default=None,
+        help="RNA fusion caller table (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE TSV) or Isovar fusion JSON; may run standalone or alongside variants/--input-isovar.",
+    )
+    group.add_argument(
+        "--fusion-format",
+        default=None,
+        choices=("arriba", "star_fusion", "generic", "isovar"),
+        help="Explicit format for --input-fusions (auto-detected from headers/extension when omitted).",
+    )
+    group.add_argument(
+        "--min-fusion-reads",
+        default=None,
+        type=int,
+        help="Minimum supporting junction/spanning read count required to retain a fusion from --input-fusions.",
+    )
+    group.add_argument(
+        "--fusion-padding",
+        default=None,
+        type=int,
+        help="Optional amino-acid flank padding around the fusion junction for --input-fusions.",
+    )
+    group.add_argument(
+        "--extend-rna-flanks",
+        default=False,
+        action="store_true",
+        help="Extend truncated Isovar RNA-assembled SNV/indel flanks from predicted_effect when either flank is shorter than --min-flank-aa (requires --bam).",
+    )
+    group.add_argument(
+        "--min-flank-aa",
+        default=14,
+        type=int,
+        help="Minimum flanking amino acids on each side of a mutation for --extend-rna-flanks (default: 14).",
+    )
+    group.add_argument(
+        "--rna-alt-fallback",
+        default=False,
+        action="store_true",
+        help="When Isovar measures RNA alt reads (>= --min-rna-alt-reads) but local assembly returns no protein, fall back to predicted_effect with explicit RNA-ALT provenance (requires --bam).",
+    )
+    group.add_argument(
+        "--min-rna-alt-reads",
+        default=1,
+        type=int,
+        help="Minimum measured RNA alt reads/fragments required for --rna-alt-fallback (default: 1).",
+    )
+    group.add_argument(
         "--output-fragments",
         default=None,
         help="Write constructed ProteinFragment records to this TSV path (can run standalone without --mhc-predictor).",
@@ -90,6 +137,7 @@ def has_target_space_input(args) -> bool:
     return any([
         getattr(args, "input_isovar", None),
         getattr(args, "input_external", None),
+        getattr(args, "input_fusions", None),
         getattr(args, "sv_variants", None),
     ])
 
@@ -99,12 +147,15 @@ def uses_unified_target_pipeline(args) -> bool:
     return any([
         getattr(args, "input_isovar", None),
         getattr(args, "input_external", None),
+        getattr(args, "input_fusions", None),
         getattr(args, "bam", None),
         getattr(args, "sv_variants", None),
         getattr(args, "nc_orf_catalog", None),
         getattr(args, "bulk_gene_expression", None),
         getattr(args, "cancer_type", None),
         getattr(args, "output_fragments", None),
+        getattr(args, "extend_rna_flanks", False),
+        getattr(args, "rna_alt_fallback", False),
     ])
 
 
@@ -130,8 +181,20 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--external-policy requires --input-external.")
     if getattr(args, "sv_variants", None) and not getattr(args, "bam", None):
         raise ValueError("--sv-variants requires --bam for RNA-backed SV reconstruction.")
+    if getattr(args, "fusion_format", None) and not getattr(args, "input_fusions", None):
+        raise ValueError("--fusion-format requires --input-fusions.")
+    if getattr(args, "min_fusion_reads", None) is not None and not getattr(args, "input_fusions", None):
+        raise ValueError("--min-fusion-reads requires --input-fusions.")
+    if getattr(args, "fusion_padding", None) is not None and not getattr(args, "input_fusions", None):
+        raise ValueError("--fusion-padding requires --input-fusions.")
+    if getattr(args, "extend_rna_flanks", False) and not getattr(args, "bam", None):
+        raise ValueError("--extend-rna-flanks requires --bam.")
+    if getattr(args, "rna_alt_fallback", False) and not getattr(args, "bam", None):
+        raise ValueError("--rna-alt-fallback requires --bam.")
     if getattr(args, "input_isovar", None) and getattr(args, "input_external", None):
         raise ValueError("Pass either --input-isovar or --input-external, not both.")
+    if getattr(args, "input_external", None) and getattr(args, "input_fusions", None):
+        raise ValueError("--input-external cannot be combined with --input-fusions.")
     if getattr(args, "input_isovar", None) or getattr(args, "input_external", None):
         source_flag = "--input-isovar" if getattr(args, "input_isovar", None) else "--input-external"
         conflicts = [
@@ -281,39 +344,46 @@ def run_unified_target_pipeline(
         return df
 
     isovar_path = getattr(args, "input_isovar", None)
+    fusions_path = getattr(args, "input_fusions", None)
+    fragments: list = []
     if isovar_path:
-        fragments = fragments_from_isovar(
-            isovar_path,
-            kinds=getattr(args, "isovar_kinds", None),
-            sample_name=sample_name,
+        fragments.extend(
+            fragments_from_isovar(
+                isovar_path,
+                kinds=getattr(args, "isovar_kinds", None),
+                sample_name=sample_name,
+            )
         )
     elif getattr(args, "cta", False):
         options = source_options(args)
         require_human(options, "--cta")
-        fragments = cta_fragments(
-            release=options["release"],
-            sample_name=sample_name,
+        fragments.extend(
+            cta_fragments(
+                release=options["release"],
+                sample_name=sample_name,
+            )
         )
     elif direct_input is not None:
         if is_peptides:
             raise ValueError(
                 "--output-fragments / hybrid expression requires protein sequences, not --peptide-csv / --peptide-fasta."
             )
-        fragments = fragments_from_named_sequences(
-            direct_input,
-            source_type="fasta" if getattr(args, "fasta", None) else "direct",
-            species=getattr(args, "species", None),
-            sample_name=sample_name,
+        fragments.extend(
+            fragments_from_named_sequences(
+                direct_input,
+                source_type="fasta" if getattr(args, "fasta", None) else "direct",
+                species=getattr(args, "species", None),
+                sample_name=sample_name,
+            )
         )
     else:
-        fragments = []
         if protein_change_effects is not None:
             from ..protein_fragment import fragments_for_sample
 
             padding = getattr(args, "padding_around_mutation", None)
             effect_frags = fragments_from_effects(
                 protein_change_effects,
-                padding_around_mutation=int(padding) if padding is not None else 8,
+                padding_around_mutation=int(padding) if padding is not None else 11,
             )
             if sample_name is not None:
                 effect_frags = fragments_for_sample(effect_frags, sample_name)
@@ -338,12 +408,31 @@ def run_unified_target_pipeline(
                         nc_orf_catalog=nc_catalog,
                         include_nc_orf_candidates=bool(nc_catalog),
                         sv_variants=sv_path,
+                        extend_from_predicted_effect=bool(getattr(args, "extend_rna_flanks", False)),
+                        min_flank_aa=int(getattr(args, "min_flank_aa", 14)),
+                        fallback_to_predicted_effect_on_rna_alt=bool(
+                            getattr(args, "rna_alt_fallback", False)
+                        ),
+                        min_rna_alt_reads=int(getattr(args, "min_rna_alt_reads", 1)),
                         **ctx,
                     )
                 )
             finally:
                 if alignment is not None:
                     alignment.close()
+
+    if fusions_path:
+        from ..io_fusion import fragments_from_fusions
+
+        fragments.extend(
+            fragments_from_fusions(
+                fusions_path,
+                format=getattr(args, "fusion_format", None),
+                sample_name=sample_name,
+                min_supporting_reads=getattr(args, "min_fusion_reads", None),
+                padding_around_junction=getattr(args, "fusion_padding", None),
+            )
+        )
 
     fragments = _attach_cli_hybrid_expression(fragments, args)
     _maybe_write_fragments(fragments, args)

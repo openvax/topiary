@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.9.2"
+__version__ = "6.10.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -258,6 +258,7 @@ if TYPE_CHECKING:
         annotate_protein_prediction_context as annotate_protein_prediction_context,
     )
     from .io_isovar import (
+        DEFAULT_CLASS1_EPITOPE_LENGTHS as DEFAULT_CLASS1_EPITOPE_LENGTHS,
         DEFAULT_PROTEIN_SEQUENCE_LENGTH as DEFAULT_PROTEIN_SEQUENCE_LENGTH,
         ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
         describe_isovar_result as describe_isovar_result,
@@ -334,8 +335,17 @@ if TYPE_CHECKING:
         evaluate_external_source as evaluate_external_source,
         load_external_source as load_external_source,
     )
+    from .io_fusion import (
+        FUSION_FORMATS as FUSION_FORMATS,
+        detect_fusion_format as detect_fusion_format,
+        fragments_from_fusions as fragments_from_fusions,
+        parse_junction_protein as parse_junction_protein,
+    )
     from .evidence import (
         CDS_OVERLAP_READS as CDS_OVERLAP_READS,
+        FUSION_CALLER as FUSION_CALLER,
+        ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK as ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK,
+        PREDICTED_EFFECT_RNA_ALT_CONFIRMED as PREDICTED_EFFECT_RNA_ALT_CONFIRMED,
         READ_COUNT_METHODS as READ_COUNT_METHODS,
         RNA_DEPTH_X_SOURCE_VAF as RNA_DEPTH_X_SOURCE_VAF,
         RNA_DEPTH_X_VAF as RNA_DEPTH_X_VAF,
@@ -616,7 +626,12 @@ LAZY_EXPORTS = {
     'fragments_from_ncorf_variants': ('.io_isovar', 'fragments_from_ncorf_variants'),
     'fragments_from_effects': ('.io_isovar', 'fragments_from_effects'),
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
+    'DEFAULT_CLASS1_EPITOPE_LENGTHS': ('.io_isovar', 'DEFAULT_CLASS1_EPITOPE_LENGTHS'),
     'DEFAULT_PROTEIN_SEQUENCE_LENGTH': ('.io_isovar', 'DEFAULT_PROTEIN_SEQUENCE_LENGTH'),
+    'FUSION_FORMATS': ('.io_fusion', 'FUSION_FORMATS'),
+    'detect_fusion_format': ('.io_fusion', 'detect_fusion_format'),
+    'fragments_from_fusions': ('.io_fusion', 'fragments_from_fusions'),
+    'parse_junction_protein': ('.io_fusion', 'parse_junction_protein'),
     'MEASURED': ('.protein_fragment', 'MEASURED'),
     'APPROXIMATED': ('.protein_fragment', 'APPROXIMATED'),
     'SYNTHESIZED': ('.protein_fragment', 'SYNTHESIZED'),
@@ -665,6 +680,9 @@ LAZY_EXPORTS = {
     'available_evidence_columns': ('.evidence', 'available_evidence_columns'),
     'EVIDENCE_COLUMNS': ('.evidence', 'EVIDENCE_COLUMNS'),
     'READ_COUNT_METHODS': ('.evidence', 'READ_COUNT_METHODS'),
+    'FUSION_CALLER': ('.evidence', 'FUSION_CALLER'),
+    'ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK': ('.evidence', 'ISOVAR_ASSEMBLY_WITH_REFERENCE_FLANK'),
+    'PREDICTED_EFFECT_RNA_ALT_CONFIRMED': ('.evidence', 'PREDICTED_EFFECT_RNA_ALT_CONFIRMED'),
     'SEQUENCE_SOURCES': ('.evidence', 'SEQUENCE_SOURCES'),
     'attach_rna_evidence': ('.evidence', 'attach_rna_evidence'),
     'attach_sequence_source': ('.evidence', 'attach_sequence_source'),

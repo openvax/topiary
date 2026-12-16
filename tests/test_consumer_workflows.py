@@ -3195,8 +3195,8 @@ def test_osteosarc_context_settings_survive_io_predictions_and_dsl(osteosarc_rna
     long, = osteosarc_fragments(
         osteosarc_rna, "bulk_star_t0", "DYNC1H1", protein_context_peptide_length=25,
     )
-    assert (len(short.sequence), len(long.sequence)) == (21, 49)
-    assert short.annotations["isovar_protein_context_peptide_length"] == 11
+    assert (len(short.sequence), len(long.sequence)) == (23, 49)
+    assert short.annotations["isovar_protein_context_peptide_length"] == 12
     path = tmp_path / "rna-fragments.tsv"
     write_fragments([short, long], path)
     reloaded = read_fragments(path)

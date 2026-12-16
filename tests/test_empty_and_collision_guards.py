@@ -72,8 +72,8 @@ def test_an_absent_length_and_an_empty_one_agree():
     populated = SelfProteome.from_peptides({"src": "SIINFEKLBKLQAAMAVM"})
     empty = SelfProteome.from_peptides({"a": "SIIN"})
 
-    # A query longer than any bucket the populated proteome has.
-    absent = populated.nearest(["SIINFEKLAKQW"]).to_dict("records")[0]
+    # A query longer than any bucket the populated proteome has (defaults cover 8-12mers).
+    absent = populated.nearest(["SIINFEKLAKQWA"]).to_dict("records")[0]
     unfilled = empty.nearest(["SIINFEKLA"]).to_dict("records")[0]
 
     assert absent["self_nearest_peptide"] is None
@@ -87,7 +87,7 @@ def test_a_populated_proteome_is_unaffected():
 
     assert result["self_nearest_peptide"] == "SIINFEKLB"
     assert result["self_nearest_edit_distance"] == 1
-    assert proteome.peptide_lengths == [8, 9, 10, 11]
+    assert proteome.peptide_lengths == [8, 9, 10, 11, 12]
 
 
 def test_a_partially_fillable_proteome_keeps_the_lengths_it_has():
