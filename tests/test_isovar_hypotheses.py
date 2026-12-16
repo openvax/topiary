@@ -11,11 +11,11 @@ from topiary import combine_sources, protein_evidence_view, read_isovar_hypothes
 from .test_api_consistency import ISOVAR_HYPOTHESIS_INPUT_PATHS
 
 
-FIXTURE = Path(__file__).parent / "data" / "isovar_hypotheses.json"
+FIXTURE = Path(__file__).parent / "data" / "isovar_exports" / "protein-v2.json"
 
 
-def hypothesis_export(name=None):
-    path = FIXTURE if name is None else FIXTURE.parent / "isovar_exports" / (name + ".json")
+def hypothesis_export(name="protein-v2"):
+    path = FIXTURE if name is None else FIXTURE.parent / (name + ".json")
     return json.loads(path.read_text())
 
 
@@ -25,7 +25,7 @@ def read_both(export, tmp_path):
     return [reader(export, path) for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS]
 
 
-@pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
+@pytest.mark.parametrize("name", ["protein-v2", "protein-v2-labelled"])
 def test_readers_keep_synonymous_alternative_and_partial_observations(tmp_path, name):
     export = hypothesis_export(name)
     original = deepcopy(export)
@@ -39,10 +39,10 @@ def test_readers_keep_synonymous_alternative_and_partial_observations(tmp_path, 
         assert frame.isovar_protein_sequence_id.nunique() == 3
         assert frame.protein_sequence.iloc[:3].tolist() == ["MAQG", "MAQG", "MAQD"]
         assert pd.isna(frame.protein_sequence.iloc[3])
-        assert frame.protein_segments.tolist() == [4, 4, 2, 1]
-        assert frame.protein_reads.tolist() == frame.protein_segments.tolist()
-        assert frame.translation_reads.tolist() == frame.translation_segments.tolist()
-        assert sorted(frame.translation_segments.iloc[:2]) == [1, 3]
+        assert frame.protein_reads.tolist() == [4, 4, 2, 1]
+        assert sorted(frame.translation_reads.iloc[:2]) == [1, 3]
+        assert "protein_segments" not in frame.columns
+        assert "translation_segments" not in frame.columns
         assert result.extra["isovar_hypotheses"] == export
         combined = combine_sources({"isovar": result})
         assert combined.df.candidate_id.isna().all()
@@ -113,11 +113,12 @@ def test_missing_translation_or_read_id_never_fabricates_identity(tmp_path):
         assert pd.isna(result.df.translation_id.iloc[0])
         assert pd.isna(result.df.protein_sequence.iloc[0])
         assert pd.isna(result.df.translation_evidence_set_id.iloc[1])
-        assert result.df.translation_segments.iloc[1] == 2
+        assert result.df.translation_reads.iloc[1] == 2
 
 
 @pytest.mark.parametrize("fault,match", [
-    ("schema", "Expected isovar.protein_hypotheses.v1"),
+    ("schema_v1", "Expected isovar.protein_hypotheses.v2"),
+    ("schema", "Expected isovar.protein_hypotheses.v2"),
     ("interval", "zero_based_half_open"), ("scope", "evidence_scope"),
     ("event", "Duplicate Isovar event"), ("hypothesis", "Duplicate Isovar hypothesis"),
     ("translation", "Conflicting Isovar translation"), ("rank", "positive integer"),
@@ -128,7 +129,9 @@ def test_readers_refuse_ambiguous_or_inconsistent_exports(tmp_path, fault, match
     export = hypothesis_export()
     event = export["events"][0]
     protein = event["protein_hypotheses"][0]
-    if fault == "schema":
+    if fault == "schema_v1":
+        export["schema"] = "isovar.protein_hypotheses.v1"
+    elif fault == "schema":
         export["schema"] = "isovar.protein_hypotheses.v99"
     elif fault == "interval":
         export["interval_convention"] = "one_based_closed"
@@ -153,7 +156,7 @@ def test_readers_refuse_ambiguous_or_inconsistent_exports(tmp_path, fault, match
         if fault == "evidence_scope":
             evidence["evidence_scope"] = [export["sample_id"], "other reads"]
         else:
-            evidence["segments"] = 999
+            evidence["reads"] = 999
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
     for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:
@@ -174,7 +177,7 @@ def test_reader_does_not_import_isovar_or_invoke_reconstruction(monkeypatch):
     assert len(read_isovar_hypotheses(FIXTURE)) == 4
 
 
-@pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
+@pytest.mark.parametrize("name", ["protein-v2", "protein-v2-labelled"])
 def test_readers_coalesce_exact_repeats_without_changing_support(tmp_path, name):
     export = hypothesis_export(name)
     expected = read_isovar_hypotheses(export).df
@@ -194,7 +197,7 @@ def test_readers_coalesce_exact_repeats_without_changing_support(tmp_path, name)
     assert export == original
 
 
-@pytest.mark.parametrize("name", [None, "protein-v2", "protein-v2-labelled"])
+@pytest.mark.parametrize("name", ["protein-v2", "protein-v2-labelled"])
 @pytest.mark.parametrize("field", ["sequence", "support", "reference", "edits", "flag_type"])
 def test_readers_reject_conflicts_in_entire_repeated_record(tmp_path, name, field):
     export = hypothesis_export(name)
@@ -223,7 +226,7 @@ def test_readers_reject_conflicts_in_entire_repeated_record(tmp_path, name, fiel
 def test_unknown_read_identity_does_not_admit_invalid_counts(tmp_path, count):
     export = hypothesis_export()
     support = export["events"][0]["protein_hypotheses"][0]["rna_support"]
-    support.update(evidence_set_id=None, segments=count)
+    support.update(evidence_set_id=None, reads=count)
     path = tmp_path / "invalid.json"
     path.write_text(json.dumps(export))
     for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS:

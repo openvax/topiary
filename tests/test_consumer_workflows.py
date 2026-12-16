@@ -1000,7 +1000,7 @@ def test_table_rescoring_changes_only_the_explicit_dsl_policy(tmp_path):
 
 
 @pytest.mark.parametrize("wide", [False, True])
-@pytest.mark.parametrize("export_name", [None, "protein-v2", "protein-v2-labelled"])
+@pytest.mark.parametrize("export_name", ["protein-v2", "protein-v2-labelled"])
 @pytest.mark.parametrize("repeated", [False, True])
 def test_isovar_comparison_import_keeps_default_candidates_and_calls_unchanged(
     tmp_path, wide, export_name, repeated,
@@ -1057,7 +1057,7 @@ def test_isovar_comparison_import_keeps_default_candidates_and_calls_unchanged(
 
 
 @pytest.mark.isovar
-@pytest.mark.parametrize("export_name", [None, "protein-v2", "protein-v2-labelled"])
+@pytest.mark.parametrize("export_name", ["protein-v2", "protein-v2-labelled"])
 def test_imported_isovar_rna_union_counts_shared_reads_once_after_reload(tmp_path, export_name):
     from isovar import union_rna_support
     from topiary import combine_sources, read_isovar_hypotheses, normalize_isovar_rna_support

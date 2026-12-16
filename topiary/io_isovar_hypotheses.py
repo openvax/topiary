@@ -15,7 +15,7 @@ from .result import TopiaryResult
 from .isovar_rna_support import normalize_isovar_rna_support, RNA_SUPPORT_COUNTS, RNA_SUPPORT_FLAGS
 
 
-_SCHEMAS = ("isovar.protein_hypotheses.v1", "isovar.protein_hypotheses.v2")
+_SCHEMA = "isovar.protein_hypotheses.v2"
 _PATIENT_BACKGROUND_SCHEMA = "isovar.patient_background_pairs.v1"
 _SUPPORT_FIELDS = (*RNA_SUPPORT_COUNTS, *RNA_SUPPORT_FLAGS, "evidence_set_id")
 _COLUMNS = (
@@ -24,8 +24,8 @@ _COLUMNS = (
     "protein_hypothesis_sequence", "protein_sequence", "isovar_rank", "representative",
     "n_terminus", "c_terminus", "mutation_start", "mutation_end",
     "protein_hypotheses_complete", "protein_sequence_limit", "passes_all_filters",
-    "isovar_source", "protein_segments", "protein_fragments", "protein_evidence_set_id",
-    "translation_segments", "translation_fragments", "translation_evidence_set_id",
+    "isovar_source", "protein_fragments", "protein_evidence_set_id",
+    "translation_fragments", "translation_evidence_set_id",
     *(f"{prefix}_{field}" for prefix in ("protein", "translation")
       for field in _SUPPORT_FIELDS if field not in ("fragments", "evidence_set_id")),
 )
@@ -51,7 +51,7 @@ _PATIENT_BACKGROUND_COLUMNS = (
     "patient_background_reference_allele_coding_support",
     "reference_nucleotide_sequence_id", "reference_nucleotide_sequence",
     "reference_cdna_interval", "removed_edits", "retained_edits",
-    "mutant_segments", "mutant_fragments", "mutant_evidence_set_id",
+    "mutant_fragments", "mutant_evidence_set_id",
     *(f"mutant_{field}" for field in _SUPPORT_FIELDS
       if field not in ("fragments", "evidence_set_id")),
 )
@@ -81,8 +81,7 @@ def _support_columns(support, prefix, export):
     """Project one wire-format measurement, checking its evidence reference."""
     support = normalize_isovar_rna_support(
         support, evidence_sets=export["evidence_sets"], evidence_scope=export["evidence_scope"])
-    return {f"{prefix}_{field}": support.get(field) for field in _SUPPORT_FIELDS} | {
-        f"{prefix}_segments": support["reads"]}  # Retain the v1 reader's column alias.
+    return {f"{prefix}_{field}": support.get(field) for field in _SUPPORT_FIELDS}
 
 
 def _interval(value, field, length):
@@ -303,10 +302,12 @@ def read_isovar_hypotheses(
     Parameters
     ----------
     data : str, pathlib.Path or mapping
-        Path to an ``isovar.protein_hypotheses.v1`` or ``v2`` JSON or JSON.gz
-        export, or the mapping returned by ``isovar.export_protein_hypotheses``.
-        Use the JSON export: its companion TSV omits evidence sets and other
-        required provenance.
+        Path to an ``isovar.protein_hypotheses.v2`` JSON or JSON.gz export, or
+        the mapping returned by ``isovar.export_protein_hypotheses``. Use the
+        JSON export: its companion TSV omits evidence sets and other required
+        provenance. For unified target-ORF prediction across all 6 Isovar
+        candidate families (``isovar.rna_candidates.v1``), use
+        :func:`topiary.fragments_from_isovar`.
         An export with no hypotheses returns an empty table with the same
         columns, retaining its events and their outcomes in metadata.
     tag : str, optional
@@ -338,12 +339,11 @@ def read_isovar_hypotheses(
         filters, cap/completeness settings, empty events, evidence sets and
         original repeated translation records.
         Counts stay separate by protein and translation. To combine support,
-        normalize legacy evidence sets with ``normalize_isovar_rna_support``
-        before passing them to Isovar 1.37+'s ``union_rna_support``;
-        adding counts would double-count shared reads. Missing evidence IDs
-        stay missing. Read/fragment counts are not expression or molecule counts.
-        Both versions populate ``protein_reads`` and ``translation_reads``;
-        the older ``*_segments`` columns remain aliases. Optional ``*_umis``,
+        normalize evidence sets with ``normalize_isovar_rna_support`` before
+        passing them to Isovar's ``union_rna_support``; adding counts would
+        double-count shared reads. Missing evidence IDs stay missing.
+        Read/fragment counts are not expression or molecule counts. Canonical
+        ``protein_reads`` and ``translation_reads`` plus optional ``*_umis``,
         ``*_cells`` and ``*_complete`` fields retain unknown versus measured
         values. Label-resolution details remain in the original export.
 
@@ -351,7 +351,8 @@ def read_isovar_hypotheses(
     ------
     ValueError
         The schema, required identities, intervals or evidence references are
-        invalid. An unsupported schema is never interpreted as version 1.
+        invalid. Legacy ``isovar.protein_hypotheses.v1`` and unsupported
+        schemas are rejected.
 
     Notes
     -----
@@ -365,8 +366,8 @@ def read_isovar_hypotheses(
     export, label = _load_export(data)
     sample, source = _validate_isovar_export_header(
         export,
-        schemas=_SCHEMAS,
-        schema_error="Expected isovar.protein_hypotheses.v1 or v2 JSON export",
+        schemas=(_SCHEMA,),
+        schema_error=f"Expected {_SCHEMA} JSON export",
     )
     if not isinstance(export.get("events"), list) or not isinstance(export.get("evidence_sets"), dict):
         raise ValueError("Isovar export requires events and evidence_sets")

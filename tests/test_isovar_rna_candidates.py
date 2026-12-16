@@ -327,3 +327,24 @@ def test_isovar_rna_candidate_top_level_exports():
     single = fragment_from_rna_candidate(cset[0], sample_name="S1")
     assert single.sample_name == "S1"
     assert single.source_type == "variant:rna_assembled"
+
+
+def test_fragments_from_variants_rna_branch_accepts_bulk_expression_lookup(monkeypatch, tmp_path):
+    from topiary import fragments_from_variants
+    from topiary.rna import load_bulk_gene_expression
+    from .test_isovar_run import _Result, _fake
+
+    bulk_tsv = tmp_path / "bulk.tsv"
+    bulk_tsv.write_text("gene_id\tgene_name\ttpm\nENSG00000157764\tBRAF\t37.5\n", encoding="utf-8")
+    lookup = load_bulk_gene_expression(bulk_tsv)
+
+    result = _Result()
+    _fake(monkeypatch, [result])
+    frags = fragments_from_variants(
+        ["v"],
+        alignment_file=object(),
+        gene_expression=lookup,
+    )
+    assert len(frags) == 1
+    assert frags[0].gene_expression == pytest.approx(37.5)
+    assert frags[0].provenance_of("gene_expression") == MEASURED
