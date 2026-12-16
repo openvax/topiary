@@ -241,9 +241,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the Varcode 14 / Isovar 1.122 floor and the latest compatible
+        # Exercise the Varcode 14 / Isovar 2.1 floor and the latest compatible
         # release with the same original-read consumer regressions.
-        isovar: ["isovar==1.122.0", "isovar<2"]
+        isovar: ["isovar==2.1.0", "isovar<3"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
