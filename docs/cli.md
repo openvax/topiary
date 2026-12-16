@@ -260,7 +260,7 @@ reports (LENS, pVACseq, Exacto):
 ```bash
 # Score precomputed Isovar candidates (variant, ncorf, sv, fusion, viral, antigen_isoform)
 topiary \
-  --input-isovar candidates.rna_candidates.v1.json.gz \
+  --input-isovar candidates.rna_candidates.json.gz \
   --isovar-kinds variant sv viral \
   --sample-name PT01 \
   --output-fragments targets.tsv \

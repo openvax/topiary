@@ -1816,8 +1816,8 @@ def fragments_from_isovar(
     contract:
 
     - An :class:`isovar.RNACandidateSet`
-    - A path to a canonical ``isovar.rna_candidates.v1`` JSON/JSON.gz file (or
-      any legacy Isovar JSON export accepted by :func:`isovar.load_rna_candidates`)
+    - A path to a serialized ``RNACandidateSet`` JSON/JSON.gz file (or
+      per-family Isovar JSON export accepted by :func:`isovar.load_rna_candidates`)
     - A raw JSON dictionary accepted by :func:`isovar.candidates_from_result`
     - A live ``isovar.IsovarResult`` or iterable of ``IsovarResult`` objects
 
