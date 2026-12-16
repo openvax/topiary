@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.10.0"
+__version__ = "6.11.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -261,6 +261,7 @@ if TYPE_CHECKING:
         DEFAULT_CLASS1_EPITOPE_LENGTHS as DEFAULT_CLASS1_EPITOPE_LENGTHS,
         DEFAULT_PROTEIN_SEQUENCE_LENGTH as DEFAULT_PROTEIN_SEQUENCE_LENGTH,
         ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
+        REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
         describe_isovar_result as describe_isovar_result,
         fragment_from_isovar_result as fragment_from_isovar_result,
         fragment_from_rna_candidate as fragment_from_rna_candidate,
@@ -628,6 +629,7 @@ LAZY_EXPORTS = {
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
     'DEFAULT_CLASS1_EPITOPE_LENGTHS': ('.io_isovar', 'DEFAULT_CLASS1_EPITOPE_LENGTHS'),
     'DEFAULT_PROTEIN_SEQUENCE_LENGTH': ('.io_isovar', 'DEFAULT_PROTEIN_SEQUENCE_LENGTH'),
+    'REFERENCE_FALLBACK_MODES': ('.io_isovar', 'REFERENCE_FALLBACK_MODES'),
     'FUSION_FORMATS': ('.io_fusion', 'FUSION_FORMATS'),
     'detect_fusion_format': ('.io_fusion', 'detect_fusion_format'),
     'fragments_from_fusions': ('.io_fusion', 'fragments_from_fusions'),

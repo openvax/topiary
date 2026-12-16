@@ -112,16 +112,21 @@ reference everywhere except the variant itself, and no read counts at all.
 `annotations["sequence_source"]` says which.
 
 `protein_context_peptide_length` sets the RNA reconstruction objective; it
-defaults to the longest requested `epitope_lengths` (11 aa, targeting 21 aa of
+defaults to the longest requested `epitope_lengths` (12 aa, targeting 23 aa of
 context). Long vaccine workflows can request a separate peptide size.
 `protein_sequence_length` overrides the context target directly, while
 `padding_around_mutation` controls reference translation independently. See the
 [consumer guide](consumer-guide.md) for selection and support controls.
 
-`allow_reference_fallback=True` translates variants isovar could not support
-rather than dropping them. The fragments stay distinguishable by
-`sequence_source`, which is the reason to record it rather than blend an
-RNA-backed candidate with an inferred one.
+`reference_fallback` controls what happens when Isovar cannot assemble a protein
+sequence: `"never"` (default) drops the variant, `"rna_alt"` translates from
+`predicted_effect` only when Isovar measured alt RNA reads (`>= min_rna_alt_reads`,
+preserving those measured counts under `sequence_source="predicted_effect_rna_alt_confirmed"`),
+and `"always"` falls back for any unsupported variant (keeping measured alt counts
+when present, or `sequence_source="varcode_translation"` when 0 alt reads exist).
+Setting `min_flank_aa` (for example `14`) extends verified matching flanks of
+short RNA-assembled sequences from `predicted_effect` under
+`sequence_source="isovar_assembly_with_reference_flank"`.
 
 isovar is needed **only** when `alignment_file` is given. `fragments_from_effects`
 is the reference arm on its own, public because a caller with variants and no

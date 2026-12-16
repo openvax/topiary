@@ -3286,7 +3286,7 @@ def test_osteosarc_no_alt_reference_fallback_is_explicit_and_separate(osteosarc_
     ) == []
     reference, = osteosarc_fragments(
         osteosarc_rna, "bulk_star_t0", "MAP2", protein_context_peptide_length=30,
-        allow_reference_fallback=True, padding_around_mutation=14,
+        reference_fallback="always", padding_around_mutation=14,
     )
     assert reference.annotations["sequence_source"] == "varcode_translation"
     assert reference.n_rna_alt_reads is None

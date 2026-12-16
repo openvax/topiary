@@ -255,9 +255,7 @@ def test_extend_from_predicted_effect_rescues_colo829_ephb4_12mer():
     assert default_frag.annotations["sequence_source"] == "isovar_assembly"
 
     # Opt-in flank extension recovers full 12-mer LLESGGREDLTY with honest provenance.
-    ext_frag = fragment_from_isovar_result(
-        result, extend_from_predicted_effect=True, min_flank_aa=14
-    )
+    ext_frag = fragment_from_isovar_result(result, min_flank_aa=14)
     assert ext_frag is not None
     assert "LLESGGREDLTY" in ext_frag.sequence
     assert ext_frag.target_intervals == [(23, 24)]
@@ -319,7 +317,7 @@ def test_extend_from_predicted_effect_rescues_hcc1395_galk2_11mer_and_refuses_di
             num_supporting_fragments=10,
         ),
     )
-    ext = fragment_from_isovar_result(result, extend_from_predicted_effect=True, min_flank_aa=14)
+    ext = fragment_from_isovar_result(result, min_flank_aa=14)
     assert ext is not None
     assert ext.sequence.startswith("KICAKSERY")  # phased left flank preserved
     assert "SEEGTAKLIEF" in ext.sequence        # truncated right flank extended
@@ -339,9 +337,7 @@ def test_extend_from_predicted_effect_rescues_hcc1395_galk2_11mer_and_refuses_di
             transcript_names=["GALK2-201"],
         ),
     )
-    untouched = fragment_from_isovar_result(
-        divergent_result, extend_from_predicted_effect=True, min_flank_aa=14
-    )
+    untouched = fragment_from_isovar_result(divergent_result, min_flank_aa=14)
     assert untouched is not None
     assert untouched.sequence == assembled_seq[:-2] + "QQ"
     assert untouched.annotations["sequence_source"] == "isovar_assembly"
@@ -399,13 +395,13 @@ def test_rna_alt_fallback_rescues_colo829_nomo2_and_skips_zero_alt_reads(monkeyp
         top_protein_sequence=None,
     )
 
-    # Default returns None.
+    # Default ("never") returns None.
     assert fragment_from_isovar_result(nomo2_result) is None
 
-    # Opt-in RNA-ALT fallback rescues NOMO2 with honest provenance and measured alt counts.
+    # reference_fallback="rna_alt" rescues NOMO2 with honest provenance and measured alt counts.
     rescued = fragment_from_isovar_result(
         nomo2_result,
-        fallback_to_predicted_effect_on_rna_alt=True,
+        reference_fallback="rna_alt",
         min_rna_alt_reads=3,
     )
     assert rescued is not None
@@ -419,21 +415,38 @@ def test_rna_alt_fallback_rescues_colo829_nomo2_and_skips_zero_alt_reads(monkeyp
     assert rescued.provenance_of("n_rna_alt_reads") == "measured"
     assert "FIDSEPALV" in rescued.sequence
 
-    # Zero RNA alt reads must NEVER trigger the RNA-ALT fallback.
+    # Zero RNA alt reads must NEVER trigger reference_fallback="rna_alt".
     assert (
-        fragment_from_isovar_result(
-            zero_alt_result, fallback_to_predicted_effect_on_rna_alt=True
-        )
+        fragment_from_isovar_result(zero_alt_result, reference_fallback="rna_alt")
         is None
     )
     assert len(
         fragments_from_isovar_results(
             [nomo2_result, zero_alt_result],
-            fallback_to_predicted_effect_on_rna_alt=True,
+            reference_fallback="rna_alt",
         )
     ) == 1
 
-    # Verify fragments_from_variants also wires fallback cleanly even with require_passing_filters=True.
+    # reference_fallback="always" keeps measured RNA-ALT provenance when alt reads exist
+    # and emits plain varcode_translation when 0 alt reads exist.
+    both = fragments_from_isovar_results(
+        [nomo2_result, zero_alt_result],
+        reference_fallback="always",
+    )
+    assert len(both) == 2
+    assert both[0].annotations["sequence_source"] == PREDICTED_EFFECT_RNA_ALT_CONFIRMED
+    assert both[0].n_rna_alt_reads == 46
+    assert both[1].annotations["sequence_source"] == "varcode_translation"
+    assert both[1].n_rna_alt_reads is None
+
+    # Invalid reference_fallback values fail loudly (including legacy booleans).
+    with pytest.raises(ValueError, match="reference_fallback"):
+        fragment_from_isovar_result(nomo2_result, reference_fallback="typo")
+    with pytest.raises(ValueError, match="reference_fallback"):
+        fragment_from_isovar_result(nomo2_result, reference_fallback=True)  # type: ignore[arg-type]
+
+    # Verify fragments_from_variants also wires reference_fallback="rna_alt" cleanly
+    # even with require_passing_filters=True.
     from .test_isovar_run import _fake
 
     _fake(monkeypatch, [nomo2_result, zero_alt_result])
@@ -441,7 +454,7 @@ def test_rna_alt_fallback_rescues_colo829_nomo2_and_skips_zero_alt_reads(monkeyp
         ["v1", "v2"],
         alignment_file=object(),
         require_passing_filters=True,
-        fallback_to_predicted_effect_on_rna_alt=True,
+        reference_fallback="rna_alt",
         min_rna_alt_reads=3,
     )
     assert len(frags) == 1
@@ -494,8 +507,9 @@ def test_cli_input_fusions_end_to_end_and_validation(tmp_path, capsys):
 
     # Invalid flag combinations fail loudly.
     for bad_argv, expected in (
-        (["--extend-rna-flanks", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--extend-rna-flanks requires --bam"),
-        (["--rna-alt-fallback", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--rna-alt-fallback requires --bam"),
+        (["--min-flank-aa", "14", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--min-flank-aa requires --bam"),
+        (["--reference-fallback", "rna_alt", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--reference-fallback requires --bam"),
+        (["--min-rna-alt-reads", "3", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--min-rna-alt-reads requires --reference-fallback"),
         (["--fusion-format", "arriba", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--fusion-format requires --input-fusions"),
     ):
         with pytest.raises(SystemExit) as exc:

@@ -217,7 +217,7 @@ def test_a_filtered_out_result_can_fall_back_to_reference(monkeypatch):
     monkeypatch.setattr("topiary.io_isovar._effects_for", lambda variants: [])
 
     fragments = fragments_from_variants(
-        ["v"], alignment_file=object(), allow_reference_fallback=True,
+        ["v"], alignment_file=object(), reference_fallback="always",
     )
 
     assert [f.fragment_id for f in fragments] == ["ref"]
@@ -325,7 +325,7 @@ def test_a_sample_label_reaches_reference_fallback_fragments(monkeypatch):
     monkeypatch.setattr("topiary.io_isovar._effects_for", lambda variants: [])
 
     fragment, = fragments_from_variants(
-        ["v"], alignment_file=object(), allow_reference_fallback=True, sample_name="T1")
+        ["v"], alignment_file=object(), reference_fallback="always", sample_name="T1")
 
     assert (fragment.fragment_id, fragment.sample_name) == ("ref", "T1")
 
@@ -404,7 +404,7 @@ def test_rna_objective_does_not_change_reference_fallback_padding(monkeypatch):
                     {"protein_sequence_length": 49},
                     {"protein_context_peptide_length": 30, "padding_around_mutation": 14}):
         fragments_from_variants(
-            ["v"], alignment_file=object(), allow_reference_fallback=True, **options,
+            ["v"], alignment_file=object(), reference_fallback="always", **options,
         )
     assert paddings == [11, 11, 11, 24, 14]
 

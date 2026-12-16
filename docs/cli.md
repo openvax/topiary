@@ -271,7 +271,7 @@ topiary \
 topiary \
   --vcf somatic.vcf --sv-variants sv.vcf --bam tumor.rna.bam \
   --input-fusions arriba_fusions.tsv --min-fusion-reads 3 \
-  --extend-rna-flanks --min-flank-aa 14 --rna-alt-fallback \
+  --min-flank-aa 14 --reference-fallback rna_alt \
   --nc-orf-catalog ncorfs.tsv.gz \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --mhc-epitope-lengths 8,9,10,11,12 \

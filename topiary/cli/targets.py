@@ -101,28 +101,26 @@ def add_target_space_args(arg_parser):
         help="Optional amino-acid flank padding around the fusion junction for --input-fusions.",
     )
     group.add_argument(
-        "--extend-rna-flanks",
-        default=False,
-        action="store_true",
-        help="Extend truncated Isovar RNA-assembled SNV/indel flanks from predicted_effect when either flank is shorter than --min-flank-aa (requires --bam).",
-    )
-    group.add_argument(
-        "--min-flank-aa",
-        default=14,
-        type=int,
-        help="Minimum flanking amino acids on each side of a mutation for --extend-rna-flanks (default: 14).",
-    )
-    group.add_argument(
-        "--rna-alt-fallback",
-        default=False,
-        action="store_true",
-        help="When Isovar measures RNA alt reads (>= --min-rna-alt-reads) but local assembly returns no protein, fall back to predicted_effect with explicit RNA-ALT provenance (requires --bam).",
+        "--reference-fallback",
+        default=None,
+        choices=("never", "rna_alt", "always"),
+        help=(
+            "Policy when Isovar RNA assembly fails (requires --bam): 'never' (default), "
+            "'rna_alt' (fall back to predicted_effect only with measured alt RNA reads >= --min-rna-alt-reads), "
+            "or 'always' (always fall back to predicted_effect, keeping measured alt counts when present)."
+        ),
     )
     group.add_argument(
         "--min-rna-alt-reads",
-        default=1,
+        default=None,
         type=int,
-        help="Minimum measured RNA alt reads/fragments required for --rna-alt-fallback (default: 1).",
+        help="Minimum measured alt RNA reads/fragments required for --reference-fallback rna_alt/always (default: 1).",
+    )
+    group.add_argument(
+        "--min-flank-aa",
+        default=None,
+        type=int,
+        help="Extend verified matching flanks of truncated Isovar RNA fragments from predicted_effect up to this many amino acids per side (requires --bam, e.g. 14).",
     )
     group.add_argument(
         "--output-fragments",
@@ -154,8 +152,8 @@ def uses_unified_target_pipeline(args) -> bool:
         getattr(args, "bulk_gene_expression", None),
         getattr(args, "cancer_type", None),
         getattr(args, "output_fragments", None),
-        getattr(args, "extend_rna_flanks", False),
-        getattr(args, "rna_alt_fallback", False),
+        getattr(args, "reference_fallback", None),
+        getattr(args, "min_flank_aa", None) is not None,
     ])
 
 
@@ -187,10 +185,14 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--min-fusion-reads requires --input-fusions.")
     if getattr(args, "fusion_padding", None) is not None and not getattr(args, "input_fusions", None):
         raise ValueError("--fusion-padding requires --input-fusions.")
-    if getattr(args, "extend_rna_flanks", False) and not getattr(args, "bam", None):
-        raise ValueError("--extend-rna-flanks requires --bam.")
-    if getattr(args, "rna_alt_fallback", False) and not getattr(args, "bam", None):
-        raise ValueError("--rna-alt-fallback requires --bam.")
+    if getattr(args, "reference_fallback", None) and not getattr(args, "bam", None):
+        raise ValueError("--reference-fallback requires --bam.")
+    if getattr(args, "min_rna_alt_reads", None) is not None and not getattr(
+        args, "reference_fallback", None
+    ):
+        raise ValueError("--min-rna-alt-reads requires --reference-fallback.")
+    if getattr(args, "min_flank_aa", None) is not None and not getattr(args, "bam", None):
+        raise ValueError("--min-flank-aa requires --bam.")
     if getattr(args, "input_isovar", None) and getattr(args, "input_external", None):
         raise ValueError("Pass either --input-isovar or --input-external, not both.")
     if getattr(args, "input_external", None) and getattr(args, "input_fusions", None):
@@ -408,12 +410,13 @@ def run_unified_target_pipeline(
                         nc_orf_catalog=nc_catalog,
                         include_nc_orf_candidates=bool(nc_catalog),
                         sv_variants=sv_path,
-                        extend_from_predicted_effect=bool(getattr(args, "extend_rna_flanks", False)),
-                        min_flank_aa=int(getattr(args, "min_flank_aa", 14)),
-                        fallback_to_predicted_effect_on_rna_alt=bool(
-                            getattr(args, "rna_alt_fallback", False)
+                        reference_fallback=getattr(args, "reference_fallback", None) or "never",
+                        min_rna_alt_reads=(
+                            int(args.min_rna_alt_reads)
+                            if getattr(args, "min_rna_alt_reads", None) is not None
+                            else 1
                         ),
-                        min_rna_alt_reads=int(getattr(args, "min_rna_alt_reads", 1)),
+                        min_flank_aa=getattr(args, "min_flank_aa", None),
                         **ctx,
                     )
                 )
