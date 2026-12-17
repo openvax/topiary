@@ -3103,10 +3103,11 @@ def test_osteosarc_peptide_size_and_floor_match_the_explicit_creator(
             length = 2 * peptide - 1 if floor == 2 else 16
             counts = (9, 6)
         else:
-            # Isovar 1.122.0 flank Q-trimming extends the ONT DYNC1H1 consensus
-            # beyond the earlier 20-aa prefix while keeping 11 supporting reads.
+            # Isovar 2.5.0 unified Mott/column flank Q-trimming preserves the
+            # extended ONT DYNC1H1 consensus lengths while rescuing one
+            # additional supporting read/fragment (11 -> 12).
             length = {15: 21, 25: 25, 30: 24}[peptide]
-            counts = (11, 11)
+            counts = (12, 12)
         assert len(fragment.sequence) == length
         assert (fragment.n_rna_alt_reads_supporting_protein_sequence,
                 fragment.n_rna_alt_fragments_supporting_protein_sequence) == counts
@@ -3241,7 +3242,7 @@ def test_osteosarc_relative_support_changes_context_without_changing_allele_coun
         assert_expected_fragment(fragment, osteosarc_rna[2]["DYNC1H1"])
         fragments.append(fragment)
     assert [len(f.sequence) for f in fragments] == [25, 43, 49]
-    assert [f.n_rna_alt_fragments_supporting_protein_sequence for f in fragments] == [11, 10, 9]
+    assert [f.n_rna_alt_fragments_supporting_protein_sequence for f in fragments] == [12, 11, 10]
     assert {f.n_rna_alt_fragments for f in fragments} == {16}
     assert {f.annotations["isovar_min_variant_sequence_coverage"] for f in fragments} == {2}
     # The default is allowed to be shorter than the full 49-aa (2 * 25 - 1) context.
