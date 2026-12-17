@@ -24,6 +24,11 @@ def add_target_space_args(arg_parser):
         help="Tumor RNA BAM/CRAM alignment for Isovar ORF assembly alongside genomic variants (--vcf / --maf / --variant, including SV VCFs).",
     )
     group.add_argument(
+        "--cram-reference",
+        default=None,
+        help="Reference genome FASTA for decoding CRAM alignments passed to --bam (when REF_PATH / @SQ UR headers do not resolve locally).",
+    )
+    group.add_argument(
         "--input-isovar",
         action="append",
         default=[],
@@ -158,6 +163,8 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--min-fusion-reads requires --fusions.")
     if getattr(args, "fusion_padding", None) is not None and not getattr(args, "fusions", None):
         raise ValueError("--fusion-padding requires --fusions.")
+    if getattr(args, "cram_reference", None) and not getattr(args, "bam", None):
+        raise ValueError("--cram-reference requires --bam.")
     if getattr(args, "reference_fallback", None) and not getattr(args, "bam", None):
         raise ValueError("--reference-fallback requires --bam.")
     if getattr(args, "min_rna_alt_reads", None) is not None and not getattr(
@@ -181,6 +188,7 @@ def validate_target_space_args(args) -> None:
                 ("json_variants", "--json-variants"),
                 ("protein_change", "--protein-change"),
                 ("bam", "--bam"),
+                ("cram_reference", "--cram-reference"),
                 ("nc_orf_catalog", "--nc-orf-catalog"),
             )
             if getattr(args, attr, None)
@@ -390,36 +398,29 @@ def run_unified_target_pipeline(
                 effect_frags = fragments_for_sample(effect_frags, sample_name)
             fragments.extend(effect_frags)
         bam_path = getattr(args, "bam", None)
+        cram_ref = getattr(args, "cram_reference", None)
         nc_catalog = getattr(args, "nc_orf_catalog", None)
         if variants is not None:
             ctx = dict(variant_ctx or {})
-            alignment = None
-            try:
-                if bam_path:
-                    import pysam
-
-                    alignment = pysam.AlignmentFile(bam_path, "rb")
-                fragments.extend(
-                    fragments_from_variants(
-                        variants,
-                        alignment_file=alignment,
-                        padding_around_mutation=getattr(args, "padding_around_mutation", None),
-                        sample_name=sample_name,
-                        nc_orf_catalog=nc_catalog,
-                        include_nc_orf_candidates=bool(nc_catalog),
-                        reference_fallback=getattr(args, "reference_fallback", None) or "never",
-                        min_rna_alt_reads=(
-                            int(args.min_rna_alt_reads)
-                            if getattr(args, "min_rna_alt_reads", None) is not None
-                            else 1
-                        ),
-                        min_flank_aa=getattr(args, "min_flank_aa", None),
-                        **ctx,
-                    )
+            fragments.extend(
+                fragments_from_variants(
+                    variants,
+                    alignment_file=bam_path,
+                    reference_filename=cram_ref,
+                    padding_around_mutation=getattr(args, "padding_around_mutation", None),
+                    sample_name=sample_name,
+                    nc_orf_catalog=nc_catalog,
+                    include_nc_orf_candidates=bool(nc_catalog),
+                    reference_fallback=getattr(args, "reference_fallback", None) or "never",
+                    min_rna_alt_reads=(
+                        int(args.min_rna_alt_reads)
+                        if getattr(args, "min_rna_alt_reads", None) is not None
+                        else 1
+                    ),
+                    min_flank_aa=getattr(args, "min_flank_aa", None),
+                    **ctx,
                 )
-            finally:
-                if alignment is not None:
-                    alignment.close()
+            )
 
     if fusion_paths:
         from ..io_fusion import fragments_from_fusions

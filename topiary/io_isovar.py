@@ -12,6 +12,7 @@ fragments, keeping report reading and other inputs quick to start.
 from __future__ import annotations
 
 from numbers import Integral
+import os
 from typing import Optional
 
 from .protein_fragment import (
@@ -1529,6 +1530,7 @@ def fragments_from_variants(
     variants,
     alignment_file=None,
     *,
+    reference_filename: Optional[str | os.PathLike[str]] = None,
     protein_sequence_length: Optional[int] = None,
     protein_context_peptide_length: Optional[int] = None,
     protein_sequence_preference: Optional[str] = None,
@@ -1580,11 +1582,16 @@ def fragments_from_variants(
     variants : varcode.VariantCollection, iterable of Variant, or str
         Variants to build fragments for. A path is passed to isovar,
         which loads it; on the reference arm it is loaded with varcode.
-    alignment_file : pysam.AlignmentFile, optional
-        RNA alignment. When given, isovar assembles the protein sequence
-        from reads covering each variant and counts the reads supporting
-        it. When ``None``, every fragment comes from reference
-        translation and carries no read counts.
+    alignment_file : pysam.AlignmentFile, str, or os.PathLike, optional
+        RNA BAM/CRAM alignment (open handle or path). When given, isovar
+        assembles the protein sequence from reads covering each variant and
+        counts the reads supporting it. When ``None``, every fragment comes
+        from reference translation and carries no read counts.
+    reference_filename : str or os.PathLike, optional
+        Optional reference genome FASTA path for decoding CRAM alignments when
+        ``REF_PATH`` / ``@SQ UR:`` headers do not resolve locally. Forwarded
+        to :func:`isovar.run_isovar` (including multiprocessing workers).
+        Requires *alignment_file*.
     protein_sequence_length : int, optional
         Explicit positive RNA context target, in amino acids. When omitted,
         Isovar derives the target from *protein_context_peptide_length*.
@@ -1757,6 +1764,7 @@ def fragments_from_variants(
             set(isovar_kwargs)
             | (set(creator_options) - {"protein_sequence_length"})
             | {k for k, v in (
+                ("reference_filename", reference_filename),
                 ("transcript_id_whitelist", transcript_id_whitelist),
                 ("filter_thresholds", filter_thresholds),
                 ("protein_sequence_creator", protein_sequence_creator),
@@ -1894,6 +1902,8 @@ def fragments_from_variants(
             run_kwargs["sv_genome"] = sv_genome
         if sv_options is not None:
             run_kwargs["sv_options"] = sv_options
+    if reference_filename is not None:
+        run_kwargs["reference_filename"] = os.fspath(reference_filename)
     results = isovar.run_isovar(
         variants=variants,
         alignment_file=alignment_file,
@@ -2474,6 +2484,7 @@ def reconstruct_isovar_fragments(
     sample_name: str,
     source: str = "isovar",
     alignment_file=None,
+    reference_filename: Optional[str | os.PathLike[str]] = None,
     variants=None,
     sv_variants=None,
     nc_orf_catalog=None,
@@ -2499,36 +2510,79 @@ def reconstruct_isovar_fragments(
     """Run :func:`isovar.reconstruct_candidates` across any target families and return fragments.
 
     Single entry point for reconstructing RNA-backed ``ProteinFragment``s from
-    BAMs across canonical variants, ncORFs, structural variants, fusions,
-    viruses, and CTA/antigen isoforms.
+    BAM/CRAM alignments across canonical variants, ncORFs, structural variants,
+    fusions, viruses, and CTA/antigen isoforms. When *reference_filename* is
+    provided for a CRAM input, it is forwarded to ``run_isovar`` (including
+    multiprocess workers) and used when opening path-based CRAM alignments for
+    viral or antigen-isoform reconstruction.
     """
     isovar = require_dependency(
         "isovar",
         feature="reconstructing unified Isovar RNA candidates",
         required_callables=("reconstruct_candidates",),
     )
+    if reference_filename is not None and alignment_file is None:
+        raise TypeError("reference_filename requires alignment_file.")
     validated_sample = require_sample_name(sample_name)
-    candidate_set = isovar.reconstruct_candidates(
-        sample_id=validated_sample,
-        source=source,
-        alignment_file=alignment_file,
-        variants=variants,
-        sv_variants=sv_variants,
-        nc_orf_catalog=nc_orf_catalog,
-        germline_variants=germline_variants,
-        variant_orf_inputs=variant_orf_inputs,
-        fusion_inputs=fusion_inputs,
-        viral_genome_fasta=viral_genome_fasta,
-        viral_contigs=viral_contigs,
-        viral_reference_profile=viral_reference_profile,
-        viral_reference_name=viral_reference_name,
-        isoform_targets=isoform_targets,
-        read_collector=read_collector,
-        protein_sequence_creator=protein_sequence_creator,
-        run_isovar_kwargs=run_isovar_kwargs,
-        viral_kwargs=viral_kwargs,
-        isoform_kwargs=isoform_kwargs,
-    )
+
+    effective_run_isovar_kwargs = dict(run_isovar_kwargs) if run_isovar_kwargs is not None else None
+    resolved_ref = os.fspath(reference_filename) if reference_filename is not None else None
+    if resolved_ref is not None:
+        if effective_run_isovar_kwargs is None:
+            effective_run_isovar_kwargs = {"reference_filename": resolved_ref}
+        else:
+            existing_ref = effective_run_isovar_kwargs.get("reference_filename")
+            if existing_ref is not None and os.fspath(existing_ref) != resolved_ref:
+                raise ValueError(
+                    f"Conflicting reference_filename values: {resolved_ref!r} vs "
+                    f"run_isovar_kwargs['reference_filename']={existing_ref!r}."
+                )
+            effective_run_isovar_kwargs["reference_filename"] = resolved_ref
+
+    opened_alignment = None
+    effective_alignment = alignment_file
+    if (
+        isinstance(alignment_file, (str, bytes, os.PathLike))
+        and (viral_genome_fasta is not None or isoform_targets is not None)
+    ):
+        from isovar.alignment_open import open_alignment_file, resolve_cram_reference
+
+        effective_open_ref = resolve_cram_reference(
+            alignment_file,
+            reference_filename=resolved_ref,
+            genome_fasta=viral_genome_fasta,
+        )
+        opened_alignment = open_alignment_file(
+            alignment_file,
+            reference_filename=effective_open_ref,
+        )
+        effective_alignment = opened_alignment
+
+    try:
+        candidate_set = isovar.reconstruct_candidates(
+            sample_id=validated_sample,
+            source=source,
+            alignment_file=effective_alignment,
+            variants=variants,
+            sv_variants=sv_variants,
+            nc_orf_catalog=nc_orf_catalog,
+            germline_variants=germline_variants,
+            variant_orf_inputs=variant_orf_inputs,
+            fusion_inputs=fusion_inputs,
+            viral_genome_fasta=viral_genome_fasta,
+            viral_contigs=viral_contigs,
+            viral_reference_profile=viral_reference_profile,
+            viral_reference_name=viral_reference_name,
+            isoform_targets=isoform_targets,
+            read_collector=read_collector,
+            protein_sequence_creator=protein_sequence_creator,
+            run_isovar_kwargs=effective_run_isovar_kwargs,
+            viral_kwargs=viral_kwargs,
+            isoform_kwargs=isoform_kwargs,
+        )
+    finally:
+        if opened_alignment is not None:
+            opened_alignment.close()
     return fragments_from_isovar(
         candidate_set,
         kinds=kinds,
