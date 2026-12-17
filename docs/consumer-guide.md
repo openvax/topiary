@@ -229,7 +229,7 @@ Fragments retain the selection and alternative paths in
 `annotations["varcode_candidate_selection"]`, including candidate mechanisms,
 phase, uncertainty, baseline/mutant sequences, and `MutantTranscript`
 junction/template metadata (or realized hypothesis outcomes when callers
-explicitly opt into `annotator="transcript_model"`).
+use `varcode.predict_transcript_model_effect` / `annotate_transcript_with_context`).
 `varcode_candidate_provenance(candidate)` exposes the same JSON-compatible
 evidence conversion for consumers that select their own windows. Ordinal
 preference and consequence severity are ordering rules, not calibrated

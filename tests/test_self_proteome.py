@@ -1003,8 +1003,13 @@ class TestCtaGroupsAndFilters:
             cta_gene_ids("CTA", species="dog", origin="testis_restricted")
         with pytest.raises(ValueError, match="Unsupported OncoRef exclude_origin"):
             cta_gene_ids("CTA", species="dog", exclude_origin="sex-organ")
-        # Invalid mode raises ValueError instead of raw KeyError (pirl-unc/oncoref#921)
-        with pytest.raises(ValueError, match="Unsupported OncoRef filter mode"):
+        # Invalid mode raises ValueError instead of raw KeyError (pirl-unc/oncoref#921;
+        # oncoref>=1.67.22 raises "Unknown filter mode ..." directly, older releases
+        # raised KeyError which topiary converts to "Unsupported OncoRef filter mode ...").
+        with pytest.raises(
+            ValueError,
+            match=r"(Unsupported OncoRef filter mode|Unknown filter mode).*bananas",
+        ):
             cta_gene_ids("CTA", species="dog", mode="bananas")
         # Filters with custom set/callable or non-non_cta include must fail loudly
         with pytest.raises(ValueError, match="only apply when cta_source='oncoref'"):

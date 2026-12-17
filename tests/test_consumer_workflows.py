@@ -4788,15 +4788,16 @@ def test_varcode11_alternatives_flow_through_both_prediction_paths(
 
 
 def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path):
-    """Explicit annotator='transcript_model' preserves enumerated EffectCandidate provenance."""
+    """Direct varcode.predict_transcript_model_effect preserves enumerated EffectCandidate provenance."""
     from pyensembl import EnsemblRelease
-    from varcode import EffectCollection, Variant
+    from varcode import EffectCollection, Variant, predict_transcript_model_effect
     from topiary import fragments_from_effects, read_fragments, write_fragments
 
     genome = EnsemblRelease(75)
     transcript = genome.transcript_by_id("ENST00000003084")
-    effect = Variant("7", 117171168, "G", "T", genome=genome).effect_on_transcript(
-        transcript, annotator="transcript_model",
+    effect = predict_transcript_model_effect(
+        [Variant("7", 117171168, "G", "T", genome=genome)],
+        transcript,
     )
     assert type(effect).__name__ == "Substitution"
     assert type(effect.highest_priority_candidate.effect).__name__ == "Deletion"
@@ -4822,7 +4823,12 @@ def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path
 def test_varcode11_patient_baseline_and_unavailable_comparisons():
     from types import SimpleNamespace
     from pyensembl import EnsemblRelease
-    from varcode import EffectCollection, GermlineContext, Variant
+    from varcode import (
+        EffectCollection,
+        GermlineContext,
+        Variant,
+        annotate_transcript_with_context,
+    )
     from varcode.effects import Unresolved
     from topiary import fragments_from_effects
     from .test_protein_fallback import ProteinModel
@@ -4848,10 +4854,12 @@ def test_varcode11_patient_baseline_and_unavailable_comparisons():
     assert selected_entry["mutant"]["protein_sequence"][158] == "T"
     assert selected_entry["phase"][0][1] == "cis"
 
-    tm_effect = variant.effect_on_transcript(
-        transcript, germline=GermlineContext.from_variants([germline]),
+    tm_effect = annotate_transcript_with_context(
+        [variant],
+        transcript,
+        GermlineContext.from_variants([germline]),
         phase_resolver=SimpleNamespace(in_cis=lambda *args: True),
-        annotator="transcript_model")
+    )
     tm_fragment, = fragments_from_effects(EffectCollection([tm_effect]), 12)
     tm_proof = tm_fragment.annotations["varcode_candidate_selection"]
     tm_selected = tm_proof["alternatives"][tm_proof["selected_alternative_index"]]
