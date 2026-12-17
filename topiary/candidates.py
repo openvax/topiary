@@ -1,10 +1,12 @@
 """Combine source observations and add explicitly requested prediction features."""
 
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -45,9 +47,23 @@ _ADDED_COLUMNS = (
 
 def _identity(values):
     def encode(value):
+        t = type(value)
+        if value is None:
+            return None
+        if t is str:
+            return value if is_stated(value) else None
+        if t is int or t is bool:
+            return str(value)
+        if t is float:
+            return None if math.isnan(value) else str(value)
+        if t is list or t is tuple:
+            return [encode(v) for v in value]
         value = normalize_python_types(value, dataclasses_as_dict=True)
         if isinstance(value, Mapping):
-            return [[str(type(k)), str(k), encode(v)] for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))]
+            return [
+                [str(type(k)), str(k), encode(v)]
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            ]
         if isinstance(value, np.ndarray):
             return encode(value.tolist())
         if isinstance(value, (set, frozenset)):
@@ -58,6 +74,37 @@ def _identity(values):
 
     payload = json.dumps(encode(values), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _row_identities(frame, columns):
+    """Hash each row across *columns* with ``_identity`` without building per-row Series."""
+    if not columns:
+        return [_identity([])] * len(frame)
+    return [_identity(row) for row in zip(*(frame[col].tolist() for col in columns))]
+
+
+def _check_conflicting_predictions(frame, axes, value_columns, label):
+    """Raise if two rows occupy the same prediction slot with different measurements."""
+    if len(frame) < 2 or not value_columns:
+        return
+    slots = _row_identities(frame, axes)
+    # Distinct slots cannot conflict; skip hashing measurements on the common path.
+    if len(set(slots)) == len(slots):
+        return
+    slot_counts = Counter(slots)
+    dup_indices = [i for i, slot in enumerate(slots) if slot_counts[slot] > 1]
+    dup_measurements = _row_identities(frame.iloc[dup_indices], value_columns)
+    seen_by_slot: dict[str, str] = {}
+    for idx, measurement in zip(dup_indices, dup_measurements):
+        slot = slots[idx]
+        previous = seen_by_slot.get(slot)
+        if previous is None:
+            seen_by_slot[slot] = measurement
+        elif previous != measurement:
+            raise ValueError(
+                f"Source {label!r} has conflicting predictions for one observation; "
+                "supply distinct source labels or prediction_run_name values"
+            )
 
 
 def candidate_identifier(sample, peptide, allele):
@@ -157,30 +204,56 @@ def combine_sources(sources, *, sample_name=None):
         samples = samples.where(stated_values(samples), sample_name)
         if not stated_values(samples).all():
             raise ValueError(f"Source {label!r} needs sample_name for unlabelled rows")
+        sample_list = samples.tolist()
+        # Alleles repeat across thousands of peptides; parse each distinct string once.
+        allele_cache: dict[str, str] = {}
+        canonical_alleles = []
+        for value in frame["allele"].tolist():
+            if type(value) is str:
+                canon = allele_cache.get(value)
+                if canon is None:
+                    canon = _canonical_allele_or_missing(value, missing="")
+                    allele_cache[value] = canon
+                canonical_alleles.append(canon)
+            else:
+                canonical_alleles.append(_canonical_allele_or_missing(value, missing=""))
         frame["source_label"] = label
         frame["source_row"] = np.arange(len(frame))
         frame["candidate_sample"] = samples
-        frame["candidate_allele"] = frame.allele.map(
-            lambda value: _canonical_allele_or_missing(value, missing="")
-        )
+        frame["candidate_allele"] = canonical_alleles
         frame["candidate_mhc_class"] = derive_mhc_class(frame.candidate_allele)
-        frame["protein_sequence_id"] = proteins.map(lambda s: _identity([s]) if is_stated(s) else None)
+        frame["protein_sequence_id"] = [
+            _identity([s]) if is_stated(s) else None for s in proteins.tolist()
+        ]
         for column, source_column in SOURCE_PREDICTION_COLUMNS.items():
             frame[source_column] = frame[column] if column in frame else None
+        # Samples are already validated as stated and alleles canonicalized above.
         frame["candidate_id"] = [
-            candidate_identifier(sample, peptide, allele)
-            for sample, peptide, allele in zip(samples, frame.peptide, frame.candidate_allele)
+            _identity([sample, peptide, allele]) if allele and is_stated(peptide) else None
+            for sample, peptide, allele in zip(
+                sample_list, frame["peptide"].tolist(), canonical_alleles,
+            )
         ]
         # Differing annotations/abundance are separate source observations,
         # even when sequence identity agrees. Prediction kinds and alleles
         # remain axes within an observation, so peptide_view still composes.
         fields = sorted(set(native.columns) - _MEASUREMENT_FIELDS)
-        frame["source_observation_id"] = [
-            _identity([label, sample, fields, *values,
-                       {field: isinstance(value, str) for field, value in zip(fields, values)
-                        if field in {"n_flank", "c_flank"}}])
-            for sample, values in zip(samples, frame[fields].itertuples(index=False, name=None))
+        flank_indices = [
+            (idx, name) for idx, name in enumerate(fields) if name in {"n_flank", "c_flank"}
         ]
+        if fields:
+            field_rows = zip(*(frame[col].tolist() for col in fields))
+            frame["source_observation_id"] = [
+                _identity([
+                    label, sample, fields, *row_values,
+                    {name: isinstance(row_values[idx], str) for idx, name in flank_indices},
+                ])
+                for sample, row_values in zip(sample_list, field_rows)
+            ]
+        else:
+            frame["source_observation_id"] = [
+                _identity([label, sample, fields, {}]) for sample in sample_list
+            ]
         # The ordinary DSL reads one value per observation/model. Refuse
         # contradictory rows in that slot instead of letting its first-row
         # reduction silently choose one. Distinct source labels or run names
@@ -191,11 +264,7 @@ def combine_sources(sources, *, sample_name=None):
             axes.append("allele_set")
         values = sorted((_PREDICTION_MEASUREMENTS | {"value_unit", "measurement_context"})
                         & set(frame) - set(axes))
-        slots = frame[axes].apply(lambda row: _identity(row.tolist()), axis=1)
-        measurements = frame[values].apply(lambda row: _identity(row.tolist()), axis=1)
-        if measurements.groupby(slots).nunique().gt(1).any():
-            raise ValueError(f"Source {label!r} has conflicting predictions for one observation; "
-                             "supply distinct source labels or prediction_run_name values")
+        _check_conflicting_predictions(frame, axes, values, label)
         frame["source_prediction_mhc_dependence"] = None
         for (kind, _), rows in frame.groupby(["kind", "prediction_method_name"], dropna=False):
             if is_stated(kind):
@@ -286,6 +355,71 @@ def _combined_frame(result):
     return frame
 
 
+def _select_ranked_representatives(frame, keys, *, ascending, duplicates):
+    """Select one representative row per ``keys`` group in first-seen group order.
+
+    Uses ``groupby(keys, dropna=False, sort=False).ngroup()`` so null-collapsing
+    and first-seen group ordering match pandas ``groupby`` exactly, while picking
+    the winning row per group without iterating over groups in Python.
+    """
+    if frame.empty:
+        ranked = frame.copy()
+        ranked["candidate_observations"] = pd.Series(dtype=object)
+        return ranked
+
+    group_ids = frame.groupby(keys, dropna=False, sort=False).ngroup().to_numpy()
+    n_groups = int(group_ids.max()) + 1
+    if n_groups == len(frame):
+        # Every candidate group has a single observation: no conflicts or ties to resolve.
+        ranked = frame.copy()
+        ranked["candidate_observations"] = [
+            json.dumps([obs]) for obs in frame["source_observation_id"].tolist()
+        ]
+        return ranked
+
+    group_sizes = np.bincount(group_ids, minlength=n_groups)
+    is_dup_row = group_sizes[group_ids] > 1
+    if duplicates == "error":
+        dup_scores = frame["candidate_score"].iloc[is_dup_row]
+        if dup_scores.groupby(group_ids[is_dup_row], sort=False).nunique(dropna=False).gt(1).any():
+            raise ValueError(
+                "Candidate observations have conflicting scores; "
+                "choose duplicates='best' or 'worst'"
+            )
+
+    order = ascending if duplicates != "worst" else not ascending
+    # Stable sort of positional row indices; the first row seen for each group
+    # matches group.sort_values(..., kind="stable").iloc[0]. Scattering back by
+    # group_id restores first-seen group order before the final rank sort.
+    row_order = (
+        frame["candidate_score"]
+        .reset_index(drop=True)
+        .sort_values(ascending=order, na_position="last", kind="stable")
+        .index.to_numpy()
+    )
+    ordered_groups = group_ids[row_order]
+    first_for_group = ~pd.Index(ordered_groups).duplicated(keep="first")
+    winner_positions = np.empty(n_groups, dtype=np.intp)
+    winner_positions[ordered_groups[first_for_group]] = row_order[first_for_group]
+
+    observations = [
+        json.dumps([obs])
+        for obs in frame["source_observation_id"].iloc[winner_positions].tolist()
+    ]
+    obs_by_group: dict[int, set] = {}
+    for gid, obs in zip(
+        group_ids[is_dup_row].tolist(),
+        frame["source_observation_id"].iloc[is_dup_row].tolist(),
+    ):
+        obs_by_group.setdefault(gid, set()).add(obs)
+    for gid, obs_set in obs_by_group.items():
+        observations[gid] = json.dumps(sorted(obs_set))
+
+    ranked = frame.iloc[winner_positions].copy()
+    ranked["candidate_observations"] = observations
+    return ranked
+
+
 def rank_candidates(result, score_by, *, filter_by=None, ascending=False,
                     duplicates="error", strata=("candidate_mhc_class",),
                     default_methods=None, default_versions=None):
@@ -346,15 +480,9 @@ def rank_candidates(result, score_by, *, filter_by=None, ascending=False,
                                            *( ["allele_set"] if "allele_set" in frame else []), *strata]))
     frame = frame.drop_duplicates(observation_keys)
     keys = list(dict.fromkeys([*strata, "candidate_id"]))
-    rows = []
-    for _, group in frame.groupby(keys, dropna=False, sort=False):
-        if duplicates == "error" and group.candidate_score.nunique(dropna=False) > 1:
-            raise ValueError("Candidate observations have conflicting scores; choose duplicates='best' or 'worst'")
-        order = ascending if duplicates != "worst" else not ascending
-        row = group.sort_values("candidate_score", ascending=order, na_position="last", kind="stable").iloc[0].copy()
-        row["candidate_observations"] = json.dumps(sorted(set(group.source_observation_id)))
-        rows.append(row)
-    ranked = pd.DataFrame(rows, columns=[*frame.columns, "candidate_observations"])
+    ranked = _select_ranked_representatives(
+        frame, keys, ascending=ascending, duplicates=duplicates,
+    )
     ranked = ranked.sort_values("candidate_score", ascending=ascending, na_position="last", kind="stable")
     scores = ranked.groupby(strata, dropna=False)["candidate_score"] if strata else ranked.candidate_score
     ranked["candidate_rank"] = scores.rank(method="min", ascending=ascending).astype("Int64")

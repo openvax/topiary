@@ -394,12 +394,13 @@ class _PeptideAlleleLookup:
     exactly like a peptide deliberately left undeclared.
     """
 
-    __slots__ = ("_source", "_peptide_keys", "_by_peptide_column", "_seen")
+    __slots__ = ("_source", "_peptide_keys", "_by_peptide_column", "_seen", "_validated_cache")
 
     def __init__(self, source, peptide_keys):
         self._source = source
         self._peptide_keys = list(peptide_keys)
         self._seen = set()
+        self._validated_cache = {}
         self._by_peptide_column = False
         if isinstance(source, Mapping) and source:
             tupled = all(isinstance(k, tuple) for k in source)
@@ -434,6 +435,21 @@ class _PeptideAlleleLookup:
                 f"names, not the string {declared!r}; pass "
                 f"[{declared!r}] for a single allele."
             )
+        if isinstance(declared, (tuple, list)):
+            if not declared:
+                # Empty is meaningful per peptide — "declare nothing for this
+                # one" — where an empty frame-wide sequence is a mistake, so
+                # it must not go through the frame-level check.
+                return ()
+            if all(type(a) is str for a in declared):
+                cache_key = tuple(declared)
+                cached = self._validated_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                validated = tuple(_validate_declared_alleles(declared) or ())
+                self._validated_cache[cache_key] = validated
+                return validated
+            return _validate_declared_alleles(declared) or ()
         declared = list(declared)
         if not declared:
             # Empty is meaningful per peptide — "declare nothing for this
@@ -872,8 +888,9 @@ class EvalContext:
             )
 
         lookup = _PeptideAlleleLookup(self.alleles, peptide_keys)
-        blocks = []
-        for row in peptides.to_dict("records"):
+        counts = np.zeros(len(peptides), dtype=np.intp)
+        alleles_out = []
+        for i, row in enumerate(peptides.to_dict("records")):
             declared = lookup.for_peptide(row)
             if not declared:
                 # No declaration for this peptide: it keeps only the
@@ -881,14 +898,16 @@ class EvalContext:
                 # point — an undeclared peptide must not inherit
                 # another's genotype.
                 continue
-            block = pd.DataFrame({"allele": declared})
-            for key in peptide_keys:
-                block[key] = row[key]
-            blocks.append(block)
+            counts[i] = len(declared)
+            alleles_out.extend(declared)
         lookup.check_all_used()
-        if not blocks:
+        if not alleles_out:
             return None
-        return pd.concat(blocks, ignore_index=True)
+        expanded = peptides.iloc[
+            np.repeat(np.arange(len(peptides)), counts)
+        ].reset_index(drop=True)
+        expanded.insert(0, "allele", alleles_out)
+        return expanded
 
     def row_group_codes(self) -> np.ndarray:
         """Position within :attr:`group_index` of each row's group.

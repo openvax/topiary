@@ -213,6 +213,15 @@ def is_stated(value) -> bool:
     >>> [is_stated(v) for v in (None, float("nan"), "", " ", "nan", "None")]
     [False, False, False, False, False, False]
     """
+    t = type(value)
+    if t is str:
+        return value.strip().lower() not in NOT_STATED
+    if value is None:
+        return False
+    if t is int or t is bool:
+        return True
+    if t is float:
+        return not math.isnan(value)
     if isinstance(value, _CONTAINER_TYPES):
         raise TypeError(
             f"is_stated takes one value, got {type(value).__name__}. "
