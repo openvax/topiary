@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.13.0"
+__version__ = "6.14.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -200,6 +200,8 @@ if TYPE_CHECKING:
         peptide_properties as peptide_properties,
     )
     from .sources import (
+        ONCOREF_CTA_SPECIES as ONCOREF_CTA_SPECIES,
+        canonical_cta_species as canonical_cta_species,
         cta_fragments as cta_fragments,
         ensembl_genome as ensembl_genome,
         fragments_from_fasta as fragments_from_fasta,
@@ -397,6 +399,7 @@ if TYPE_CHECKING:
         to_wide as to_wide,
     )
     from .amino_acids import (
+        AA21_AMINO_ACIDS as AA21_AMINO_ACIDS,
         AMINO_ACIDS as AMINO_ACIDS,
         AMINO_ACID_INDEX as AMINO_ACID_INDEX,
         BLOSUM62_AMINO_ACIDS as BLOSUM62_AMINO_ACIDS,
@@ -470,6 +473,7 @@ LAZY_EXPORTS = {
     'predict_protein_windows': ('.protein_inputs', 'predict_protein_windows'),
     'ProteinInputWarning': ('.protein_inputs', 'ProteinInputWarning'),
     'PartialPredictionWarning': ('.prediction_batch', 'PartialPredictionWarning'),
+    'AA21_AMINO_ACIDS': ('.amino_acids', 'AA21_AMINO_ACIDS'),
     'AMINO_ACIDS': ('.amino_acids', 'AMINO_ACIDS'),
     'AMINO_ACID_INDEX': ('.amino_acids', 'AMINO_ACID_INDEX'),
     'BLOSUM62_AMINO_ACIDS': ('.amino_acids', 'BLOSUM62_AMINO_ACIDS'),
@@ -716,6 +720,8 @@ LAZY_EXPORTS = {
     'TopiaryResult': ('.result', 'TopiaryResult'),
     'stack_results': ('.result', 'stack_results'),
     'combine_predictions': ('.result', 'combine_predictions'),
+    'ONCOREF_CTA_SPECIES': ('.sources', 'ONCOREF_CTA_SPECIES'),
+    'canonical_cta_species': ('.sources', 'canonical_cta_species'),
     'cta_fragments': ('.sources', 'cta_fragments'),
     'fragments_from_fasta': ('.sources', 'fragments_from_fasta'),
     'fragments_from_named_sequences': ('.sources', 'fragments_from_named_sequences'),

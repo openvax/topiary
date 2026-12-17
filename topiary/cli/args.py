@@ -49,7 +49,7 @@ from .targets import (
 from .references import (
     exclusion_options,
     has_builtin_exclusions,
-    require_human,
+    require_cta_species,
     require_release,
     source_options,
     validate_source_options,
@@ -638,8 +638,11 @@ def _load_direct_source(args, options):
             return resolve_runtime_symbol(symbol)(values, **options), False
 
     if getattr(args, "cta", False):
+        cta_loader = resolve_runtime_symbol("cta_sequences")
+        if options["species"] == "homo_sapiens":
+            return cta_loader(release=options["release"]), False
         return (
-            resolve_runtime_symbol("cta_sequences")(release=options["release"]),
+            cta_loader(release=options["release"], species=options["species"]),
             False,
         )
     return None, None
@@ -666,7 +669,8 @@ def _get_direct_input(args):
             "Only one sequence source may be specified (file or built-in)"
         )
     if use_cta:
-        require_human(options, "--cta")
+        require_cta_species(options, "--cta")
+        require_release(options, "--ensembl-release")
     elif builtin_sources:
         require_release(options, "--ensembl-release")
 
@@ -1221,9 +1225,13 @@ def _apply_exclusion(df, args, reference_options=None):
         add_reference(resolve_runtime_symbol("ensembl_proteome")(**options))
 
     if getattr(args, "exclude_non_cta", False):
-        add_reference(
-            resolve_runtime_symbol("non_cta_sequences")(release=options["release"])
-        )
+        non_cta_loader = resolve_runtime_symbol("non_cta_sequences")
+        if options["species"] == "homo_sapiens":
+            add_reference(non_cta_loader(release=options["release"]))
+        else:
+            add_reference(
+                non_cta_loader(release=options["release"], species=options["species"])
+            )
 
     exclude_tissues = getattr(args, "exclude_tissues", None)
     if exclude_tissues:

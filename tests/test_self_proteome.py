@@ -162,7 +162,7 @@ class TestNearest:
 
 
 class TestEnsemblScopeErrors:
-    def test_non_human_non_cta_without_source_raises(self, monkeypatch):
+    def test_unregistered_species_non_cta_without_source_raises(self, monkeypatch):
         # Stub out pyensembl so we don't hit network / disk.
         fake_release = MagicMock()
         fake_release.protein_ids.return_value = []
@@ -172,21 +172,35 @@ class TestEnsemblScopeErrors:
         )
         with pytest.raises(ValueError, match="no default registered"):
             SelfProteome.from_ensembl(
-                species="mouse", release=102, include="non_cta",
+                species="zebrafish", release=115, include="non_cta",
             )
 
-    def test_pirlygenes_requires_human(self, monkeypatch):
+    def test_named_source_rejects_unsupported_species(self, monkeypatch):
         fake_release = MagicMock()
         fake_release.protein_ids.return_value = []
         monkeypatch.setattr(
             "pyensembl.EnsemblRelease",
             lambda release=None, species=None: fake_release,
         )
-        with pytest.raises(ValueError, match="human-only"):
+        with pytest.raises(ValueError, match="unavailable for species='zebrafish'"):
             SelfProteome.from_ensembl(
-                species="mouse", release=102, include="non_cta",
+                species="zebrafish", release=115, include="non_cta",
                 cta_source="pirlygenes",
             )
+
+    @pytest.mark.parametrize("species", ["dog", "canis_familiaris", "mouse", "mus_musculus"])
+    def test_dog_and_mouse_non_cta_use_oncoref_by_default(self, monkeypatch, species):
+        fake_release = MagicMock()
+        fake_release.protein_ids.return_value = []
+        monkeypatch.setattr(
+            "pyensembl.EnsemblRelease",
+            lambda release=None, species=None: fake_release,
+        )
+        ref = SelfProteome.from_ensembl(
+            species=species, release=115, include="non_cta",
+        )
+        assert ref.species == species
+        assert "non_cta+cta-oncoref-" in ref.include_label
 
     def test_protected_tissues_not_yet_implemented(self, monkeypatch):
         fake_release = MagicMock()
@@ -868,7 +882,9 @@ class TestCtaSourcesAndTiers:
         import oncoref.antigens
         from topiary.sources import _extract_gene_ids, _shared_sequence_roles
 
-        dispositions = oncoref.antigens.table("all", species="human")
+        dispositions = oncoref.antigens.table(
+            "all", species="human", include_annotations=False,
+        )
         roles = _shared_sequence_roles(dispositions)
         expected = _extract_gene_ids(
             dispositions[
@@ -881,6 +897,7 @@ class TestCtaSourcesAndTiers:
         assert canonical == expected
         assert "ENSG00000185686" in canonical  # PRAME
         assert "ENSG00000187545" in canonical  # PRAMEF10
+        assert "ENSG00000126890" in canonical  # CTAG2 (fixed in oncoref 1.67.16)
         assert canonical.isdisjoint(unsafe)
 
     @pytest.mark.pirlygenes
@@ -891,46 +908,60 @@ class TestCtaSourcesAndTiers:
         assert len(_resolve_cta_gene_ids("human", "tsarina")) > 0
 
     @pytest.mark.pirlygenes
-    @pytest.mark.parametrize("tier", [
-        "default", "filtered", "unfiltered",
-        "testis_restricted", "placental_restricted", "legacy",
-    ])
-    def test_each_tier_is_a_distinct_membership(self, tier):
+    @pytest.mark.parametrize("species", ["human", "dog", "mouse"])
+    def test_each_tier_is_a_distinct_membership(self, species):
         from topiary.self_proteome import _resolve_cta_gene_ids
 
-        selected = _resolve_cta_gene_ids("human", "oncoref", tier)
-        assert selected == _resolve_cta_gene_ids("human", "pirlygenes", tier)
-        assert selected == _resolve_cta_gene_ids("human", "tsarina", tier)
-        assert len(selected) > 0
-        if tier != "default":
-            assert selected != _resolve_cta_gene_ids("human", "oncoref")
+        default_set = _resolve_cta_gene_ids(species, "oncoref", "default")
+        assert len(default_set) > 0
+        for tier in (
+            "default", "filtered", "unfiltered",
+            "testis_restricted", "placental_restricted", "legacy",
+        ):
+            selected = _resolve_cta_gene_ids(species, "oncoref", tier)
+            assert selected == _resolve_cta_gene_ids(species, None, tier)
+            assert selected == _resolve_cta_gene_ids(species, "pirlygenes", tier)
+            assert selected == _resolve_cta_gene_ids(species, "tsarina", tier)
+            assert len(selected) > 0
+            if tier == "legacy":
+                # In oncoref >= 1.67.16, legacy converges onto oncoref.antigens default.
+                assert selected == default_set
+            elif tier != "default":
+                assert selected != default_set
 
     @pytest.mark.pirlygenes
-    def test_the_tiers_nest_the_way_their_names_claim(self):
+    @pytest.mark.parametrize("species", ["human", "dog", "mouse"])
+    def test_the_tiers_nest_the_way_their_names_claim(self, species):
         """A wider tier cannot drop a gene a narrower one counted."""
-        import oncoref.antigen_sets
         import oncoref.antigens
         from topiary.self_proteome import _resolve_cta_gene_ids
         from topiary.sources import _extract_gene_ids
 
-        def tier(name):
-            return _resolve_cta_gene_ids("human", "oncoref", name)
+        tiers = {
+            name: _resolve_cta_gene_ids(species, "oncoref", name)
+            for name in (
+                "default", "filtered", "unfiltered",
+                "testis_restricted", "placental_restricted", "legacy",
+            )
+        }
 
-        dispositions = oncoref.antigens.table("all", species="human")
+        dispositions = oncoref.antigens.table(
+            "all", species=species, include_annotations=False,
+        )
         unsafe = _extract_gene_ids(
             dispositions[dispositions["category"] == "Unsafe"]["member_gene_ids"]
         )
         all_screened = _extract_gene_ids(dispositions["member_gene_ids"])
 
-        assert tier("default") < tier("filtered") < tier("unfiltered")
-        assert tier("testis_restricted") <= tier("unfiltered")
-        assert tier("placental_restricted") <= tier("unfiltered")
-        assert tier("default").isdisjoint(unsafe)
-        assert tier("filtered").isdisjoint(unsafe)
+        assert tiers["default"] < tiers["filtered"] < tiers["unfiltered"]
+        assert tiers["testis_restricted"] <= tiers["unfiltered"]
+        assert tiers["placental_restricted"] <= tiers["unfiltered"]
+        assert tiers["default"] == set(oncoref.antigens.gene_ids("CTA", species=species))
+        assert tiers["legacy"] == tiers["default"]
+        assert tiers["default"].isdisjoint(unsafe)
+        assert tiers["filtered"].isdisjoint(unsafe)
         # Unfiltered must not dump the entire ~20k screened proteome (#649).
-        assert len(tier("unfiltered")) < len(all_screened) / 2
-        # Legacy tier stays available as an explicit opt-in.
-        assert tier("legacy") == set(oncoref.antigen_sets.gene_ids("CTA"))
+        assert len(tiers["unfiltered"]) < len(all_screened) / 2
 
     @pytest.mark.parametrize("tier", ["excluded", "never_expressed", "bananas"])
     def test_a_tier_that_is_not_a_cta_definition_is_refused(self, tier):
@@ -940,12 +971,27 @@ class TestCtaSourcesAndTiers:
         with pytest.raises(ValueError, match="Unsupported CTA tier"):
             _resolve_cta_gene_ids("human", "oncoref", tier)
 
-    @pytest.mark.parametrize("cta_source", ["oncoref", "tsarina", "pirlygenes"])
-    def test_named_sources_stay_human_only(self, cta_source):
+    @pytest.mark.parametrize(
+        "alias,canonical",
+        [
+            ("homo_sapiens", "human"),
+            ("canine", "dog"),
+            ("canis_familiaris", "dog"),
+            ("canis_lupus_familiaris", "dog"),
+            ("mus_musculus", "mouse"),
+        ],
+    )
+    def test_species_aliases_match_canonical_oncoref_catalog(self, alias, canonical):
         from topiary.self_proteome import _resolve_cta_gene_ids
 
-        with pytest.raises(ValueError, match="human-only"):
-            _resolve_cta_gene_ids("mouse", cta_source)
+        assert _resolve_cta_gene_ids(alias, None) == _resolve_cta_gene_ids(canonical, "oncoref")
+
+    @pytest.mark.parametrize("cta_source", ["oncoref", "tsarina", "pirlygenes"])
+    def test_named_sources_reject_unsupported_species(self, cta_source):
+        from topiary.self_proteome import _resolve_cta_gene_ids
+
+        with pytest.raises(ValueError, match="unavailable for species='zebrafish'"):
+            _resolve_cta_gene_ids("zebrafish", cta_source)
 
 
 class TestCtaLabel:
@@ -996,13 +1042,22 @@ class TestCtaLabel:
         assert first.startswith("non_cta+cta-sha256:") and first != second
 
 
-def _write_verified_oncoref_bundle(directory, records, *, reference_id="ensembl-human-115"):
+def _write_verified_oncoref_bundle(
+    directory,
+    records,
+    *,
+    reference_id="ensembl-human-115",
+    alphabet="AA20",
+):
     """Write a minimal, verified oncoref.sequence_bundle directory and return its bundle_id."""
     import gzip
     import json
     import re
     from oncoref import sequence_bundle as sb
 
+    segment_pattern = (
+        r"[ACDEFGHIKLMNPQRSTVWYU]+" if alphabet == "AA21" else r"[ACDEFGHIKLMNPQRSTVWY]+"
+    )
     encoded_records = []
     occ_count = 0
     for rec in records:
@@ -1014,7 +1069,7 @@ def _write_verified_oncoref_bundle(directory, records, *, reference_id="ensembl-
                 "sequence": m.group(0),
                 "sha256": sb.digest(m.group(0).encode()),
             }
-            for m in re.finditer(r"[ACDEFGHIKLMNPQRSTVWY]+", seq)
+            for m in re.finditer(segment_pattern, seq)
         ]
         occs = rec["occurrences"]
         occ_count += len(occs)
@@ -1050,6 +1105,7 @@ def _write_verified_oncoref_bundle(directory, records, *, reference_id="ensembl-
     manifest = {
         "schema": sb.SCHEMA,
         "schema_version": 1,
+        "alphabet": alphabet,
         "reference": {"reference_id": reference_id, "taxon_id": 9606, "species": "human"},
         "selection_policy_id": "test-selection-v1",
         "role_policy_id": sb.ROLE_POLICY_ID,
@@ -1226,13 +1282,125 @@ class TestOncorefSequenceBundle:
         assert ref.species == expected_species
         assert ref.reference_version.startswith(f"oncoref_bundle-{expected_species}-")
 
+    def test_from_oncoref_bundle_and_fragments_support_aa21_selenocysteine(self, tmp_path):
+        """oncoref >= 1.67 AA21 bundles retain selenocysteine (U) inside valid_segments (#726)."""
+        from topiary.sources import fragments_from_oncoref_bundle
+
+        records = [
+            {
+                "record_id": "REC_SELENO",
+                # Interrupted by X at index 4, retaining U at index 9 inside segment [5:13].
+                "sequence": "AAAAXSIINUEKL",
+                "occurrences": [
+                    {
+                        "occurrence_id": "occ-seleno-unsafe",
+                        "gene_id": "ENSG00000167468",
+                        "gene_symbol": "GPX4",
+                        "transcript_id": "ENST00000354171.12",
+                        "shared_sequence": "exclude",
+                        "direct_target_candidate": False,
+                    }
+                ],
+            },
+            {
+                "record_id": "REC_SELENO_CTA",
+                "sequence": "MKLUGVFTL",
+                "occurrences": [
+                    {
+                        "occurrence_id": "occ-seleno-cta",
+                        "gene_id": "ENSG_SELENO_CTA",
+                        "gene_symbol": "SELENO_CTA",
+                        "transcript_id": "ENST_SELENO_CTA.1",
+                        "shared_sequence": "allow",
+                        "direct_target_candidate": True,
+                    }
+                ],
+            },
+        ]
+        bundle_dir = tmp_path / "aa21_bundle"
+        bundle_id = _write_verified_oncoref_bundle(bundle_dir, records, alphabet="AA21")
+
+        ref = SelfProteome.from_oncoref_bundle(
+            bundle_dir,
+            peptide_lengths=[8],
+            expected_id=bundle_id,
+            require_current=False,
+        )
+
+        # U is kept inside the valid AA21 segment at offset 5; X is still never bridged.
+        assert "SIINUEKL" in ref._provenance
+        assert "MKLUGVFT" in ref._provenance
+        assert "AAAAXSIIN" not in ref._provenance
+        assert "AAAASIIN" not in ref._provenance
+        assert ref._provenance["SIINUEKL"] == [("ENSG00000167468", "ENST00000354171", 5)]
+
+        # Hamming exact match and 1-aa U insertion indel match both succeed.
+        exact_hamming = ref.nearest(["SIINUEKL"], metric="hamming", include_indels=False)
+        assert exact_hamming.iloc[0]["self_nearest_peptide"] == "SIINUEKL"
+        assert exact_hamming.iloc[0]["self_nearest_edit_distance"] == 0
+        assert exact_hamming.iloc[0]["self_nearest_reference_offset"] == 5
+
+        indel_u = ref.nearest(["SIINEKL"], metric="hamming", include_indels=True)
+        assert indel_u.iloc[0]["self_nearest_peptide"] == "SIINUEKL"
+        assert indel_u.iloc[0]["self_nearest_edit_distance"] == 1
+        assert indel_u.iloc[0]["self_nearest_edit_type"] == "insertion"
+
+        # BLOSUM62 encodes U cleanly using its explicit unknown-substitution policy (15).
+        blosum_out = ref.nearest(["SIINUEKL"], metric="blosum62", include_indels=False)
+        assert blosum_out.iloc[0]["self_nearest_peptide"] == "SIINUEKL"
+        assert blosum_out.iloc[0]["self_nearest_blosum_distance"] == 15
+
+        # match_candidates treats AA21 (including U) as supported, so canonical queries
+        # stay complete against an AA21 bundle and near-self U hits are never skipped.
+        matches = ref.match_candidates(
+            ["SIINUEKL", "SIINCEKL", "VVVVVVVV", "SIINFEKX"],
+            max_mismatches=1,
+        )
+        assert matches.extra["self_search"]["reference_coverage"]["8"]["n_unsupported"] == 0
+        by_query = {row.peptide: row for row in matches.df.itertuples(index=False)}
+        assert by_query["SIINUEKL"].self_search_complete is True
+        assert by_query["SIINUEKL"].self_search_status == "matched"
+        assert by_query["SIINUEKL"].self_mismatches == 0
+        assert by_query["SIINCEKL"].self_search_complete is True
+        assert by_query["SIINCEKL"].self_peptide == "SIINUEKL"
+        assert by_query["SIINCEKL"].self_mismatches == 1
+        assert by_query["VVVVVVVV"].self_search_complete is True
+        assert by_query["VVVVVVVV"].self_search_status == "no_match_in_scope"
+        # Truly ambiguous X queries remain unsupported.
+        assert by_query["SIINFEKX"].self_search_status == "unassessed"
+        assert by_query["SIINFEKX"].self_search_reason == "query_sequence_unsupported"
+
+        # fragments_from_oncoref_bundle retains U in emitted ProteinFragment sequences.
+        frags = fragments_from_oncoref_bundle(
+            bundle_dir, expected_id=bundle_id, require_current=False,
+        )
+        assert len(frags) == 1
+        assert frags[0].gene == "SELENO_CTA"
+        assert frags[0].sequence == "MKLUGVFTL"
+        assert "U" in frags[0].sequence
+
     def test_cta_gene_ids_supports_screened_non_human_dispositions_and_fails_closed_when_unassessed(self, monkeypatch):
         from types import SimpleNamespace
         import pandas as pd
         from topiary.sources import cta_gene_ids
 
-        # Packaged oncoref wheel currently has unassessed mouse rows -> fail closed.
-        with pytest.raises(ValueError, match="human-only"):
+        # Packaged oncoref >= 1.67.16 ships screened dog and mouse catalogs natively (#726).
+        dog_ctas = cta_gene_ids("oncoref", tier="default", species="dog")
+        mouse_ctas = cta_gene_ids("oncoref", tier="default", species="mouse")
+        assert len(dog_ctas) > 0 and all(g.startswith("ENSCAFG") for g in dog_ctas)
+        assert len(mouse_ctas) > 0 and all(g.startswith("ENSMUSG") for g in mouse_ctas)
+        assert cta_gene_ids("oncoref", tier="default", species="canis_familiaris") == dog_ctas
+        assert cta_gene_ids("oncoref", tier="default", species="mus_musculus") == mouse_ctas
+        assert len(cta_gene_ids("oncoref", tier="testis_restricted", species="dog")) > 0
+        assert len(cta_gene_ids("oncoref", tier="placental_restricted", species="mouse")) > 0
+
+        # Unassessed non-human dispositions still fail closed.
+        unassessed = pd.DataFrame([
+            {"category": "CTA", "gene_ids": ["ENSMUSG00000000001"]},
+        ])
+        fake_unassessed = SimpleNamespace(table=lambda group="all", *, species="human": unassessed)
+        monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_unassessed)
+        with pytest.raises(ValueError, match="unassessed"):
             cta_gene_ids("oncoref", tier="default", species="mouse")
 
         # When screened non-human dispositions are provided, cta_gene_ids resolves them cleanly.
@@ -1260,6 +1428,9 @@ class TestOncorefSequenceBundle:
         monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_mod)
         assert cta_gene_ids("oncoref", tier="default", species="mouse") == {"ENSMUSG00000000001"}
         assert cta_gene_ids("oncoref", tier="filtered", species="mouse") == {
+            "ENSMUSG00000000001", "ENSMUSG00000000002",
+        }
+        assert cta_gene_ids("oncoref", tier="unfiltered", species="mouse") == {
             "ENSMUSG00000000001", "ENSMUSG00000000002",
         }
 

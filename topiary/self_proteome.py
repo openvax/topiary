@@ -8,13 +8,12 @@ Include modes
 -------------
 - ``"all"``: no filter, whole Ensembl proteome (any pyensembl-supported
   species).
-- ``"non_cta"`` (default for human): remove cancer-testis-antigen genes.
-  oncoref is the single authority (``cta_source="oncoref"`` is the human
-  default, with ``"pirlygenes"`` and ``"tsarina"`` aliased to it), so all
-  three select the same ``oncoref.antigens`` target-selection catalog, and
-  ``cta_tier=`` chooses which membership counts as a CTA.
-  Non-human species require an explicit ``cta_source=`` set or callable —
-  oncoref's table is human-only today.
+- ``"non_cta"`` (default for human, dog, and mouse): remove cancer-testis-antigen
+  genes. oncoref is the single authority (``cta_source="oncoref"`` is the default
+  for human, dog, and mouse, with ``"pirlygenes"`` and ``"tsarina"`` aliased to
+  it), so all three select the same ``oncoref.antigens`` target-selection
+  catalog, and ``cta_tier=`` chooses which membership counts as a CTA.
+  Other species require an explicit ``cta_source=`` set or callable.
 - ``"protected_tissues"``: keep only genes expressed in named tissues
   (pirlygenes/HPA for human; user-supplied ``tissue_gene_ids=`` for
   any species).
@@ -64,7 +63,7 @@ import pandas as pd
 from .inputs import iter_fasta_records
 
 from .amino_acids import (
-    AMINO_ACIDS,
+    AA21_AMINO_ACIDS,
     blosum62_distance_matrix,
     encode_amino_acids,
 )
@@ -75,11 +74,17 @@ from .amino_acids import (
 # ---------------------------------------------------------------------------
 
 
-# Species → per-scope defaults.  Only human is populated today; other
-# species raise a clear error when asked to default rather than silently
-# returning unfiltered data.
+# Species → per-scope defaults.  oncoref ships screened CTA catalogs for human,
+# dog, and mouse; other species raise a clear error when asked to default rather
+# than silently returning unfiltered data.
 _SPECIES_DEFAULTS: Dict[str, Dict[str, str]] = {
     "human": {
+        "cta_source": "oncoref",
+    },
+    "dog": {
+        "cta_source": "oncoref",
+    },
+    "mouse": {
         "cta_source": "oncoref",
     },
 }
@@ -115,7 +120,10 @@ def _resolve_cta_gene_ids(
     default is consulted; unregistered species raise.
     """
     if cta_source is None:
-        defaults = _SPECIES_DEFAULTS.get(species, {})
+        from topiary.sources import canonical_cta_species
+
+        canonical = canonical_cta_species(species) or species
+        defaults = _SPECIES_DEFAULTS.get(canonical, {})
         cta_source = defaults.get("cta_source")
         if cta_source is None:
             raise ValueError(
@@ -377,7 +385,7 @@ class SelfProteome:
         # Try insertions
         ref_set_ins = self._reference_set(L + 1)
         for i in range(L + 1):
-            for aa in AMINO_ACIDS:
+            for aa in AA21_AMINO_ACIDS:
                 candidate = peptide[:i] + aa + peptide[i:]
                 if candidate in ref_set_ins:
                     return self._indel_row(
@@ -593,15 +601,19 @@ class SelfProteome:
         ``include`` accepts ``"all"``, ``"non_cta"``,
         ``"protected_tissues"``, or a callable ``(gene_id) -> bool``.
 
-        For ``include="non_cta"`` with ``species="human"``, the default
-        ``cta_source="pirlygenes"`` needs no configuration.  Non-human
-        species must pass ``cta_source=<set or callable>`` explicitly.
+        For ``include="non_cta"`` with ``species`` in ``("human", "dog", "mouse")``
+        (including Latin/Ensembl aliases such as ``"canis_familiaris"`` or
+        ``"mus_musculus"``), the default ``cta_source="oncoref"`` needs no
+        configuration. Other species must pass ``cta_source=<set or callable>``
+        explicitly.
 
-        ``cta_source`` also accepts ``"oncoref"``, the single authority both
-        it and ``"tsarina"`` re-export, and ``cta_tier`` selects which of
-        oncoref's memberships counts as a CTA: ``"default"`` (293 genes),
-        ``"filtered"`` (302), ``"unfiltered"`` (390),
-        ``"testis_restricted"`` (248) or ``"placental_restricted"`` (11).
+        ``cta_source`` accepts ``"oncoref"`` (the single authority that
+        compatibility aliases ``"pirlygenes"`` and ``"tsarina"`` also route to),
+        and ``cta_tier`` selects which ``oncoref.antigens`` membership counts as
+        a CTA: ``"default"`` (screened direct CTAs), ``"filtered"`` (all allowed
+        non-Unsafe entities), ``"unfiltered"`` (all non-Unsafe entities),
+        ``"testis_restricted"`` (germline CTAs), ``"placental_restricted"``
+        (placental CTAs), or ``"legacy"`` (compatibility alias for ``"default"``).
         Which tier counts as self is the caller's decision, so Topiary makes
         it explicit rather than choosing beyond the canonical default.
 
@@ -667,9 +679,11 @@ class SelfProteome:
         network access is performed; to acquire a bundle, call
         ``oncoref.sequence_bundle.ensure(download=True)`` explicitly first.
 
-        Every valid AA20 segment from ``bundle.segments(...)`` is indexed with
-        its original zero-based protein coordinates (never concatenating across
-        ``X``/``U``/stop interruptions). Each ``(gene_id, transcript_id)``
+        Every valid segment from ``bundle.segments(...)`` is indexed with its
+        original zero-based protein coordinates: ``oncoref >= 1.67`` AA21
+        bundles retain selenocysteine (``U``) inside valid segments while never
+        concatenating across ``X``/stop or other non-alphabet interruptions.
+        Each ``(gene_id, transcript_id)``
         origin retains its ``oncoref`` ``shared_sequence`` role
         (``"exclude"``, ``"review"``, or ``"allow"``) and record-level role
         (``exclude > review > allow`` precedence), so downstream
@@ -897,7 +911,10 @@ def _cta_label(species, cta_source, cta_set, cta_tier="default"):
     default, so existing default labels are unchanged in shape.
     """
     if cta_source is None:
-        cta_source = _SPECIES_DEFAULTS.get(species, {}).get("cta_source")
+        from topiary.sources import canonical_cta_species
+
+        canonical = canonical_cta_species(species) or species
+        cta_source = _SPECIES_DEFAULTS.get(canonical, {}).get("cta_source")
     from topiary.sources import _CTA_SOURCE_ALIASES, _CTA_SOURCES
     named = _CTA_SOURCE_ALIASES.keys() | _CTA_SOURCES.keys()
     if isinstance(cta_source, str) and cta_source in named:

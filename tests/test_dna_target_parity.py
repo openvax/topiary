@@ -265,6 +265,35 @@ def test_fragments_from_oncoref_bundle_supports_multispecies_policies_and_expres
     assert gated[0].provenance_of("gene_expression") == MEASURED
 
 
+def test_fragments_from_oncoref_bundle_preserves_aa21_selenocysteine():
+    bundle = _MockSequenceBundle(
+        identity="reference-aa21-test",
+        manifest={"species": "human", "alphabet": "AA21", "bundle_id": "reference-aa21-test"},
+        _records=[
+            {
+                "record_id": "ENSP00000354171",
+                "sequence": "MERRRLWGSIQSRYIUMSVWTSPRRLVELAGQS",
+                "shared_sequence": "allow",
+                "sequence_sha256": "seleno123",
+                "occurrences": [
+                    {
+                        "gene_id": "ENSG00000167468",
+                        "gene_symbol": "SELENO_CTA",
+                        "transcript_id": "ENST00000354171.12",
+                        "shared_sequence": "allow",
+                        "direct_target_candidate": True,
+                    }
+                ],
+            }
+        ],
+    )
+    frags = fragments_from_oncoref_bundle(bundle, sample_name="S1")
+    assert len(frags) == 1
+    assert frags[0].sequence == "MERRRLWGSIQSRYIUMSVWTSPRRLVELAGQS"
+    assert "U" in frags[0].sequence
+    assert frags[0].annotations["oncoref_bundle_id"] == "reference-aa21-test"
+
+
 def test_fragments_from_named_sequences_and_fasta_for_viral_targets(tmp_path):
     named = fragments_from_named_sequences(
         {"HPV16_E6": "MHQKRTAMFQDPQERPRKLPQLCTELQTTI", "HPV16_E7": "MHGDTPTLHEYMLDLQPETTDLYCYEQLND"},

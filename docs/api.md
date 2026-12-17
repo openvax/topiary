@@ -713,15 +713,15 @@ MT value.
 | `sequences_from_transcript_names(names)` | `{GENE\|TRANSCRIPT: seq}` |
 | `tissue_expressed_sequences(tissues)` | `{GENE\|TRANSCRIPT: seq}` |
 | `tissue_expressed_gene_ids(tissues)` | `set` of Ensembl gene IDs |
-| `cta_gene_ids(source, tier)` | `set` of CTA Ensembl gene IDs |
-| `cta_sequences(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False)` | CTA protein sequences, optionally gated by bulk or cohort-proxy expression |
-| `cta_fragments(release=None, *, tier="default", expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` (`source_type="cta"`) with optional attached expression and gating |
+| `cta_gene_ids(source=None, tier="default", species="human")` | `set` of CTA Ensembl gene IDs (human, dog, or mouse via OncoRef) |
+| `cta_sequences(release=None, *, species="human", tier="default", expression=None, min_expression=None, allow_cohort_proxy=False)` | CTA protein sequences, optionally gated by bulk or cohort-proxy expression |
+| `cta_fragments(release=None, *, species="human", tier="default", expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` (`source_type="cta"`) with optional attached expression and gating |
 | `fragments_from_oncoref_bundle(bundle=None, *, target_policy="direct_cta", include_roles=("allow",), expression=None, min_expression=None, allow_cohort_proxy=False, sample_name=None)` | `list[ProteinFragment]` from a verified OncoRef `SequenceBundle` across human, mouse, or canine |
 | `fragments_from_ncorf_variants(variants, catalog, *, padding_around_mutation=None, epitope_lengths=(8, 9, 10, 11), gene_expression=None, transcript_expression=None, sample_name=None)` | DNA-only `variant:ncorf_reference` `ProteinFragment`s via `varcode.predict_orf_effects` without a BAM |
 | `fragments_from_named_sequences(sequences, *, source_type="synthetic", sequence_source="direct_sequence", species=None, sample_name=None, annotations=None)` | Provenance-bearing `ProteinFragment`s from named sequences (viral panels, synthetic targets, etc.) |
 | `fragments_from_fasta(path, *, source_type="synthetic", sequence_source="fasta", species=None, sample_name=None, annotations=None)` | Provenance-bearing `ProteinFragment`s loaded from plain or gzipped protein FASTA |
 | `ensembl_genome(release=None, species="human")` | Shared genome resolver, also exported from `topiary` |
-| `non_cta_sequences()` | Non-CTA protein sequences |
+| `non_cta_sequences(release=None, *, species="human")` | Non-CTA protein sequences (human, dog, or mouse) |
 | `ensembl_proteome()` | All Ensembl proteins |
 | `available_tissues()` | List of tissue names |
 | `representative_transcript(transcripts)` | Selected representative protein transcript, or `None` if no protein is available |
@@ -740,28 +740,29 @@ requests return the requested sequences, while `ensembl_proteome()` and
 `non_cta_sequences()` and `SelfProteome`'s `include="non_cta"` scope, so they
 cannot disagree about which genes leave a self proteome.
 
-oncoref is the authority. `source="pirlygenes"` (the human default) and
-`"tsarina"` re-export oncoref's own functions — `is` identity, not a copy — so
-all three spellings select the same table, and a proteome's
-`reference_version` records the **oncoref** version rather than the shim it was
-reached through.
+[OncoRef](https://github.com/pirl-unc/oncoref) is the single authority for
+packaged CTA membership across human, dog, and mouse (including Ensembl/Latin
+aliases such as `homo_sapiens`, `canis_familiaris`, and `mus_musculus`).
+Compatibility aliases `source="pirlygenes"` and `"tsarina"` route to the same
+`oncoref.antigens` catalog, and a proteome's `reference_version` records the
+installed OncoRef version rather than the alias it was reached through.
 
 `tier=` chooses the membership, because the spread is wide enough that the
 choice belongs to the caller:
 
-| Tier | Genes | Meaning |
-|------|-------|---------|
-| `default` | 293 | oncoref's canonical CTA set |
-| `filtered` | 302 | before the audited demotions |
-| `unfiltered` | 390 | the full candidate universe |
-| `testis_restricted` | 248 | restriction subset |
-| `placental_restricted` | 11 | restriction subset |
+| Tier | Meaning |
+|------|---------|
+| `default` | Screened direct CTAs (`category == "CTA"` and `shared_sequence == "allow"`) |
+| `filtered` | All allowed non-`Unsafe` entities (`shared_sequence == "allow"`) |
+| `unfiltered` | All non-`Unsafe` entities in `oncoref.antigens` |
+| `testis_restricted` | Germline-origin CTA subset (`origin="germline"`) |
+| `placental_restricted` | Placental-origin CTA subset (`origin="placenta"`) |
+| `legacy` | Compatibility alias for `default` via `oncoref.antigens.gene_ids("CTA")` |
 
-oncoref's complements (`excluded`, `never_expressed`) and its clinical-target
-list are deliberately not accepted: passing one where a CTA definition is
-expected would exclude the wrong genes from a self proteome. Counts are from
-oncoref 1.8.194 and move with its table; the gene IDs, not the counts, are the
-contract.
+OncoRef's complements (`excluded`, `never_expressed`) and clinical-target lists
+are deliberately not accepted: passing one where a CTA definition is expected
+would exclude the wrong genes from a self proteome. Exact gene counts move with
+the installed OncoRef catalog; the tier semantics and gene IDs are the contract.
 
 ## Peptide properties
 

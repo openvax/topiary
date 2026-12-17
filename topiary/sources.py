@@ -231,13 +231,14 @@ def sequences_from_transcript_names(transcript_names, release=None, species="hum
 
 
 # ---------------------------------------------------------------------------
-# CTA / non-CTA (human only, via PirlyGenes)
+# CTA / non-CTA (human, dog, mouse via OncoRef)
 # ---------------------------------------------------------------------------
 
 
 def cta_sequences(
     release=None,
     *,
+    species="human",
     tier="default",
     expression=None,
     min_expression=None,
@@ -245,16 +246,19 @@ def cta_sequences(
 ):
     """Protein sequences from cancer-testis antigen (CTA) genes.
 
-    Human only. Resolves CTA membership via :func:`cta_gene_ids`, optionally
-    gates genes by patient bulk RNA (or explicitly opted-in OncoRef cohort
-    proxy) expression, and selects one :func:`representative_transcript` per
-    gene.
+    Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
+    require an explicit ``release``). Optionally gates genes by patient bulk
+    RNA (or explicitly opted-in OncoRef cohort proxy) expression, and selects
+    one :func:`representative_transcript` per gene.
 
     Parameters
     ----------
     release : int, optional
         Ensembl release number. Defaults as described under "Which Ensembl
-        release" in the module docstring.
+        release" in the module docstring; non-human species require one.
+    species : str, optional
+        Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
+        aliases; default ``"human"``).
     tier : str, optional
         OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
     expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
@@ -282,6 +286,7 @@ def cta_sequences(
     if expression is not None:
         fragments = cta_fragments(
             release=release,
+            species=species,
             tier=tier,
             expression=expression,
             min_expression=min_expression,
@@ -291,13 +296,21 @@ def cta_sequences(
             f"{fragment.gene}|{fragment.transcript_id}": fragment.sequence
             for fragment in fragments
         }
-    gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
-    return sequences_from_gene_ids(list(gene_ids), release=release) if gene_ids else {}
+    if species == "human":
+        gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
+        return sequences_from_gene_ids(list(gene_ids), release=release) if gene_ids else {}
+    gene_ids = cta_gene_ids(tier=tier, species=species)
+    return (
+        sequences_from_gene_ids(list(gene_ids), release=release, species=species)
+        if gene_ids
+        else {}
+    )
 
 
 def cta_fragments(
     release=None,
     *,
+    species="human",
     tier="default",
     expression=None,
     min_expression=None,
@@ -306,8 +319,9 @@ def cta_fragments(
 ):
     """Build :class:`~topiary.ProteinFragment` records for OncoRef CTA genes.
 
-    Human only. Resolves CTA membership via :func:`cta_gene_ids` and selects
-    one :func:`representative_transcript` per gene. When ``expression`` is
+    Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
+    require an explicit ``release``) and selects one
+    :func:`representative_transcript` per gene. When ``expression`` is
     provided, attaches whole-gene expression and provenance via
     :func:`~topiary.rna.attach_expression_to_fragments`, and optionally filters
     to fragments meeting ``gene_expression >= min_expression``.
@@ -316,7 +330,10 @@ def cta_fragments(
     ----------
     release : int, optional
         Ensembl release number. Defaults as described under "Which Ensembl
-        release" in the module docstring.
+        release" in the module docstring; non-human species require one.
+    species : str, optional
+        Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
+        aliases; default ``"human"``).
     tier : str, optional
         OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
     expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
@@ -358,10 +375,14 @@ def cta_fragments(
             "allow_cohort_proxy=True; cohort medians are not patient RNA measurements."
         )
 
-    gene_ids = sorted(cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier))
+    if species == "human":
+        raw_gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
+    else:
+        raw_gene_ids = cta_gene_ids(tier=tier, species=species)
+    gene_ids = sorted(raw_gene_ids)
     if not gene_ids:
         return []
-    genome = ensembl_genome(release, "human")
+    genome = ensembl_genome(release, species)
 
     fragments: list[ProteinFragment] = []
     for gene_id in gene_ids:
@@ -707,24 +728,28 @@ def fragments_from_fasta(
 
 
 
-def non_cta_sequences(release=None):
+def non_cta_sequences(release=None, *, species="human"):
     """Protein sequences from all non-CTA genes.
 
-    Human only. Useful as an exclusion source — peptides from non-CTA
-    proteins are likely presented on normal tissues.
+    Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
+    require an explicit ``release``). Useful as an exclusion source — peptides
+    from non-CTA proteins are likely presented on normal tissues.
 
     Parameters
     ----------
     release : int, optional
         Ensembl release number. Defaults as described under "Which Ensembl
-        release" in the module docstring.
+        release" in the module docstring; non-human species require one.
+    species : str, optional
+        Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
+        aliases; default ``"human"``).
 
     Returns
     -------
     dict : protein_id -> amino acid sequence
     """
-    cta_ids = cta_gene_ids()
-    genome = ensembl_genome(release, "human")
+    cta_ids = cta_gene_ids() if species == "human" else cta_gene_ids(species=species)
+    genome = ensembl_genome(release, species)
     sequences = {}
     for protein_id in genome.protein_ids():
         try:
@@ -924,6 +949,47 @@ def _check_pirlygenes(*required_callables):
     )
 
 
+ONCOREF_CTA_SPECIES = ("human", "dog", "mouse")
+_ONCOREF_SPECIES_ALIASES = {
+    "human": "human",
+    "homo_sapiens": "human",
+    "homo sapiens": "human",
+    "mouse": "mouse",
+    "mus_musculus": "mouse",
+    "mus musculus": "mouse",
+    "dog": "dog",
+    "canine": "dog",
+    "canis_familiaris": "dog",
+    "canis familiaris": "dog",
+    "canis_lupus_familiaris": "dog",
+    "canis lupus familiaris": "dog",
+}
+
+
+def canonical_cta_species(species: str) -> str | None:
+    """Return the canonical packaged OncoRef CTA species name or ``None``.
+
+    Normalizes common, Latin, and ``pyensembl.normalize_species_name``
+    spellings for human, dog, and mouse (including ``"canis_familiaris"``,
+    tracked upstream in ``pirl-unc/oncoref#917``).
+
+    Parameters
+    ----------
+    species : str
+        Species name or alias (for example ``"human"``, ``"dog"``,
+        ``"canis_familiaris"``, ``"mouse"``, or ``"mus_musculus"``).
+
+    Returns
+    -------
+    str or None
+        ``"human"``, ``"dog"``, or ``"mouse"`` when supported by OncoRef's
+        packaged CTA catalogs, otherwise ``None``.
+    """
+    if not isinstance(species, str):
+        return None
+    return _ONCOREF_SPECIES_ALIASES.get(species.strip().lower())
+
+
 # oncoref is the single authority for cancer-testis antigen membership.
 # ``"pirlygenes"`` and ``"tsarina"`` are retained as compatibility aliases
 # pointing to ``"oncoref"`` so every spelling resolves through the same
@@ -947,7 +1013,7 @@ CTA_TIERS = {
     "unfiltered": "unfiltered_gene_ids",                       # all non-Unsafe entities in oncoref.antigens
     "testis_restricted": "testis_restricted_gene_ids",         # oncoref.antigens.gene_ids("CTA", origin="germline")
     "placental_restricted": "placental_restricted_gene_ids",   # oncoref.antigens.gene_ids("CTA", origin="placenta")
-    "legacy": "legacy_antigen_set",                            # opt-in historical oncoref.antigen_sets CTA set
+    "legacy": "legacy_antigen_set",                            # compatibility alias -> oncoref.antigens.gene_ids("CTA")
 }
 
 
@@ -1001,6 +1067,30 @@ def _shared_sequence_roles(table):
     return roles
 
 
+def _load_oncoref_dispositions(antigens, oncoref_species: str, requested_species: str):
+    """Load packaged OncoRef dispositions without unused annotation joins when supported."""
+    import inspect
+
+    kwargs: dict[str, object] = {"species": oncoref_species}
+    try:
+        params = inspect.signature(antigens.table).parameters
+        if "include_annotations" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            kwargs["include_annotations"] = False
+    except (TypeError, ValueError):
+        pass
+    try:
+        return antigens.table("all", **kwargs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Packaged oncoref cancer-testis antigen lists are unavailable "
+            f"for species={requested_species!r} (supported packaged species: "
+            f"{', '.join(ONCOREF_CTA_SPECIES)}). Pass a species-appropriate "
+            f"set/callable or use SelfProteome.from_oncoref_bundle(...)."
+        ) from exc
+
+
 def cta_gene_ids(source=None, tier="default", species="human"):
     """The Ensembl gene IDs that count as cancer-testis antigens.
 
@@ -1012,9 +1102,9 @@ def cta_gene_ids(source=None, tier="default", species="human"):
     Parameters
     ----------
     source : str, optional
-        ``"oncoref"`` (the human default and single authority), or its
-        compatibility aliases ``"pirlygenes"`` and ``"tsarina"``. All three
-        select the same table.
+        ``"oncoref"`` (the default and single authority), or its compatibility
+        aliases ``"pirlygenes"`` and ``"tsarina"``. All three select the same
+        ``oncoref.antigens`` catalog.
     tier : str
         Which membership counts as a CTA:
 
@@ -1027,12 +1117,17 @@ def cta_gene_ids(source=None, tier="default", species="human"):
         - ``"unfiltered"``: All non-``Unsafe`` entities in ``oncoref.antigens``.
         - ``"testis_restricted"`` / ``"placental_restricted"``: OncoRef's
           germline and placental CTA origin subsets.
-        - ``"legacy"``: Opt-in historical ``oncoref.antigen_sets.gene_ids("CTA")``.
+        - ``"legacy"``: Compatibility alias resolving through
+          ``oncoref.antigens.gene_ids("CTA", species=...)`` (equivalent to
+          ``"default"`` on ``oncoref >= 1.67.16`` without depending on
+          ``oncoref.antigen_sets``).
 
         See :data:`CTA_TIERS`.
     species : str
-        Only ``"human"`` has a table today; anything else raises rather than
-        returning a human list for another species.
+        Packaged screened catalogs exist for ``"human"``, ``"dog"``, and
+        ``"mouse"`` (including Ensembl/Latin aliases). Unsupported or
+        unassessed species raise rather than silently returning another
+        species' list.
 
     Returns
     -------
@@ -1058,41 +1153,27 @@ def cta_gene_ids(source=None, tier="default", species="human"):
             f"{', '.join(map(repr, sorted(CTA_TIERS)))}."
         )
     if source == "oncoref":
-        if tier in ("default", "filtered", "unfiltered"):
+        oncoref_species = canonical_cta_species(species) or species
+        if tier in ("default", "filtered", "unfiltered", "legacy"):
             antigens = require_dependency(
                 "oncoref.antigens",
                 feature="cancer-testis antigen gene lists",
                 required_callables=("table",),
             )
-            if species == "human":
-                dispositions = antigens.table("all", species="human")
-            elif tier in ("default", "filtered"):
-                try:
-                    dispositions = antigens.table("all", species=species)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"Packaged cancer-testis antigen lists are human-only or unavailable "
-                        f"for species={species!r}. Pass a species-appropriate set/callable "
-                        f"or use SelfProteome.from_oncoref_bundle(...)."
-                    ) from exc
-                has_screened = (
-                    "assessment_status" in dispositions.columns
-                    and bool((dispositions["assessment_status"] == "screened").any())
-                )
-                if not has_screened:
-                    raise ValueError(
-                        f"Packaged oncoref cancer-testis antigen lists are currently human-only "
-                        f"(species={species!r} rows are unassessed in the installed wheel). "
-                        f"Use SelfProteome.from_oncoref_bundle(...) with a verified species "
-                        f"bundle or pass an explicit cta_source set/callable."
-                    )
-            else:
+            dispositions = _load_oncoref_dispositions(antigens, oncoref_species, species)
+            has_screened = (
+                "assessment_status" in dispositions.columns
+                and bool((dispositions["assessment_status"] == "screened").any())
+            )
+            if not has_screened:
                 raise ValueError(
-                    f"cancer-testis antigen tier {tier!r} is human-only; got "
-                    f"species={species!r}. Pass a species-appropriate set or callable."
+                    f"Packaged oncoref cancer-testis antigen lists for "
+                    f"species={species!r} are unassessed in the installed wheel. "
+                    f"Use SelfProteome.from_oncoref_bundle(...) with a verified "
+                    f"species bundle or pass an explicit cta_source set/callable."
                 )
             roles = _shared_sequence_roles(dispositions)
-            if tier == "default":
+            if tier in ("default", "legacy"):
                 selected = dispositions[
                     (dispositions["category"] == "CTA") & (roles == "allow")
                 ]
@@ -1102,11 +1183,6 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 return _extract_gene_ids(_gene_id_series(selected))
             non_unsafe = dispositions[dispositions["category"] != "Unsafe"]
             return _extract_gene_ids(_gene_id_series(non_unsafe))
-        if species != "human":
-            raise ValueError(
-                f"cancer-testis antigen lists for tier={tier!r} are human-only; got "
-                f"species={species!r}. Pass a species-appropriate set or callable."
-            )
         if tier in ("testis_restricted", "placental_restricted"):
             antigens = require_dependency(
                 "oncoref.antigens",
@@ -1114,12 +1190,16 @@ def cta_gene_ids(source=None, tier="default", species="human"):
                 required_callables=("gene_ids",),
             )
             origin = "germline" if tier == "testis_restricted" else "placenta"
-            return {str(g) for g in antigens.gene_ids("CTA", species=species, origin=origin)}
-        if tier == "legacy":
-            antigen_sets = require_dependency(
-                "oncoref.antigen_sets",
-                feature="cancer-testis antigen gene lists",
-                required_callables=("gene_ids",),
-            )
-            return {str(g) for g in antigen_sets.gene_ids("CTA")}
+            try:
+                raw_ids = antigens.gene_ids(
+                    "CTA", species=oncoref_species, origin=origin
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Packaged oncoref cancer-testis antigen lists for "
+                    f"tier={tier!r} are unavailable for species={species!r} "
+                    f"(supported packaged species: {', '.join(ONCOREF_CTA_SPECIES)}). "
+                    f"Pass a species-appropriate set or callable."
+                ) from exc
+            return {str(g) for g in raw_ids}
     raise ValueError(f"Unsupported CTA source: {source!r}.")
