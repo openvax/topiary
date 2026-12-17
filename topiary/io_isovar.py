@@ -64,6 +64,8 @@ def _extend_rna_sequence_from_predicted_effect(
     start: Optional[int],
     end: Optional[int],
     min_flank_aa: int,
+    *,
+    predicted_effect=None,
 ):
     """Extend a truncated RNA-assembled SNV/indel window from ``predicted_effect``.
 
@@ -80,7 +82,8 @@ def _extend_rna_sequence_from_predicted_effect(
     if start >= min_flank_aa and right_flank >= min_flank_aa:
         return None
 
-    predicted_effect = getattr(isovar_result, "predicted_effect", None)
+    if predicted_effect is None:
+        predicted_effect = getattr(isovar_result, "predicted_effect", None)
     if predicted_effect is None:
         return None
     mut_prot = getattr(predicted_effect, "mutant_protein_sequence", None)
@@ -369,7 +372,12 @@ def _fragment_from_extracted(
 
     if min_flank_aa is not None and not extracted["is_sv_rna"]:
         extended = _extend_rna_sequence_from_predicted_effect(
-            isovar_result, amino_acids, start, end, min_flank_aa
+            isovar_result,
+            amino_acids,
+            start,
+            end,
+            min_flank_aa,
+            predicted_effect=extracted.get("_resolved_effect"),
         )
         if extended is not None:
             rna_assembled_sequence = amino_acids
@@ -437,6 +445,63 @@ def _fragment_from_extracted(
     )
 
 
+def fragments_from_isovar_result(
+    isovar_result,
+    *,
+    gene_expression=None,
+    transcript_expression=None,
+    min_flank_aa: Optional[int] = None,
+    reference_fallback: str = "never",
+    min_rna_alt_reads: int = 1,
+    fallback_padding_around_mutation: Optional[int] = None,
+) -> list[ProteinFragment]:
+    """Build :class:`ProteinFragment` objects for one ``isovar.IsovarResult``.
+
+    Emits one fragment per distinct expressed coding reading frame returned by
+    Isovar (``isovar_result.distinct_reading_frame_protein_sequences`` when
+    present, falling back to ``top_protein_sequence``). For single-frame loci
+    this returns at most one fragment, matching :func:`fragment_from_isovar_result`;
+    for dual-reading-frame loci such as ``CDKN2A`` (``p16INK4a`` / ``p14ARF``),
+    both expressed reading frames are emitted with frame-consistent transcript
+    and effect annotations.
+    """
+    _validate_reference_fallback(reference_fallback)
+    proteins = _distinct_isovar_proteins(isovar_result)
+    if len(proteins) <= 1:
+        fragment = fragment_from_isovar_result(
+            isovar_result,
+            gene_expression=gene_expression,
+            transcript_expression=transcript_expression,
+            min_flank_aa=min_flank_aa,
+            reference_fallback=reference_fallback,
+            min_rna_alt_reads=min_rna_alt_reads,
+            fallback_padding_around_mutation=fallback_padding_around_mutation,
+        )
+        return [fragment] if fragment is not None else []
+
+    fragments: list[ProteinFragment] = []
+    seen: set[tuple[str, str]] = set()
+    for protein in proteins:
+        extracted = _extract_isovar_result(isovar_result, protein=protein)
+        fragment = _fragment_from_extracted(
+            isovar_result,
+            extracted,
+            gene_expression=gene_expression,
+            transcript_expression=transcript_expression,
+            min_flank_aa=min_flank_aa,
+            reference_fallback="never",
+            min_rna_alt_reads=min_rna_alt_reads,
+            fallback_padding_around_mutation=fallback_padding_around_mutation,
+        )
+        if fragment is None:
+            continue
+        key = (fragment.fragment_id, fragment.sequence)
+        if key not in seen:
+            seen.add(key)
+            fragments.append(fragment)
+    return fragments
+
+
 def fragments_from_isovar_results(
     isovar_results,
     *,
@@ -454,15 +519,15 @@ def fragments_from_isovar_results(
     _validate_reference_fallback(reference_fallback)
     fragments = []
     for result in isovar_results:
-        fragment = fragment_from_isovar_result(
-            result,
-            min_flank_aa=min_flank_aa,
-            reference_fallback=reference_fallback,
-            min_rna_alt_reads=min_rna_alt_reads,
-            fallback_padding_around_mutation=fallback_padding_around_mutation,
+        fragments.extend(
+            fragments_from_isovar_result(
+                result,
+                min_flank_aa=min_flank_aa,
+                reference_fallback=reference_fallback,
+                min_rna_alt_reads=min_rna_alt_reads,
+                fallback_padding_around_mutation=fallback_padding_around_mutation,
+            )
         )
-        if fragment is not None:
-            fragments.append(fragment)
     return fragments
 
 
@@ -806,7 +871,62 @@ def _extract_germline_sequence(
     return None
 
 
-def _extract_isovar_result(result):
+def _distinct_isovar_proteins(result) -> list:
+    """Return one top-ranked ProteinSequence per distinct expressed reading frame."""
+    distinct = getattr(result, "distinct_reading_frame_protein_sequences", None)
+    if distinct is not None:
+        return [p for p in distinct if p is not None]
+    top = getattr(result, "top_protein_sequence", None)
+    return [top] if top is not None else []
+
+
+def _resolve_effect_for_protein(result, protein):
+    """Return a reading-frame-matched Varcode effect for *protein* when available."""
+    effect = getattr(result, "predicted_effect", None)
+    if protein is None:
+        return effect
+    protein_txs = tuple(getattr(protein, "transcripts", ()) or ())
+    if not protein_txs:
+        return effect
+    protein_tx_ids = {getattr(tx, "id", None) for tx in protein_txs} - {None}
+    effect_tx_id = getattr(getattr(effect, "transcript", None), "id", None)
+    if effect_tx_id is not None and effect_tx_id in protein_tx_ids:
+        return effect
+    sequence = getattr(protein, "amino_acids", None) or ""
+    mut_prot = getattr(effect, "mutant_protein_sequence", None)
+    if (
+        effect is not None
+        and isinstance(mut_prot, str)
+        and sequence
+        and sequence in mut_prot
+    ):
+        return effect
+    variant = getattr(result, "variant", None)
+    effect_on_transcript = getattr(variant, "effect_on_transcript", None)
+    if not callable(effect_on_transcript):
+        return effect
+    tx_effects = []
+    for tx in protein_txs:
+        try:
+            tx_effect = effect_on_transcript(tx)
+        except Exception:
+            continue
+        if tx_effect is not None:
+            tx_effects.append(tx_effect)
+    if not tx_effects:
+        return effect
+    try:
+        from varcode import EffectCollection
+
+        resolved = EffectCollection(tx_effects).top_priority_effect()
+        if resolved is not None:
+            return resolved
+    except Exception:
+        pass
+    return tx_effects[0]
+
+
+def _extract_isovar_result(result, *, protein=None):
     """Everything topiary reads from one result, read one way.
 
     The single reader behind :func:`describe_isovar_result` and
@@ -828,8 +948,11 @@ def _extract_isovar_result(result):
     outcomes; NaN and ``None`` are unknown, and anything else, such as the
     string ``"False"``, raises rather than being read by its truthiness.
     """
-    protein = getattr(result, "top_protein_sequence", None)
-    effect = getattr(result, "predicted_effect", None)
+    top_protein = getattr(result, "top_protein_sequence", None)
+    is_alternate_protein = protein is not None and protein is not top_protein
+    if protein is None:
+        protein = top_protein
+    effect = _resolve_effect_for_protein(result, protein)
     sequence = getattr(protein, "amino_acids", None) or None
     start = getattr(protein, "mutation_start_idx", None)
     end = getattr(protein, "mutation_end_idx", None)
@@ -850,20 +973,56 @@ def _extract_isovar_result(result):
         # Isovar's own rule: a result passes when every recorded filter did.
         outcomes = [_disposition(value, name) for name, value in filters.items()]
         passing = None if None in outcomes else all(outcomes)
-    phased_germline = _extract_variant_descriptions(
-        getattr(result, "germline_variants_in_top_protein_sequence", None)
-        if sequence is not None else None
-    )
-    phased_co_somatic = _extract_variant_descriptions(
-        getattr(result, "co_somatic_variants_in_top_protein_sequence", None)
-        if sequence is not None else None
-    )
-    unexplained_edits = (
-        _as_count(getattr(result, "num_unexplained_edits_in_top_protein_sequence", None))
-        if sequence is not None else None
-    )
+    if is_alternate_protein:
+        germline_raw = (
+            [
+                edit.variant
+                for edit in (getattr(protein, "known_germline_transcript_edits", ()) or ())
+                if getattr(edit, "variant", None) is not None
+            ]
+            if sequence is not None
+            else None
+        )
+        co_somatic_raw = (
+            [
+                edit.variant
+                for edit in (getattr(protein, "known_somatic_transcript_edits", ()) or ())
+                if getattr(edit, "variant", None) is not None
+                and edit.variant != getattr(result, "variant", None)
+            ]
+            if sequence is not None
+            else None
+        )
+        unexplained_raw = (
+            len(getattr(protein, "unexplained_transcript_edits", ()) or ())
+            if sequence is not None
+            else None
+        )
+    else:
+        germline_raw = (
+            getattr(result, "germline_variants_in_top_protein_sequence", None)
+            if sequence is not None
+            else None
+        )
+        co_somatic_raw = (
+            getattr(result, "co_somatic_variants_in_top_protein_sequence", None)
+            if sequence is not None
+            else None
+        )
+        unexplained_raw = (
+            getattr(result, "num_unexplained_edits_in_top_protein_sequence", None)
+            if sequence is not None
+            else None
+        )
+    phased_germline = _extract_variant_descriptions(germline_raw)
+    phased_co_somatic = _extract_variant_descriptions(co_somatic_raw)
+    unexplained_edits = _as_count(unexplained_raw)
     protein_completeness = _extract_protein_completeness(protein)
-    germline_sequence = _extract_germline_sequence(result, sequence, effect, phased_germline)
+    germline_sequence = (
+        None
+        if is_alternate_protein
+        else _extract_germline_sequence(result, sequence, effect, phased_germline)
+    )
     nc_orf_result = getattr(result, "nc_orf_result", None)
     nc_orf_status = (
         str(nc_orf_result.get("status"))
@@ -971,6 +1130,7 @@ def _extract_isovar_result(result):
         sv_limitations=sv_limitations,
         filter_values=filters,
         passes_all_filters=passing,
+        _resolved_effect=effect,
     )
 
 
@@ -1757,16 +1917,31 @@ def fragments_from_variants(
         rna_alt_enabled = reference_fallback in ("rna_alt", "always")
         fallback_pad = max(padding_around_mutation, int(min_flank_aa or 0))
         if not require_passing_filters or extracted["passes_all_filters"] is True:
-            fragment = _fragment_from_extracted(
-                result, extracted,
-                gene_expression=gene_expr,
-                transcript_expression=None,
-                min_flank_aa=min_flank_aa,
-                reference_fallback="rna_alt" if rna_alt_enabled else "never",
-                min_rna_alt_reads=min_rna_alt_reads,
-                fallback_padding_around_mutation=fallback_pad,
-            )
-            if fragment is not None:
+            distinct_proteins = _distinct_isovar_proteins(result)
+            if len(distinct_proteins) <= 1:
+                result_fragments = []
+                fragment = _fragment_from_extracted(
+                    result, extracted,
+                    gene_expression=gene_expr,
+                    transcript_expression=None,
+                    min_flank_aa=min_flank_aa,
+                    reference_fallback="rna_alt" if rna_alt_enabled else "never",
+                    min_rna_alt_reads=min_rna_alt_reads,
+                    fallback_padding_around_mutation=fallback_pad,
+                )
+                if fragment is not None:
+                    result_fragments.append(fragment)
+            else:
+                result_fragments = fragments_from_isovar_result(
+                    result,
+                    gene_expression=gene_expr,
+                    transcript_expression=None,
+                    min_flank_aa=min_flank_aa,
+                    reference_fallback="never",
+                    min_rna_alt_reads=min_rna_alt_reads,
+                    fallback_padding_around_mutation=fallback_pad,
+                )
+            for fragment in result_fragments:
                 fragment.annotations.update(reconstruction_annotations)
                 fragments.append(fragment)
                 emitted_any = True
