@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.14.0"
+__version__ = "6.15.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -266,6 +266,7 @@ if TYPE_CHECKING:
         REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
         describe_isovar_result as describe_isovar_result,
         fragment_from_isovar_result as fragment_from_isovar_result,
+        fragments_from_isovar_result as fragments_from_isovar_result,
         fragment_from_rna_candidate as fragment_from_rna_candidate,
         fragments_from_isovar as fragments_from_isovar,
         fragments_from_isovar_results as fragments_from_isovar_results,
@@ -621,6 +622,7 @@ LAZY_EXPORTS = {
     'SEMANTIC_CORE': ('.protein_fragment', 'SEMANTIC_CORE'),
     'fragments_from_dataframe': ('.protein_fragment', 'fragments_from_dataframe'),
     'fragment_from_isovar_result': ('.io_isovar', 'fragment_from_isovar_result'),
+    'fragments_from_isovar_result': ('.io_isovar', 'fragments_from_isovar_result'),
     'fragment_from_rna_candidate': ('.io_isovar', 'fragment_from_rna_candidate'),
     'fragments_from_isovar': ('.io_isovar', 'fragments_from_isovar'),
     'reconstruct_isovar_fragments': ('.io_isovar', 'reconstruct_isovar_fragments'),
