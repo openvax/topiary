@@ -556,3 +556,46 @@ def test_fragments_from_variants_auto_partitions_structural_variants(monkeypatch
 
     with pytest.raises(ValueError, match="either inside variants or as a separate sv_variants path"):
         fragments_from_variants(mixed, alignment_file=object(), sv_variants="extra_sv.vcf")
+
+
+def test_fragments_from_variants_partitions_varcode_14_9_oriented_tra_and_seq_ins(monkeypatch):
+    """Varcode 14.9+ CT/STRANDS-oriented TRA and sequence-resolved INS partition cleanly into sv_variants."""
+    from types import SimpleNamespace
+
+    from varcode import StructuralVariant, Variant, VariantCollection
+
+    import topiary.io_isovar
+
+    small = Variant("7", 140753336, "A", "T", genome=None)
+    tra = StructuralVariant(
+        contig="3",
+        start=75643343,
+        end=75643343,
+        sv_type="BND",
+        alt="<TRA>",
+        mate_contig="8",
+        mate_start=98590122,
+        info={"connection_type": "3to5", "strands": "+-"},
+        genome=None,
+    )
+    ins = StructuralVariant(
+        contig="1",
+        start=100000,
+        end=100000,
+        sv_type="INS",
+        alt_assembly="GCTAGCTAGCTAGCTAGCTA",
+        genome=None,
+    )
+    mixed = VariantCollection([small, tra, ins])
+
+    captured = {}
+    fake_isovar = SimpleNamespace(
+        __version__="2.4.0",
+        ProteinSequenceCreator=lambda **kw: SimpleNamespace(**kw),
+        run_isovar=lambda **kw: (captured.update(kw) or []),
+    )
+    monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
+
+    assert fragments_from_variants(mixed, alignment_file=object()) == []
+    assert list(captured["variants"]) == [small]
+    assert list(captured["sv_variants"]) == [ins, tra]
