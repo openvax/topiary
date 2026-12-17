@@ -272,37 +272,41 @@ Three construction modes:
 | `include=` | Behavior | Configuration |
 |---|---|---|
 | `"all"` | Whole proteome, no filter | — |
-| `"non_cta"` (default for human Ensembl) | Remove CTA genes | `cta_source="pirlygenes"` default; set / callable accepted |
+| `"non_cta"` (default for human, dog, and mouse Ensembl) | Remove CTA genes | `cta_source="oncoref"` default for human, dog, and mouse; set / callable accepted for any species |
 | `"protected_tissues"` | Keep only genes expressed in named tissues | `tissues=[…]`, `min_tissue_ntpm=…` for human HPA data; or explicit `tissue_gene_ids={…}` for any species |
 | callable | Arbitrary `gene_id → bool` filter | — |
 
 Tissue expression selects the reference genes; it is not evidence of peptide
 presentation. Supply presentation observations separately when available.
 
-**Human users** get zero-config `include="non_cta"` via pirlygenes:
+**Human, dog, and mouse users** get zero-config `include="non_cta"` via
+[OncoRef](https://github.com/pirl-unc/oncoref) (non-human species still require
+an explicit Ensembl `release=`):
 
 ```python
 ref = SelfProteome.from_ensembl(species="human", release=115)
+mouse_ref = SelfProteome.from_ensembl(species="mouse", release=115)
+dog_ref = SelfProteome.from_ensembl(species="dog", release=115)
 ```
 
-**Non-human users** must name a `release=` — only human has a default — and
-either use `include="all"` or supply their own CTA source, because oncoref's
-CTA membership is human-only today:
+**Other species** without a packaged OncoRef CTA catalog must name a `release=`
+and either use `include="all"` or supply an explicit CTA source:
 
 ```python
-ref = SelfProteome.from_ensembl(species="mouse", release=102, include="all")
+ref = SelfProteome.from_ensembl(species="rat", release=115, include="all")
 
 # Or with a custom CTA list:
 ref = SelfProteome.from_ensembl(
-    species="mouse",
-    release=102,
+    species="rat",
+    release=115,
     include="non_cta",
-    cta_source={"ENSMUSG00000031691", "ENSMUSG00000079641"},
+    cta_source={"ENSRNOG00000000001", "ENSRNOG00000000002"},
 )
 ```
 
-A non-human `include="non_cta"` call without `cta_source=` raises at
-construction — silent unfiltered results would misstate the reference scope.
+Calling `include="non_cta"` without `cta_source=` for a species without a
+packaged catalog raises at construction — silent unfiltered results would
+misstate the reference scope.
 
 ## Non-Ensembl sources
 

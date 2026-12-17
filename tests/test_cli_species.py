@@ -96,9 +96,10 @@ def test_cta_can_be_human_with_a_mouse_background(monkeypatch):
     "extra,message",
     [
         (["--gene-names", "Trp53", "--species", "mouse"], "--ensembl-release"),
+        (["--cta", "--species", "mouse"], "--ensembl-release"),
         (
-            ["--cta", "--species", "mouse", "--ensembl-release", "102"],
-            "--cta.*human-only",
+            ["--cta", "--species", "rat", "--ensembl-release", "115"],
+            "--cta.*OncoRef CTA membership",
         ),
         (["--gene-names", "TP53", "--genome", "GRCm38:102"], "Direct sequence inputs"),
         (["--gene-names", "TP53", "--exclude-species", "mouse"], "require a built-in"),
@@ -120,18 +121,42 @@ def test_invalid_species_requests_fail_before_loading_a_model(
         cli.predict_epitopes_from_args(prediction_args(*extra))
 
 
-@pytest.mark.parametrize("flag", ["--exclude-non-cta", "--exclude-tissues"])
-def test_human_only_backgrounds_check_reference_not_antigen_species(monkeypatch, flag):
-    calls = install_species_sources(monkeypatch)
-    reference_calls = []
+@pytest.mark.parametrize("species_flag,expected_species", [("mouse", MOUSE), ("dog", "canis_familiaris")])
+def test_cta_and_exclude_non_cta_accept_mouse_and_dog_with_release(
+    monkeypatch, species_flag, expected_species
+):
+    cta_calls = []
+    non_cta_calls = []
 
-    def human_reference(*args, **kwargs):
-        reference_calls.append(kwargs)
-        return {"normal": PEPTIDES[HUMAN]}
+    def fake_cta(*, release, species="homo_sapiens"):
+        cta_calls.append((species, release))
+        return {"cta": PEPTIDES[MOUSE], "control": CONTROL}
 
-    monkeypatch.setattr(cli, "non_cta_sequences", human_reference)
-    monkeypatch.setattr(cli, "tissue_expressed_sequences", human_reference)
-    flags = [flag, "lung"] if flag == "--exclude-tissues" else [flag]
+    def fake_non_cta(*, release, species="homo_sapiens"):
+        non_cta_calls.append((species, release))
+        return {"normal": PEPTIDES[MOUSE]}
+
+    monkeypatch.setattr(cli, "cta_sequences", fake_cta)
+    monkeypatch.setattr(cli, "non_cta_sequences", fake_non_cta)
+    args = prediction_args(
+        "--cta",
+        "--species",
+        species_flag,
+        "--ensembl-release",
+        "115",
+        "--exclude-non-cta",
+    )
+    result = cli.predict_epitopes_from_args(args)
+    assert result.peptide.tolist() == [CONTROL]
+    assert cta_calls == [(expected_species, 115)]
+    assert non_cta_calls == [(expected_species, 115)]
+
+
+def test_exclude_non_cta_rejects_unsupported_species_before_loading(monkeypatch):
+    install_species_sources(monkeypatch)
+    monkeypatch.setattr(
+        cli, "non_cta_sequences", lambda *a, **k: pytest.fail("must not run for rat")
+    )
     args = prediction_args(
         "--gene-names",
         "Trp53",
@@ -139,7 +164,34 @@ def test_human_only_backgrounds_check_reference_not_antigen_species(monkeypatch,
         "mouse",
         "--ensembl-release",
         "102",
-        *flags,
+        "--exclude-non-cta",
+        "--exclude-species",
+        "rat",
+        "--exclude-ensembl-release",
+        "115",
+    )
+    with pytest.raises(ValueError, match="OncoRef CTA membership"):
+        cli.predict_epitopes_from_args(args)
+
+
+def test_human_only_tissue_background_checks_reference_not_antigen_species(monkeypatch):
+    calls = install_species_sources(monkeypatch)
+    reference_calls = []
+
+    def human_reference(*args, **kwargs):
+        reference_calls.append(kwargs)
+        return {"normal": PEPTIDES[HUMAN]}
+
+    monkeypatch.setattr(cli, "tissue_expressed_sequences", human_reference)
+    args = prediction_args(
+        "--gene-names",
+        "Trp53",
+        "--species",
+        "mouse",
+        "--ensembl-release",
+        "102",
+        "--exclude-tissues",
+        "lung",
     )
     with pytest.raises(ValueError, match="human-only"):
         cli.predict_epitopes_from_args(args)

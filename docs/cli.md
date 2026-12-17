@@ -208,10 +208,13 @@ excludes matches to the union. Run separate comparisons if you need separate
 human and mouse results. Exclusions are sequence matching, not a simulation of
 host antigen processing or transplant immunity.
 
-`--cta` is human-only in the **antigen-source** context. `--exclude-non-cta` and
-`--exclude-tissues` are human-only in the **background** context. Human CTA
-antigens with a mouse background are valid; requesting mouse CTA membership or
-applying the human tissue-expression table as mouse data gives an error.
+`--cta` (in the **antigen-source** context) and `--exclude-non-cta` (in the
+**background** context) use packaged [OncoRef](https://github.com/pirl-unc/oncoref)
+CTA catalogs and support human, dog, and mouse (non-human species require an
+explicit `--ensembl-release` or `--exclude-ensembl-release`). `--exclude-tissues`
+remains human-only in the **background** context. Requesting CTA membership for
+an unsupported species or applying the human tissue-expression table to a
+non-human species gives an error.
 
 Before 5.112, built-in exclusions defaulted to human even for mouse variants.
 They now follow the actual input annotation. To request a different reference

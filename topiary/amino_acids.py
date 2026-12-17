@@ -13,6 +13,7 @@ import numpy as np
 # residues are distinguished by the encoding but use Topiary's unknown-distance
 # policy because BLOSUM62 does not provide substitution evidence for them.
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
+AA21_AMINO_ACIDS = AMINO_ACIDS + "U"
 BLOSUM62_AMINO_ACIDS = AMINO_ACIDS + "BJZ"
 ENCODED_AMINO_ACIDS = BLOSUM62_AMINO_ACIDS + "OUX*"
 AMINO_ACID_INDEX = MappingProxyType({
@@ -164,6 +165,7 @@ def encode_amino_acids(sequences, length):
 
 
 __all__ = [
+    "AA21_AMINO_ACIDS",
     "AMINO_ACIDS",
     "AMINO_ACID_INDEX",
     "BLOSUM62_AMINO_ACIDS",

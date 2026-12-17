@@ -211,3 +211,56 @@ def test_reported_gene_sequences_use_standard_residues():
     for name, sequence in sequences.items():
         assert set(sequence).issubset(AMINO_ACIDS), name
         assert sequence.startswith("M"), name
+
+
+@pytest.mark.parametrize("species", ["dog", "mouse"])
+def test_cta_and_non_cta_sources_work_for_dog_and_mouse(monkeypatch, species):
+    """cta_sequences, cta_fragments, and non_cta_sequences resolve real dog/mouse OncoRef CTAs (#726)."""
+    from types import SimpleNamespace
+    import topiary.sources as sources
+
+    real_ctas = sources.cta_gene_ids("oncoref", tier="default", species=species)
+    assert len(real_ctas) > 0
+    cta_gene_id = sorted(real_ctas)[0]
+    normal_gene_id = "ENSDUMMY_NON_CTA_GENE"
+    assert normal_gene_id not in real_ctas
+
+    cta_tx = FakeTranscript("TX_CTA", "MAAAACCCC")
+    cta_tx.name = "CTA-201"
+    cta_gene = SimpleNamespace(id=cta_gene_id, name="REAL_CTA", transcripts=[cta_tx])
+
+    class FakeGenome:
+        def gene_by_id(self, gene_id):
+            if gene_id == cta_gene_id:
+                return cta_gene
+            raise ValueError(gene_id)
+
+        def protein_ids(self):
+            return ["P_CTA", "P_NORMAL"]
+
+        def gene_id_of_protein_id(self, protein_id):
+            return {"P_CTA": cta_gene_id, "P_NORMAL": normal_gene_id}[protein_id]
+
+        def protein_sequence(self, protein_id):
+            return {"P_CTA": "MAAAACCCC", "P_NORMAL": "MGGGGTTTT"}[protein_id]
+
+    seen_genomes = []
+
+    def fake_ensembl_genome(release=None, sp="human"):
+        seen_genomes.append((release, sp))
+        return FakeGenome()
+
+    monkeypatch.setattr(sources, "ensembl_genome", fake_ensembl_genome)
+
+    seqs = sources.cta_sequences(release=115, species=species)
+    assert seqs == {"REAL_CTA|TX_CTA": "MAAAACCCC"}
+
+    frags = sources.cta_fragments(release=115, species=species, sample_name="S1")
+    assert len(frags) == 1
+    assert frags[0].gene_id == cta_gene_id
+    assert frags[0].sequence == "MAAAACCCC"
+    assert frags[0].sample_name == "S1"
+
+    non_cta = sources.non_cta_sequences(release=115, species=species)
+    assert non_cta == {"P_NORMAL": "MGGGGTTTT"}
+    assert seen_genomes == [(115, species), (115, species), (115, species)]

@@ -65,6 +65,18 @@ def require_human(options, flag):
         )
 
 
+def require_cta_species(options, flag):
+    """Reject a species without packaged OncoRef CTA membership."""
+    from ..sources import ONCOREF_CTA_SPECIES, canonical_cta_species
+
+    if canonical_cta_species(options["species"]) is None:
+        raise ValueError(
+            "%s uses packaged OncoRef CTA membership (%s); requested species is %s. "
+            "Use species-appropriate sequences instead."
+            % (flag, ", ".join(ONCOREF_CTA_SPECIES), options["species"])
+        )
+
+
 def require_release(options, flag):
     """Only human has a documented default numbered Ensembl release."""
     if options["release"] is None and options["species"] != "homo_sapiens":
@@ -130,7 +142,8 @@ def exclusion_options(args, genomes=()):
             options["release"] = release
 
     require_release(options, "--exclude-ensembl-release")
-    for flag in ("exclude_non_cta", "exclude_tissues"):
-        if getattr(args, flag, None):
-            require_human(options, "--" + flag.replace("_", "-"))
+    if getattr(args, "exclude_non_cta", None):
+        require_cta_species(options, "--exclude-non-cta")
+    if getattr(args, "exclude_tissues", None):
+        require_human(options, "--exclude-tissues")
     return options

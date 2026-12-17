@@ -9,7 +9,7 @@ from .alleles import _canonical_allele_or_missing
 import numpy as np
 import pandas as pd
 
-from .amino_acids import AMINO_ACIDS, encode_amino_acids
+from .amino_acids import AA21_AMINO_ACIDS, AMINO_ACID_INDEX, AMINO_ACIDS, encode_amino_acids
 from .ranking import is_stated, mhc_dependence
 from .result import TopiaryResult
 from .serialization import normalize_python_types
@@ -136,16 +136,20 @@ def _match_self_peptides(reference, peptides, *, max_mismatches=0, max_edits=Non
         by_observation[row["peptide"]].append(row)
     for row in prediction_records:
         by_prediction[row["peptide"]].append(row)
-    supported = set(AMINO_ACIDS)
+    supported = set(AA21_AMINO_ACIDS)
     excluded = set(excluded_list)
     reference_coverage = {}
     lengths = {length for peptide in peptides for length in (
         range(max(1, len(peptide) - max_edits), len(peptide) + max_edits + 1)
         if max_edits is not None else [len(peptide)])}
+    u_index = AMINO_ACID_INDEX["U"]
     for length in sorted(lengths):
         array = reference._reference_arrays.get(length, [])
-        unsupported = sum(int((array[start:start + 65536] >= len(AMINO_ACIDS)).any(axis=1).sum())
-                          for start in range(0, len(array), 65536))
+        unsupported = sum(
+            int(((chunk >= len(AMINO_ACIDS)) & (chunk != u_index)).any(axis=1).sum())
+            for start in range(0, len(array), 65536)
+            for chunk in (array[start:start + 65536],)
+        )
         reference_coverage[str(length)] = dict(n_peptides=len(array), n_unsupported=unsupported)
     searches, rows = {}, []
     for query_index, (peptide, allele) in enumerate(zip(peptides, alleles)):
