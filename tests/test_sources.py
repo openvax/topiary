@@ -219,7 +219,7 @@ def test_cta_and_non_cta_sources_work_for_dog_and_mouse(monkeypatch, species):
     from types import SimpleNamespace
     import topiary.sources as sources
 
-    real_ctas = sources.cta_gene_ids("oncoref", tier="default", species=species)
+    real_ctas = sources.cta_gene_ids(species=species)
     assert len(real_ctas) > 0
     cta_gene_id = sorted(real_ctas)[0]
     normal_gene_id = "ENSDUMMY_NON_CTA_GENE"
@@ -264,3 +264,65 @@ def test_cta_and_non_cta_sources_work_for_dog_and_mouse(monkeypatch, species):
     non_cta = sources.non_cta_sequences(release=115, species=species)
     assert non_cta == {"P_NORMAL": "MGGGGTTTT"}
     assert seen_genomes == [(115, species), (115, species), (115, species)]
+
+
+def test_cta_sources_forward_oncoref_groups_and_filters_consistently(monkeypatch):
+    """cta_sequences, cta_fragments, and non_cta_sequences reflect OncoRef groups and filters (#728)."""
+    from types import SimpleNamespace
+    import topiary.sources as sources
+
+    dog_all_cta = sources.cta_gene_ids("CTA", species="dog")
+    dog_germline_only = sources.cta_gene_ids("CTA-G", species="dog")
+    assert dog_germline_only < dog_all_cta
+
+    g_in = sorted(dog_germline_only)[0]
+    g_out = sorted(dog_all_cta - dog_germline_only)[0]
+    g_normal = "ENSCAFG_NORMAL"
+
+    genes = {
+        g_in: SimpleNamespace(
+            id=g_in,
+            name="GERMLINE_CTA",
+            transcripts=[FakeTranscript("TX_G", "MAAAACCCC")],
+        ),
+        g_out: SimpleNamespace(
+            id=g_out,
+            name="OTHER_CTA",
+            transcripts=[FakeTranscript("TX_O", "MDDDDFFFF")],
+        ),
+    }
+    genes[g_in].transcripts[0].name = "G-201"
+    genes[g_out].transcripts[0].name = "O-201"
+
+    class FakeGenome:
+        def gene_by_id(self, gene_id):
+            if gene_id in genes:
+                return genes[gene_id]
+            raise ValueError(gene_id)
+
+        def protein_ids(self):
+            return ["P_G", "P_O", "P_NORMAL"]
+
+        def gene_id_of_protein_id(self, protein_id):
+            return {"P_G": g_in, "P_O": g_out, "P_NORMAL": g_normal}[protein_id]
+
+        def protein_sequence(self, protein_id):
+            return {"P_G": "MAAAACCCC", "P_O": "MDDDDFFFF", "P_NORMAL": "MGGGGTTTT"}[protein_id]
+
+    monkeypatch.setattr(sources, "ensembl_genome", lambda release=None, species="human": FakeGenome())
+
+    all_seqs = sources.cta_sequences(release=115, species="dog", group="CTA")
+    g_seqs = sources.cta_sequences(release=115, species="dog", group="CTA-G")
+    assert set(all_seqs) == {"GERMLINE_CTA|TX_G", "OTHER_CTA|TX_O"}
+    assert set(g_seqs) == {"GERMLINE_CTA|TX_G"}
+
+    all_frags = sources.cta_fragments(release=115, species="dog", group="CTA")
+    g_frags = sources.cta_fragments(release=115, species="dog", group="CTA-G")
+    assert {f.gene_id for f in all_frags} == {g_in, g_out}
+    assert {f.gene_id for f in g_frags} == {g_in}
+
+    # Narrowing the excluded CTA group keeps g_out in non_cta_sequences.
+    non_cta_all = sources.non_cta_sequences(release=115, species="dog", group="CTA")
+    non_cta_g = sources.non_cta_sequences(release=115, species="dog", group="CTA-G")
+    assert set(non_cta_all) == {"P_NORMAL"}
+    assert set(non_cta_g) == {"P_O", "P_NORMAL"}

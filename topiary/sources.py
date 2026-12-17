@@ -1,11 +1,11 @@
 """
-Built-in protein sequence sources from Ensembl and PirlyGenes.
+Built-in protein sequence sources from Ensembl, OncoRef, and PirlyGenes.
 
 Provides functions to load protein sequences for prediction from:
 - Full Ensembl proteome (any species/release)
 - Gene lists (by name or ID)
 - Transcript lists (by name or ID)
-- Cancer-testis antigen (CTA) genes
+- Cancer-testis and tumor antigen (CTA/CA/RA) genes (via OncoRef)
 - Non-CTA genes (for exclusion sets)
 - Tissue-expressed genes (via PirlyGenes expression data)
 
@@ -28,7 +28,15 @@ Pass ``release`` explicitly for any analysis meant to be reproducible: the
 proteome, transcript choices and peptide coordinates all move between releases.
 """
 
+import dataclasses
+import hashlib
+import inspect
+import json
 import logging
+import math
+import re
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 import pyensembl
 
@@ -239,12 +247,27 @@ def cta_sequences(
     release=None,
     *,
     species="human",
-    tier="default",
+    group="CTA",
+    origin=None,
+    exclude_origin=None,
+    sex=None,
+    pregnant=False,
+    lactating=False,
+    protect=(),
+    accept_loss=(),
+    absent=(),
+    allow_incomplete_scope=False,
+    ectopic_only=False,
+    replicated_only=False,
+    min_fold=10.0,
+    min_patients=0,
+    criteria=None,
+    mode="all",
     expression=None,
     min_expression=None,
     allow_cohort_proxy=False,
 ):
-    """Protein sequences from cancer-testis antigen (CTA) genes.
+    """Protein sequences from OncoRef cancer-testis / tumor antigen genes.
 
     Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
     require an explicit ``release``). Optionally gates genes by patient bulk
@@ -259,16 +282,23 @@ def cta_sequences(
     species : str, optional
         Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
         aliases; default ``"human"``).
-    tier : str, optional
-        OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
+    group : str, optional
+        OncoRef candidate antigen group forwarded to :func:`cta_gene_ids`
+        (default ``"CTA"``). Supports ``"CTA"``, ``"CA"``, ``"RA"``,
+        ``"CA|RA"``, sex-restricted sets (e.g. ``"CTA-M"``, ``"CTA-F"``),
+        and origin-code groups (e.g. ``"CTA-G"``, ``"CTA-Dev"``, ``"CTA-Pl"``,
+        ``"CTA-O"``, or composites such as ``"CTA-G+Dev"``).
+    origin, exclude_origin, sex, pregnant, lactating, protect, accept_loss, absent, allow_incomplete_scope, ectopic_only, replicated_only, min_fold, min_patients, criteria, mode
+        OncoRef ``oncoref.antigens`` filtering options forwarded directly to
+        :func:`cta_gene_ids`.
     expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
-        Optional whole-gene expression source used to filter CTA genes.
+        Optional whole-gene expression source used to filter antigen genes.
         Requires ``min_expression`` to be specified explicitly.
     min_expression : float, optional
-        Minimum expression value (e.g. ``1.0`` TPM) required to retain a CTA
-        gene when ``expression`` is supplied.
+        Minimum expression value (e.g. ``1.0`` TPM) required to retain a gene
+        when ``expression`` is supplied.
     allow_cohort_proxy : bool, optional
-        Cohort medians are not patient RNA measurements; gating CTA selection
+        Cohort medians are not patient RNA measurements; gating selection
         with a :class:`~topiary.rna.CohortProxyExpressionLookup` raises
         ``ValueError`` unless ``allow_cohort_proxy=True`` is passed explicitly.
 
@@ -287,7 +317,22 @@ def cta_sequences(
         fragments = cta_fragments(
             release=release,
             species=species,
-            tier=tier,
+            group=group,
+            origin=origin,
+            exclude_origin=exclude_origin,
+            sex=sex,
+            pregnant=pregnant,
+            lactating=lactating,
+            protect=protect,
+            accept_loss=accept_loss,
+            absent=absent,
+            allow_incomplete_scope=allow_incomplete_scope,
+            ectopic_only=ectopic_only,
+            replicated_only=replicated_only,
+            min_fold=min_fold,
+            min_patients=min_patients,
+            criteria=criteria,
+            mode=mode,
             expression=expression,
             min_expression=min_expression,
             allow_cohort_proxy=allow_cohort_proxy,
@@ -296,28 +341,58 @@ def cta_sequences(
             f"{fragment.gene}|{fragment.transcript_id}": fragment.sequence
             for fragment in fragments
         }
-    if species == "human":
-        gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
-        return sequences_from_gene_ids(list(gene_ids), release=release) if gene_ids else {}
-    gene_ids = cta_gene_ids(tier=tier, species=species)
-    return (
-        sequences_from_gene_ids(list(gene_ids), release=release, species=species)
-        if gene_ids
-        else {}
+    gene_ids = _resolve_cta_gene_ids_for_source(
+        species=species,
+        group=group,
+        origin=origin,
+        exclude_origin=exclude_origin,
+        sex=sex,
+        pregnant=pregnant,
+        lactating=lactating,
+        protect=protect,
+        accept_loss=accept_loss,
+        absent=absent,
+        allow_incomplete_scope=allow_incomplete_scope,
+        ectopic_only=ectopic_only,
+        replicated_only=replicated_only,
+        min_fold=min_fold,
+        min_patients=min_patients,
+        criteria=criteria,
+        mode=mode,
     )
+    if not gene_ids:
+        return {}
+    if species == "human":
+        return sequences_from_gene_ids(list(gene_ids), release=release)
+    return sequences_from_gene_ids(list(gene_ids), release=release, species=species)
 
 
 def cta_fragments(
     release=None,
     *,
     species="human",
-    tier="default",
+    group="CTA",
+    origin=None,
+    exclude_origin=None,
+    sex=None,
+    pregnant=False,
+    lactating=False,
+    protect=(),
+    accept_loss=(),
+    absent=(),
+    allow_incomplete_scope=False,
+    ectopic_only=False,
+    replicated_only=False,
+    min_fold=10.0,
+    min_patients=0,
+    criteria=None,
+    mode="all",
     expression=None,
     min_expression=None,
     allow_cohort_proxy=False,
     sample_name=None,
 ):
-    """Build :class:`~topiary.ProteinFragment` records for OncoRef CTA genes.
+    """Build :class:`~topiary.ProteinFragment` records for OncoRef antigen genes.
 
     Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
     require an explicit ``release``) and selects one
@@ -334,17 +409,21 @@ def cta_fragments(
     species : str, optional
         Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
         aliases; default ``"human"``).
-    tier : str, optional
-        OncoRef CTA tier passed to :func:`cta_gene_ids` (default ``"default"``).
+    group : str, optional
+        OncoRef candidate antigen group forwarded to :func:`cta_gene_ids`
+        (default ``"CTA"``).
+    origin, exclude_origin, sex, pregnant, lactating, protect, accept_loss, absent, allow_incomplete_scope, ectopic_only, replicated_only, min_fold, min_patients, criteria, mode
+        OncoRef ``oncoref.antigens`` filtering options forwarded directly to
+        :func:`cta_gene_ids`.
     expression : BulkGeneExpressionLookup, CohortProxyExpressionLookup, GeneExpressionTable, or Mapping, optional
-        Optional whole-gene expression source to attach to every CTA fragment.
+        Optional whole-gene expression source to attach to every fragment.
     min_expression : float, optional
-        Minimum ``gene_expression`` value required to keep a CTA fragment.
+        Minimum ``gene_expression`` value required to keep a fragment.
         Requires ``expression``. When ``expression`` is a
         :class:`~topiary.rna.CohortProxyExpressionLookup`, also requires
         ``allow_cohort_proxy=True``.
     allow_cohort_proxy : bool, optional
-        Must be ``True`` to gate CTA fragments with a
+        Must be ``True`` to gate fragments with a
         :class:`~topiary.rna.CohortProxyExpressionLookup`.
     sample_name : str, optional
         Optional sample label applied to each returned fragment.
@@ -352,7 +431,7 @@ def cta_fragments(
     Returns
     -------
     list of ProteinFragment
-        One ``source_type="cta"`` fragment per retained CTA gene, ordered by
+        One ``source_type="cta"`` fragment per retained gene, ordered by
         gene ID.
     """
     from .protein_fragment import ProteinFragment, fragments_for_sample, make_fragment_id
@@ -375,10 +454,25 @@ def cta_fragments(
             "allow_cohort_proxy=True; cohort medians are not patient RNA measurements."
         )
 
-    if species == "human":
-        raw_gene_ids = cta_gene_ids() if tier == "default" else cta_gene_ids(tier=tier)
-    else:
-        raw_gene_ids = cta_gene_ids(tier=tier, species=species)
+    raw_gene_ids = _resolve_cta_gene_ids_for_source(
+        species=species,
+        group=group,
+        origin=origin,
+        exclude_origin=exclude_origin,
+        sex=sex,
+        pregnant=pregnant,
+        lactating=lactating,
+        protect=protect,
+        accept_loss=accept_loss,
+        absent=absent,
+        allow_incomplete_scope=allow_incomplete_scope,
+        ectopic_only=ectopic_only,
+        replicated_only=replicated_only,
+        min_fold=min_fold,
+        min_patients=min_patients,
+        criteria=criteria,
+        mode=mode,
+    )
     gene_ids = sorted(raw_gene_ids)
     if not gene_ids:
         return []
@@ -728,8 +822,28 @@ def fragments_from_fasta(
 
 
 
-def non_cta_sequences(release=None, *, species="human"):
-    """Protein sequences from all non-CTA genes.
+def non_cta_sequences(
+    release=None,
+    *,
+    species="human",
+    group="CTA",
+    origin=None,
+    exclude_origin=None,
+    sex=None,
+    pregnant=False,
+    lactating=False,
+    protect=(),
+    accept_loss=(),
+    absent=(),
+    allow_incomplete_scope=False,
+    ectopic_only=False,
+    replicated_only=False,
+    min_fold=10.0,
+    min_patients=0,
+    criteria=None,
+    mode="all",
+):
+    """Protein sequences from all non-CTA (complement of selected antigen group) genes.
 
     Supports human, dog, and mouse via :func:`cta_gene_ids` (non-human species
     require an explicit ``release``). Useful as an exclusion source — peptides
@@ -743,12 +857,36 @@ def non_cta_sequences(release=None, *, species="human"):
     species : str, optional
         Species name (``"human"``, ``"dog"``, ``"mouse"``, or Ensembl/Latin
         aliases; default ``"human"``).
+    group : str, optional
+        OncoRef candidate antigen group excluded from the returned background
+        proteome (default ``"CTA"``).
+    origin, exclude_origin, sex, pregnant, lactating, protect, accept_loss, absent, allow_incomplete_scope, ectopic_only, replicated_only, min_fold, min_patients, criteria, mode
+        OncoRef ``oncoref.antigens`` filtering options forwarded directly to
+        :func:`cta_gene_ids`.
 
     Returns
     -------
     dict : protein_id -> amino acid sequence
     """
-    cta_ids = cta_gene_ids() if species == "human" else cta_gene_ids(species=species)
+    cta_ids = _resolve_cta_gene_ids_for_source(
+        species=species,
+        group=group,
+        origin=origin,
+        exclude_origin=exclude_origin,
+        sex=sex,
+        pregnant=pregnant,
+        lactating=lactating,
+        protect=protect,
+        accept_loss=accept_loss,
+        absent=absent,
+        allow_incomplete_scope=allow_incomplete_scope,
+        ectopic_only=ectopic_only,
+        replicated_only=replicated_only,
+        min_fold=min_fold,
+        min_patients=min_patients,
+        criteria=criteria,
+        mode=mode,
+    )
     genome = ensembl_genome(release, species)
     sequences = {}
     for protein_id in genome.protein_ids():
@@ -761,8 +899,8 @@ def non_cta_sequences(release=None, *, species="human"):
             if seq:
                 sequences[protein_id] = seq
     logging.info(
-        "Loaded %d non-CTA protein sequences (excluded %d CTA genes)",
-        len(sequences), len(cta_ids),
+        "Loaded %d non-CTA protein sequences (excluded %d %s genes)",
+        len(sequences), len(cta_ids), group,
     )
     return sequences
 
@@ -941,15 +1079,66 @@ def _tissue_columns(pce, tissues):
 
 
 def _check_pirlygenes(*required_callables):
-    """Load the PirlyGenes API used for CTA and tissue-expression data."""
+    """Load the PirlyGenes API used for tissue-expression data."""
     return require_dependency(
         "pirlygenes",
-        feature="cancer-testis antigen and tissue-expression gene lists",
+        feature="tissue-expression gene lists",
         required_callables=required_callables,
     )
 
 
 ONCOREF_CTA_SPECIES = ("human", "dog", "mouse")
+ONCOREF_EXCLUDED_ANTIGEN_GROUPS = frozenset({
+    "all",
+    "Unsafe",
+    "Other",
+    "Unsafe|Other",
+})
+ONCOREF_ORIGIN_COMPONENTS = frozenset({
+    "germline",
+    "embryo_fetal",
+    "placenta",
+    "sex_organ",
+    "g",
+    "dev",
+    "pl",
+    "o",
+})
+ONCOREF_ANTIGEN_FILTER_DEFAULTS: dict[str, Any] = {
+    "origin": None,
+    "exclude_origin": None,
+    "sex": None,
+    "pregnant": False,
+    "lactating": False,
+    "protect": (),
+    "accept_loss": (),
+    "absent": (),
+    "allow_incomplete_scope": False,
+    "ectopic_only": False,
+    "replicated_only": False,
+    "min_fold": 10.0,
+    "min_patients": 0,
+    "criteria": None,
+    "mode": "all",
+}
+_BOOL_ANTIGEN_FILTERS = frozenset({
+    "pregnant",
+    "lactating",
+    "allow_incomplete_scope",
+    "ectopic_only",
+    "replicated_only",
+})
+_COMPARTMENT_ANTIGEN_FILTERS = frozenset({
+    "protect",
+    "accept_loss",
+    "absent",
+})
+_STR_ANTIGEN_FILTERS = frozenset({
+    "origin",
+    "exclude_origin",
+    "sex",
+    "mode",
+})
 _ONCOREF_SPECIES_ALIASES = {
     "human": "human",
     "homo_sapiens": "human",
@@ -964,14 +1153,16 @@ _ONCOREF_SPECIES_ALIASES = {
     "canis_lupus_familiaris": "dog",
     "canis lupus familiaris": "dog",
 }
+_ORIGIN_SUFFIXES = frozenset({"G", "Dev", "Pl", "O"})
+_ENSEMBL_VERSION_RE = re.compile(r"\.\d+(?=$|_PAR_Y$)")
 
 
 def canonical_cta_species(species: str) -> str | None:
     """Return the canonical packaged OncoRef CTA species name or ``None``.
 
     Normalizes common, Latin, and ``pyensembl.normalize_species_name``
-    spellings for human, dog, and mouse (including ``"canis_familiaris"``,
-    tracked upstream in ``pirl-unc/oncoref#917``).
+    spellings for human, dog, and mouse without importing ``oncoref`` during
+    CLI startup.
 
     Parameters
     ----------
@@ -990,31 +1181,203 @@ def canonical_cta_species(species: str) -> str | None:
     return _ONCOREF_SPECIES_ALIASES.get(species.strip().lower())
 
 
-# oncoref is the single authority for cancer-testis antigen membership.
-# ``"pirlygenes"`` and ``"tsarina"`` are retained as compatibility aliases
-# pointing to ``"oncoref"`` so every spelling resolves through the same
-# versioned ``oncoref.antigens`` policy without drift (topiary#124, #649, #686).
-_CTA_SOURCES = {
-    "oncoref": ("oncoref.antigens", "antigens"),
-}
-_CTA_SOURCE_ALIASES = {
-    "pirlygenes": "oncoref",
-    "tsarina": "oncoref",
-}
+def validate_cta_group(group: str) -> str:
+    """Validate and normalize an OncoRef candidate antigen group name.
 
-# Which genes count as cancer-testis antigens is a real decision with a wide
-# spread, so it belongs to the caller. These are the tiers that answer it.
-# oncoref's complements (``excluded``, ``never_expressed``) and its
-# clinical-target list are deliberately absent: passing one where a CTA
-# definition is expected would exclude the wrong genes from a self proteome.
-CTA_TIERS = {
-    "default": "cta_selection_default",                        # category == "CTA" & shared_sequence == "allow"
-    "filtered": "cta_selection_filtered",                      # shared_sequence == "allow" (CTA + allowed non-Unsafe)
-    "unfiltered": "unfiltered_gene_ids",                       # all non-Unsafe entities in oncoref.antigens
-    "testis_restricted": "testis_restricted_gene_ids",         # oncoref.antigens.gene_ids("CTA", origin="germline")
-    "placental_restricted": "placental_restricted_gene_ids",   # oncoref.antigens.gene_ids("CTA", origin="placenta")
-    "legacy": "legacy_antigen_set",                            # compatibility alias -> oncoref.antigens.gene_ids("CTA")
-}
+    Rejects background and exclusion categories (``"all"``, ``"Unsafe"``,
+    ``"Other"``, ``"Unsafe|Other"``) because passing one where a CTA or target
+    candidate set is expected would invert self-proteome exclusion.
+
+    Parameters
+    ----------
+    group : str
+        OncoRef candidate antigen group such as ``"CTA"``, ``"CA"``, ``"RA"``,
+        ``"CA|RA"``, ``"CTA-M"``, ``"CTA-F"``, ``"CTA-G"``, ``"CTA-Dev"``,
+        ``"CTA-Pl"``, ``"CTA-O"``, or composite origin codes like
+        ``"CTA-G+Dev"``.
+
+    Returns
+    -------
+    str
+        Stripped group name.
+
+    Raises
+    ------
+    ValueError
+        If ``group`` is not a non-empty string or names an exclusion/background
+        category rather than a candidate antigen set.
+    """
+    if not isinstance(group, str) or not group.strip():
+        raise ValueError(
+            f"group must be a non-empty OncoRef candidate antigen group string; got {group!r}."
+        )
+    cleaned = group.strip()
+    if cleaned in ONCOREF_EXCLUDED_ANTIGEN_GROUPS or cleaned.lower() == "all":
+        raise ValueError(
+            f"Unsupported OncoRef antigen group {group!r}: background and exclusion "
+            f"categories ({', '.join(sorted(ONCOREF_EXCLUDED_ANTIGEN_GROUPS))}) are not "
+            f"candidate target sets. Select a candidate set such as 'CTA', 'CA', 'RA', "
+            f"'CA|RA', 'CTA-M', 'CTA-F', 'CTA-G', 'CTA-Dev', 'CTA-Pl', or 'CTA-O'."
+        )
+    return cleaned
+
+
+def normalize_cta_filters(filters: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Validate and canonicalize ``oncoref.antigens`` filter arguments.
+
+    Returns a deterministic mapping containing only active (non-default)
+    filter values, sorted by key. Compartment iterables (``protect``,
+    ``accept_loss``, ``absent``) are normalized to sorted unique tuples of
+    strings; bare strings are rejected so callers do not accidentally iterate
+    character-by-character (tracked upstream in ``pirl-unc/oncoref#921``).
+
+    Parameters
+    ----------
+    filters : Mapping[str, Any], optional
+        Mapping of ``oncoref.antigens.table`` keyword arguments.
+
+    Returns
+    -------
+    dict[str, Any]
+        Canonical active filter mapping with default entries omitted.
+
+    Raises
+    ------
+    ValueError
+        On unknown filter names or invalid value types/ranges.
+    """
+    if filters is None:
+        return {}
+    if not isinstance(filters, Mapping):
+        raise ValueError(
+            f"cta_filters must be a mapping of oncoref.antigens filter names to values; "
+            f"got {type(filters).__name__}."
+        )
+    unknown = sorted(set(filters) - ONCOREF_ANTIGEN_FILTER_DEFAULTS.keys())
+    if unknown:
+        raise ValueError(
+            f"Unsupported OncoRef antigen filter(s): {', '.join(map(repr, unknown))}. "
+            f"Supported filters: {', '.join(sorted(ONCOREF_ANTIGEN_FILTER_DEFAULTS))}."
+        )
+
+    active: dict[str, Any] = {}
+    for key in sorted(filters):
+        raw = filters[key]
+        default = ONCOREF_ANTIGEN_FILTER_DEFAULTS[key]
+        if key in _BOOL_ANTIGEN_FILTERS:
+            if not isinstance(raw, bool):
+                raise ValueError(f"{key} must be a bool; got {raw!r}.")
+            val: Any = raw
+        elif key in _COMPARTMENT_ANTIGEN_FILTERS:
+            if raw is None:
+                val = ()
+            elif isinstance(raw, (str, bytes)):
+                raise ValueError(
+                    f"{key} must be an iterable of compartment names, not a string; "
+                    f"pass ({raw!r},) instead of {raw!r}."
+                )
+            elif not isinstance(raw, Iterable):
+                raise ValueError(f"{key} must be an iterable of compartment names; got {raw!r}.")
+            else:
+                items = [str(item).strip() for item in raw]
+                if any(not item for item in items):
+                    raise ValueError(f"{key} entries must be non-empty strings; got {raw!r}.")
+                val = tuple(sorted(set(items)))
+        elif key in _STR_ANTIGEN_FILTERS:
+            if raw is None:
+                if key == "mode":
+                    raise ValueError("mode must be a non-empty string (for example 'all').")
+                val = None
+            elif not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"{key} must be a non-empty string or None; got {raw!r}.")
+            else:
+                val = raw.strip()
+        elif key == "min_fold":
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(f"min_fold must be a positive finite number; got {raw!r}.")
+            val = float(raw)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"min_fold must be a positive finite number; got {raw!r}.")
+        elif key == "min_patients":
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"min_patients must be a non-negative integer; got {raw!r}.")
+            if raw < 0:
+                raise ValueError(f"min_patients must be a non-negative integer; got {raw!r}.")
+            val = int(raw)
+        elif key == "criteria":
+            if raw is not None:
+                is_default_fn = getattr(raw, "is_default", None)
+                if callable(is_default_fn) and is_default_fn():
+                    val = None
+                else:
+                    val = raw
+            else:
+                val = None
+        else:
+            val = raw
+
+        if val != default:
+            active[key] = val
+    return active
+
+
+def _canonical_json_value(value: Any) -> Any:
+    """Convert dataclass/set/tuple structures into canonical JSON-serializable objects."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _canonical_json_value(dataclasses.asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _canonical_json_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (set, frozenset)):
+        return sorted((_canonical_json_value(v) for v in value), key=lambda x: json.dumps(x, sort_keys=True))
+    if isinstance(value, (list, tuple)):
+        return [_canonical_json_value(v) for v in value]
+    return value
+
+
+def format_cta_filter_label(
+    group: str = "CTA",
+    filters: Mapping[str, Any] | None = None,
+) -> str:
+    """Format a deterministic ``reference_version`` label suffix for OncoRef CTA filters.
+
+    Returns ``""`` when ``group == "CTA"`` and no non-default filters are
+    active, preserving the default ``non_cta+cta-oncoref-<version>`` label.
+
+    Parameters
+    ----------
+    group : str, optional
+        OncoRef candidate antigen group (default ``"CTA"``).
+    filters : Mapping[str, Any], optional
+        OncoRef ``oncoref.antigens`` filter arguments.
+
+    Returns
+    -------
+    str
+        Deterministic suffix starting with ``"+"`` when any non-default option
+        is set, otherwise ``""``.
+    """
+    cleaned_group = validate_cta_group(group)
+    active = normalize_cta_filters(filters)
+    parts: list[str] = []
+    if cleaned_group != "CTA":
+        parts.append(f"+group-{cleaned_group}")
+    for key, val in active.items():
+        if isinstance(val, bool):
+            parts.append(f"+{key}-{'true' if val else 'false'}")
+        elif isinstance(val, tuple):
+            parts.append(f"+{key}-{','.join(val)}")
+        elif key == "criteria":
+            payload = json.dumps(_canonical_json_value(val), sort_keys=True, default=repr)
+            digest = hashlib.sha256(payload.encode()).hexdigest()[:12]
+            parts.append(f"+criteria-sha256:{digest}")
+        else:
+            parts.append(f"+{key}-{val}")
+    return "".join(parts)
+
+
+def _normalize_gene_id(gene_id: Any) -> str:
+    """Strip numeric Ensembl version suffixes while preserving ``_PAR_Y`` suffixes."""
+    return _ENSEMBL_VERSION_RE.sub("", str(gene_id))
 
 
 def _extract_gene_ids(series):
@@ -1025,15 +1388,12 @@ def _extract_gene_ids(series):
     (``ENSG00000182378.14_PAR_Y`` → ``ENSG00000182378_PAR_Y``) so Y-linked PAR
     copies never collapse onto the unsuffixed X-linked gene ID.
     """
-    import json
-    import re
-
     out: set[str] = set()
     for members in series:
         if isinstance(members, str):
             members = json.loads(members)
         for gene_id in members:
-            out.add(re.sub(r"\.\d+(?=$|_PAR_Y$)", "", str(gene_id)))
+            out.add(_normalize_gene_id(gene_id))
     return out
 
 
@@ -1067,19 +1427,53 @@ def _shared_sequence_roles(table):
     return roles
 
 
+def _callable_accepts_kwarg(fn, kwarg_name: str) -> bool:
+    """Return True if *fn* accepts *kwarg_name* explicitly or via ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _is_valid_origin_code(antigens, value: str) -> bool:
+    """Return True if *value* is a valid single or composite OncoRef origin code."""
+    checker = getattr(antigens, "is_origin_code", None)
+    if callable(checker):
+        return bool(checker(value))
+    if value.startswith("CTA-"):
+        body = value[4:]
+    elif value.startswith("RA-"):
+        body = value[3:]
+    else:
+        return False
+    parts = body.split("+")
+    return bool(parts) and all(p in _ORIGIN_SUFFIXES for p in parts) and len(parts) == len(set(parts))
+
+
+def _validate_origin_token(antigens, param_name: str, value: str) -> None:
+    """Validate ``origin`` / ``exclude_origin`` before forwarding to OncoRef.
+
+    Guards against silent empty/no-op filtering on unrecognized tokens
+    (tracked upstream in ``pirl-unc/oncoref#921``).
+    """
+    if value.lower() in ONCOREF_ORIGIN_COMPONENTS or _is_valid_origin_code(antigens, value):
+        return
+    raise ValueError(
+        f"Unsupported OncoRef {param_name}={value!r}. Use a component token "
+        f"('germline'/'G', 'embryo_fetal'/'Dev', 'placenta'/'Pl', 'sex_organ'/'O') "
+        f"or an origin code (for example 'CTA-G', 'CTA-Dev', 'CTA-Pl', 'CTA-O', "
+        f"'CTA-G+Dev', or 'RA-G')."
+    )
+
+
 def _load_oncoref_dispositions(antigens, oncoref_species: str, requested_species: str):
     """Load packaged OncoRef dispositions without unused annotation joins when supported."""
-    import inspect
-
     kwargs: dict[str, object] = {"species": oncoref_species}
-    try:
-        params = inspect.signature(antigens.table).parameters
-        if "include_annotations" in params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-        ):
-            kwargs["include_annotations"] = False
-    except (TypeError, ValueError):
-        pass
+    if _callable_accepts_kwarg(antigens.table, "include_annotations"):
+        kwargs["include_annotations"] = False
     try:
         return antigens.table("all", **kwargs)
     except (TypeError, ValueError) as exc:
@@ -1091,115 +1485,243 @@ def _load_oncoref_dispositions(antigens, oncoref_species: str, requested_species
         ) from exc
 
 
-def cta_gene_ids(source=None, tier="default", species="human"):
-    """The Ensembl gene IDs that count as cancer-testis antigens.
+def _resolve_cta_gene_ids_for_source(
+    *,
+    species="human",
+    group="CTA",
+    origin=None,
+    exclude_origin=None,
+    sex=None,
+    pregnant=False,
+    lactating=False,
+    protect=(),
+    accept_loss=(),
+    absent=(),
+    allow_incomplete_scope=False,
+    ectopic_only=False,
+    replicated_only=False,
+    min_fold=10.0,
+    min_patients=0,
+    criteria=None,
+    mode="all",
+) -> set[str]:
+    """Forward CTA/antigen selection from sequence/fragment loaders to :func:`cta_gene_ids`."""
+    cleaned_group = validate_cta_group(group)
+    active = normalize_cta_filters({
+        "origin": origin,
+        "exclude_origin": exclude_origin,
+        "sex": sex,
+        "pregnant": pregnant,
+        "lactating": lactating,
+        "protect": protect,
+        "accept_loss": accept_loss,
+        "absent": absent,
+        "allow_incomplete_scope": allow_incomplete_scope,
+        "ectopic_only": ectopic_only,
+        "replicated_only": replicated_only,
+        "min_fold": min_fold,
+        "min_patients": min_patients,
+        "criteria": criteria,
+        "mode": mode,
+    })
+    if species == "human" and cleaned_group == "CTA" and not active:
+        return cta_gene_ids()
+    return cta_gene_ids(cleaned_group, species=species, **active)
 
-    One implementation for every caller that needs the membership: the
-    ``cta_sequences`` / ``non_cta_sequences`` exclusion sources here, and
-    ``SelfProteome``'s ``include="non_cta"`` scope. Two copies could
-    disagree about which genes leave a self proteome.
+
+def cta_gene_ids(
+    group: str = "CTA",
+    *,
+    species: str = "human",
+    origin: str | None = None,
+    exclude_origin: str | None = None,
+    sex: str | None = None,
+    pregnant: bool = False,
+    lactating: bool = False,
+    protect: Iterable[str] = (),
+    accept_loss: Iterable[str] = (),
+    absent: Iterable[str] = (),
+    allow_incomplete_scope: bool = False,
+    ectopic_only: bool = False,
+    replicated_only: bool = False,
+    min_fold: float = 10.0,
+    min_patients: int = 0,
+    criteria=None,
+    mode: str = "all",
+) -> set[str]:
+    """Return Ensembl gene IDs for an OncoRef candidate antigen group.
+
+    One implementation for every caller that needs antigen membership:
+    :func:`cta_sequences`, :func:`cta_fragments`, :func:`non_cta_sequences`,
+    and :meth:`topiary.SelfProteome.from_ensembl` (``include="non_cta"``).
+    Delegates directly to :mod:`oncoref.antigens` so Topiary and OncoRef share
+    one taxonomy and filtering contract.
 
     Parameters
     ----------
-    source : str, optional
-        ``"oncoref"`` (the default and single authority), or its compatibility
-        aliases ``"pirlygenes"`` and ``"tsarina"``. All three select the same
-        ``oncoref.antigens`` catalog.
-    tier : str
-        Which membership counts as a CTA:
-
-        - ``"default"``: OncoRef's current ``oncoref.antigens`` screened direct
-          CTA set (``category == "CTA"`` and ``shared_sequence == "allow"``;
-          never includes ``Unsafe`` genes).
-        - ``"filtered"``: OncoRef's current ``oncoref.antigens`` shared-sequence
-          allowlist (``shared_sequence == "allow"``, covering screened ``CTA``
-          and allowed non-``Unsafe`` entities; never includes ``Unsafe`` genes).
-        - ``"unfiltered"``: All non-``Unsafe`` entities in ``oncoref.antigens``.
-        - ``"testis_restricted"`` / ``"placental_restricted"``: OncoRef's
-          germline and placental CTA origin subsets.
-        - ``"legacy"``: Compatibility alias resolving through
-          ``oncoref.antigens.gene_ids("CTA", species=...)`` (equivalent to
-          ``"default"`` on ``oncoref >= 1.67.16`` without depending on
-          ``oncoref.antigen_sets``).
-
-        See :data:`CTA_TIERS`.
-    species : str
+    group : str, optional
+        OncoRef candidate antigen group (default ``"CTA"``). Accepted values
+        include ``"CTA"``, ``"CA"``, ``"RA"``, ``"CA|RA"``, sex-restricted
+        sets (``"CTA-M"``, ``"CTA-F"``, ``"CTA-E"``, ``"CTA-MF"``, ``"CTA-P"``,
+        ``"RA-*"``), and single or composite origin codes (``"CTA-G"``,
+        ``"CTA-Dev"``, ``"CTA-Pl"``, ``"CTA-O"``, ``"CTA-G+Dev"``,
+        ``"RA-*"``). Background/exclusion categories (``"all"``, ``"Unsafe"``,
+        ``"Other"``, ``"Unsafe|Other"``) are refused.
+    species : str, optional
         Packaged screened catalogs exist for ``"human"``, ``"dog"``, and
         ``"mouse"`` (including Ensembl/Latin aliases). Unsupported or
         unassessed species raise rather than silently returning another
         species' list.
+    origin : str, optional
+        OncoRef coarse biological-origin filter. Component tokens
+        (``"germline"``/``"G"``, ``"embryo_fetal"``/``"Dev"``,
+        ``"placenta"``/``"Pl"``, ``"sex_organ"``/``"O"``) perform a
+        non-disjoint membership check across ``reproductive_origin_classes``;
+        exact composite codes (e.g. ``"CTA-O"``, ``"CTA-Dev+Pl"``) match
+        ``cta_origin_code`` exactly.
+    exclude_origin : str, optional
+        Coarse biological-origin exclusion with the same component vs exact
+        code semantics as ``origin``.
+    sex : {"male", "female"}, optional
+        Protect adult male or female reproductive and resting mammary organs
+        in OncoRef host-context filtering.
+    pregnant : bool, optional
+        Protect embryonic, placental, and lactating-mammary compartments
+        (fails closed to empty unless ``allow_incomplete_scope=True``).
+    lactating : bool, optional
+        Protect lactating mammary compartment.
+    protect, accept_loss, absent : iterable of str, optional
+        Compartment overrides forwarded to ``oncoref.antigens.table``.
+    allow_incomplete_scope : bool, optional
+        Allow host-context screening over compartments with incomplete fetal
+        coverage (for example when ``pregnant=True``).
+    ectopic_only : bool, optional
+        Keep only targets with confirmed ectopic tumor activation outside
+        homologous source organs.
+    replicated_only : bool, optional
+        Keep only targets supported by at least two independent patients or
+        tumor samples.
+    min_fold : float, optional
+        Minimum tumor enrichment fold (default ``10.0``).
+    min_patients : int, optional
+        Minimum supporting tumor patients (default ``0``).
+    criteria : oncoref.antigens.AntigenCriteria, optional
+        Custom OncoRef ``AntigenCriteria`` object.
+    mode : {"all", "loose", "standard", "strict"}, optional
+        OncoRef target-filter stringency preset (default ``"all"``).
 
     Returns
     -------
     set of str
-        Ensembl gene IDs.
+        Normalized Ensembl gene IDs (version suffixes stripped, ``_PAR_Y``
+        preserved).
 
     Raises
     ------
     ValueError
-        The source, tier or species is unsupported.
+        If ``group``, ``species``, or any OncoRef filter option is unsupported
+        or unassessed.
     ImportError
-        The installed source is missing, broken or incompatible.
+        If ``oncoref.antigens`` is missing or incompatible.
     """
-    source = _CTA_SOURCE_ALIASES.get(source, source or "oncoref")
-    if source not in _CTA_SOURCES:
-        raise ValueError(
-            f"Unsupported CTA source: {source!r}. Use "
-            f"{', '.join(map(repr, sorted({**_CTA_SOURCES, **_CTA_SOURCE_ALIASES})))}."
+    cleaned_group = validate_cta_group(group)
+    active = normalize_cta_filters({
+        "origin": origin,
+        "exclude_origin": exclude_origin,
+        "sex": sex,
+        "pregnant": pregnant,
+        "lactating": lactating,
+        "protect": protect,
+        "accept_loss": accept_loss,
+        "absent": absent,
+        "allow_incomplete_scope": allow_incomplete_scope,
+        "ectopic_only": ectopic_only,
+        "replicated_only": replicated_only,
+        "min_fold": min_fold,
+        "min_patients": min_patients,
+        "criteria": criteria,
+        "mode": mode,
+    })
+    oncoref_species = canonical_cta_species(species) or species
+
+    # Fast path for the default unmodified CTA catalog: avoids cold
+    # target_selection / annotation overhead while staying exact-parity with
+    # oncoref.antigens.gene_ids("CTA", species=...) and enforcing the
+    # fail-closed assessment_status == "screened" guard.
+    if cleaned_group == "CTA" and not active:
+        antigens = require_dependency(
+            "oncoref.antigens",
+            feature="cancer-testis antigen gene lists",
+            required_callables=("table",),
         )
-    if tier not in CTA_TIERS:
-        raise ValueError(
-            f"Unsupported CTA tier: {tier!r}. Use "
-            f"{', '.join(map(repr, sorted(CTA_TIERS)))}."
+        dispositions = _load_oncoref_dispositions(antigens, oncoref_species, species)
+        has_screened = (
+            "assessment_status" in dispositions.columns
+            and bool((dispositions["assessment_status"] == "screened").any())
         )
-    if source == "oncoref":
-        oncoref_species = canonical_cta_species(species) or species
-        if tier in ("default", "filtered", "unfiltered", "legacy"):
-            antigens = require_dependency(
-                "oncoref.antigens",
-                feature="cancer-testis antigen gene lists",
-                required_callables=("table",),
+        if not has_screened:
+            raise ValueError(
+                f"Packaged oncoref cancer-testis antigen lists for "
+                f"species={species!r} are unassessed in the installed wheel. "
+                f"Use SelfProteome.from_oncoref_bundle(...) with a verified "
+                f"species bundle or pass an explicit cta_source set/callable."
             )
-            dispositions = _load_oncoref_dispositions(antigens, oncoref_species, species)
-            has_screened = (
-                "assessment_status" in dispositions.columns
-                and bool((dispositions["assessment_status"] == "screened").any())
-            )
-            if not has_screened:
-                raise ValueError(
-                    f"Packaged oncoref cancer-testis antigen lists for "
-                    f"species={species!r} are unassessed in the installed wheel. "
-                    f"Use SelfProteome.from_oncoref_bundle(...) with a verified "
-                    f"species bundle or pass an explicit cta_source set/callable."
-                )
-            roles = _shared_sequence_roles(dispositions)
-            if tier in ("default", "legacy"):
-                selected = dispositions[
-                    (dispositions["category"] == "CTA") & (roles == "allow")
-                ]
-                return _extract_gene_ids(_gene_id_series(selected))
-            if tier == "filtered":
-                selected = dispositions[roles == "allow"]
-                return _extract_gene_ids(_gene_id_series(selected))
-            non_unsafe = dispositions[dispositions["category"] != "Unsafe"]
-            return _extract_gene_ids(_gene_id_series(non_unsafe))
-        if tier in ("testis_restricted", "placental_restricted"):
-            antigens = require_dependency(
-                "oncoref.antigens",
-                feature="cancer-testis antigen gene lists",
-                required_callables=("gene_ids",),
-            )
-            origin = "germline" if tier == "testis_restricted" else "placenta"
+        roles = _shared_sequence_roles(dispositions)
+        selected = dispositions[
+            (dispositions["category"] == "CTA") & (roles == "allow")
+        ]
+        return _extract_gene_ids(_gene_id_series(selected))
+
+    antigens = require_dependency(
+        "oncoref.antigens",
+        feature="cancer-testis antigen gene lists",
+        required_callables=("gene_ids",),
+    )
+    try:
+        import oncoref.antigen_sets as oncoref_antigen_sets
+    except ImportError:
+        oncoref_antigen_sets = None
+    if oncoref_antigen_sets is not None and cleaned_group in getattr(
+        oncoref_antigen_sets, "EXCLUSION_CATEGORIES", ()
+    ):
+        raise ValueError(
+            f"Unsupported OncoRef antigen group {group!r}: exclusion categories "
+            f"are not candidate target sets."
+        )
+
+    if "origin" in active:
+        _validate_origin_token(antigens, "origin", active["origin"])
+    if "exclude_origin" in active:
+        _validate_origin_token(antigens, "exclude_origin", active["exclude_origin"])
+
+    call_kwargs: dict[str, Any] = {"species": oncoref_species, **active}
+    if _callable_accepts_kwarg(antigens.gene_ids, "include_annotations"):
+        call_kwargs["include_annotations"] = False
+    try:
+        raw_ids = antigens.gene_ids(cleaned_group, **call_kwargs)
+    except KeyError as exc:
+        if "mode" in active:
+            valid_modes = ("all", "loose", "standard", "strict")
             try:
-                raw_ids = antigens.gene_ids(
-                    "CTA", species=oncoref_species, origin=origin
-                )
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Packaged oncoref cancer-testis antigen lists for "
-                    f"tier={tier!r} are unavailable for species={species!r} "
-                    f"(supported packaged species: {', '.join(ONCOREF_CTA_SPECIES)}). "
-                    f"Pass a species-appropriate set or callable."
-                ) from exc
-            return {str(g) for g in raw_ids}
-    raise ValueError(f"Unsupported CTA source: {source!r}.")
+                import oncoref.target_filters as oncoref_target_filters
+
+                modes = getattr(oncoref_target_filters, "FILTER_MODES", None)
+                if modes:
+                    valid_modes = tuple(modes)
+            except ImportError:
+                pass
+            raise ValueError(
+                f"Unsupported OncoRef filter mode {active['mode']!r}. "
+                f"Use one of {', '.join(map(repr, valid_modes))}."
+            ) from exc
+        raise
+    except (TypeError, ValueError) as exc:
+        if canonical_cta_species(species) is None:
+            raise ValueError(
+                f"Packaged oncoref cancer-testis antigen lists are unavailable "
+                f"for species={species!r} (supported packaged species: "
+                f"{', '.join(ONCOREF_CTA_SPECIES)}). Pass a species-appropriate "
+                f"set/callable or use SelfProteome.from_oncoref_bundle(...)."
+            ) from exc
+        raise
+    return {_normalize_gene_id(g) for g in raw_ids}

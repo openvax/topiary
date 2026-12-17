@@ -5112,3 +5112,89 @@ def test_mhctools_panel_composes_through_topiary_predictor_and_dsl(tmp_path):
     assert set(reloaded.df["kind"]) == {"pMHC_affinity", "proteasome_cleavage"}
     ranked = reloaded.sort_by("affinity.value")
     assert not ranked.df.empty
+
+
+def test_oncoref_antigen_filters_change_self_proteome_and_target_sources_together(monkeypatch):
+    """OncoRef group and host filters produce consistent, distinct SelfProteome and source outputs (#728)."""
+    from types import SimpleNamespace
+    from topiary import SelfProteome, cta_fragments, cta_gene_ids
+    from topiary import sources
+
+    dog_cta = cta_gene_ids("CTA", species="dog")
+    dog_male = cta_gene_ids("CTA", species="dog", sex="male")
+    assert 0 < len(dog_male) < len(dog_cta)
+
+    kept_in_male = sorted(dog_male)[0]
+    protected_in_male = sorted(dog_cta - dog_male)[0]
+    healthy_gene = "ENSCAFG_HEALTHY"
+
+    peptides = {
+        kept_in_male: "AAAAAAAAA",
+        protected_in_male: "SIINFEKLA",
+        healthy_gene: "VVVVVVVVV",
+    }
+
+    class FakeGenome:
+        release = 115
+
+        def gene_by_id(self, gene_id):
+            if gene_id not in peptides:
+                raise ValueError(gene_id)
+            tx = SimpleNamespace(
+                id=f"TX_{gene_id}",
+                name=f"{gene_id}-201",
+                protein_sequence=peptides[gene_id],
+                complete=True,
+                biotype="protein_coding",
+            )
+            return SimpleNamespace(id=gene_id, name=gene_id, transcripts=[tx])
+
+        def protein_ids(self):
+            return [f"P_{gid}" for gid in peptides]
+
+        def gene_id_of_protein_id(self, protein_id):
+            return protein_id.removeprefix("P_")
+
+        def transcript_id_of_protein_id(self, protein_id):
+            return f"TX_{protein_id.removeprefix('P_')}"
+
+        def protein_sequence(self, protein_id):
+            return peptides[protein_id.removeprefix("P_")]
+
+    monkeypatch.setattr(sources, "ensembl_genome", lambda release=None, species="human": FakeGenome())
+
+    # Without sex protection, both CTAs are excluded from self and included as targets.
+    ref_all = SelfProteome.from_ensembl(
+        species="dog", release=115, peptide_lengths=[9], include="non_cta",
+    )
+    frags_all = cta_fragments(release=115, species="dog")
+    non_cta_all = sources.non_cta_sequences(release=115, species="dog")
+
+    # With sex="male", protected_in_male leaves the CTA set and stays in healthy self.
+    ref_male = SelfProteome.from_ensembl(
+        species="dog",
+        release=115,
+        peptide_lengths=[9],
+        include="non_cta",
+        cta_filters={"sex": "male"},
+    )
+    frags_male = cta_fragments(release=115, species="dog", sex="male")
+    non_cta_male = sources.non_cta_sequences(release=115, species="dog", sex="male")
+
+    assert ref_all.include_label != ref_male.include_label
+    assert "+sex-male" in ref_male.include_label
+    assert ref_all.reference_version != ref_male.reference_version
+    assert ref_male.n_reference_peptides > ref_all.n_reference_peptides
+
+    # Exact self-match outcome changes for protected_in_male's peptide.
+    near_all = ref_all.nearest(["SIINFEKLA"], include_indels=False)
+    near_male = ref_male.nearest(["SIINFEKLA"], include_indels=False)
+    assert near_all.loc[0, "self_nearest_edit_distance"] > 0
+    assert near_male.loc[0, "self_nearest_edit_distance"] == 0
+    assert near_male.loc[0, "self_nearest_gene_id"] == protected_in_male
+
+    # Targets and non-CTA exclusion sets agree with SelfProteome.
+    assert {f.gene_id for f in frags_all} == {kept_in_male, protected_in_male}
+    assert {f.gene_id for f in frags_male} == {kept_in_male}
+    assert set(non_cta_all) == {f"P_{healthy_gene}"}
+    assert set(non_cta_male) == {f"P_{healthy_gene}", f"P_{protected_in_male}"}

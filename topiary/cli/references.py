@@ -147,3 +147,47 @@ def exclusion_options(args, genomes=()):
     if getattr(args, "exclude_tissues", None):
         require_human(options, "--exclude-tissues")
     return options
+
+
+_CTA_CLI_OPTION_MAP = (
+    ("cta_group", "group"),
+    ("cta_origin", "origin"),
+    ("cta_exclude_origin", "exclude_origin"),
+    ("cta_sex", "sex"),
+    ("cta_ectopic_only", "ectopic_only"),
+    ("cta_replicated_only", "replicated_only"),
+    ("cta_mode", "mode"),
+)
+
+
+def cta_filter_options(args):
+    """Return explicitly supplied OncoRef CTA/antigen CLI filter kwargs."""
+    options = {}
+    for attr, key in _CTA_CLI_OPTION_MAP:
+        value = getattr(args, attr, None)
+        if value is None or value is False:
+            continue
+        options[key] = value
+    return options
+
+
+def validate_cta_options(args):
+    """Validate ``--cta-*`` OncoRef filter flags before loading models."""
+    options = cta_filter_options(args)
+    if not options:
+        return
+    has_cta_consumer = any((
+        getattr(args, "cta", False),
+        getattr(args, "exclude_non_cta", False),
+        getattr(args, "nearest_self_ensembl", False),
+    ))
+    if not has_cta_consumer:
+        raise ValueError(
+            "--cta-group, --cta-origin, --cta-exclude-origin, --cta-sex, "
+            "--cta-ectopic-only, --cta-replicated-only, and --cta-mode "
+            "require --cta, --exclude-non-cta, or --nearest-self-ensembl."
+        )
+    if "group" in options:
+        from ..sources import validate_cta_group
+
+        validate_cta_group(options["group"])

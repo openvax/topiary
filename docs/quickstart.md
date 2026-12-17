@@ -185,7 +185,7 @@ seqs = sequences_from_transcript_ids(["ENST00000288602"])
 # Tissue-expressed genes (requires pirlygenes)
 seqs = tissue_expressed_sequences(["testis"], min_ntpm=10.0)
 
-# CTA genes (requires pirlygenes)
+# CTA genes (via OncoRef)
 seqs = cta_sequences()
 
 # Full Ensembl proteome

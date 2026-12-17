@@ -185,7 +185,7 @@ class TestEnsemblScopeErrors:
         with pytest.raises(ValueError, match="unavailable for species='zebrafish'"):
             SelfProteome.from_ensembl(
                 species="zebrafish", release=115, include="non_cta",
-                cta_source="pirlygenes",
+                cta_source="oncoref",
             )
 
     @pytest.mark.parametrize("species", ["dog", "canis_familiaris", "mouse", "mus_musculus"])
@@ -771,10 +771,8 @@ class TestReferenceVersionIdentity:
         )
         monkeypatch.setattr(
             "topiary.sources.cta_gene_ids",
-            lambda source=None, tier="default", species="human": {"CTA_GENE"},
+            lambda group="CTA", *, species="human", **kwargs: {"CTA_GENE"},
         )
-        # pirlygenes is optional and absent from CI's core jobs; pin the
-        # version the label reads so this checks labelling, not installs.
         monkeypatch.setattr(
             "topiary.self_proteome.package_version", lambda name: "9.9.9",
         )
@@ -783,13 +781,10 @@ class TestReferenceVersionIdentity:
                 species="human", release=93, peptide_lengths=[9],
                 include="non_cta", cta_source=cta_source,
             ).reference_version
-            for cta_source in (None, "pirlygenes")
+            for cta_source in (None, "oncoref")
         }
-        # The same proteome, asked for two ways, and both name the oncoref
-        # release whose CTA list was removed -- not the shim that re-exports
-        # it, which could move without the gene set moving (#124).
-        assert versions[None] == versions["pirlygenes"]
-        assert "+cta-oncoref-9.9.9+" in versions["pirlygenes"]
+        assert versions[None] == versions["oncoref"]
+        assert "+cta-oncoref-9.9.9+" in versions["oncoref"]
 
     def test_an_unrequested_release_records_the_one_selected(self, monkeypatch):
         """Human ``release=None`` builds from pyensembl's current genome (#581).
@@ -851,125 +846,173 @@ class TestReferenceVersionIdentity:
         assert other.reference_version != first.reference_version
 
 
-class TestCtaSourcesAndTiers:
-    """oncoref.cta_selection is the single CTA authority; aliases resolve to it (#124, #649).
-
-    The sources are a conformance pair: a divergence between them would mean
-    one install path silently removed different genes from self.
-    """
-
-    @staticmethod
-    def _disposition_gene_ids(dispositions):
-        import json
-
-        out = set()
-        for members in dispositions["gene_ids"]:
-            if isinstance(members, str):
-                members = json.loads(members)
-            for gene_id in members:
-                out.add(str(gene_id))
-        return out
+class TestCtaGroupsAndFilters:
+    """oncoref.antigens is the single authority for CTA/antigen membership (#728)."""
 
     @pytest.mark.pirlygenes
-    @pytest.mark.parametrize("cta_source", [None, "pirlygenes", "tsarina", "oncoref"])
-    def test_every_spelling_selects_the_same_genes(self, cta_source):
-        from topiary.self_proteome import _resolve_cta_gene_ids
-
-        canonical = _resolve_cta_gene_ids("human", "oncoref")
-        assert _resolve_cta_gene_ids("human", cta_source) == canonical
-        # The canonical set is oncoref's current screened direct CTA set
-        # (category == "CTA" and shared_sequence == "allow"), matching Vaxrank.
+    def test_default_human_cta_matches_oncoref_and_includes_positive_controls(self):
         import oncoref.antigens
-        from topiary.sources import _extract_gene_ids, _shared_sequence_roles
+        import topiary
+        from topiary.self_proteome import _resolve_cta_gene_ids
+        from topiary.sources import _extract_gene_ids, cta_gene_ids
+
+        assert topiary.cta_gene_ids is cta_gene_ids
+        assert not hasattr(topiary.sources, "CTA_TIERS")
+
+        canonical = cta_gene_ids()
+        assert _resolve_cta_gene_ids("human", None) == canonical
+        assert _resolve_cta_gene_ids("human", "oncoref") == canonical
+        assert canonical == set(
+            oncoref.antigens.gene_ids("CTA", species="human", include_annotations=False)
+        )
 
         dispositions = oncoref.antigens.table(
             "all", species="human", include_annotations=False,
         )
-        roles = _shared_sequence_roles(dispositions)
-        expected = _extract_gene_ids(
-            dispositions[
-                (dispositions["category"] == "CTA") & (roles == "allow")
-            ]["member_gene_ids"]
-        )
         unsafe = _extract_gene_ids(
             dispositions[dispositions["category"] == "Unsafe"]["member_gene_ids"]
         )
-        assert canonical == expected
         assert "ENSG00000185686" in canonical  # PRAME
         assert "ENSG00000187545" in canonical  # PRAMEF10
-        assert "ENSG00000126890" in canonical  # CTAG2 (fixed in oncoref 1.67.16)
+        assert "ENSG00000126890" in canonical  # CTAG2
         assert canonical.isdisjoint(unsafe)
 
     @pytest.mark.pirlygenes
-    def test_tsarina_no_longer_raises_not_implemented(self):
-        """It raised NotImplementedError for a set identical to the default."""
-        from topiary.self_proteome import _resolve_cta_gene_ids
-
-        assert len(_resolve_cta_gene_ids("human", "tsarina")) > 0
-
-    @pytest.mark.pirlygenes
     @pytest.mark.parametrize("species", ["human", "dog", "mouse"])
-    def test_each_tier_is_a_distinct_membership(self, species):
-        from topiary.self_proteome import _resolve_cta_gene_ids
-
-        default_set = _resolve_cta_gene_ids(species, "oncoref", "default")
-        assert len(default_set) > 0
-        for tier in (
-            "default", "filtered", "unfiltered",
-            "testis_restricted", "placental_restricted", "legacy",
-        ):
-            selected = _resolve_cta_gene_ids(species, "oncoref", tier)
-            assert selected == _resolve_cta_gene_ids(species, None, tier)
-            assert selected == _resolve_cta_gene_ids(species, "pirlygenes", tier)
-            assert selected == _resolve_cta_gene_ids(species, "tsarina", tier)
-            assert len(selected) > 0
-            if tier == "legacy":
-                # In oncoref >= 1.67.16, legacy converges onto oncoref.antigens default.
-                assert selected == default_set
-            elif tier != "default":
-                assert selected != default_set
-
-    @pytest.mark.pirlygenes
-    @pytest.mark.parametrize("species", ["human", "dog", "mouse"])
-    def test_the_tiers_nest_the_way_their_names_claim(self, species):
-        """A wider tier cannot drop a gene a narrower one counted."""
+    def test_oncoref_groups_match_and_nest_across_species(self, species):
         import oncoref.antigens
         from topiary.self_proteome import _resolve_cta_gene_ids
-        from topiary.sources import _extract_gene_ids
+        from topiary.sources import cta_gene_ids
 
-        tiers = {
-            name: _resolve_cta_gene_ids(species, "oncoref", name)
-            for name in (
-                "default", "filtered", "unfiltered",
-                "testis_restricted", "placental_restricted", "legacy",
+        cta = cta_gene_ids("CTA", species=species)
+        ca = cta_gene_ids("CA", species=species)
+        ra = cta_gene_ids("RA", species=species)
+        ca_or_ra = cta_gene_ids("CA|RA", species=species)
+        cta_m = cta_gene_ids("CTA-M", species=species)
+        cta_f = cta_gene_ids("CTA-F", species=species)
+        cta_g = cta_gene_ids("CTA-G", species=species)
+        cta_dev = cta_gene_ids("CTA-Dev", species=species)
+        cta_o = cta_gene_ids("CTA-O", species=species)
+
+        assert len(cta) > 0
+        assert cta <= ca
+        assert cta <= ra
+        assert ca_or_ra == (ca | ra)
+        assert cta < ca_or_ra
+        assert cta_m != cta_f
+        assert cta_g < cta
+        assert cta_dev < cta
+        assert cta_o < cta
+        assert cta_g.isdisjoint(cta_dev)
+        assert _resolve_cta_gene_ids(species, None, cta_group="CTA-G") == cta_g
+        assert cta_g == set(
+            oncoref.antigens.gene_ids("CTA-G", species=species, include_annotations=False)
+        )
+
+    @pytest.mark.pirlygenes
+    def test_oncoref_origin_host_and_activation_filters_have_distinct_effects(self):
+        import oncoref.antigens
+        from topiary.self_proteome import _resolve_cta_gene_ids
+        from topiary.sources import cta_gene_ids
+
+        base = cta_gene_ids("CTA", species="human")
+        germline = cta_gene_ids("CTA", species="human", origin="germline")
+        placenta = cta_gene_ids("CTA", species="human", origin="placenta")
+        no_sex_organ = cta_gene_ids("CTA", species="human", exclude_origin="sex_organ")
+        no_cta_o = cta_gene_ids("CTA", species="human", exclude_origin="CTA-O")
+        male = cta_gene_ids("CTA", species="human", sex="male")
+        female = cta_gene_ids("CTA", species="human", sex="female")
+        ectopic = cta_gene_ids("CTA", species="human", ectopic_only=True)
+        replicated = cta_gene_ids("CTA", species="human", replicated_only=True)
+        min_pts = cta_gene_ids("CTA", species="human", min_patients=2)
+        strict_mode = cta_gene_ids("CTA", species="human", mode="strict")
+
+        # Component origin="germline" is broader than exclusive CTA-G.
+        assert cta_gene_ids("CTA-G", species="human") < germline < base
+        assert 0 < len(placenta) < len(base)
+        # Excluding component sex_organ removes more than excluding CTA-O only.
+        assert no_sex_organ < no_cta_o < base
+        assert 0 < len(male) < len(female) < len(base)
+        assert ectopic < base
+        assert replicated < base
+        assert min_pts < base
+        assert strict_mode < base
+        assert _resolve_cta_gene_ids(
+            "human", "oncoref", cta_filters={"sex": "female", "ectopic_only": True},
+        ) == set(
+            oncoref.antigens.gene_ids(
+                "CTA", species="human", sex="female", ectopic_only=True, include_annotations=False,
             )
-        }
-
-        dispositions = oncoref.antigens.table(
-            "all", species=species, include_annotations=False,
         )
-        unsafe = _extract_gene_ids(
-            dispositions[dispositions["category"] == "Unsafe"]["member_gene_ids"]
+
+        # Compartment overrides and pregnant fail-closed behavior on dog.
+        dog_base = cta_gene_ids("CTA", species="dog")
+        assert cta_gene_ids("CTA", species="dog", pregnant=True) == set()
+        dog_preg_open = cta_gene_ids(
+            "CTA", species="dog", pregnant=True, allow_incomplete_scope=True,
         )
-        all_screened = _extract_gene_ids(dispositions["member_gene_ids"])
+        dog_placenta_prot = cta_gene_ids("CTA", species="dog", protect=("placenta",))
+        assert 0 < len(dog_preg_open) < len(dog_base)
+        assert 0 < len(dog_placenta_prot) < len(dog_base)
 
-        assert tiers["default"] < tiers["filtered"] < tiers["unfiltered"]
-        assert tiers["testis_restricted"] <= tiers["unfiltered"]
-        assert tiers["placental_restricted"] <= tiers["unfiltered"]
-        assert tiers["default"] == set(oncoref.antigens.gene_ids("CTA", species=species))
-        assert tiers["legacy"] == tiers["default"]
-        assert tiers["default"].isdisjoint(unsafe)
-        assert tiers["filtered"].isdisjoint(unsafe)
-        # Unfiltered must not dump the entire ~20k screened proteome (#649).
-        assert len(tiers["unfiltered"]) < len(all_screened) / 2
-
-    @pytest.mark.parametrize("tier", ["excluded", "never_expressed", "bananas"])
-    def test_a_tier_that_is_not_a_cta_definition_is_refused(self, tier):
-        """oncoref's complements would remove the wrong genes from self."""
+    @pytest.mark.parametrize(
+        "group",
+        [
+            "all",
+            "Unsafe",
+            "Other",
+            "Unsafe|Other",
+            "default",
+            "filtered",
+            "unfiltered",
+            "testis_restricted",
+            "placental_restricted",
+            "legacy",
+            "excluded",
+            "never_expressed",
+            "bananas",
+            "",
+        ],
+    )
+    def test_exclusion_backgrounds_and_legacy_tiers_are_refused(self, group):
+        """Exclusion backgrounds and retired CTA_TIERS names must raise ValueError."""
         from topiary.self_proteome import _resolve_cta_gene_ids
 
-        with pytest.raises(ValueError, match="Unsupported CTA tier"):
-            _resolve_cta_gene_ids("human", "oncoref", tier)
+        with pytest.raises(ValueError):
+            _resolve_cta_gene_ids("human", "oncoref", cta_group=group)
+
+    @pytest.mark.parametrize("bad_source", ["pirlygenes", "tsarina", "bananas"])
+    def test_retired_or_unknown_cta_sources_are_refused(self, bad_source):
+        from topiary.self_proteome import _resolve_cta_gene_ids
+
+        with pytest.raises(ValueError, match="Unsupported cta_source"):
+            _resolve_cta_gene_ids("human", bad_source)
+
+    def test_invalid_filter_arguments_fail_loudly(self):
+        from topiary.self_proteome import _resolve_cta_gene_ids, _resolve_ensembl_scope
+        from topiary.sources import cta_gene_ids
+
+        # Unknown filter key
+        with pytest.raises(ValueError, match="Unsupported OncoRef antigen filter"):
+            _resolve_cta_gene_ids("human", "oncoref", cta_filters={"tier": "default"})
+        # Bare string for compartment iterable (pirl-unc/oncoref#921)
+        with pytest.raises(ValueError, match="not a string"):
+            cta_gene_ids("CTA", species="dog", protect="placenta")
+        # Unrecognized origin / exclude_origin must not silently return empty or no-op (pirl-unc/oncoref#921)
+        with pytest.raises(ValueError, match="Unsupported OncoRef origin"):
+            cta_gene_ids("CTA", species="dog", origin="testis_restricted")
+        with pytest.raises(ValueError, match="Unsupported OncoRef exclude_origin"):
+            cta_gene_ids("CTA", species="dog", exclude_origin="sex-organ")
+        # Invalid mode raises ValueError instead of raw KeyError (pirl-unc/oncoref#921)
+        with pytest.raises(ValueError, match="Unsupported OncoRef filter mode"):
+            cta_gene_ids("CTA", species="dog", mode="bananas")
+        # Filters with custom set/callable or non-non_cta include must fail loudly
+        with pytest.raises(ValueError, match="only apply when cta_source='oncoref'"):
+            _resolve_cta_gene_ids("human", {"ENSG1"}, cta_group="CTA-G")
+        with pytest.raises(ValueError, match="only apply when cta_source='oncoref'"):
+            _resolve_cta_gene_ids("human", lambda g: g == "ENSG1", cta_filters={"sex": "female"})
+        with pytest.raises(ValueError, match="only apply when include='non_cta'"):
+            _resolve_ensembl_scope("all", "human", None, cta_group="CTA-G")
 
     @pytest.mark.parametrize(
         "alias,canonical",
@@ -986,40 +1029,69 @@ class TestCtaSourcesAndTiers:
 
         assert _resolve_cta_gene_ids(alias, None) == _resolve_cta_gene_ids(canonical, "oncoref")
 
-    @pytest.mark.parametrize("cta_source", ["oncoref", "tsarina", "pirlygenes"])
-    def test_named_sources_reject_unsupported_species(self, cta_source):
+    def test_oncoref_source_rejects_unsupported_species(self):
         from topiary.self_proteome import _resolve_cta_gene_ids
 
         with pytest.raises(ValueError, match="unavailable for species='zebrafish'"):
-            _resolve_cta_gene_ids("zebrafish", cta_source)
+            _resolve_cta_gene_ids("zebrafish", "oncoref")
+        with pytest.raises(ValueError, match="unavailable for species='zebrafish'"):
+            _resolve_cta_gene_ids("zebrafish", "oncoref", cta_group="CTA-G")
 
 
 class TestCtaLabel:
-    """The label names the version that decides the set, not the shim (#124)."""
+    """The label names the installed oncoref version and any active group/filters (#728)."""
 
-    @pytest.mark.parametrize("cta_source", [None, "pirlygenes", "tsarina", "oncoref"])
-    def test_one_proteome_gets_one_label(self, monkeypatch, cta_source):
+    @pytest.mark.parametrize("cta_source", [None, "oncoref"])
+    def test_default_cta_gets_compact_oncoref_label(self, monkeypatch, cta_source):
         from topiary import self_proteome
 
         monkeypatch.setattr(
             self_proteome, "package_version",
-            lambda name: {"oncoref": "1.8.194"}[name],
+            lambda name: {"oncoref": "1.67.18"}[name],
         )
         assert self_proteome._cta_label("human", cta_source, set()) == (
-            "non_cta+cta-oncoref-1.8.194"
+            "non_cta+cta-oncoref-1.67.18"
         )
 
-    def test_the_tier_appears_only_when_it_is_not_the_default(self, monkeypatch):
+    def test_group_and_active_filters_are_deterministically_encoded(self, monkeypatch):
+        import oncoref.antigens
         from topiary import self_proteome
 
-        monkeypatch.setattr(self_proteome, "package_version", lambda name: "1.8.194")
+        monkeypatch.setattr(self_proteome, "package_version", lambda name: "1.67.18")
         label = self_proteome._cta_label
-        assert label("human", "oncoref", set(), "default") == "non_cta+cta-oncoref-1.8.194"
-        assert label("human", "oncoref", set(), "filtered") == (
-            "non_cta+cta-oncoref-1.8.194+tier-filtered"
-        )
 
-    def test_a_shim_without_oncoref_metadata_names_what_was_asked_for(self, monkeypatch):
+        # Default options and explicit defaults collapse to the compact label.
+        assert label("human", "oncoref", set(), cta_group="CTA") == "non_cta+cta-oncoref-1.67.18"
+        assert label(
+            "human", "oncoref", set(),
+            cta_group="CTA",
+            cta_filters={"mode": "all", "ectopic_only": False, "min_fold": 10, "criteria": oncoref.antigens.AntigenCriteria()},
+        ) == "non_cta+cta-oncoref-1.67.18"
+
+        # Non-default group and filters appear in deterministic sorted order.
+        assert label("human", "oncoref", set(), cta_group="CTA-G") == (
+            "non_cta+cta-oncoref-1.67.18+group-CTA-G"
+        )
+        assert label(
+            "human", "oncoref", set(),
+            cta_group="CTA",
+            cta_filters={"sex": "female", "ectopic_only": True, "origin": "germline"},
+        ) == "non_cta+cta-oncoref-1.67.18+ectopic_only-true+origin-germline+sex-female"
+
+        # Compartment iterables normalize order and duplicates.
+        first = label("human", "oncoref", set(), cta_filters={"protect": ["placenta", "ovary", "placenta"]})
+        second = label("human", "oncoref", set(), cta_filters={"protect": ("ovary", "placenta")})
+        assert first == second == "non_cta+cta-oncoref-1.67.18+protect-ovary,placenta"
+
+        # Custom AntigenCriteria gets a deterministic digest distinct from default.
+        c1 = oncoref.antigens.AntigenCriteria(enrichment_fold=20.0)
+        c2 = oncoref.antigens.AntigenCriteria(enrichment_fold=30.0)
+        l1 = label("human", "oncoref", set(), cta_filters={"criteria": c1})
+        l2 = label("human", "oncoref", set(), cta_filters={"criteria": c2})
+        assert "+criteria-sha256:" in l1
+        assert l1 != l2
+
+    def test_missing_oncoref_metadata_falls_back_to_source_name(self, monkeypatch):
         from importlib.metadata import PackageNotFoundError
 
         from topiary import self_proteome
@@ -1028,15 +1100,14 @@ class TestCtaLabel:
             raise PackageNotFoundError(name)
 
         monkeypatch.setattr(self_proteome, "package_version", missing)
-        # No version is claimed for a table whose provenance cannot be read.
-        assert self_proteome._cta_label("human", "pirlygenes", set()) == (
-            "non_cta+cta-pirlygenes"
+        assert self_proteome._cta_label("human", "oncoref", set()) == (
+            "non_cta+cta-oncoref"
         )
 
     def test_a_supplied_set_still_hashes_its_genes(self, monkeypatch):
         from topiary import self_proteome
 
-        monkeypatch.setattr(self_proteome, "package_version", lambda name: "1.8.194")
+        monkeypatch.setattr(self_proteome, "package_version", lambda name: "1.67.18")
         first = self_proteome._cta_label("human", {"ENSG1"}, {"ENSG1"})
         second = self_proteome._cta_label("human", {"ENSG2"}, {"ENSG2"})
         assert first.startswith("non_cta+cta-sha256:") and first != second
@@ -1384,15 +1455,15 @@ class TestOncorefSequenceBundle:
         import pandas as pd
         from topiary.sources import cta_gene_ids
 
-        # Packaged oncoref >= 1.67.16 ships screened dog and mouse catalogs natively (#726).
-        dog_ctas = cta_gene_ids("oncoref", tier="default", species="dog")
-        mouse_ctas = cta_gene_ids("oncoref", tier="default", species="mouse")
+        # Packaged oncoref >= 1.67.18 ships screened dog and mouse catalogs natively (#726, #728).
+        dog_ctas = cta_gene_ids(species="dog")
+        mouse_ctas = cta_gene_ids(species="mouse")
         assert len(dog_ctas) > 0 and all(g.startswith("ENSCAFG") for g in dog_ctas)
         assert len(mouse_ctas) > 0 and all(g.startswith("ENSMUSG") for g in mouse_ctas)
-        assert cta_gene_ids("oncoref", tier="default", species="canis_familiaris") == dog_ctas
-        assert cta_gene_ids("oncoref", tier="default", species="mus_musculus") == mouse_ctas
-        assert len(cta_gene_ids("oncoref", tier="testis_restricted", species="dog")) > 0
-        assert len(cta_gene_ids("oncoref", tier="placental_restricted", species="mouse")) > 0
+        assert cta_gene_ids(species="canis_familiaris") == dog_ctas
+        assert cta_gene_ids(species="mus_musculus") == mouse_ctas
+        assert len(cta_gene_ids("CTA", species="dog", origin="germline")) > 0
+        assert len(cta_gene_ids("CTA", species="mouse", origin="placenta")) > 0
 
         # Unassessed non-human dispositions still fail closed.
         unassessed = pd.DataFrame([
@@ -1401,9 +1472,9 @@ class TestOncorefSequenceBundle:
         fake_unassessed = SimpleNamespace(table=lambda group="all", *, species="human": unassessed)
         monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_unassessed)
         with pytest.raises(ValueError, match="unassessed"):
-            cta_gene_ids("oncoref", tier="default", species="mouse")
+            cta_gene_ids(species="mouse")
 
-        # When screened non-human dispositions are provided, cta_gene_ids resolves them cleanly.
+        # When screened non-human dispositions are provided, default cta_gene_ids selects screened allow CTAs only.
         screened_mouse = pd.DataFrame([
             {
                 "category": "CTA",
@@ -1426,13 +1497,7 @@ class TestOncorefSequenceBundle:
         ])
         fake_mod = SimpleNamespace(table=lambda group="all", *, species="human": screened_mouse)
         monkeypatch.setattr("topiary.sources.require_dependency", lambda *args, **kwargs: fake_mod)
-        assert cta_gene_ids("oncoref", tier="default", species="mouse") == {"ENSMUSG00000000001"}
-        assert cta_gene_ids("oncoref", tier="filtered", species="mouse") == {
-            "ENSMUSG00000000001", "ENSMUSG00000000002",
-        }
-        assert cta_gene_ids("oncoref", tier="unfiltered", species="mouse") == {
-            "ENSMUSG00000000001", "ENSMUSG00000000002",
-        }
+        assert cta_gene_ids(species="mouse") == {"ENSMUSG00000000001"}
 
     def test_extract_gene_ids_preserves_gencode_par_y_suffix(self):
         """Stripping Ensembl versions must not collapse _PAR_Y onto chrX."""
