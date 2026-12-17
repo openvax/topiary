@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.14.0"
+__version__ = "6.15.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -203,6 +203,7 @@ if TYPE_CHECKING:
         ONCOREF_CTA_SPECIES as ONCOREF_CTA_SPECIES,
         canonical_cta_species as canonical_cta_species,
         cta_fragments as cta_fragments,
+        cta_gene_ids as cta_gene_ids,
         ensembl_genome as ensembl_genome,
         fragments_from_fasta as fragments_from_fasta,
         fragments_from_named_sequences as fragments_from_named_sequences,
@@ -723,6 +724,7 @@ LAZY_EXPORTS = {
     'ONCOREF_CTA_SPECIES': ('.sources', 'ONCOREF_CTA_SPECIES'),
     'canonical_cta_species': ('.sources', 'canonical_cta_species'),
     'cta_fragments': ('.sources', 'cta_fragments'),
+    'cta_gene_ids': ('.sources', 'cta_gene_ids'),
     'fragments_from_fasta': ('.sources', 'fragments_from_fasta'),
     'fragments_from_named_sequences': ('.sources', 'fragments_from_named_sequences'),
     'fragments_from_oncoref_bundle': ('.sources', 'fragments_from_oncoref_bundle'),

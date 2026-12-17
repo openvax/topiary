@@ -1162,7 +1162,7 @@ DEPENDENCY_PATHS = (
         "pirlygenes",
         ("pan_cancer_expression",),
         lambda: _check_pirlygenes("pan_cancer_expression"),
-        "cancer-testis antigen and tissue-expression gene lists",
+        "tissue-expression gene lists",
         ">=6.4.10",
     ),
 )

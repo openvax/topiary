@@ -288,7 +288,12 @@ def run_unified_target_pipeline(
     from ..io_isovar import fragments_from_effects, fragments_from_isovar, fragments_from_variants
     from ..ranking import apply_filter, apply_sort
     from ..sources import cta_fragments, fragments_from_named_sequences
-    from .references import require_cta_species, require_release, source_options
+    from .references import (
+        cta_filter_options,
+        require_cta_species,
+        require_release,
+        source_options,
+    )
 
     sample_name = getattr(args, "sample_name", None)
     external_paths = getattr(args, "external_input", None) or []
@@ -354,6 +359,7 @@ def run_unified_target_pipeline(
         cta_kwargs = {
             "release": options["release"],
             "sample_name": sample_name,
+            **cta_filter_options(args),
         }
         if options["species"] != "homo_sapiens":
             cta_kwargs["species"] = options["species"]

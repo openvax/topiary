@@ -158,8 +158,24 @@ topiary --ensembl-proteome --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
 topiary --cta --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'  # cancer-testis antigens
 ```
 
-`--cta` uses the OncoRef CTA selection (`oncoref`). The same sources are available in Python
-through `topiary.sources` — see the [quickstart](quickstart.md#ensembl-and-tissue-lookups).
+`--cta` uses the [OncoRef](https://github.com/pirl-unc/oncoref) antigen catalog
+(`group="CTA"` by default). Narrow or switch the candidate antigen set for
+`--cta`, `--exclude-non-cta`, or `--nearest-self-ensembl` with OncoRef's
+filtering options:
+
+```bash
+topiary --cta --cta-group CTA-G --cta-sex female --cta-ectopic-only \
+  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
+```
+
+Available antigen filter flags are `--cta-group` (`CTA`, `CA`, `RA`, `CA|RA`,
+sex-restricted sets like `CTA-M`/`CTA-F`, and origin codes like `CTA-G`,
+`CTA-Dev`, `CTA-Pl`, `CTA-O`, or composites such as `CTA-G+Dev`),
+`--cta-origin`, `--cta-exclude-origin`, `--cta-sex` (`male` or `female`),
+`--cta-ectopic-only`, `--cta-replicated-only`, and `--cta-mode` (`all`,
+`loose`, `standard`, or `strict`). The same sources and full OncoRef filter set
+are available in Python through `topiary.sources` (see the
+[API Reference](api.md#which-genes-count-as-cancer-testis-antigens)).
 
 ### Source species, reference backgrounds and MHC
 
@@ -556,14 +572,11 @@ Installing some other release does not change that default — select it
 explicitly with `--ensembl-release` or the API's `release=` argument. GRCh37
 inputs need release 75.
 
-The normal install includes cancer-testis antigen and tissue-expression
-sources through PirlyGenes/OncoRef (`--cta`, `--exclude-non-cta`,
-`--exclude-tissues`), RNA assembly through Isovar, and WEIRDO foreignness.
+The normal install includes cancer-testis and tumor antigen catalogs through
+[OncoRef](https://github.com/pirl-unc/oncoref) (`--cta`, `--exclude-non-cta`,
+`--nearest-self-ensembl`), tissue-expression exclusions through PirlyGenes
+(`--exclude-tissues`), RNA assembly through Isovar, and WEIRDO foreignness.
 No Topiary installation extras are needed. See the
 [consumer guide](consumer-guide.md#fragments) for the Isovar version rules.
-
-PirlyGenes 6.0.18 currently pins OncoRef 1.19.2, so the compatible installation
-uses that release rather than the newer OncoRef 1.21.0. Adoption of the newer
-owner data is tracked in [PirlyGenes #655](https://github.com/pirl-unc/pirlygenes/issues/655).
 Reference genomes, model assets and licensed executables remain explicit
 inputs; installing Topiary does not download them.

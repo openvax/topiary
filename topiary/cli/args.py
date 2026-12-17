@@ -47,11 +47,13 @@ from .targets import (
     validate_target_space_args,
 )
 from .references import (
+    cta_filter_options,
     exclusion_options,
     has_builtin_exclusions,
     require_cta_species,
     require_release,
     source_options,
+    validate_cta_options,
     validate_source_options,
 )
 from .protein_changes import (
@@ -250,6 +252,55 @@ def _add_input_args(arg_parser):
         action="store_true",
         help="Predict across CTA (cancer-testis antigen) proteins. "
              "Requires oncoref. " + gene_selection_help,
+    )
+    input_group.add_argument(
+        "--cta-group",
+        default=None,
+        help="OncoRef candidate antigen group for --cta, --exclude-non-cta, "
+             "and --nearest-self-ensembl (default: CTA). Accepts candidate sets "
+             "such as CTA, CA, RA, CA|RA, sex-restricted sets (CTA-M, CTA-F, "
+             "CTA-E, CTA-MF, CTA-P, RA-*), and origin codes (CTA-G, CTA-Dev, "
+             "CTA-Pl, CTA-O, or composites like CTA-G+Dev).",
+    )
+    input_group.add_argument(
+        "--cta-origin",
+        default=None,
+        help="OncoRef coarse biological-origin filter for --cta, "
+             "--exclude-non-cta, and --nearest-self-ensembl (e.g. germline, "
+             "embryo_fetal, placenta, sex_organ, or an exact composite code "
+             "like CTA-Dev+Pl).",
+    )
+    input_group.add_argument(
+        "--cta-exclude-origin",
+        default=None,
+        help="OncoRef coarse biological-origin exclusion (e.g. sex_organ or "
+             "CTA-O).",
+    )
+    input_group.add_argument(
+        "--cta-sex",
+        choices=["male", "female"],
+        default=None,
+        help="Protect adult male or female reproductive and resting mammary "
+             "organs via OncoRef host-context filtering.",
+    )
+    input_group.add_argument(
+        "--cta-ectopic-only",
+        default=False,
+        action="store_true",
+        help="Keep only OncoRef targets with confirmed ectopic tumor activation.",
+    )
+    input_group.add_argument(
+        "--cta-replicated-only",
+        default=False,
+        action="store_true",
+        help="Keep only OncoRef targets supported by at least 2 independent "
+             "patients or tumor samples.",
+    )
+    input_group.add_argument(
+        "--cta-mode",
+        choices=["all", "loose", "standard", "strict"],
+        default=None,
+        help="OncoRef target-filter stringency preset (default: all).",
     )
     input_group.add_argument(
         "--species",
@@ -639,12 +690,12 @@ def _load_direct_source(args, options):
 
     if getattr(args, "cta", False):
         cta_loader = resolve_runtime_symbol("cta_sequences")
-        if options["species"] == "homo_sapiens":
+        cta_opts = cta_filter_options(args)
+        if options["species"] == "homo_sapiens" and not cta_opts:
             return cta_loader(release=options["release"]), False
-        return (
-            cta_loader(release=options["release"], species=options["species"]),
-            False,
-        )
+        if options["species"] != "homo_sapiens":
+            cta_opts["species"] = options["species"]
+        return cta_loader(release=options["release"], **cta_opts), False
     return None, None
 
 
@@ -849,11 +900,18 @@ def _build_self_proteome(args, models, genomes):
                     if isinstance(rel, int) and not isinstance(rel, bool):
                         opts["release"] = rel
     require_release(opts, "--ensembl-release")
-    return SelfProteome.from_ensembl(
-        species=opts["species"],
-        release=opts["release"],
-        peptide_lengths=peptide_lengths,
-    )
+    cta_opts = cta_filter_options(args)
+    ensembl_kwargs: dict[str, Any] = {
+        "species": opts["species"],
+        "release": opts["release"],
+        "peptide_lengths": peptide_lengths,
+    }
+    if cta_opts:
+        if "group" in cta_opts:
+            ensembl_kwargs["cta_group"] = cta_opts.pop("group")
+        if cta_opts:
+            ensembl_kwargs["cta_filters"] = cta_opts
+    return SelfProteome.from_ensembl(**ensembl_kwargs)
 
 
 def _build_variant_context(args, variants):
@@ -1042,6 +1100,7 @@ def predict_epitopes_from_args(args):
     _validate_input_modes(args)
     _validate_variant_context_args(args)
     _validate_nearest_self_args(args)
+    validate_cta_options(args)
     validate_target_space_args(args)
     unified_mode = uses_unified_target_pipeline(args)
     direct_input, is_peptides = (
@@ -1226,12 +1285,13 @@ def _apply_exclusion(df, args, reference_options=None):
 
     if getattr(args, "exclude_non_cta", False):
         non_cta_loader = resolve_runtime_symbol("non_cta_sequences")
-        if options["species"] == "homo_sapiens":
+        cta_opts = cta_filter_options(args)
+        if options["species"] == "homo_sapiens" and not cta_opts:
             add_reference(non_cta_loader(release=options["release"]))
         else:
-            add_reference(
-                non_cta_loader(release=options["release"], species=options["species"])
-            )
+            if options["species"] != "homo_sapiens":
+                cta_opts["species"] = options["species"]
+            add_reference(non_cta_loader(release=options["release"], **cta_opts))
 
     exclude_tissues = getattr(args, "exclude_tissues", None)
     if exclude_tissues:

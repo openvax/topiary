@@ -102,8 +102,8 @@ all requested lengths and offsets, not only mutation-overlapping peptides.
 Exclusions flag `self_in_scope=False`; they never delete origins. A reference
 already filtered with `include="non_cta"` cannot recover removed CTA origins.
 For an Ensembl corpus use `include="all"` and resolve the exclusion set with
-`cta_gene_ids(source="oncoref")` for the appropriate species/tier. A sequence
-match alone is not evidence that the peptide was presented.
+`cta_gene_ids(group="CTA", species=...)` (with any OncoRef origin or host-context
+filters). A sequence match alone is not evidence that the peptide was presented.
 
 Both functions accept `observations=` and `predictions=` as tables or record
 lists. They preserve multiple records in typed list/dict columns:
@@ -230,7 +230,7 @@ from topiary import SelfProteome, TopiaryPredictor
 from mhctools import NetMHCpan
 
 ref = SelfProteome.from_ensembl(species="human", release=115)
-# Default include="non_cta" strips CTAs using oncoref membership via pirlygenes.
+# Default include="non_cta" strips CTAs using OncoRef membership.
 # release= names the installed Ensembl annotation release. Omitting it reads
 # the release pyensembl currently exposes for human, which moves when
 # pyensembl is upgraded; name one for a reproducible analysis.
@@ -272,7 +272,7 @@ Three construction modes:
 | `include=` | Behavior | Configuration |
 |---|---|---|
 | `"all"` | Whole proteome, no filter | — |
-| `"non_cta"` (default for human, dog, and mouse Ensembl) | Remove CTA genes | `cta_source="oncoref"` default for human, dog, and mouse; set / callable accepted for any species |
+| `"non_cta"` (default for human, dog, and mouse Ensembl) | Remove OncoRef candidate antigen genes | `cta_source="oncoref"` default for human, dog, and mouse, with `cta_group="CTA"` and optional `cta_filters={...}`; set / callable accepted for any species |
 | `"protected_tissues"` | Keep only genes expressed in named tissues | `tissues=[…]`, `min_tissue_ntpm=…` for human HPA data; or explicit `tissue_gene_ids={…}` for any species |
 | callable | Arbitrary `gene_id → bool` filter | — |
 
@@ -287,7 +287,20 @@ an explicit Ensembl `release=`):
 ref = SelfProteome.from_ensembl(species="human", release=115)
 mouse_ref = SelfProteome.from_ensembl(species="mouse", release=115)
 dog_ref = SelfProteome.from_ensembl(species="dog", release=115)
+
+# Narrow the excluded antigen set using OncoRef groups and filters:
+female_germline_ref = SelfProteome.from_ensembl(
+    species="human",
+    release=115,
+    cta_group="CTA",
+    cta_filters={"origin": "germline", "sex": "female", "ectopic_only": True},
+)
 ```
+
+Non-default `cta_group` and `cta_filters` values are encoded deterministically in
+`include_label` and `reference_version`. To filter a self proteome by OncoRef
+`shared_sequence` roles (`"exclude"`, `"exclude_and_review"`, `"all"`), use
+`SelfProteome.from_oncoref_bundle()` instead.
 
 **Other species** without a packaged OncoRef CTA catalog must name a `release=`
 and either use `include="all"` or supply an explicit CTA source:

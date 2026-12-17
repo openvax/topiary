@@ -8,12 +8,11 @@ Include modes
 -------------
 - ``"all"``: no filter, whole Ensembl proteome (any pyensembl-supported
   species).
-- ``"non_cta"`` (default for human, dog, and mouse): remove cancer-testis-antigen
-  genes. oncoref is the single authority (``cta_source="oncoref"`` is the default
-  for human, dog, and mouse, with ``"pirlygenes"`` and ``"tsarina"`` aliased to
-  it), so all three select the same ``oncoref.antigens`` target-selection
-  catalog, and ``cta_tier=`` chooses which membership counts as a CTA.
-  Other species require an explicit ``cta_source=`` set or callable.
+- ``"non_cta"`` (default for human, dog, and mouse): remove cancer-testis or
+  tumor antigen genes using OncoRef (``cta_source="oncoref"`` is the default
+  for human, dog, and mouse), with ``cta_group=`` (default ``"CTA"``) and
+  ``cta_filters=`` forwarding directly to ``oncoref.antigens``. Other species
+  require an explicit ``cta_source=`` set or callable.
 - ``"protected_tissues"``: keep only genes expressed in named tissues
   (pirlygenes/HPA for human; user-supplied ``tissue_gene_ids=`` for
   any species).
@@ -55,7 +54,7 @@ import logging
 from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -109,19 +108,29 @@ _ONCOREF_TAXON_SPECIES: Dict[int, str] = {
 
 
 def _resolve_cta_gene_ids(
-    species: str, cta_source, cta_tier: str = "default",
+    species: str,
+    cta_source,
+    cta_group: str = "CTA",
+    cta_filters: Optional[Mapping[str, Any]] = None,
 ) -> Union[Set[str], Callable]:
-    """Produce either a set of CTA gene IDs or a callable filter.
+    """Produce either a set of CTA/antigen gene IDs or a callable filter.
 
-    Named sources and tiers are resolved by :func:`topiary.cta_gene_ids`, the
-    one implementation of "which genes count as cancer-testis antigens" -- the
-    exclusion sources in :mod:`topiary.sources` read the same function, so the
-    two cannot drift apart. When ``cta_source`` is ``None`` the species
+    Packaged catalogs are resolved by :func:`topiary.cta_gene_ids`, the single
+    implementation of OncoRef antigen membership shared by :mod:`topiary.sources`
+    and :class:`SelfProteome`. When ``cta_source`` is ``None`` the species
     default is consulted; unregistered species raise.
     """
-    if cta_source is None:
-        from topiary.sources import canonical_cta_species
+    from topiary.sources import (
+        canonical_cta_species,
+        cta_gene_ids,
+        normalize_cta_filters,
+        validate_cta_group,
+    )
 
+    cleaned_group = validate_cta_group(cta_group)
+    active_filters = normalize_cta_filters(cta_filters)
+
+    if cta_source is None:
         canonical = canonical_cta_species(species) or species
         defaults = _SPECIES_DEFAULTS.get(canonical, {})
         cta_source = defaults.get("cta_source")
@@ -134,11 +143,25 @@ def _resolve_cta_gene_ids(
             )
 
     if callable(cta_source):
+        if cleaned_group != "CTA" or active_filters:
+            raise ValueError(
+                "cta_group and cta_filters only apply when cta_source='oncoref' "
+                "(or default), not with a custom callable cta_source."
+            )
         return cta_source
     if isinstance(cta_source, (set, frozenset)):
+        if cleaned_group != "CTA" or active_filters:
+            raise ValueError(
+                "cta_group and cta_filters only apply when cta_source='oncoref' "
+                "(or default), not with a custom gene-ID set cta_source."
+            )
         return set(cta_source)
-    from topiary.sources import cta_gene_ids
-    return cta_gene_ids(cta_source, cta_tier, species)
+    if cta_source != "oncoref":
+        raise ValueError(
+            f"Unsupported cta_source: {cta_source!r}. Use 'oncoref', a set of "
+            f"gene IDs, or a callable."
+        )
+    return cta_gene_ids(cleaned_group, species=species, **active_filters)
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +608,8 @@ class SelfProteome:
         peptide_lengths: Iterable[int] = (8, 9, 10, 11, 12),
         include: Union[str, Callable] = "non_cta",
         cta_source=None,
-        cta_tier: str = "default",
+        cta_group: str = "CTA",
+        cta_filters: Optional[Mapping[str, Any]] = None,
         tissues: Optional[List[str]] = None,
         tissue_gene_ids: Optional[Set[str]] = None,
         min_tissue_ntpm: float = 1.0,
@@ -607,15 +631,20 @@ class SelfProteome:
         configuration. Other species must pass ``cta_source=<set or callable>``
         explicitly.
 
-        ``cta_source`` accepts ``"oncoref"`` (the single authority that
-        compatibility aliases ``"pirlygenes"`` and ``"tsarina"`` also route to),
-        and ``cta_tier`` selects which ``oncoref.antigens`` membership counts as
-        a CTA: ``"default"`` (screened direct CTAs), ``"filtered"`` (all allowed
-        non-Unsafe entities), ``"unfiltered"`` (all non-Unsafe entities),
-        ``"testis_restricted"`` (germline CTAs), ``"placental_restricted"``
-        (placental CTAs), or ``"legacy"`` (compatibility alias for ``"default"``).
-        Which tier counts as self is the caller's decision, so Topiary makes
-        it explicit rather than choosing beyond the canonical default.
+        When ``cta_source`` is ``"oncoref"`` (or ``None`` for a supported
+        species), ``cta_group`` selects the OncoRef candidate antigen group
+        (default ``"CTA"``; e.g. ``"CA"``, ``"RA"``, ``"CA|RA"``, ``"CTA-M"``,
+        ``"CTA-F"``, ``"CTA-G"``, ``"CTA-Dev"``, ``"CTA-Pl"``, ``"CTA-O"``, or
+        composites like ``"CTA-G+Dev"``), and ``cta_filters`` forwards optional
+        ``oncoref.antigens`` filtering keyword arguments (``origin``,
+        ``exclude_origin``, ``sex``, ``pregnant``, ``lactating``, ``protect``,
+        ``accept_loss``, ``absent``, ``allow_incomplete_scope``,
+        ``ectopic_only``, ``replicated_only``, ``min_fold``, ``min_patients``,
+        ``criteria``, ``mode``) directly to :func:`topiary.cta_gene_ids`.
+        Background/exclusion categories (``"all"``, ``"Unsafe"``, ``"Other"``,
+        ``"Unsafe|Other"``) are refused. For OncoRef ``shared_sequence`` role
+        filtering (``"exclude"``, ``"exclude_and_review"``, ``"all"``), use
+        :meth:`from_oncoref_bundle`.
 
         For ``include="protected_tissues"``:
 
@@ -640,7 +669,8 @@ class SelfProteome:
         genome = ensembl_genome(release, species)
         include_label, gene_filter = _resolve_ensembl_scope(
             include, species, cta_source,
-            cta_tier=cta_tier,
+            cta_group=cta_group,
+            cta_filters=cta_filters,
             tissues=tissues,
             tissue_gene_ids=tissue_gene_ids,
             min_tissue_ntpm=min_tissue_ntpm,
@@ -816,20 +846,31 @@ _DEFAULT_PROTECTED_TISSUES = [
 
 def _resolve_ensembl_scope(
     include, species, cta_source, *,
-    cta_tier="default", tissues=None, tissue_gene_ids=None,
+    cta_group="CTA", cta_filters=None, tissues=None, tissue_gene_ids=None,
     min_tissue_ntpm=1.0,
 ):
     """Return (include_label, gene_filter) where gene_filter takes a gene_id
     and returns True to keep."""
+    if include != "non_cta" and (cta_group != "CTA" or cta_filters is not None):
+        from topiary.sources import normalize_cta_filters, validate_cta_group
+
+        if validate_cta_group(cta_group) != "CTA" or normalize_cta_filters(cta_filters):
+            raise ValueError(
+                "cta_group and cta_filters only apply when include='non_cta'."
+            )
     if callable(include):
         return _callable_label(include), include
     if include == "all":
         return "all", lambda _gene_id: True
     if include == "non_cta":
-        cta = _resolve_cta_gene_ids(species, cta_source, cta_tier)
+        cta = _resolve_cta_gene_ids(
+            species, cta_source, cta_group=cta_group, cta_filters=cta_filters,
+        )
         if callable(cta):
             return "non_cta-callable", lambda g: not cta(g)
-        label = _cta_label(species, cta_source, cta, cta_tier)
+        label = _cta_label(
+            species, cta_source, cta, cta_group=cta_group, cta_filters=cta_filters,
+        )
         cta_set = cta  # set of gene IDs
         return label, lambda gene_id: gene_id not in cta_set
     if include == "protected_tissues":
@@ -899,33 +940,33 @@ def _callable_label(fn):
     return f"callable-{name}"
 
 
-def _cta_label(species, cta_source, cta_set, cta_tier="default"):
-    """Compose a human-readable label for the non_cta scope.
+def _cta_label(
+    species,
+    cta_source,
+    cta_set,
+    cta_group: str = "CTA",
+    cta_filters: Optional[Mapping[str, Any]] = None,
+):
+    """Compose a deterministic, human-readable label for the ``non_cta`` scope.
 
-    Every named source resolves to oncoref's table, so the label records the
-    oncoref version that determines the gene set rather than the shim it was
-    reached through: asking for ``"pirlygenes"``, ``"tsarina"`` or
-    ``"oncoref"`` describes one proteome one way (#124). A shim version would
-    move without the set moving, and -- worse -- stay still when oncoref's
-    table changed underneath it. The tier appears only when it is not the
-    default, so existing default labels are unchanged in shape.
+    Packaged OncoRef catalogs record the installed ``oncoref`` package version
+    followed by a deterministic suffix encoding any non-default ``cta_group``
+    and active ``cta_filters`` so distinct OncoRef selections never share an
+    ``include_label``. Default ``group="CTA"`` with no active filters keeps
+    the compact ``non_cta+cta-oncoref-<version>`` form.
     """
-    if cta_source is None:
-        from topiary.sources import canonical_cta_species
+    from topiary.sources import canonical_cta_species, format_cta_filter_label
 
+    if cta_source is None:
         canonical = canonical_cta_species(species) or species
         cta_source = _SPECIES_DEFAULTS.get(canonical, {}).get("cta_source")
-    from topiary.sources import _CTA_SOURCE_ALIASES, _CTA_SOURCES
-    named = _CTA_SOURCE_ALIASES.keys() | _CTA_SOURCES.keys()
-    if isinstance(cta_source, str) and cta_source in named:
+    if cta_source == "oncoref":
         try:
             authority = f"oncoref-{package_version('oncoref')}"
         except PackageNotFoundError:
-            # Reached through a shim that vendors the table without declaring
-            # oncoref: name what was asked for rather than claim a version.
-            authority = str(cta_source)
-        tier = "" if cta_tier == "default" else f"+tier-{cta_tier}"
-        return f"non_cta+cta-{authority}{tier}"
+            authority = "oncoref"
+        suffix = format_cta_filter_label(cta_group, cta_filters)
+        return f"non_cta+cta-{authority}{suffix}"
     if isinstance(cta_source, str):
         return f"non_cta+cta-{cta_source}"
     # Custom set -- hash the gene IDs for reproducibility.

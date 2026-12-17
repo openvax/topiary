@@ -295,3 +295,133 @@ def test_multiple_background_fastas_keep_colliding_headers(tmp_path):
     args = Namespace(exclude_fasta=paths, exclude_mode="exact")
     result = cli._apply_exclusion(frame, args)
     assert result.peptide.tolist() == [CONTROL]
+
+
+def test_cta_cli_filter_flags_forward_to_sources_and_self_proteome(monkeypatch, tmp_path):
+    cta_calls = []
+    cta_frag_calls = []
+    non_cta_calls = []
+    self_proteome_calls = []
+
+    def fake_cta(**kwargs):
+        cta_calls.append(kwargs)
+        return {"cta": PEPTIDES[HUMAN], "control": CONTROL}
+
+    def fake_cta_fragments(**kwargs):
+        from topiary import ProteinFragment
+
+        cta_frag_calls.append(kwargs)
+        return [
+            ProteinFragment(
+                fragment_id="cta:G1:T1",
+                source_type="cta",
+                sequence=CONTROL,
+                gene="G1",
+                gene_id="ENSG1",
+                transcript_id="T1",
+            )
+        ]
+
+    def fake_non_cta(**kwargs):
+        non_cta_calls.append(kwargs)
+        return {"normal": PEPTIDES[HUMAN]}
+
+    class FakeSelfProteome:
+        @classmethod
+        def from_ensembl(cls, **kwargs):
+            self_proteome_calls.append(kwargs)
+            return None
+
+    monkeypatch.setattr(cli, "cta_sequences", fake_cta)
+    monkeypatch.setattr(cli, "non_cta_sequences", fake_non_cta)
+    monkeypatch.setattr(cli, "SelfProteome", FakeSelfProteome)
+    monkeypatch.setattr("topiary.sources.cta_fragments", fake_cta_fragments)
+
+    args = prediction_args(
+        "--cta",
+        "--exclude-non-cta",
+        "--nearest-self-ensembl",
+        "--cta-group",
+        "CTA-G",
+        "--cta-origin",
+        "germline",
+        "--cta-exclude-origin",
+        "CTA-O",
+        "--cta-sex",
+        "female",
+        "--cta-ectopic-only",
+        "--cta-replicated-only",
+        "--cta-mode",
+        "standard",
+    )
+    result = cli.predict_epitopes_from_args(args)
+    assert result.peptide.tolist() == [CONTROL]
+    expected_source_kwargs = {
+        "release": None,
+        "group": "CTA-G",
+        "origin": "germline",
+        "exclude_origin": "CTA-O",
+        "sex": "female",
+        "ectopic_only": True,
+        "replicated_only": True,
+        "mode": "standard",
+    }
+    assert cta_calls == [expected_source_kwargs]
+    assert non_cta_calls == [expected_source_kwargs]
+    assert self_proteome_calls == [{
+        "species": HUMAN,
+        "release": None,
+        "peptide_lengths": (9,),
+        "cta_group": "CTA-G",
+        "cta_filters": {
+            "origin": "germline",
+            "exclude_origin": "CTA-O",
+            "sex": "female",
+            "ectopic_only": True,
+            "replicated_only": True,
+            "mode": "standard",
+        },
+    }]
+
+    # Unified fragment pipeline (--output-fragments) forwards the same CTA filter flags.
+    frag_out = tmp_path / "cta_frags.tsv"
+    unified_args = prediction_args(
+        "--cta",
+        "--cta-group",
+        "CTA-G",
+        "--cta-sex",
+        "female",
+        "--cta-ectopic-only",
+        "--output-fragments",
+        str(frag_out),
+    )
+    unified_result = cli.predict_epitopes_from_args(unified_args)
+    assert unified_result.peptide.tolist() == [CONTROL]
+    assert cta_frag_calls == [{
+        "release": None,
+        "sample_name": None,
+        "group": "CTA-G",
+        "sex": "female",
+        "ectopic_only": True,
+    }]
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        (["--gene-names", "TP53", "--cta-group", "CTA-G"], "require --cta"),
+        (["--gene-names", "TP53", "--cta-sex", "female"], "require --cta"),
+        (["--cta", "--cta-group", "Unsafe"], "background and exclusion"),
+        (["--cta", "--cta-group", "all"], "background and exclusion"),
+    ],
+)
+def test_invalid_cta_cli_filter_flags_fail_before_loading_model(monkeypatch, extra, message):
+    monkeypatch.setattr(cli, "sequences_from_gene_names", lambda *a, **k: {"p": CONTROL})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A model must not be constructed for invalid CTA flags")
+
+    monkeypatch.setattr(cli, "predictors_from_args", forbidden)
+    monkeypatch.setattr(cli, "cta_sequences", forbidden)
+    with pytest.raises(ValueError, match=message):
+        cli.predict_epitopes_from_args(prediction_args(*extra))
