@@ -4,6 +4,8 @@ import dataclasses
 
 import numpy as np
 
+_PLAIN_SCALARS = frozenset({str, int, float, bool, type(None)})
+
 
 def normalize_python_types(value, *, dataclasses_as_dict=False):
     """Copy nested data, simplifying scalar types without changing values.
@@ -40,6 +42,8 @@ def normalize_python_types(value, *, dataclasses_as_dict=False):
         and values; the input is not mutated. ``"False"`` remains a string,
         ``0`` remains an integer, and ``False`` remains a boolean.
     """
+    if type(value) in _PLAIN_SCALARS:
+        return value
     if dataclasses_as_dict and dataclasses.is_dataclass(value) and not isinstance(value, type):
         value = {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
     if isinstance(value, str):

@@ -72,6 +72,35 @@ VARCODE_14_10_0_COMPARISONS = {
     "TMRO-chr9-97910412": ("Substitution", "p.G205E", 204, 205),
 }
 
+# PyEnsembl 2.47.0 exposed transcript GTF tags (CCDS / MANE_Select / Ensembl_canonical;
+# openvax/pyensembl#591), activating Varcode 14.10.0's CCDS/canonical tie-breaker
+# on these 7 loci. Only the reported residue coordinates move; effect class and
+# all RNA evidence (reads, fragments, sequence, filters, status) are unchanged.
+PYENSEMBL_2_47_0_VARCODE_14_10_0_COMPARISONS = {
+    "ACVRL1-chr12-51913344": ("Substitution", "p.L103M", 102, 103),
+    "BTBD11-chr12-107642169": ("PrematureStop", "p.Q511*", 510, 510),
+    "KLHL33-chr14-20429267": ("Substitution", "p.E395V", 394, 395),
+    "MAP2-chr2-209694768": ("FrameShift", "p.L867fs", 866, 906),
+    "MAP2-chr2-209694772": ("FrameShift", "p.G868fs", 867, 904),
+    "PUM1-chr1-30995054": ("Substitution", "p.S296I", 295, 296),
+    "SULT6B1-chr2-37171433": ("FrameShift", "p.N171fs", 170, 195),
+}
+
+# Isovar 2.5.1 fixed high-depth assembly error hijacking (openvax/isovar#845),
+# recovering the full 49-aa MT-ND5 protein sequence (previously truncated by 7
+# N-terminal residues at 4,533 alt reads).
+ISOVAR_2_5_1_COMPARISONS = {
+    "MT_ND5-chrM-12994": {
+        "protein_sequence": "WDPQQMALLNANPSLTPLLGLLLATAGKSAQLGLHPWLPSAMEGPTPVS",
+        "protein_sequence_mutation_start_idx": 24,
+        "protein_sequence_mutation_end_idx": 25,
+        "mutation_start": 24,
+        "mutation_end": 25,
+        "protein_supporting_reads": 4044,
+        "protein_supporting_fragments": 2432,
+    },
+}
+
 
 def records():
     return json.loads((ROOT / "checked-inventory.json").read_text())["variants"]
@@ -88,8 +117,11 @@ def deletion_label_replay():
     return json.loads((ROOT / "deletion-label-replay.json").read_text())
 
 
-def pinned_rna_outcome(variant_id, varcode_version):
+def pinned_rna_outcome(
+    variant_id, varcode_version, *, pyensembl_version=None, isovar_version=None,
+):
     """Keep historical biology, choosing the documented annotation vocabulary."""
+    from importlib.metadata import version
     from packaging.version import Version
 
     expected = expected_current_rna_outcome(pinned_outcomes()[variant_id]["rna"])
@@ -117,6 +149,20 @@ def pinned_rna_outcome(variant_id, varcode_version):
         expected.update(predicted_effect_class=kind, predicted_effect=description,
                         predicted_effect_aa_mutation_start_offset=start,
                         predicted_effect_aa_mutation_end_offset=end)
+    if pyensembl_version is None:
+        pyensembl_version = version("pyensembl")
+    if (Version(varcode_version) >= Version("14.10.0")
+            and Version(pyensembl_version) >= Version("2.47.0")
+            and variant_id in PYENSEMBL_2_47_0_VARCODE_14_10_0_COMPARISONS):
+        kind, description, start, end = PYENSEMBL_2_47_0_VARCODE_14_10_0_COMPARISONS[variant_id]
+        expected.update(predicted_effect_class=kind, predicted_effect=description,
+                        predicted_effect_aa_mutation_start_offset=start,
+                        predicted_effect_aa_mutation_end_offset=end)
+    if isovar_version is None:
+        isovar_version = version("isovar")
+    if (Version(isovar_version) >= Version("2.5.1")
+            and variant_id in ISOVAR_2_5_1_COMPARISONS):
+        expected.update(ISOVAR_2_5_1_COMPARISONS[variant_id])
     return expected
 
 
@@ -153,9 +199,25 @@ def test_restored_tie_breakers_move_only_the_reported_effect(variant_id):
 @pytest.mark.parametrize("variant_id", sorted(VARCODE_14_10_0_COMPARISONS))
 def test_varcode_14_10_0_canonical_ranking_moves_only_the_reported_effect(variant_id):
     """Varcode 14.10.0 TSL/canonical ranking moves coordinates; RNA evidence is unchanged."""
-    before = pinned_rna_outcome(variant_id, "14.9.0")
-    after = pinned_rna_outcome(variant_id, "14.10.0")
+    before = pinned_rna_outcome(variant_id, "14.9.0", pyensembl_version="2.46.2")
+    after = pinned_rna_outcome(variant_id, "14.10.0", pyensembl_version="2.46.2")
     kind, description, start, end = VARCODE_14_10_0_COMPARISONS[variant_id]
+    assert after["predicted_effect"] == description != before["predicted_effect"]
+    assert after["predicted_effect_class"] == kind == before["predicted_effect_class"]
+    assert (after["predicted_effect_aa_mutation_start_offset"],
+            after["predicted_effect_aa_mutation_end_offset"]) == (start, end)
+    moved = {"predicted_effect", "predicted_effect_aa_mutation_start_offset",
+             "predicted_effect_aa_mutation_end_offset"}
+    assert {k: v for k, v in before.items() if k not in moved} == {
+        k: v for k, v in after.items() if k not in moved}
+
+
+@pytest.mark.parametrize("variant_id", sorted(PYENSEMBL_2_47_0_VARCODE_14_10_0_COMPARISONS))
+def test_pyensembl_2_47_0_ccds_ranking_moves_only_the_reported_effect(variant_id):
+    """PyEnsembl 2.47.0 CCDS tags refine Varcode 14.10.0 coordinates; RNA evidence is unchanged."""
+    before = pinned_rna_outcome(variant_id, "14.10.0", pyensembl_version="2.46.2")
+    after = pinned_rna_outcome(variant_id, "14.10.0", pyensembl_version="2.47.0")
+    kind, description, start, end = PYENSEMBL_2_47_0_VARCODE_14_10_0_COMPARISONS[variant_id]
     assert after["predicted_effect"] == description != before["predicted_effect"]
     assert after["predicted_effect_class"] == kind == before["predicted_effect_class"]
     assert (after["predicted_effect_aa_mutation_start_offset"],
