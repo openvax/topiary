@@ -1136,13 +1136,15 @@ def test_real_repeated_isovar_translations_survive_import_and_reload(tmp_path, i
             assert imported_pairs.extra["isovar_patient_background_pairs"] == pairs
     proteins = export["events"][0]["protein_hypotheses"]
     counts = [Counter(t["translation_id"] for t in p["translations"]) for p in proteins]
-    assert sorted(n for c in counts for n in c.values() if n > 1) == [3, 3, 3]
+    # Isovar 2.5.1 high-depth error-hijacking fix (#845) eliminates one spurious
+    # repeated hypothesis on MT:12994 while retaining two 3x-repeated translations.
+    assert sorted(n for c in counts for n in c.values() if n > 1) == [3, 3]
     expected_rows = sum(len(c) for c in counts)
     raw_rows = sum(sum(c.values()) for c in counts)
     repeated = next(p for p, c in zip(proteins, counts) if max(c.values()) > 1)
 
     for imported in read_both(export, tmp_path):
-        assert len(imported.df) == expected_rows == raw_rows - 6
+        assert len(imported.df) == expected_rows == raw_rows - 4
         assert imported.df.hypothesis_id.nunique() == len(proteins)
         assert imported.extra["isovar_hypotheses"] == export
     combined = combine_sources({"rna": imported})
