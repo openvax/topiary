@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from pyensembl import cached_release
+from pyensembl import ensembl_grch38
 from varcode import Variant
 
 import topiary
@@ -66,7 +66,7 @@ def test_fragments_from_isovar_result_emits_both_cdkn2a_reading_frames():
     from isovar import IsovarResult, ProteinSequenceCreator
     from isovar.read_evidence import ReadEvidence
 
-    genome = cached_release(87)
+    genome = ensembl_grch38
     variant = Variant("9", 21971155, "CG", "", genome)
     reads = _make_cdkn2a_p14arf_reads(genome, n_reads=12)
     evidence = ReadEvidence(
