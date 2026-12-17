@@ -97,8 +97,9 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         junction/template metadata (``is_complete``, ``novel_junctions``,
         ``back_junctions``, ``wildtype_junctions``, ``mate_region``,
         ``exit_frame``, and compacted evidence), plus ``evidence``. For
-        enumerated ``annotator="transcript_model"`` ``EffectCandidate``
-        wrappers, this retains every hypothesis, full baseline/mutant product,
+        enumerated transcript-model ``EffectCandidate`` wrappers (from
+        ``varcode.predict_transcript_model_effect`` or
+        ``varcode.annotate_transcript_with_context``), this retains every hypothesis, full baseline/mutant product,
         ordinal preference, phase mass, and probability. The ``effect`` itself
         is omitted because it can point back to all alternatives.
 
