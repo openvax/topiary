@@ -45,6 +45,33 @@ VARCODE_11_11_1_COMPARISONS = {
     "PDZRN4-chr12-41572809": ("Substitution", "p.E677V", 676, 677),
 }
 
+# Varcode 14.10.0 adopted canonical and transcript-support-level (TSL)-aware
+# tie-breaking in top_priority_effect() and stopped speculative weak splice
+# candidates from inflating effect_priority() (openvax/varcode#883). These
+# 18 loci move to a higher-support isoform (TSL=1 for 17/18, TSL=3 for MARCOL),
+# changing only the reported residue coordinates while preserving effect class
+# and all RNA evidence (reads, fragments, sequence, filters, status).
+VARCODE_14_10_0_COMPARISONS = {
+    "ABI3BP-chr3-100850671": ("Substitution", "p.R430M", 429, 430),
+    "ANKRD17-chr4-73097139": ("Substitution", "p.G1606R", 1605, 1606),
+    "BTD-chr3-15645183": ("Substitution", "p.F443V", 442, 443),
+    "FGFR3-chr4-1805817": ("FrameShift", "p.P573fs", 572, 624),
+    "GLIS3-chr9-3856149": ("FrameShift", "p.H620fs", 619, 699),
+    "IFT122-chr3-129502728": ("Substitution", "p.R849H", 848, 849),
+    "MAP2-chr2-209694768": ("FrameShift", "p.L863fs", 862, 902),
+    "MAP2-chr2-209694772": ("FrameShift", "p.G864fs", 863, 900),
+    "MARCOL-chr5-148242907": ("Substitution", "p.S171T", 170, 171),
+    "NAV2-chr11-20080142": ("Substitution", "p.A1753V", 1752, 1753),
+    "NDST4-chr4-114870902": ("Substitution", "p.G529W", 528, 529),
+    "PCDH15-chr10-54079389": ("Substitution", "p.R678M", 677, 678),
+    "PDZRN4-chr12-41572809": ("Substitution", "p.E419V", 418, 419),
+    "PRICKLE2-chr3-64198863": ("Substitution", "p.R22K", 21, 22),
+    "PRRC2C-chr1-171540477": ("Substitution", "p.R1002M", 1001, 1002),
+    "RNF213-chr17-80327830": ("Deletion", "p.L1071del", 1070, 1070),
+    "SLC17A4-chr6-25769158": ("Substitution", "p.W89R", 88, 89),
+    "TMRO-chr9-97910412": ("Substitution", "p.G205E", 204, 205),
+}
+
 
 def records():
     return json.loads((ROOT / "checked-inventory.json").read_text())["variants"]
@@ -84,6 +111,12 @@ def pinned_rna_outcome(variant_id, varcode_version):
         expected.update(predicted_effect_class=kind, predicted_effect=description,
                         predicted_effect_aa_mutation_start_offset=start,
                         predicted_effect_aa_mutation_end_offset=end)
+    if (Version(varcode_version) >= Version("14.10.0")
+            and variant_id in VARCODE_14_10_0_COMPARISONS):
+        kind, description, start, end = VARCODE_14_10_0_COMPARISONS[variant_id]
+        expected.update(predicted_effect_class=kind, predicted_effect=description,
+                        predicted_effect_aa_mutation_start_offset=start,
+                        predicted_effect_aa_mutation_end_offset=end)
     return expected
 
 
@@ -107,6 +140,22 @@ def test_restored_tie_breakers_move_only_the_reported_effect(variant_id):
     before = pinned_rna_outcome(variant_id, "11.11.0")
     after = pinned_rna_outcome(variant_id, "11.11.1")
     kind, description, start, end = VARCODE_11_11_1_COMPARISONS[variant_id]
+    assert after["predicted_effect"] == description != before["predicted_effect"]
+    assert after["predicted_effect_class"] == kind == before["predicted_effect_class"]
+    assert (after["predicted_effect_aa_mutation_start_offset"],
+            after["predicted_effect_aa_mutation_end_offset"]) == (start, end)
+    moved = {"predicted_effect", "predicted_effect_aa_mutation_start_offset",
+             "predicted_effect_aa_mutation_end_offset"}
+    assert {k: v for k, v in before.items() if k not in moved} == {
+        k: v for k, v in after.items() if k not in moved}
+
+
+@pytest.mark.parametrize("variant_id", sorted(VARCODE_14_10_0_COMPARISONS))
+def test_varcode_14_10_0_canonical_ranking_moves_only_the_reported_effect(variant_id):
+    """Varcode 14.10.0 TSL/canonical ranking moves coordinates; RNA evidence is unchanged."""
+    before = pinned_rna_outcome(variant_id, "14.9.0")
+    after = pinned_rna_outcome(variant_id, "14.10.0")
+    kind, description, start, end = VARCODE_14_10_0_COMPARISONS[variant_id]
     assert after["predicted_effect"] == description != before["predicted_effect"]
     assert after["predicted_effect_class"] == kind == before["predicted_effect_class"]
     assert (after["predicted_effect_aa_mutation_start_offset"],
