@@ -115,7 +115,11 @@ reference everywhere except the variant itself, and no read counts at all.
 defaults to the longest requested `epitope_lengths` (12 aa, targeting 23 aa of
 context). Long vaccine workflows can request a separate peptide size.
 `protein_sequence_length` overrides the context target directly, while
-`padding_around_mutation` controls reference translation independently. See the
+`padding_around_mutation` controls reference translation independently. On
+multi-reading-frame coding loci (such as *CDKN2A* `p16INK4a` / `p14ARF` with
+Isovar >= 2.4), `fragments_from_isovar_result()`, `fragments_from_isovar_results()`,
+and `fragments_from_variants()` emit one fragment per distinct expressed coding
+reading frame rather than dropping the secondary frame. See the
 [consumer guide](consumer-guide.md) for selection and support controls.
 
 `reference_fallback` controls what happens when Isovar cannot assemble a protein

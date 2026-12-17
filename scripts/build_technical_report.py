@@ -35,7 +35,7 @@ PRINT_CSS = """
   size: letter;
   margin: 0.85in 0.82in 0.82in 0.82in;
   @top-left {
-    content: "Rubinsteyn et al. · Topiary Technical Report";
+    content: "Topiary Technical Report";
     font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
     font-size: 7.8pt;
     color: #525860;

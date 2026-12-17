@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v6.0.0 (2026-12-13; Python 3.11+, pandas 3.x)</span>
+<span><strong>Software:</strong> Topiary v6.16.0 (2026-12-17; Python 3.11+, pandas 3.x)</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -12,7 +12,7 @@
 
 ### Abstract
 
-Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants, tumor RNA assemblies, protein sequences, and reports from third-party pipelines (pVACseq, LENS, Exacto), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors through `mhctools`, and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's architecture, ranking expressions, self-proteome annotation via verified OncoRef bundles, and related-work comparisons, alongside a five-module live benchmark spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12,107,129-unique-9-mer human OncoRef proteome bundle.
+Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants (including structural variants partitioned automatically from `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, Isovar JSON), DNA/RNA noncanonical ORFs (`orfdata`), protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto, and Topiary TSV), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors or `mhctools.Panel` compositions through `mhctools` (defaulting to 8–12-mer Class I coverage), and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's v6.16.0 architecture, unified `ProteinFragment` target space, hybrid measured/cohort-proxy expression, ranking expressions, multi-species OncoRef self-proteome and antigen annotation, and related-work comparisons, alongside a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12,107,129-unique-9-mer human OncoRef proteome bundle.
 
 ---
 
@@ -46,9 +46,13 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 - **Explicit MHC dependence per prediction kind:** `pMHC_affinity` and `pMHC_stability` are per-allele (`single_allele`), `pMHC_presentation` can be `single_allele` (NetMHCpan EL) or genotype-level (`haplotype` with an `allele_set`, as in MHCflurry), and `antigen_processing`, `foreignness`, cleavage, and pharmacokinetic readouts are allele-free (`none`). Topiary centralizes this mapping in `KIND_MHC_DEPENDENCE` and `mhc_dependence()`, consulting model `kind_support()`, row `allele_set`, and the default table in order so allele-scoped rows with missing alleles are never silently broadcast across other alleles.
 - **Consistent missing-value handling:** Missing cells turn into `"nan"`, `"None"`, or `"<NA>"` after CSV export or string conversion. Topiary checks statedness through one helper (`is_stated()` / `stated_values()`) so blank metadata is never treated as a named predictor version.
 - **Long and wide table forms:** `TopiaryResult` stores one row per `(peptide, allele, kind, prediction_method_name, predictor_version)`, pivots cleanly between long and wide layouts (`to_wide()`, `to_long()`), and preserves list/dict annotations and policy metadata in `#` header lines of TSV and CSV files.
-- **RNA-backed structural variants, fail-closed I/O, and v6.0.0 API cleanup:** `fragments_from_variants()` forwards structural variants (`sv_variants`, `sv_source_profile`, `sv_genome`, `sv_options`) to Isovar (`>=1.108`), emitting `variant:sv_rna_assembled` fragments with fusion/event provenance while keeping non-SV outcome schemas unchanged. CTA membership queries `oncoref.antigens` directly (preserving GENCODE `_PAR_Y` suffixes), fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting duplicate provenance or metadata rows, and v6.0.0 removes eight deprecated 5.x wrapper aliases (`#676`) in favor of single canonical entry points (`SelfProteome.match_candidates`, `SelfProteome.binding_evidence`, `TopiaryResult.attach_self_evidence`, `representative_transcript`, `evaluate_selection_policy`/`select_policy_representatives`, `load_cufflinks_dataframe`, and `topiary.ranking.apply_filter`).
+- **Unified `ProteinFragment` target space across DNA, RNA, fusions, ncORFs, and SVs:** Every antigen producer emits the same `ProteinFragment` record with 0-based half-open `target_intervals`, canonical genomic coordinates, and field-level provenance (`measured` vs. `approximated`). `fragments_from_variants()` routes both DNA-only translation (`varcode>=14.8`, including automatic structural-variant partitioning via `VariantCollection.partition_structural_variants()` and DNA-only `orfdata` ncORFs) and RNA-backed assembly (`isovar>=2.4,<3`, including `RNACandidateSet` ingestion across all six families: variants, ncORFs, SVs including retained-intron SVs, fusions, viral ORFs, and antigen isoforms). On multi-reading-frame coding loci (such as *CDKN2A* `p16INK4a` / `p14ARF`), `fragments_from_isovar_result()`, `fragments_from_isovar_results()`, and `fragments_from_variants()` emit one fragment per distinct expressed coding reading frame. Standalone or combined RNA fusion caller tables load via `fragments_from_fusions()` (auto-detecting Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, and Isovar JSON).
+- **Explicit RNA recovery policies and 8–12-mer Class I defaults:** When local short-read RNA assembly fails or truncates flanks, `reference_fallback` (`"never"`, `"rna_alt"`, `"always"`) and `min_flank_aa` provide explicit opt-in recovery with distinct provenance (`predicted_effect_rna_alt_confirmed`, `isovar_assembly_with_reference_flank`) rather than silent fallback. Class I defaults span `(8, 9, 10, 11, 12)` (`DEFAULT_CLASS1_EPITOPE_LENGTHS`, aligned with `mhctools>=4.28.0`) so 12-mer neoantigens are scored without manual length overrides. `TopiaryPredictor` supports protein-window predictors, whole-peptide epitope models, and `mhctools.Panel` compositions in one call.
+- **Unit-typed and hybrid gene expression:** `load_gene_expression()` validates linear TPM units (rejecting raw counts or FPKM), rolls up transcript quantifications (`salmon`, `kallisto`, `piscem`, `oarfish`) to genes while preserving GENCODE `_PAR_Y` suffixes, and attaches `"measured"` TPM onto fragments. `load_cohort_proxy_expression()` (`--cancer-type`) supplies `"approximated"` OncoRef cohort medians only for genes still missing measured patient expression (`overwrite=False`), letting downstream filters separate patient RNA from cohort priors.
+- **External report cohabitation:** `load_external_source()` and `evaluate_external_source()` auto-detect LENS, pVACseq, Exacto, and Topiary TSV reports into aligned `ProteinFragment`s plus normalized long-form carried predictions, evaluating exact reported occurrences under `"keep"`, `"augment"`, or `"rescore"` policies without re-slicing extra windows.
+- **Multi-species OncoRef antigens, AA21 bundles, and fail-closed I/O:** Antigen/CTA membership and role-based filtering query `oncoref.antigens` (`oncoref>=1.67.18`) across human, mouse, and dog with AA21 sequence-bundle support and GENCODE `_PAR_Y` preservation. Fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting provenance or metadata rows.
 
-**Table 1. Software versions used in the live benchmark (`examples/technical-report/benchmark_results.json`).**
+**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; current Topiary release is v6.16.0 targeting `varcode>=14.8`, `isovar>=2.4,<3`, `mhctools>=4.28`, `oncoref>=1.67.18`).**
 
 | Package | Version | Role |
 |---|---|---|
@@ -125,7 +129,7 @@ Module 2 tested variant translation with Varcode 14.7.0 on GRCh38 (Ensembl 93) a
   - **COLO829 *PTBP3* (`chr9:112292241 G>A` + `chr9:112292242 G>A`):** Unphased translation produced 2 fragments (`p.P43L`, `p.P43S`) and 18 unique mutant 9-mers, none of which exist in the actual tumor sequence. Passing a `phase_resolver` with `collapse_cis=True` produced 1 joint fragment (`p.P43F`, 9 unique 9-mers), eliminating 18/18 ghost 9-mers.
   - **COLO829 *KATNA1* (`chr6:147463684 G>A` + `chr6:147463685 G>A`):** Unphased translation produced 2 fragments (`p.P241L`, `p.P241S`, 18 unique 9-mers); phasing collapsed them to 1 fragment (`p.P241L`, 9 unique 9-mers), eliminating 9 ghost 9-mers.
   - If a joint haplotype resolves to `Unresolved` or `Failure`, Topiary suppresses the superseded single-variant fragments rather than letting ghost peptides leak through.
-- **Opt-in noncanonical coding and splice policies:** Passing `annotate_noncanonical_coding=True` (CLI: `--annotate-noncanonical-coding`) recovered 1 coding fragment (`p.A6V`, 6 predictions) from a complete-CDS NMD transcript that yields 0 fragments by default. Topiary also forwards `cryptic_splice_policy` (`--cryptic-splice-policy`) for SpliceAI-annotated variants.
+- **Opt-in noncanonical coding and splice policies:** Passing `annotate_noncanonical_coding=True` (CLI: `--annotate-noncanonical-coding`) recovered 1 coding fragment (`p.A6V`, 6 predictions) from a complete-CDS NMD transcript that yields 0 fragments by default. Topiary also forwards `cryptic_splice_policy` (`--cryptic-splice` / `--cryptic-splice-min-delta`) for SpliceAI-annotated variants.
 
 **Table 3. Variant phasing and NMD coding checks (Module 2, Varcode 14.7.0, GRCh38 Ensembl 93).**
 
@@ -254,12 +258,12 @@ Topiary calls existing predictors through `mhctools` rather than training new mo
 | Feature | **Topiary** | **pVACtools** [4] | **LENS** [5] | **NeoFox** [14] | **antigen.garnish** [15] | **MuPeXI** [16] | **NextNEOpi** [17] |
 |---|---|---|---|---|---|---|---|
 | Primary role | Python library & CLI | Clinical VEP suite | Multi-antigen Nextflow pipeline | Python feature annotator | Multi-predictor R package | VCF-to-priority wrapper | End-to-end Nextflow pipeline |
-| Antigen sources | SNV, indel, *cis*-MNV, RNA (Isovar), NMD/splice, CTA, viral, external | SNV, indel, fusion, splice (VEP) | SNV, indel, fusion, splice, CTA, ERV, viral | Pre-extracted neoantigens | VCF variants & peptides | SNV & indel | SNV, indel, fusion |
+| Antigen sources | SNV, indel, *cis*-MNV, SV, fusion, dual-frame RNA (Isovar 2.x), ncORF, NMD/splice, CTA, viral, external | SNV, indel, fusion, splice (VEP) | SNV, indel, fusion, splice, CTA, ERV, viral | Pre-extracted neoantigens | VCF variants & peptides | SNV & indel | SNV, indel, fusion |
 | Phased *cis*-MNVs | Fail-closed `collapse_cis=True` (Varcode) | Proximal variants via phased VCF | Upstream caller-dependent | Pre-translated input | Upstream caller-dependent | Single-variant | Upstream caller-dependent |
 | Cross-species MHC | Native via `mhcgnomes` (HLA, H2, DLA, Mamu) | Human-focused | Human HLA | Human HLA | Human & mouse | Human HLA | Human HLA |
 | Ranking & replay | Python/string expressions (19 kinds); saved policy replay | Fixed tiers (`Pass`/`Relaxed`) | Workflow tables | ~16 fixed features | Ensemble + foreignness | Fixed priority score | Workflow tables |
-| External pipeline import | Native (`pVACseq`, `LENS`, `Exacto`) | pVACtools outputs | LENS workflow | Generic tables | Generic / VCF | VCF only | FASTQ / BAM |
-| Self-proteome handling | OncoRef roles (`exclude`/`review`/`allow`) + MS tiers | Reference match flag | Reference filtering | Dissimilarity & foreignness | Dissimilarity & IEDB BLAST | Normal-peptide similarity | Reference filtering |
+| External pipeline import | Native cohabitation (`pVACseq`, `LENS`, `Exacto`, `Topiary TSV`; `keep`/`augment`/`rescore`) | pVACtools outputs | LENS workflow | Generic tables | Generic / VCF | VCF only | FASTQ / BAM |
+| Self-proteome handling | Multi-species OncoRef roles (`exclude`/`review`/`allow`) + AA21 + MS tiers | Reference match flag | Reference filtering | Dissimilarity & foreignness | Dissimilarity & IEDB BLAST | Normal-peptide similarity | Reference filtering |
 | Prediction cache | Version-, flank- & chemistry-checked `CachedPredictor` | No cache API | Nextflow cache | No | No | No | Nextflow cache |
 
 ---
@@ -275,7 +279,7 @@ Separating antigen representation, predictor execution, self-proteome annotation
 - **Cold build time for full-proteome 9-mer indices:** Indexing all 12.1M human OncoRef 9-mers into memory took 539.4 s on one CPU core. A pre-built disk-backed or memory-mapped index is a priority for repeated batch runs.
 - **Computational predictions are not direct immunogenicity assays:** Binding affinity, eluted-ligand presentation, and sequence heuristics prioritize candidates for experimental testing; they do not directly measure T-cell repertoire availability or tumor microenvironment suppression.
 - **External predictor licensing:** Topiary calls third-party models through `mhctools` without bundling proprietary binaries. DTU Health Tech tools (`NetMHCpan`, `NetMHCIIpan`, `NetMHCstabpan`) require separate licenses, whereas `MHCflurry` is open-source.
-- **Non-human CTA atlases:** `SelfProteome.from_oncoref_bundle()` reads species metadata dynamically (supporting human, mouse, and canine bundles), while Ensembl-based CTA screening for non-human species depends on tissue-expression catalogs available in OncoRef.
+- **Non-human CTA and cohort-proxy coverage:** `SelfProteome.from_oncoref_bundle()` and `oncoref.antigens` support human, mouse, and canine proteome bundles and antigen screening (`oncoref>=1.67.18`), while cohort-level surrogate tumor expression (`--cancer-type`) currently covers human OncoRef cancer cohorts.
 
 ---
 
@@ -446,13 +450,15 @@ All 18 sequence properties are pure functions of the peptide string, available v
 
 | Area | CLI Flags |
 |---|---|
-| Variants & expression | `--vcf`, `--maf`, `--variant`, `--genome`, `--rna-gene-expression-path`, `--isovar-results` |
-| Phasing & germline | `--phase-vcf`, `--sample-name`, `--germline-vcf` |
-| Varcode 14.7 options | `--annotate-noncanonical-coding`, `--cryptic-splice-policy` |
-| Predictors & cache | `--mhc-predictor`, `--mhc-alleles`, `--mhc-alleles-file`, `--mhc-peptide-lengths`, `--mhc-cache`, `--mhc-cache-format` |
-| Filtering & sorting | `--filter-by`, `--sort-by`, `--only-novel-epitopes`, `--default-method` |
-| Self-proteome | `--exclude-ensembl`, `--exclude-non-cta`, `--exclude-tissues`, `--exclude-fasta`, `--self-proteome-bundle`, `--self-role-policy`, `--attach-self-evidence` |
-| Outputs | `--output-csv`, `--output-tsv`, `--output-html` |
+| Genomic & RNA inputs | `--vcf` (repeatable; auto-partitions SVs), `--maf`, `--variant`, `--genome`, `--bam`, `--input-isovar` (repeatable), `--isovar-kinds`, `--nc-orf-catalog` |
+| Fusions & RNA recovery | `--fusions` (repeatable, auto-detected), `--min-fusion-reads`, `--fusion-padding`, `--reference-fallback {never,rna_alt,always}`, `--min-rna-alt-reads`, `--min-flank-aa` |
+| External reports | `--external-input` (repeatable, auto-detected: LENS, pVACseq, Exacto, Topiary TSV), `--external-policy {keep,augment,rescore}` |
+| Expression & context | `--gene-expression`, `--transcript-expression`, `--variant-expression`, `--cancer-type`, `--sample-name` |
+| Phasing, germline & Varcode | `--germline-vcf` (repeatable, inherited from `varcode`), `--phase-sample`, `--phase-vcf`, `--annotate-noncanonical-coding`, `--cryptic-splice`, `--cryptic-splice-min-delta` |
+| Predictors & cache | `--mhc-predictor`, `--mhc-alleles`, `--mhc-alleles-file`, `--mhc-epitope-lengths`, `--mhc-cache-file`, `--mhc-cache-directory`, `--mhc-cache-format` |
+| Filtering & sorting | `--filter-by`, `--sort-by`, `--sort-direction`, `--only-novel-epitopes` |
+| Self-proteome & antigens | `--cta`, `--exclude-ensembl`, `--exclude-non-cta`, `--exclude-tissues`, `--exclude-fasta`, `--nearest-self-oncoref`, `--nearest-self-ensembl`, `--nearest-self-fasta`, `--predict-self-nearest` |
+| Outputs | `--output-csv`, `--output-html`, `--output-fragments`, `--output-provenance` |
 
 ```bash
 # Run full live benchmark suite (regenerates benchmark_results.json + 5 SVGs)
