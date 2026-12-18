@@ -112,7 +112,7 @@ policy composition and interpretation of missing results.
 | `filter_by` | DSLNode or str | Boolean filter expression (e.g. `Affinity <= 500` or `"affinity <= 500 \| el.rank <= 2"`). |
 | `sort_by` | DSLNode or list of DSLNode | Sort expression(s). Lexicographic tiebreakers; NaN falls through. |
 | `sort_direction` | "auto", "asc", or "desc" | Direction for sort keys (auto infers per-key: percentile ranks and raw affinity ascending, everything else descending). |
-| `padding_around_mutation` | int | Residues around mutation for candidate epitopes. |
+| `padding_around_mutation` | int | Residues retained on each side of a mutation. Automatic padding includes the model's flanks. A positive value sets the total explicitly. |
 | `only_novel_epitopes` | bool | Keep known mutation/target/junction overlaps; exclude unknown geometry. Does not establish tumor specificity. |
 | `raise_on_error` | bool | Raise on variant-effect errors vs. skip. |
 | `protein_x_policy` | "skip", "windows", "allow" | Default `skip`: exclude whole X-containing scan inputs with a warning. `windows`: score only X-free peptides and required context. `allow`: pass through unchanged with strict errors. Applies to fragment and WT scans. |
@@ -138,6 +138,13 @@ input once, including both flanks for models that use them. The table retains
 every source name and offset. Custom DataFrame producers keep their own schema.
 Use `TopiaryPredictor.predict_from_fragments(fragments)` to retain variant
 annotations and apply filtering or ranking.
+
+On a configured predictor, `epitope_lengths` lists the scan lengths and
+`candidate_padding` gives the size of the candidate region on each side of
+a mutation. `padding_around_mutation` includes any extra scoring context.
+`predictor.fragment_windows(fragments)` lists the eligible fragment IDs,
+relative offsets and peptide lengths before the unknown-residue policy and
+model-specific length selection.
 
 `predict_protein_windows(model, sequences, windows)` scores selected occurrences
 with original context. Native mhctools inputs are deduplicated and batched;

@@ -122,7 +122,15 @@ reference everywhere except the variant itself, and no read counts at all.
 defaults to the longest requested `epitope_lengths` (12 aa, targeting 23 aa of
 context). Long vaccine workflows can request a separate peptide size.
 `protein_sequence_length` overrides the context target directly, while
-`padding_around_mutation` controls reference translation independently. On
+`padding_around_mutation` controls reference translation independently.
+When scoring variants, the CLI passes the model's peptide lengths through
+to reconstruction. For a model needing five residues on either side of a
+12-mer, automatic padding keeps 16 residues on each side of the change.
+The outer five supply processing context. RNA reconstruction requests
+enough observed sequence for those flanks. A short assembly stays short
+unless you explicitly enable extension. Compare the actual `n_flank` and
+`c_flank` lengths with `prediction_n_flank_limit` and
+`prediction_c_flank_limit` to identify shortened context. On
 multi-reading-frame coding loci (such as *CDKN2A* `p16INK4a` / `p14ARF` with
 Isovar >= 2.4), `fragments_from_isovar_result()`, `fragments_from_isovar_results()`,
 and `fragments_from_variants()` emit one fragment per distinct expressed coding

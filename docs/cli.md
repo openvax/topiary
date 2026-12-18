@@ -103,8 +103,13 @@ topiary \
 
 `--maf`, `--variant` and `--json-variants` take the same pipeline from other
 variant formats. [RNA expression](expression.md) can annotate and filter these
-rows. Use `--padding-around-mutation N` to include N extra amino acids on
-each side of a mutation; by default padding follows the selected peptide lengths.
+rows. The longest requested peptide sets the candidate span. A 15-mer scan
+retains 14 residues on each side of a substitution, including when you use
+`--output-fragments`. Topiary also retains any extra flanks required by the
+model. These residues supply context without adding background candidates.
+Use `--padding-around-mutation N` to fix the total padding on each side.
+A value that fits the peptides but cuts off model context can change scores.
+Use `--only-novel-epitopes` to keep only windows overlapping a known target.
 
 ### A protein change with no genomic coordinate
 

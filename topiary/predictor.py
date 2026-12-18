@@ -25,7 +25,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .protein_inputs import filter_protein_sequences, predict_protein_batch, predict_x_free_proteins
+from .protein_inputs import (
+    filter_protein_sequences, predict_protein_batch, predict_protein_windows,
+    predict_x_free_proteins, protein_scan_flank_lengths,
+)
 
 from .ranking import (
     ALLELE_SET_COLUMN,
@@ -216,7 +219,10 @@ class TopiaryPredictor:
             joined columns on afterwards.
 
         padding_around_mutation : int, optional
-            Residues around a mutation to include in candidate epitopes.
+            Residues of translated sequence to retain on each side. By
+            default, keep one less than the longest scan length for candidate
+            peptides, plus the context needed by the configured scanners.
+            A positive explicit value controls the entire retained span.
 
         only_novel_epitopes : bool
             Keep only peptides with known overlap of a fragment's target
@@ -274,6 +280,7 @@ class TopiaryPredictor:
         if not isinstance(raw_models, (list, tuple)):
             raw_models = [raw_models]
 
+        from mhctools import Panel
         from .historical import HistoricalPredictor
 
         self.models = []
@@ -286,13 +293,31 @@ class TopiaryPredictor:
 
         # Whole-construct/PK models have no scanning window or flanking requirement;
         # epitope-level whole-peptide models contribute their declared scan lengths.
-        all_lengths: set[int] = set()
-        for m in self.models:
-            all_lengths.update(model_scan_peptide_lengths(m))
-        self.padding_around_mutation = check_padding_around_mutation(
+        scanners = [m for m in self.models if callable(getattr(m, "predict_proteins_dataframe", None))]
+        self.epitope_lengths = tuple(sorted({
+            length for model in (scanners or self.models)
+            for length in model_scan_peptide_lengths(model)
+        }))
+        self.candidate_padding = check_padding_around_mutation(
             given_padding=padding_around_mutation,
-            epitope_lengths=sorted(all_lengths),
+            epitope_lengths=self.epitope_lengths,
         )
+        # The outermost eligible peptide can end exactly at the edge of
+        # the candidate span. Keep its model context outside that span.
+        self.padding_around_mutation = self.candidate_padding
+        if not padding_around_mutation and self.epitope_lengths:
+            for model in scanners:
+                lengths = model_scan_peptide_lengths(model)
+                if not lengths:
+                    continue
+                span = max(lengths) - 1 if only_novel_epitopes else self.candidate_padding
+                # A panel retains context for each configured step. Never
+                # label the individual predictions with a panel-wide limit.
+                for step in model if isinstance(model, Panel) else (model,):
+                    if isinstance(step, type):
+                        continue
+                    flank = max(protein_scan_flank_lengths(step) or (0, 0))
+                    self.padding_around_mutation = max(self.padding_around_mutation, span + flank)
 
         # --- filter / sort ---
         self.filter_by = as_dsl_node(filter_by) if filter_by is not None else None
@@ -466,7 +491,7 @@ class TopiaryPredictor:
         return self._attach_result_attrs(self._strip_internal_columns(
             self._apply_filter(df, group_keys=keys)).reset_index(drop=True))
 
-    def _predict_raw(self, name_to_sequence_dict):
+    def _predict_raw(self, name_to_sequence_dict, *, windows=None):
         """Run models and format output, without applying filter/ranking."""
         protein_entries = []
         epitope_peptide_entries = []
@@ -505,7 +530,7 @@ class TopiaryPredictor:
         results_by_index: dict[int, pd.DataFrame] = {}
         for idx, model, model_key in protein_entries:
             results_by_index[idx] = self._predict_raw_for_model(
-                model, name_to_sequence_dict, model_key=model_key
+                model, name_to_sequence_dict, model_key=model_key, windows=windows
             )
 
         if epitope_peptide_entries:
@@ -618,19 +643,48 @@ class TopiaryPredictor:
             return empty
         return result
 
-    def _predict_raw_for_model(self, model, name_to_sequence_dict, model_key=None, stage="protein"):
+    def _predict_raw_for_model(self, model, name_to_sequence_dict, model_key=None, stage="protein",
+                               *, windows=None):
         """Run one model on proteins, preserving source-sequence context."""
-        scan = predict_x_free_proteins if self.protein_x_policy == "windows" else predict_protein_batch
+        from mhctools.base_predictor import BasePredictor
+        from .cached import CachedPredictor
+
+        # An overridden protein scanner can have additional semantics (e.g.
+        # a panel). Preserve its dispatch and select its rows afterwards.
+        native = (
+            getattr(model.predict_proteins_dataframe, "__func__", None)
+            is BasePredictor.predict_proteins_dataframe
+            and getattr(model.predict_proteins, "__func__", None) is BasePredictor.predict_proteins
+        )
+        selected = native or isinstance(model, CachedPredictor)
+
+        def predict_batch(inputs):
+            batch = None
+            if selected and windows is not None:
+                # Cache retries can cover a subset of the original inputs.
+                lengths = model.default_peptide_lengths
+                batch = [w for w in windows if w[0] in inputs and w[2] in lengths]
+            if self.protein_x_policy == "windows":
+                return predict_x_free_proteins(model, inputs, windows=batch)
+            if batch is not None:
+                return predict_protein_windows(model, inputs, batch)
+            return predict_protein_batch(model, inputs)
+
         model_df = predict_with_cache_miss_report(
-            lambda inputs: scan(model, inputs),
+            predict_batch,
             name_to_sequence_dict,
             on_miss=self.cache_miss_handler,
             context=self._cache_miss_context(model, model_key, stage))
         from .protein_predictions import annotate_protein_prediction_context
         model_df = annotate_protein_prediction_context(model_df, model)
+        formatted = self._format_prediction_df(model_df)
+        if windows is not None and not selected and not formatted.empty:
+            keys = pd.MultiIndex.from_frame(
+                formatted[["source_sequence_name", "peptide_offset", "peptide_length"]])
+            formatted = formatted.loc[keys.isin(windows)].reset_index(drop=True)
         return self._attach_model_key(
             self._attach_allele_set(
-                self._format_prediction_df(model_df), model
+                formatted, model
             ),
             model_key,
         )
@@ -1114,8 +1168,15 @@ class TopiaryPredictor:
                 }
                 if not baseline_sequences:
                     continue
+                windows = None
+                if self.only_novel_epitopes or self.padding_around_mutation > self.candidate_padding:
+                    columns = ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide_length"]
+                    windows = [
+                        (name, int(offset), int(length))
+                        for name, offset, length in eligible_wt[columns].itertuples(index=False, name=None)
+                    ]
                 model_raw = self._predict_raw_for_model(
-                    model, baseline_sequences, model_key=model_key, stage="wildtype"
+                    model, baseline_sequences, model_key=model_key, stage="wildtype", windows=windows
                 )
             if not model_raw.empty:
                 wt_raw_dfs.append(model_raw)
@@ -1282,9 +1343,44 @@ class TopiaryPredictor:
             self._build_fragment_rows(fragments), fragments=fragments,
         )
 
+    def fragment_windows(self, fragments):
+        """Select eligible peptide positions in the original fragment coordinates.
+
+        Parameters
+        ----------
+        fragments : iterable of ProteinFragment
+            Validated records. Repeated samples of one candidate share a scan.
+
+        Returns
+        -------
+        list of tuple
+            Unique (fragment ID, offset, length) triples in scan order. Empty
+            input or no eligible positions gives an empty list. Reference
+            translation and RNA assembly can retain extra residues solely for model context.
+            Novel-only scans require a known target overlap.
+        """
+        windows = []
+        for name, fragment in {f.fragment_id: f for f in fragments}.items():
+            start, end = 0, len(fragment.sequence)
+            if self.padding_around_mutation > self.candidate_padding:
+                ann = fragment.annotations
+                if _SUBSEQ_OFFSET_KEY in ann:
+                    origin = ann[_SUBSEQ_OFFSET_KEY]
+                    start = max(0, ann[_MUTATION_START_KEY] - origin - self.candidate_padding)
+                    end = min(end, ann[_MUTATION_END_KEY] - origin + self.candidate_padding)
+                elif fragment.source_type == "variant:rna_assembled" and fragment.target_intervals:
+                    # Isovar reports the observed span in assembly coordinates.
+                    start = max(0, min(a for a, _ in fragment.target_intervals) - self.candidate_padding)
+                    end = min(end, max(b for _, b in fragment.target_intervals) + self.candidate_padding)
+            for length in self.epitope_lengths:
+                for offset in range(start, end - length + 1):
+                    if not self.only_novel_epitopes or fragment.peptide_overlaps_target(offset, length):
+                        windows.append((name, offset, length))
+        return windows
+
     def _build_fragment_rows(self, fragments):
         """Run models on *fragments* and overlay all fragment-derived
-        columns, without applying filter / sort / ``only_novel_epitopes``.
+        columns before applying user filters or sorting.
 
         *fragments* must already be validated by :func:`unique_fragments`,
         so each ``fragment_id`` names one candidate sequence; every public
@@ -1298,9 +1394,17 @@ class TopiaryPredictor:
             return pd.DataFrame()
 
         name_to_seq = {f.fragment_id: f.sequence for f in fragments}
-        df = self._predict_raw(name_to_seq)
-        if df.empty:
-            return df
+        windows = None
+        if self.epitope_lengths and (
+            self.only_novel_epitopes or (
+                self.padding_around_mutation > self.candidate_padding
+                and any(_SUBSEQ_OFFSET_KEY in f.annotations or f.source_type == "variant:rna_assembled"
+                        for f in fragments)
+            )
+        ):
+            windows = self.fragment_windows(fragments)
+        # An empty target selection still has the fragment output schema.
+        df = self._predict_raw(name_to_seq, windows=windows)
 
         df = df.rename(columns={"source_sequence_name": "fragment_id"})
         # Keep source_sequence_name populated for any code path that
@@ -1366,11 +1470,11 @@ class TopiaryPredictor:
                 int(row["peptide_offset"]), int(row["peptide_length"])
             )
 
-        df["overlaps_target"] = df.apply(_overlaps, axis=1)
+        df["overlaps_target"] = df.apply(_overlaps, axis=1, result_type="reduce")
 
         # contains_mutant_residues is a narrowed view of overlaps_target:
         # True/False only for variant-derived fragments, None otherwise.
-        is_variant = df["source_type"].fillna("").str.startswith("variant")
+        is_variant = df["source_type"].astype("str").str.startswith("variant", na=False)
         df["contains_mutant_residues"] = df["overlaps_target"].where(
             is_variant, other=None,
         )
@@ -1390,7 +1494,7 @@ class TopiaryPredictor:
                 return None
             return base[start:end]
 
-        df["wt_peptide"] = df.apply(_wt_peptide, axis=1)
+        df["wt_peptide"] = df.apply(_wt_peptide, axis=1, result_type="reduce")
         # Int64, not float64: a frameshift row has no WT peptide, and one
         # missing value used to turn every length into 9.0 (#326).
         df["wt_peptide_length"] = pd.array(
@@ -1420,7 +1524,8 @@ class TopiaryPredictor:
                 continue
             df[key] = records.map(lambda f, k=key: f.annotations.get(k))
 
-        return df.drop(columns=[_RECORD_COLUMN])
+        df = df.drop(columns=[_RECORD_COLUMN])
+        return self._strip_internal_columns(df) if df.empty else df
 
     def predict_from_sequences(self, sequences):
         """

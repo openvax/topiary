@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.22.0
+
+- Use the configured peptide lengths for mutation windows and Isovar reconstruction when exporting fragments. This restores all overlapping 15-mers and keeps 9-mer scans consistent with the ordinary CLI (#745).
+- Retain the model's flanking sequence when translating variants with automatic padding. Keep candidate positions separate from scoring context and restrict native and cached target-only scans to overlapping windows, including wild-type comparisons (#746).
+- Require MHCTools 4.29.0 for batch table construction in full and selected protein scans (#747).
+
 ## 6.21.0
 
 - Infer tabs for `--output-csv` paths ending in `.tsv` or `.tsv.gz`. An explicit `--output-csv-sep` still takes precedence. Both CSV and TSV support gzip (#743).

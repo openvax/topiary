@@ -113,6 +113,35 @@ def test_default_ligand_objective_covers_class1_up_to_12mers(isovar):
     assert creator.protein_context_peptide_length == 12
 
 
+@pytest.mark.parametrize("lengths", [(9,), (9, 15)])
+def test_cli_reconstructs_requested_length_and_observed_context(isovar, tmp_path, lengths):
+    from topiary import TopiaryPredictor, read_fragments
+    from topiary.cli.args import create_arg_parser
+    from topiary.cli.targets import run_unified_target_pipeline
+    from .test_protein_fallback import ProteinModel
+
+    path = tmp_path / "fragments.tsv"
+    args = create_arg_parser().parse_args(["--bam", "test.bam", "--output-fragments", str(path)])
+    model = ProteinModel(lengths=lengths)
+    rows = run_unified_target_pipeline(
+        args, predictor=TopiaryPredictor(models=model), variants=["v"],
+        filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    creator = isovar.calls[0]["protein_sequence_creator"]
+    assert creator.protein_context_peptide_length == max(lengths)
+    assert creator.protein_sequence_length == 2 * (max(lengths) - 1 + model.flank_length) + 1
+    fragment, = read_fragments(path)
+    assert fragment.sequence == _ProteinSequence.amino_acids
+    assert fragment.annotations["sequence_source"] == "isovar_assembly"
+    assert set(rows.peptide_length) == set(lengths)
+    if lengths == (9,):
+        assert set(rows.peptide_offset) == set(range(2, 12))
+        assert rows.n_flank.str.len().min() == rows.c_flank.str.len().min() == 2
+    else:
+        assert rows.n_flank.str.len().min() == 0
+    assert rows.prediction_n_flank_limit.eq(model.flank_length).all()
+
+
 @pytest.mark.parametrize("peptide", [15, 25, 30])
 def test_peptide_size_drives_creator_not_run_isovar(isovar, peptide):
     fragment, = fragments_from_variants(

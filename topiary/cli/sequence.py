@@ -25,12 +25,11 @@ def add_sequence_args(arg_parser):
     sequence_group.add_argument(
         "--padding-around-mutation",
         default=None,
-        help="".join(
-            [
-                "How many extra amino acids to include on either side of a mutation.",
-                "Default is determined by epitope lengths but can be overridden to ",
-                "predict wildtype epitopes in a larger context around a mutant residue.",
-            ]
+        help=(
+            "Residues of reference translation to retain on each side of a mutation. "
+            "By default the longest peptide sets the candidate span and the model's "
+            "flank requirements add scoring context. A positive value fixes the "
+            "entire padding, including any context."
         ),
         type=int,
     )
