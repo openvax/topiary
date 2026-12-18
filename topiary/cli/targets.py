@@ -109,6 +109,16 @@ def add_target_space_args(arg_parser):
         help="Extend verified matching flanks of truncated Isovar RNA fragments from predicted_effect up to this many amino acids per side (requires --bam, e.g. 14).",
     )
     group.add_argument(
+        "--all-isoforms",
+        action="store_true",
+        default=False,
+        help=(
+            "Emit one fragment per distinct coding isoform protein window "
+            "(deduplicated by mutant sequence/window) in DNA-only or "
+            "--reference-fallback mode instead of selecting a single top transcript per variant."
+        ),
+    )
+    group.add_argument(
         "--output-fragments",
         default=None,
         help="Write constructed ProteinFragment records to this TSV path (can run standalone without --mhc-predictor).",
@@ -173,6 +183,14 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--min-rna-alt-reads requires --reference-fallback.")
     if getattr(args, "min_flank_aa", None) is not None and not getattr(args, "bam", None):
         raise ValueError("--min-flank-aa requires --bam.")
+    if (
+        getattr(args, "all_isoforms", False)
+        and getattr(args, "bam", None)
+        and (getattr(args, "reference_fallback", None) or "never") == "never"
+    ):
+        raise ValueError(
+            "--all-isoforms with --bam requires --reference-fallback rna_alt or always."
+        )
     if getattr(args, "input_isovar", None) and getattr(args, "external_input", None):
         raise ValueError("Pass either --input-isovar or --external-input, not both.")
     if getattr(args, "external_input", None) and getattr(args, "fusions", None):
@@ -190,6 +208,7 @@ def validate_target_space_args(args) -> None:
                 ("bam", "--bam"),
                 ("cram_reference", "--cram-reference"),
                 ("nc_orf_catalog", "--nc-orf-catalog"),
+                ("all_isoforms", "--all-isoforms"),
             )
             if getattr(args, attr, None)
         ]
@@ -393,6 +412,7 @@ def run_unified_target_pipeline(
             effect_frags = fragments_from_effects(
                 protein_change_effects,
                 padding_around_mutation=int(padding) if padding is not None else 11,
+                all_isoforms=bool(getattr(args, "all_isoforms", False)),
             )
             if sample_name is not None:
                 effect_frags = fragments_for_sample(effect_frags, sample_name)
@@ -418,6 +438,7 @@ def run_unified_target_pipeline(
                         else 1
                     ),
                     min_flank_aa=getattr(args, "min_flank_aa", None),
+                    all_isoforms=bool(getattr(args, "all_isoforms", False)),
                     **ctx,
                 )
             )

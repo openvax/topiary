@@ -305,8 +305,10 @@ topiary \
   --output-csv fusion_predictions.csv
 
 # DNA-only variants or CTAs with patient bulk TPM and human OncoRef cohort surrogate fallback
+# (pass --all-isoforms to score every distinct coding isoform window per variant)
 topiary \
   --vcf somatic.vcf \
+  --all-isoforms \
   --gene-expression salmon.quant.sf \
   --cancer-type SKCM \
   --filter-by "gene_expression >= 1.0" \

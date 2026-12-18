@@ -803,6 +803,8 @@ def _validate_input_modes(args):
         incompatible_flags.append("--cram-reference")
     if getattr(args, "nc_orf_catalog", None):
         incompatible_flags.append("--nc-orf-catalog")
+    if getattr(args, "all_isoforms", False):
+        incompatible_flags.append("--all-isoforms")
 
     if incompatible_flags:
         raise CommandLineError(
@@ -1231,7 +1233,9 @@ def predict_epitopes_from_args(args):
             df = predictor.predict_from_named_sequences(direct_input)
         return finish(df)
 
-    shared = dict(expression_data=expr_data)
+    shared: dict = dict(expression_data=expr_data)
+    if getattr(args, "all_isoforms", False):
+        shared["all_isoforms"] = True
     if variants is not None:
         variant_ctx = _build_variant_context(args, variants)
         df = predictor.predict_from_variants(
