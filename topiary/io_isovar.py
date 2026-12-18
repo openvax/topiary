@@ -11,7 +11,9 @@ fragments, keeping report reading and other inputs quick to start.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace as _replace_dataclass
+import math
 from numbers import Integral
 import os
 from typing import Optional
@@ -135,6 +137,85 @@ def _extend_rna_sequence_from_predicted_effect(
     return extended_seq, start + offset, end + offset, rna_interval
 
 
+def _as_finite_float(value) -> Optional[float]:
+    """Return a finite float, or None when absent / NaN / non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _extract_library_normalization_annotations(
+    rates: Mapping | None = None,
+    library_counts=None,
+) -> dict:
+    """Extract uniform Isovar 2.7+ RPM/FPM rates and denominator provenance annotations.
+
+    Keeps ``N_total`` rates (``rna_reads_per_million``, ``rna_fragments_per_million``)
+    and ``N_aligned`` rates (``rna_aligned_reads_per_million``,
+    ``rna_aligned_fragments_per_million``) separate without conflating denominators.
+    Returns an empty dict when neither rates nor *library_counts* are present.
+    """
+    out: dict = {}
+    if isinstance(rates, Mapping):
+        for src_key, dst_key in (
+            ("reads_per_million", "rna_reads_per_million"),
+            ("fragments_per_million", "rna_fragments_per_million"),
+            ("aligned_reads_per_million", "rna_aligned_reads_per_million"),
+            ("aligned_fragments_per_million", "rna_aligned_fragments_per_million"),
+        ):
+            val = _as_finite_float(rates.get(src_key))
+            if val is not None:
+                out[dst_key] = val
+
+    if library_counts is not None:
+        if isinstance(library_counts, Mapping):
+            lc_data = library_counts
+        elif callable(getattr(library_counts, "to_dict", None)):
+            lc_data = library_counts.to_dict()
+        else:
+            lc_data = {
+                "count_method": getattr(library_counts, "count_method", None),
+                "denominator_basis": getattr(library_counts, "denominator_basis", None),
+                "total_reads": getattr(library_counts, "total_reads", None),
+                "total_fragments": getattr(library_counts, "total_fragments", None),
+                "aligned_reads": getattr(
+                    library_counts,
+                    "effective_aligned_reads",
+                    getattr(library_counts, "aligned_reads", None),
+                ),
+                "aligned_fragments": getattr(
+                    library_counts,
+                    "effective_aligned_fragments",
+                    getattr(library_counts, "aligned_fragments", None),
+                ),
+                "unmapped_reads": getattr(library_counts, "unmapped_reads", None),
+                "mapping_rate": getattr(library_counts, "mapping_rate", None),
+                "unmapped_records_unavailable": getattr(
+                    library_counts, "unmapped_records_unavailable", None
+                ),
+            }
+        if isinstance(lc_data, Mapping):
+            for src_key, dst_key in (
+                ("count_method", "rna_library_count_method"),
+                ("denominator_basis", "rna_library_denominator_basis"),
+                ("total_reads", "rna_library_total_reads"),
+                ("total_fragments", "rna_library_total_fragments"),
+                ("aligned_reads", "rna_library_aligned_reads"),
+                ("aligned_fragments", "rna_library_aligned_fragments"),
+                ("unmapped_reads", "rna_library_unmapped_reads"),
+                ("mapping_rate", "rna_library_mapping_rate"),
+                ("unmapped_records_unavailable", "rna_library_unmapped_records_unavailable"),
+            ):
+                val = lc_data.get(src_key)
+                if val is not None:
+                    out[dst_key] = normalize_python_types(val)
+    return out
+
+
 def _attach_rna_alt_metadata(base: ProteinFragment, extracted: dict) -> ProteinFragment:
     """Attach Isovar measured allele-level RNA counts and fallback provenance to *base*."""
     allele_count_fields = (
@@ -157,6 +238,9 @@ def _attach_rna_alt_metadata(base: ProteinFragment, extracted: dict) -> ProteinF
     annotations["sequence_source"] = PREDICTED_EFFECT_RNA_ALT_CONFIRMED
     annotations["rna_evidence_method"] = RNA_ALIGNMENT
     annotations["rna_assembly_failed"] = True
+    library_norm = extracted.get("library_normalization")
+    if library_norm:
+        annotations.update(library_norm)
 
     return ProteinFragment(
         fragment_id=base.fragment_id,
@@ -526,6 +610,9 @@ def _fragment_from_extracted(
     ):
         if extracted[key] is not None:
             annotations[key] = normalize_python_types(extracted[key])
+    library_norm = extracted.get("library_normalization")
+    if library_norm:
+        annotations.update(library_norm)
 
     source_type = (
         "variant:sv_rna_assembled"
@@ -773,6 +860,17 @@ def nc_orf_fragments_from_isovar_result(
             "rna_evidence_method": RNA_ALIGNMENT,
         }
         annotations.update(variant_coords)
+        library_counts = getattr(isovar_result, "library_counts", None)
+        if library_counts is not None:
+            nc_rates = None
+            if callable(getattr(library_counts, "normalize_counts", None)):
+                nc_rates = library_counts.normalize_counts(
+                    reads=counts.get("n_rna_alt_reads_supporting_protein_sequence"),
+                    fragments=counts.get("n_rna_alt_fragments_supporting_protein_sequence"),
+                )
+            annotations.update(
+                _extract_library_normalization_annotations(nc_rates, library_counts)
+            )
         for ann_key, ann_val in (
             ("orf_id", orf_id),
             ("orf_candidate_id", cand.get("candidate_id")),
@@ -915,6 +1013,8 @@ def describe_isovar_result(isovar_result):
             sv_gene_names=extracted["sv_gene_names"],
             sv_limitations=extracted["sv_limitations"],
         )
+    if extracted.get("library_normalization"):
+        described.update(extracted["library_normalization"])
     return normalize_python_types(described)
 
 
@@ -1249,6 +1349,17 @@ def _extract_isovar_result(result, *, protein=None):
     gene_id = getattr(effect, "gene_id", None)
     if gene_id is None:
         gene_id = getattr(result, "gene_id", None)
+    library_counts = getattr(result, "library_counts", None)
+    rate_values = {
+        "reads_per_million": getattr(result, "alt_reads_per_million", None),
+        "fragments_per_million": getattr(result, "alt_fragments_per_million", None),
+        "aligned_reads_per_million": getattr(result, "alt_aligned_reads_per_million", None),
+        "aligned_fragments_per_million": getattr(result, "alt_aligned_fragments_per_million", None),
+    }
+    library_normalization = _extract_library_normalization_annotations(
+        rate_values,
+        library_counts,
+    )
     return dict(
         {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
         protein_sequence=sequence,
@@ -1282,6 +1393,7 @@ def _extract_isovar_result(result, *, protein=None):
         sv_departure_relations=sv_departure_relations,
         sv_gene_names=sv_gene_names,
         sv_limitations=sv_limitations,
+        library_normalization=library_normalization,
         filter_values=filters,
         passes_all_filters=passing,
         _resolved_effect=effect,
@@ -1813,6 +1925,7 @@ def fragments_from_variants(
     sv_source_profile: str = "standard",
     sv_genome=None,
     sv_options=None,
+    library_counts=None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -1958,6 +2071,14 @@ def fragments_from_variants(
     sv_options : dict, optional
         Additional keyword options forwarded to ``isovar.run_isovar`` as
         ``sv_options``.
+    library_counts : isovar.VariantLibraryCounts, optional
+        Optional whole-library denominator object (e.g.
+        ``isovar.LibraryCounts.from_flagstat(...)``) forwarded to
+        ``isovar.run_isovar`` so emitted RNA fragments carry
+        ``rna_reads_per_million``, ``rna_fragments_per_million`` (``N_total``),
+        ``rna_aligned_reads_per_million``, ``rna_aligned_fragments_per_million``
+        (``N_aligned``), and ``rna_library_*`` provenance annotations.
+        Requires *alignment_file*.
     **isovar_kwargs
         Passed to ``run_isovar``, for example ``read_collector`` and
         ``filter_flags``. Creator options above are not passed here. Rejected when no
@@ -2040,6 +2161,7 @@ def fragments_from_variants(
                 ("sv_source_profile", sv_source_profile if sv_source_profile != "standard" else None),
                 ("sv_genome", sv_genome),
                 ("sv_options", sv_options),
+                ("library_counts", library_counts),
                 ("min_flank_aa", min_flank_aa),
                 ("reference_fallback", reference_fallback if reference_fallback != "never" else None),
                 ("min_rna_alt_reads", min_rna_alt_reads if min_rna_alt_reads != 1 else None),
@@ -2176,6 +2298,8 @@ def fragments_from_variants(
             run_kwargs["sv_options"] = sv_options
     if reference_filename is not None:
         run_kwargs["reference_filename"] = os.fspath(reference_filename)
+    if library_counts is not None:
+        run_kwargs["library_counts"] = library_counts
     results = isovar.run_isovar(
         variants=variants,
         alignment_file=alignment_file,
@@ -2466,6 +2590,7 @@ def fragment_from_rna_candidate(
     default_species: Optional[str] = None,
     gene_expression: Optional[float] = None,
     transcript_expression: Optional[float] = None,
+    library_counts=None,
 ) -> ProteinFragment:
     """Convert one ``isovar.RNACandidate`` into a :class:`~topiary.ProteinFragment`.
 
@@ -2592,6 +2717,9 @@ def fragment_from_rna_candidate(
             annotations["rna_support_evidence_set_id"] = str(support.evidence_set_id)
         if getattr(support, "scope", None):
             annotations["rna_support_scope"] = str(support.scope)
+    annotations.update(
+        _extract_library_normalization_annotations(support_extra, library_counts)
+    )
     coding_support = getattr(candidate, "coding_support", None)
     if coding_support:
         annotations["coding_support"] = normalize_python_types(coding_support)
@@ -2732,6 +2860,10 @@ def fragments_from_isovar(
     )
     gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
     tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
+    raw_metadata = getattr(candidate_set, "metadata", None)
+    set_library_counts = (
+        raw_metadata.get("library_counts") if isinstance(raw_metadata, Mapping) else None
+    )
 
     fragments: list[ProteinFragment] = []
     for candidate in candidate_set:
@@ -2760,6 +2892,7 @@ def fragments_from_isovar(
                     if (tx_expr_dict and first_tid)
                     else None
                 ),
+                library_counts=set_library_counts,
             )
         )
 
@@ -2793,6 +2926,7 @@ def reconstruct_isovar_fragments(
     run_isovar_kwargs=None,
     viral_kwargs=None,
     isoform_kwargs=None,
+    library_counts=None,
     kinds=None,
     allow_partial: bool = True,
     allow_ambiguous: bool = True,
@@ -2815,9 +2949,21 @@ def reconstruct_isovar_fragments(
     )
     if reference_filename is not None and alignment_file is None:
         raise TypeError("reference_filename requires alignment_file.")
+    if library_counts is not None and alignment_file is None:
+        raise TypeError("library_counts requires alignment_file.")
     validated_sample = require_sample_name(sample_name)
 
     effective_run_isovar_kwargs = dict(run_isovar_kwargs) if run_isovar_kwargs is not None else None
+    if (
+        library_counts is not None
+        and effective_run_isovar_kwargs is not None
+        and "library_counts" in effective_run_isovar_kwargs
+        and effective_run_isovar_kwargs["library_counts"] is not None
+        and effective_run_isovar_kwargs["library_counts"] != library_counts
+    ):
+        raise ValueError(
+            "Conflicting library_counts values passed directly and via run_isovar_kwargs."
+        )
     resolved_ref = os.fspath(reference_filename) if reference_filename is not None else None
     if resolved_ref is not None:
         if effective_run_isovar_kwargs is None:
@@ -2871,6 +3017,7 @@ def reconstruct_isovar_fragments(
             run_isovar_kwargs=effective_run_isovar_kwargs,
             viral_kwargs=viral_kwargs,
             isoform_kwargs=isoform_kwargs,
+            library_counts=library_counts,
         )
     finally:
         if opened_alignment is not None:

@@ -241,9 +241,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the Varcode 14.8 / Isovar 2.6 floor and the latest Isovar 2.x
+        # Exercise the Varcode 14.8–15.x / Isovar 2.8.1 floor and the latest Isovar 2.x
         # release with the same original-read consumer regressions.
-        isovar: ["isovar==2.6.0", "isovar<3"]
+        isovar: ["isovar==2.8.1", "isovar<3"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
@@ -275,7 +275,7 @@ jobs:
       - name: Test Isovar integration
         run: |
           ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
-          python -m pytest --no-cov tests/test_cram_alignments.py
+          python -m pytest --no-cov tests/test_cram_alignments.py tests/test_isovar_library_counts.py
 
   installed-wheel:
     needs: build
