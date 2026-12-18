@@ -119,7 +119,6 @@ def _build_detached_cram_fixture(tmp_path: Path):
     return variants, bam_path, cram_path, detached_fasta
 
 
-@pytest.mark.isovar
 def test_cram_alignments_work_across_python_api_and_cli(tmp_path, monkeypatch):
     """Detached CRAM + reference FASTA matches BAM across API, workers=2, reconstruct, and CLI."""
     monkeypatch.setenv("REF_PATH", "")

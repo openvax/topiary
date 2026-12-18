@@ -275,6 +275,7 @@ jobs:
       - name: Test Isovar integration
         run: |
           ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
+          ./test.sh --no-cov tests/test_cram_alignments.py
 
   installed-wheel:
     needs: build
