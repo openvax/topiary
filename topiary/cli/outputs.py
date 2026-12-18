@@ -225,7 +225,8 @@ def add_output_args(arg_parser):
 
     output_group.add_argument(
         "--output-csv", default=None,
-        help="Path to output CSV file, or '-' for all rows on stdout",
+        help="Write CSV or TSV (.tsv) predictions. Append .gz to compress "
+             "(.csv.gz or .tsv.gz), or use '-' for CSV on stdout.",
     )
 
     output_group.add_argument(
@@ -233,8 +234,9 @@ def add_output_args(arg_parser):
     )
 
     output_group.add_argument(
-        "--output-csv-sep", default=",", type=_single_character,
-        help="Separator for CSV file (one character)",
+        "--output-csv-sep", type=_single_character,
+        help="Override the separator (one character). Defaults to a tab "
+             "for .tsv and .tsv.gz, otherwise a comma.",
     )
 
     output_group.add_argument(
@@ -605,7 +607,10 @@ def write_outputs(
         # index=False: the row number was written under the header "#", so
         # every reader that treats '#' as a comment -- including topiary's
         # own read_csv -- skipped the header and lost a row (#326).
-        df.to_csv(destination, index=False, sep=args.output_csv_sep,
+        separator = args.output_csv_sep
+        if separator is None:
+            separator = "\t" if str(args.output_csv).lower().endswith((".tsv", ".tsv.gz")) else ","
+        df.to_csv(destination, index=False, sep=separator,
                   float_format=_format_float)
 
     if not args.output_csv and not args.output_html and len(df):

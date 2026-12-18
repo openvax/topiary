@@ -1706,7 +1706,7 @@ def fragments_from_ncorf_variants(
         Residues kept either side of the mutated span in the translated ncORF.
         Validated against *epitope_lengths* when provided.
     epitope_lengths : sequence of int, optional
-        MHC ligand lengths used for default padding (default ``(8, 9, 10, 11)``).
+        MHC ligand lengths used for padding (default ``DEFAULT_CLASS1_EPITOPE_LENGTHS``, 8–12).
     gene_expression : dict, BulkGeneExpressionLookup, CohortProxyExpressionLookup, or GeneExpressionTable, optional
         Optional whole-gene expression to attach to emitted fragments.
     transcript_expression : dict, optional

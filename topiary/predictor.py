@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .protein_inputs import filter_protein_sequences, predict_x_free_proteins
+from .protein_inputs import filter_protein_sequences, predict_protein_batch, predict_x_free_proteins
 
 from .ranking import (
     ALLELE_SET_COLUMN,
@@ -620,9 +620,9 @@ class TopiaryPredictor:
 
     def _predict_raw_for_model(self, model, name_to_sequence_dict, model_key=None, stage="protein"):
         """Run one model on proteins, preserving source-sequence context."""
+        scan = predict_x_free_proteins if self.protein_x_policy == "windows" else predict_protein_batch
         model_df = predict_with_cache_miss_report(
-            (lambda inputs: predict_x_free_proteins(model, inputs))
-            if self.protein_x_policy == "windows" else model.predict_proteins_dataframe,
+            lambda inputs: scan(model, inputs),
             name_to_sequence_dict,
             on_miss=self.cache_miss_handler,
             context=self._cache_miss_context(model, model_key, stage))

@@ -131,6 +131,14 @@ configuration to model inventory. `x_free_protein_windows(sequences, peptide_len
 flank_lengths=(0, 0))` returns `(source_name, offset, length)` triples whose peptide
 and required context contain no X. It never shifts coordinates or joins regions.
 
+`predict_protein_batch(model, named_sequences)` returns the raw prediction
+table for one model. Pass a mapping of all fragment names to sequences in
+one call. [MHCTools](https://github.com/openvax/mhctools) scores each distinct
+input once, including both flanks for models that use them. The table retains
+every source name and offset. Custom DataFrame producers keep their own schema.
+Use `TopiaryPredictor.predict_from_fragments(fragments)` to retain variant
+annotations and apply filtering or ranking.
+
 `predict_protein_windows(model, sequences, windows)` scores selected occurrences
 with original context. Native mhctools inputs are deduplicated and batched;
 DataFrame producers use the exact-occurrence API. `CachedPredictor` accepts the

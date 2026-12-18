@@ -54,7 +54,7 @@ from topiary import (
     SelectionPolicy, resolve_selection_policy, evaluate_selection_policy,
     select_policy_representatives,
     EvalContext, evaluate_filter, policy_coverage, compare_policy_evaluations,
-    predict_peptide_occurrences,
+    predict_peptide_occurrences, predict_protein_batch,
     self_matches_in_windows,
     Affinity, Column, apply_filter, apply_sort,
     Foreignness, peptide_view,
@@ -344,6 +344,7 @@ def protein_inputs_through_topiary(model, sequences):
 PROTEIN_INPUT_PREDICTION_PATHS = (
     protein_inputs_through_model,
     protein_inputs_through_topiary,
+    lambda model, sequences: from_predictions(predict_protein_batch(model, sequences)),
 )
 
 
