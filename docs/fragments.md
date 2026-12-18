@@ -139,6 +139,17 @@ Setting `min_flank_aa` (for example `14`) extends verified matching flanks of
 short RNA-assembled sequences from `predicted_effect` under
 `sequence_source="isovar_assembly_with_reference_flank"`.
 
+By default, DNA-only translation (`alignment_file=None`) and reference fallback
+emit one fragment per variant (highest transcript expression when
+`transcript_expression` is given, else Varcode's top-priority transcript). Pass
+`all_isoforms=True` to translate every protein-modifying transcript for each
+variant in priority order and emit one fragment per distinct mutant protein
+window, collapsing identical windows and recording all supporting transcript IDs
+in `annotations["supporting_reference_transcripts"]`. This mirrors Isovar's
+multi-reading-frame output on RNA-backed runs and avoids missing alternate
+splice isoforms or dual-frame proteins (such as *ADAR* or *CDKN2A*) when RNA
+reads are unavailable.
+
 isovar is needed **only** when `alignment_file` is given. `fragments_from_effects`
 is the reference arm on its own, public because a caller with variants and no
 alignment file wants exactly that. Reference-only and configuration tests run

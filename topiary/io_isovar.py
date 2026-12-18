@@ -11,6 +11,7 @@ fragments, keeping report reading and other inputs quick to start.
 
 from __future__ import annotations
 
+from dataclasses import replace as _replace_dataclass
 from numbers import Integral
 import os
 from typing import Optional
@@ -57,6 +58,12 @@ def _validate_reference_fallback(reference_fallback: str) -> str:
             f"got {reference_fallback!r}."
         )
     return reference_fallback
+
+
+def _validate_all_isoforms(all_isoforms: bool) -> bool:
+    if not isinstance(all_isoforms, bool):
+        raise TypeError(f"all_isoforms must be a bool; got {all_isoforms!r}.")
+    return all_isoforms
 
 
 def _extend_rna_sequence_from_predicted_effect(
@@ -128,51 +135,8 @@ def _extend_rna_sequence_from_predicted_effect(
     return extended_seq, start + offset, end + offset, rna_interval
 
 
-def _rna_alt_fallback_fragment(
-    isovar_result,
-    extracted: dict,
-    *,
-    gene_expression,
-    transcript_expression,
-    min_rna_alt_reads: int,
-    padding_around_mutation: int,
-) -> Optional[ProteinFragment]:
-    """Build a ``predicted_effect`` fragment when RNA alt reads exist but local assembly failed."""
-    if (
-        isinstance(min_rna_alt_reads, bool)
-        or not isinstance(min_rna_alt_reads, Integral)
-        or min_rna_alt_reads < 1
-    ):
-        raise ValueError(
-            f"min_rna_alt_reads must be a positive integer; got {min_rna_alt_reads!r}."
-        )
-    alt_reads = extracted["num_alt_reads"]
-    alt_frags = extracted["num_alt_fragments"]
-    observed_alt = alt_reads if alt_reads is not None else alt_frags
-    if observed_alt is None or observed_alt < min_rna_alt_reads:
-        return None
-
-    predicted_effect = getattr(isovar_result, "predicted_effect", None)
-    if predicted_effect is None:
-        return None
-
-    from ._predictor_frames import _effect_protein_interval, fragment_from_effect
-
-    if (
-        not getattr(predicted_effect, "mutant_protein_sequence", None)
-        or _effect_protein_interval(predicted_effect) is None
-    ):
-        return None
-
-    base = fragment_from_effect(
-        predicted_effect,
-        padding_around_mutation,
-        gene_expression=gene_expression,
-        transcript_expression=transcript_expression,
-    )
-    if base is None:
-        return None
-
+def _attach_rna_alt_metadata(base: ProteinFragment, extracted: dict) -> ProteinFragment:
+    """Attach Isovar measured allele-level RNA counts and fallback provenance to *base*."""
     allele_count_fields = (
         ("n_rna_alt_reads", "num_alt_reads"),
         ("n_rna_alt_fragments", "num_alt_fragments"),
@@ -214,6 +178,152 @@ def _rna_alt_fallback_fragment(
         annotations=annotations,
         **counts,
     )
+
+
+def _build_fallback_base_fragments(
+    isovar_result,
+    *,
+    gene_expression,
+    transcript_expression,
+    padding_around_mutation: int,
+    all_isoforms: bool = False,
+    germline=None,
+    phase_resolver=None,
+    annotate_noncanonical_coding: bool = False,
+    cryptic_splice_policy=None,
+) -> list[ProteinFragment]:
+    """Translate Varcode fallback fragment(s) for an unassembled IsovarResult."""
+    variant = getattr(isovar_result, "variant", None)
+    if all_isoforms and variant is not None and callable(getattr(variant, "effects", None)):
+        effects = _resolve_effects(
+            [variant],
+            germline=germline,
+            phase_resolver=phase_resolver,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
+            cryptic_splice_policy=cryptic_splice_policy,
+        )
+        gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
+        tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
+        built = fragments_from_effects(
+            effects,
+            padding_around_mutation,
+            gene_expression=gene_expr_dict,
+            transcript_expression=tx_expr_dict,
+            all_isoforms=True,
+        )
+        scalar_gene = None if isinstance(gene_expression, dict) else gene_expression
+        scalar_tx = None if isinstance(transcript_expression, dict) else transcript_expression
+        if scalar_gene is not None or scalar_tx is not None:
+            built = [
+                _replace_dataclass(
+                    frag,
+                    gene_expression=(
+                        frag.gene_expression if frag.gene_expression is not None else scalar_gene
+                    ),
+                    transcript_expression=(
+                        frag.transcript_expression
+                        if frag.transcript_expression is not None
+                        else scalar_tx
+                    ),
+                )
+                for frag in built
+            ]
+        return built
+
+    predicted_effect = getattr(isovar_result, "predicted_effect", None)
+    if predicted_effect is None:
+        return []
+
+    from ._predictor_frames import _effect_protein_interval, fragment_from_effect
+
+    if (
+        not getattr(predicted_effect, "mutant_protein_sequence", None)
+        or _effect_protein_interval(predicted_effect) is None
+    ):
+        return []
+
+    gene_expr_val = (
+        gene_expression.get(getattr(predicted_effect, "gene_id", None))
+        if isinstance(gene_expression, dict)
+        else gene_expression
+    )
+    tx_expr_val = (
+        transcript_expression.get(getattr(predicted_effect, "transcript_id", None))
+        if isinstance(transcript_expression, dict)
+        else transcript_expression
+    )
+    base = fragment_from_effect(
+        predicted_effect,
+        padding_around_mutation,
+        gene_expression=gene_expr_val,
+        transcript_expression=tx_expr_val,
+    )
+    return [base] if base is not None else []
+
+
+def _rna_alt_fallback_fragments(
+    isovar_result,
+    extracted: dict,
+    *,
+    gene_expression,
+    transcript_expression,
+    min_rna_alt_reads: int,
+    padding_around_mutation: int,
+    all_isoforms: bool = False,
+    germline=None,
+    phase_resolver=None,
+    annotate_noncanonical_coding: bool = False,
+    cryptic_splice_policy=None,
+) -> list[ProteinFragment]:
+    """Build ``predicted_effect`` fallback fragment(s) when RNA alt reads exist without assembly."""
+    if (
+        isinstance(min_rna_alt_reads, bool)
+        or not isinstance(min_rna_alt_reads, Integral)
+        or min_rna_alt_reads < 1
+    ):
+        raise ValueError(
+            f"min_rna_alt_reads must be a positive integer; got {min_rna_alt_reads!r}."
+        )
+    alt_reads = extracted["num_alt_reads"]
+    alt_frags = extracted["num_alt_fragments"]
+    observed_alt = alt_reads if alt_reads is not None else alt_frags
+    if observed_alt is None or observed_alt < min_rna_alt_reads:
+        return []
+
+    bases = _build_fallback_base_fragments(
+        isovar_result,
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+        padding_around_mutation=padding_around_mutation,
+        all_isoforms=all_isoforms,
+        germline=germline,
+        phase_resolver=phase_resolver,
+        annotate_noncanonical_coding=annotate_noncanonical_coding,
+        cryptic_splice_policy=cryptic_splice_policy,
+    )
+    return [_attach_rna_alt_metadata(base, extracted) for base in bases]
+
+
+def _rna_alt_fallback_fragment(
+    isovar_result,
+    extracted: dict,
+    *,
+    gene_expression,
+    transcript_expression,
+    min_rna_alt_reads: int,
+    padding_around_mutation: int,
+) -> Optional[ProteinFragment]:
+    """Build a single ``predicted_effect`` fragment when RNA alt reads exist without assembly."""
+    frags = _rna_alt_fallback_fragments(
+        isovar_result,
+        extracted,
+        gene_expression=gene_expression,
+        transcript_expression=transcript_expression,
+        min_rna_alt_reads=min_rna_alt_reads,
+        padding_around_mutation=padding_around_mutation,
+        all_isoforms=False,
+    )
+    return frags[0] if frags else None
 
 
 def fragment_from_isovar_result(
@@ -455,6 +565,7 @@ def fragments_from_isovar_result(
     reference_fallback: str = "never",
     min_rna_alt_reads: int = 1,
     fallback_padding_around_mutation: Optional[int] = None,
+    all_isoforms: bool = False,
 ) -> list[ProteinFragment]:
     """Build :class:`ProteinFragment` objects for one ``isovar.IsovarResult``.
 
@@ -464,10 +575,44 @@ def fragments_from_isovar_result(
     this returns at most one fragment, matching :func:`fragment_from_isovar_result`;
     for dual-reading-frame loci such as ``CDKN2A`` (``p16INK4a`` / ``p14ARF``),
     both expressed reading frames are emitted with frame-consistent transcript
-    and effect annotations.
+    and effect annotations. When ``all_isoforms=True`` (requires
+    ``reference_fallback="rna_alt"`` or ``"always"``) and local RNA assembly
+    fails, fallback translation emits one fragment per distinct coding isoform
+    protein window instead of only ``predicted_effect``.
     """
     _validate_reference_fallback(reference_fallback)
+    _validate_all_isoforms(all_isoforms)
+    if all_isoforms and reference_fallback == "never":
+        raise ValueError(
+            "all_isoforms=True requires reference_fallback='rna_alt' or 'always' "
+            "(RNA-assembled results already emit all distinct expressed reading frames)."
+        )
     proteins = _distinct_isovar_proteins(isovar_result)
+    if len(proteins) == 0 and all_isoforms:
+        extracted = _extract_isovar_result(isovar_result)
+        pad = (
+            int(fallback_padding_around_mutation)
+            if fallback_padding_around_mutation is not None
+            else max(int(min_flank_aa or 0), 14)
+        )
+        rna_alt_frags = _rna_alt_fallback_fragments(
+            isovar_result,
+            extracted,
+            gene_expression=gene_expression,
+            transcript_expression=transcript_expression,
+            min_rna_alt_reads=min_rna_alt_reads,
+            padding_around_mutation=pad,
+            all_isoforms=True,
+        )
+        if rna_alt_frags or reference_fallback == "rna_alt":
+            return rna_alt_frags
+        return _build_fallback_base_fragments(
+            isovar_result,
+            gene_expression=gene_expression,
+            transcript_expression=transcript_expression,
+            padding_around_mutation=pad,
+            all_isoforms=True,
+        )
     if len(proteins) <= 1:
         fragment = fragment_from_isovar_result(
             isovar_result,
@@ -510,6 +655,7 @@ def fragments_from_isovar_results(
     reference_fallback: str = "never",
     min_rna_alt_reads: int = 1,
     fallback_padding_around_mutation: Optional[int] = None,
+    all_isoforms: bool = False,
 ):
     """Fragments for every result that assembled a protein sequence.
 
@@ -518,6 +664,12 @@ def fragments_from_isovar_results(
     and a list comprehension over it should not need a guard.
     """
     _validate_reference_fallback(reference_fallback)
+    _validate_all_isoforms(all_isoforms)
+    if all_isoforms and reference_fallback == "never":
+        raise ValueError(
+            "all_isoforms=True requires reference_fallback='rna_alt' or 'always' "
+            "(RNA-assembled results already emit all distinct expressed reading frames)."
+        )
     fragments = []
     for result in isovar_results:
         fragments.extend(
@@ -527,6 +679,7 @@ def fragments_from_isovar_results(
                 reference_fallback=reference_fallback,
                 min_rna_alt_reads=min_rna_alt_reads,
                 fallback_padding_around_mutation=fallback_padding_around_mutation,
+                all_isoforms=all_isoforms,
             )
         )
     return fragments
@@ -1151,8 +1304,9 @@ def fragments_from_effects(
     *,
     gene_expression=None,
     transcript_expression=None,
+    all_isoforms: bool = False,
 ):
-    """Fragments translated from reference, one per variant effect group.
+    """Fragments translated from reference, one per variant effect group (or per distinct isoform window).
 
     The no-RNA arm of :func:`fragments_from_variants`, public because a
     caller with variants and no alignment file wants exactly this and
@@ -1168,7 +1322,7 @@ def fragments_from_effects(
     Parameters
     ----------
     effects : varcode.EffectCollection or iterable of effects
-        Effects to translate. Grouped by variant; the top-priority
+        Effects to translate. Grouped by variant; by default the top-priority
         annotation of each group is selected, or the top-*expression*
         annotation when *transcript_expression* is given. Its highest-priority
         usable concrete candidate becomes the fragment. Alternatives and their
@@ -1182,13 +1336,23 @@ def fragments_from_effects(
         :meth:`TopiaryPredictor.predict_from_mutation_effects` does —
         the same variants must not pick a different transcript
         depending on which entry point was used.
+    all_isoforms : bool, default False
+        When ``True``, translate every protein-modifying transcript in each
+        variant/haplotype group in priority (or transcript-expression) order
+        and emit one fragment per distinct candidate protein window
+        ``(sequence, target_intervals, reference_sequence, germline_sequence)``.
+        Collapsed transcript IDs sharing an identical window are recorded in
+        ``annotations["supporting_reference_transcripts"]`` in priority order.
 
     Returns
     -------
     list of ProteinFragment
     """
+    _validate_all_isoforms(all_isoforms)
+
     from varcode import EffectCollection, classification_priority, iter_candidate_paths
     from varcode.effects import StructuralVariantEffect
+    from varcode.effects.effect_ordering import multi_gene_effect_sort_key
     from varcode.effects.sequence_change import structural_sequence_changes
 
     from ._predictor_frames import _effect_protein_interval
@@ -1218,6 +1382,44 @@ def fragments_from_effects(
         if transcript_expression:
             return group.top_expression_effect(transcript_expression)
         return group.top_priority_effect()
+
+    def _rank_group_effects(group):
+        top = _select_top_effect(group)
+        if transcript_expression:
+            expr_map = group.effect_expression(transcript_expression)
+            ordered = [
+                effect
+                for effect, _expr in sorted(
+                    expr_map.items(),
+                    key=lambda pair: (pair[1], multi_gene_effect_sort_key(pair[0])),
+                    reverse=True,
+                )
+            ]
+            seen_ids = {id(e) for e in ordered}
+            ordered.extend(
+                sorted(
+                    (e for e in group if id(e) not in seen_ids),
+                    key=multi_gene_effect_sort_key,
+                    reverse=True,
+                )
+            )
+        else:
+            ordered = sorted(group, key=multi_gene_effect_sort_key, reverse=True)
+        if top is not None:
+            # Guarantee exact parity with single-isoform selection for index 0
+            # (handles per-gene or ExonicSpliceSite tie-breakers identically).
+            ordered = [top, *(e for e in ordered if e is not top)]
+        return ordered
+
+    def _disambiguate_fragment_id(fragment: ProteinFragment, used_ids: set[str]) -> str:
+        tx_suffix = fragment.transcript_id or "isoform"
+        candidate_id = f"{fragment.fragment_id}:{tx_suffix}"
+        if candidate_id not in used_ids:
+            return candidate_id
+        idx = 2
+        while f"{candidate_id}:{idx}" in used_ids:
+            idx += 1
+        return f"{candidate_id}:{idx}"
 
     def _build_fragment_from_annotated(annotated_effect):
         if annotated_effect is None:
@@ -1263,6 +1465,53 @@ def fragments_from_effects(
             return fragment
         return None
 
+    used_fragment_ids: set[str] = set()
+
+    def _fragments_for_group(group):
+        if not all_isoforms:
+            top = _select_top_effect(group)
+            frag = _build_fragment_from_annotated(top)
+            if frag is None:
+                return [], ()
+            used_fragment_ids.add(frag.fragment_id)
+            return [frag], _joint_members(top)
+
+        by_window: dict[tuple, tuple[ProteinFragment, list[str]]] = {}
+        joint_members_covered: set = set()
+        for annotated_effect in _rank_group_effects(group):
+            frag = _build_fragment_from_annotated(annotated_effect)
+            if frag is None:
+                continue
+            joint_members_covered.update(_joint_members(annotated_effect))
+            wkey = (
+                frag.sequence,
+                tuple(tuple(iv) for iv in (frag.target_intervals or ())),
+                frag.reference_sequence,
+                frag.germline_sequence,
+            )
+            tx_id = frag.transcript_id
+            existing = by_window.get(wkey)
+            if existing is not None:
+                _rep, supporting = existing
+                if tx_id and tx_id not in supporting:
+                    supporting.append(tx_id)
+            else:
+                if frag.fragment_id in used_fragment_ids:
+                    frag = _replace_dataclass(
+                        frag,
+                        fragment_id=_disambiguate_fragment_id(frag, used_fragment_ids),
+                    )
+                used_fragment_ids.add(frag.fragment_id)
+                supporting = [tx_id] if tx_id else []
+                by_window[wkey] = (frag, supporting)
+
+        emitted: list[ProteinFragment] = []
+        for rep, supporting in by_window.values():
+            if supporting:
+                rep.annotations["supporting_reference_transcripts"] = supporting
+            emitted.append(rep)
+        return emitted, tuple(joint_members_covered)
+
     joint_effects = [e for e in effects if _joint_members(e)]
     single_effects = [e for e in effects if not _joint_members(e)]
 
@@ -1284,17 +1533,23 @@ def fragments_from_effects(
             )
         )
         for group in joint_groups.values():
-            top_joint = _select_top_effect(group)
-            fragment = _build_fragment_from_annotated(top_joint)
-            if fragment is not None:
-                fragments.append(fragment)
-                covered_variants.update(_joint_members(top_joint))
+            group_frags, members = _fragments_for_group(group)
+            fragments.extend(group_frags)
+            if not all_isoforms and group_frags:
+                covered_variants.update(members)
 
     if single_effects:
-        remaining = [
-            e for e in single_effects
-            if e.variant is None or e.variant not in covered_variants
-        ]
+        # collapse_cis_haplotypes() already removed superseded per-variant
+        # effects on transcripts covered by a joint haplotype; in all_isoforms
+        # mode keep surviving single-variant effects on uncovered transcripts.
+        remaining = (
+            single_effects
+            if all_isoforms
+            else [
+                e for e in single_effects
+                if e.variant is None or e.variant not in covered_variants
+            ]
+        )
         if remaining:
             groups = effects.clone_with_new_elements(remaining).groupby(
                 key_fn=lambda effect: (
@@ -1303,9 +1558,8 @@ def fragments_from_effects(
                 )
             )
             for group in groups.values():
-                fragment = _build_fragment_from_annotated(_select_top_effect(group))
-                if fragment is not None:
-                    fragments.append(fragment)
+                group_frags, _members = _fragments_for_group(group)
+                fragments.extend(group_frags)
     return fragments
 
 
@@ -1542,6 +1796,7 @@ def fragments_from_variants(
     reference_fallback: str = "never",
     min_rna_alt_reads: int = 1,
     min_flank_aa: Optional[int] = None,
+    all_isoforms: bool = False,
     require_passing_filters: bool = True,
     gene_expression=None,
     transcript_expression=None,
@@ -1653,6 +1908,14 @@ def fragments_from_variants(
         ``sequence_source="isovar_assembly_with_reference_flank"`` and
         ``rna_assembled_interval``. ``None`` (default) never extends RNA
         fragments with reference residues.
+    all_isoforms : bool, default False
+        When ``True``, emit one fragment per distinct coding isoform protein
+        window (deduplicated by mutant sequence/window, with collapsed
+        transcript IDs recorded in ``supporting_reference_transcripts``) on
+        DNA-only runs (``alignment_file=None``) and on RNA fallback runs
+        (``reference_fallback="rna_alt"`` or ``"always"``). Rejected when
+        ``alignment_file`` is given with ``reference_fallback="never"`` because
+        RNA assembly already emits all distinct expressed reading frames.
     require_passing_filters : bool
         Drop isovar results that fail their filters. **isovar records
         filter outcomes but never drops anything**, so without this a
@@ -1716,6 +1979,7 @@ def fragments_from_variants(
     if sample_name is not None:
         sample_name = require_sample_name(sample_name)
     _validate_reference_fallback(reference_fallback)
+    _validate_all_isoforms(all_isoforms)
     if min_flank_aa is not None and (
         isinstance(min_flank_aa, bool)
         or not isinstance(min_flank_aa, Integral)
@@ -1805,6 +2069,7 @@ def fragments_from_variants(
             padding_around_mutation,
             gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
+            all_isoforms=all_isoforms,
         )
         if nc_orf_catalog is not None:
             out_fragments.extend(
@@ -1819,6 +2084,13 @@ def fragments_from_variants(
             )
         out_fragments = _attach_optional_gene_expression(out_fragments, gene_expression)
         return _labelled(out_fragments, sample_name)
+
+    if all_isoforms and reference_fallback == "never":
+        raise ValueError(
+            "all_isoforms=True with an alignment_file requires "
+            "reference_fallback='rna_alt' or 'always' (RNA-assembled variants "
+            "already emit all distinct expressed reading frames)."
+        )
 
     isovar = _check_isovar()
     creator = protein_sequence_creator
@@ -1928,7 +2200,21 @@ def fragments_from_variants(
         fallback_pad = max(padding_around_mutation, int(min_flank_aa or 0))
         if not require_passing_filters or extracted["passes_all_filters"] is True:
             distinct_proteins = _distinct_isovar_proteins(result)
-            if len(distinct_proteins) <= 1:
+            if len(distinct_proteins) == 0 and rna_alt_enabled and all_isoforms:
+                result_fragments = _rna_alt_fallback_fragments(
+                    result,
+                    extracted,
+                    gene_expression=gene_expr_dict if gene_expr_dict is not None else gene_expr,
+                    transcript_expression=transcript_expression,
+                    min_rna_alt_reads=min_rna_alt_reads,
+                    padding_around_mutation=fallback_pad,
+                    all_isoforms=True,
+                    germline=germline,
+                    phase_resolver=phase_resolver,
+                    annotate_noncanonical_coding=annotate_noncanonical_coding,
+                    cryptic_splice_policy=cryptic_splice_policy,
+                )
+            elif len(distinct_proteins) <= 1:
                 result_fragments = []
                 fragment = _fragment_from_extracted(
                     result, extracted,
@@ -1958,15 +2244,20 @@ def fragments_from_variants(
         elif rna_alt_enabled and extracted["protein_sequence"] is None:
             # Local assembly failed (which causes Isovar's protein-support filter to fail),
             # but measured allele-level RNA alt reads may still confirm variant expression.
-            fragment = _rna_alt_fallback_fragment(
+            fallback_frags = _rna_alt_fallback_fragments(
                 result,
                 extracted,
-                gene_expression=gene_expr,
-                transcript_expression=None,
+                gene_expression=gene_expr_dict if (all_isoforms and gene_expr_dict is not None) else gene_expr,
+                transcript_expression=transcript_expression if all_isoforms else None,
                 min_rna_alt_reads=min_rna_alt_reads,
                 padding_around_mutation=fallback_pad,
+                all_isoforms=all_isoforms,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
             )
-            if fragment is not None:
+            for fragment in fallback_frags:
                 fragment.annotations.update(reconstruction_annotations)
                 fragments.append(fragment)
                 emitted_any = True
@@ -1996,6 +2287,7 @@ def fragments_from_variants(
             padding_around_mutation,
             gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
+            all_isoforms=all_isoforms,
         ))
     fragments = _attach_optional_gene_expression(fragments, gene_expression)
     return _labelled(fragments, sample_name)

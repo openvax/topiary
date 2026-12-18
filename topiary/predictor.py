@@ -1435,7 +1435,7 @@ class TopiaryPredictor:
         return df.rename(columns={"source_sequence_name": "source_sequence"})
 
     def predict_from_mutation_effects(
-        self, effects, expression_data=None,
+        self, effects, expression_data=None, *, all_isoforms: bool = False,
     ):
         """Given a Varcode.EffectCollection of predicted protein effects,
         return predicted epitopes around each mutation.
@@ -1447,6 +1447,11 @@ class TopiaryPredictor:
         expression_data : dict, optional
             From expression_data_from_args(). Keys: 'gene', 'transcript',
             'variant', each mapping to list of (name, id_col, DataFrame).
+
+        all_isoforms : bool, default False
+            When True, score every distinct coding isoform protein window
+            for each variant (deduplicated by mutant window) instead of
+            selecting a single top transcript per variant.
 
         Returns
         -------
@@ -1464,6 +1469,7 @@ class TopiaryPredictor:
             effects,
             self.padding_around_mutation,
             transcript_expression=effective_transcript_expr,
+            all_isoforms=all_isoforms,
         )
 
         if not fragments:
@@ -1496,6 +1502,7 @@ class TopiaryPredictor:
         phase_resolver=None,
         annotate_noncanonical_coding: bool = False,
         cryptic_splice_policy=None,
+        all_isoforms: bool = False,
     ):
         """
         Predict epitopes from a Variant collection, filtering options, and
@@ -1539,6 +1546,11 @@ class TopiaryPredictor:
             enabling cryptic splice outcomes (including VCF ``INFO/SpliceAI``
             annotations composed with cis phasing).
 
+        all_isoforms : bool, default False
+            When True, score every distinct coding isoform protein window
+            for each variant (deduplicated by mutant window) instead of
+            selecting a single top transcript per variant.
+
         Returns
         -------
         pandas.DataFrame
@@ -1561,6 +1573,7 @@ class TopiaryPredictor:
         return self.predict_from_mutation_effects(
             effects=effects,
             expression_data=expression_data,
+            all_isoforms=all_isoforms,
         )
 
 
