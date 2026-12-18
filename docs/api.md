@@ -146,6 +146,15 @@ a mutation. `padding_around_mutation` includes any extra scoring context.
 relative offsets and peptide lengths before the unknown-residue policy and
 model-specific length selection.
 
+For a [MHCTools](https://github.com/openvax/mhctools) panel,
+`Panel.resolve_peptide_lengths()` applies the panel default or finds the first
+configured step, including nested steps. `Panel.protein_input_flank_lengths()`
+reports the maximum required context on each side. When it returns `None`,
+automatic padding retains the full reference translation. Each step still
+scores its own context. The CLI requests only finite lengths from
+[Isovar](https://github.com/openvax/isovar) and uses the sequence recovered
+from reads unless you explicitly enable reference fallback.
+
 `predict_protein_windows(model, sequences, windows)` scores selected occurrences
 with original context. Native mhctools inputs are deduplicated and batched;
 DataFrame producers use the exact-occurrence API. `CachedPredictor` accepts the

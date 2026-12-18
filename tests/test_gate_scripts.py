@@ -14,6 +14,9 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 def _fake_python(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("""#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" && "${2:-}" == *fcntl.flock* ]]; then
+    exit "${LOCK_STATUS:-0}"
+fi
 printf '%s\\n' "$*" >> "$PYTHON_INVOCATION_LOG"
 if [[ "${1:-}" == "-c" && "${2:-}" == "import xdist" ]]; then
     exit "${XDIST_IMPORT_STATUS:-0}"
@@ -54,6 +57,7 @@ def _run_gate(tmp_path, script_name, *args, env_updates=None):
         "PYTHON_INVOCATION_LOG": str(tmp_path / "python-invocations.log"),
         "TEST_SH_MAX": "1",
         "TEST_SH_MIN": "1",
+        "TEST_SH_ALLOW_CONCURRENT": "1",
     })
     if env_updates:
         for name, value in env_updates.items():
@@ -76,6 +80,20 @@ def _run_gate(tmp_path, script_name, *args, env_updates=None):
         else []
     )
     return result, invocations, tmp_path / "path-trap.log"
+
+
+@pytest.mark.parametrize("lock_status", [0, 143])
+def test_gate_starts_pytest_only_after_acquiring_lock(tmp_path, lock_status):
+    result, calls, _ = _run_gate(tmp_path, "test.sh", env_updates={
+        "CI": None,
+        "GITHUB_ACTIONS": None,
+        "OPENVAX_TEST_LOCK_OWNER": None,
+        "OPENVAX_TEST_LOCK_FILE": str(tmp_path / "suite.lock"),
+        "TEST_SH_ALLOW_CONCURRENT": "0",
+        "LOCK_STATUS": str(lock_status),
+    })
+    assert result.returncode == lock_status, result.stderr
+    assert any(call.startswith("-m pytest ") for call in calls) == (lock_status == 0)
 
 
 def test_lint_uses_selected_python_for_ruff_and_ty(tmp_path):

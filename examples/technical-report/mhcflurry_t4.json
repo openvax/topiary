@@ -1,0 +1,102 @@
+{
+  "date": "2026-12-18",
+  "platform": "Google Cloud n1-standard-4, NVIDIA Tesla T4",
+  "cuda": "12.8",
+  "python": "3.12.16",
+  "packages": {
+    "torch": "2.9.1",
+    "topiary": "6.22.0",
+    "mhcflurry": "2.5.45",
+    "pandas": "3.1.2",
+    "isovar": "2.8.5",
+    "varcode": "15.2.1"
+  },
+  "mhcflurry_models": "2.3.0",
+  "workload": {
+    "generator": "random.Random(743).choices with alphabet ACDEFGHIKLMNPQRSTVWY. Draw 5 residues before and 6 after each control in order, then 468 sequences of length 23, then repeat the first 10 sequences.",
+    "controls": [
+      "AELLLLHGGAQL",
+      "LLESGGREDLTY"
+    ],
+    "alleles": [
+      "HLA-A*01:01",
+      "HLA-B*40:02",
+      "HLA-A*02:01",
+      "HLA-B*07:02",
+      "HLA-C*07:02"
+    ],
+    "lengths": [
+      8,
+      9,
+      10,
+      11,
+      12
+    ],
+    "warmup_fragments": 2,
+    "fragments": 480,
+    "contexts": 32900,
+    "calls": 1,
+    "rows": 235200
+  },
+  "runs": [
+    {
+      "mhctools": "4.29.0",
+      "topiary_seconds": 35.1366,
+      "mhcflurry_wrapper_seconds": 24.1935,
+      "peak_torch_mib": 1035.0
+    },
+    {
+      "mhctools": "4.29.1",
+      "topiary_seconds": 18.1021,
+      "mhcflurry_wrapper_seconds": 6.7736,
+      "peak_torch_mib": 1035.9
+    },
+    {
+      "mhctools": "4.29.1",
+      "topiary_seconds": 18.0001,
+      "mhcflurry_wrapper_seconds": 6.813,
+      "peak_torch_mib": 1035.9
+    },
+    {
+      "mhctools": "4.29.0",
+      "topiary_seconds": 35.6343,
+      "mhcflurry_wrapper_seconds": 24.4371,
+      "peak_torch_mib": 1035.0
+    },
+    {
+      "mhctools": "4.29.0",
+      "topiary_seconds": 36.0388,
+      "mhcflurry_wrapper_seconds": 24.7645,
+      "peak_torch_mib": 1035.0
+    },
+    {
+      "mhctools": "4.29.1",
+      "topiary_seconds": 18.2203,
+      "mhcflurry_wrapper_seconds": 6.8966,
+      "peak_torch_mib": 1035.9
+    }
+  ],
+  "comparison_to_first_run": {
+    "original": {
+      "rows": 235200,
+      "keys_equal": true,
+      "flanks_equal": true,
+      "max_score_error": 1.7533151430715321e-07,
+      "max_relative_affinity_error": 1.897046312038242e-06
+    },
+    "DNA": {
+      "rows": 2800,
+      "keys_equal": true,
+      "flanks_equal": true,
+      "max_score_error": 1.4714610097055214e-07,
+      "max_relative_affinity_error": 1.5920894549381615e-06
+    },
+    "RNA": {
+      "rows": 2478,
+      "keys_equal": true,
+      "flanks_equal": true,
+      "max_score_error": 1.4308214779656936e-07,
+      "max_relative_affinity_error": 1.5481183137655563e-06
+    }
+  }
+}

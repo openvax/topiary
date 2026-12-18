@@ -20,6 +20,7 @@ wildtype/self-nearest passes, DSL filtering, and ranking.
 """
 
 import logging
+import sys
 from typing import Any
 
 import numpy as np
@@ -222,6 +223,7 @@ class TopiaryPredictor:
             Residues of translated sequence to retain on each side. By
             default, keep one less than the longest scan length for candidate
             peptides, plus the context needed by the configured scanners.
+            A panel with unbounded context retains the full reference translation.
             A positive explicit value controls the entire retained span.
 
         only_novel_epitopes : bool
@@ -304,20 +306,28 @@ class TopiaryPredictor:
         )
         # The outermost eligible peptide can end exactly at the edge of
         # the candidate span. Keep its model context outside that span.
-        self.padding_around_mutation = self.candidate_padding
+        padding = self.candidate_padding
+        full_protein = False
         if not padding_around_mutation and self.epitope_lengths:
             for model in scanners:
                 lengths = model_scan_peptide_lengths(model)
                 if not lengths:
                     continue
                 span = max(lengths) - 1 if only_novel_epitopes else self.candidate_padding
-                # A panel retains context for each configured step. Never
-                # label the individual predictions with a panel-wide limit.
-                for step in model if isinstance(model, Panel) else (model,):
-                    if isinstance(step, type):
+                if isinstance(model, Panel):
+                    limits = model.protein_input_flank_lengths()
+                    if limits is None:
+                        full_protein = True
                         continue
-                    flank = max(protein_scan_flank_lengths(step) or (0, 0))
-                    self.padding_around_mutation = max(self.padding_around_mutation, span + flank)
+                else:
+                    limits = protein_scan_flank_lengths(model)
+                if limits is not None:
+                    padding = max(padding, span + max(limits))
+
+        # An unbounded slice is safe for reference translation, which clips
+        # at both termini. Never pass that bound to the RNA assembler.
+        self.padding_around_mutation = sys.maxsize if full_protein else padding
+        self.rna_protein_sequence_length = 2 * padding + 1 if padding > self.candidate_padding else None
 
         # --- filter / sort ---
         self.filter_by = as_dsl_node(filter_by) if filter_by is not None else None

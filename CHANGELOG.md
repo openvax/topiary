@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.22.1
+
+- Use MHCTools 4.30.0 to resolve scan lengths and input context for nested panels. Whole-protein steps retain the reference translation while RNA assembly stays bounded (openvax/mhctools#749).
+- Verify the OncoRef files once during CI setup and check them again offline in the installed-wheel job (#749).
+- Stop local tests if the shared test lock cannot be acquired (#750).
+- Record the NVIDIA T4 benchmark for the MHCflurry affinity reuse change (openvax/mhctools#748).
+
 ## 6.22.0
 
 - Use the configured peptide lengths for mutation windows and Isovar reconstruction when exporting fragments. This restores all overlapping 15-mers and keeps 9-mer scans consistent with the ordinary CLI (#745).

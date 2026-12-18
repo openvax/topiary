@@ -426,10 +426,11 @@ def run_unified_target_pipeline(
         nc_catalog = getattr(args, "nc_orf_catalog", None)
         if variants is not None:
             ctx = dict(variant_ctx or {})
-            if bam_path and padding is not None and padding > getattr(predictor, "candidate_padding", padding):
+            assembly_length = getattr(predictor, "rna_protein_sequence_length", None)
+            if bam_path and assembly_length is not None:
                 # Request more observed sequence without changing Isovar's
                 # peptide-length objective or enabling reference extension.
-                ctx.setdefault("protein_sequence_length", 2 * padding + 1)
+                ctx.setdefault("protein_sequence_length", assembly_length)
             fragments.extend(
                 fragments_from_variants(
                     variants,

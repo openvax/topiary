@@ -142,6 +142,28 @@ def test_cli_reconstructs_requested_length_and_observed_context(isovar, tmp_path
     assert rows.prediction_n_flank_limit.eq(model.flank_length).all()
 
 
+def test_whole_protein_panel_scores_only_observed_rna(isovar, tmp_path):
+    from mhctools import ITCellCleavage, Panel
+    from topiary import TopiaryPredictor, read_fragments
+    from topiary.cli.args import create_arg_parser
+    from topiary.cli.targets import run_unified_target_pipeline
+
+    path = tmp_path / "fragments.tsv"
+    args = create_arg_parser().parse_args(["--bam", "test.bam", "--output-fragments", str(path)])
+    model = ITCellCleavage("S").as_peptide_predictor(scoring="cterm_minus_max_internal")
+    predictor = TopiaryPredictor(models=Panel([model], default_peptide_lengths=[9]))
+    rows = run_unified_target_pipeline(
+        args, predictor=predictor, variants=["v"],
+        filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    creator = isovar.calls[0]["protein_sequence_creator"]
+    assert creator.protein_context_peptide_length == 9
+    assert creator.protein_sequence_length == 17
+    fragment, = read_fragments(path)
+    assert fragment.sequence == _ProteinSequence.amino_acids
+    assert set(rows.peptide_offset) == set(range(2, 12))
+
+
 @pytest.mark.parametrize("peptide", [15, 25, 30])
 def test_peptide_size_drives_creator_not_run_isovar(isovar, peptide):
     fragment, = fragments_from_variants(
