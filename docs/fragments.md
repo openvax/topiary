@@ -150,7 +150,14 @@ multi-reading-frame output on RNA-backed runs and avoids missing alternate
 splice isoforms or dual-frame proteins (such as *ADAR* or *CDKN2A*) when RNA
 reads are unavailable.
 
-isovar is needed **only** when `alignment_file` is given. `fragments_from_effects`
+isovar is needed **only** when `alignment_file` is given. When `library_counts`
+(such as `isovar.LibraryCounts.from_flagstat(...)`, Isovar >= 2.7) is passed to
+`fragments_from_variants()` or `reconstruct_isovar_fragments()`, or carried in an
+`RNACandidateSet`, emitted RNA fragments also carry whole-library RPM/FPM rates
+(`rna_reads_per_million`, `rna_fragments_per_million` over `N_total` and
+`rna_aligned_reads_per_million`, `rna_aligned_fragments_per_million` over
+`N_aligned`) alongside `rna_library_*` denominator provenance annotations.
+`fragments_from_effects`
 is the reference arm on its own, public because a caller with variants and no
 alignment file wants exactly that. Reference-only and configuration tests run
 without Isovar; marked integration tests exercise real RNA reconstruction with
