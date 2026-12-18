@@ -96,8 +96,15 @@ analysis. A nearest-self hit is not relabeled as a WT peptide.
 ```python
 from topiary import fragments_from_variants
 
-# RNA available: the context around each mutation is assembled from reads
-fragments = fragments_from_variants(variants, alignment_file=bam)
+# RNA available (BAM or CRAM): the context around each mutation is assembled from reads
+fragments = fragments_from_variants(variants, alignment_file=bam_or_cram)
+
+# Detached CRAM whose reference FASTA is not resolved via REF_PATH / @SQ UR:
+fragments = fragments_from_variants(
+    variants,
+    alignment_file="tumor.rna.cram",
+    reference_filename="GRCh38.fa",
+)
 
 # No RNA: the same variants translated from the reference
 fragments = fragments_from_variants(variants)

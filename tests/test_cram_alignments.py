@@ -1,0 +1,341 @@
+"""Offline CRAM RNA alignment tests for Topiary's Python API and CLI (#735)."""
+
+from pathlib import Path
+import shutil
+
+from mhctools import RandomBindingPredictor
+from pyensembl import Genome
+import pysam
+import pytest
+from varcode import Variant, VariantCollection
+
+from topiary import fragments_from_variants, reconstruct_isovar_fragments
+from topiary.cli.args import CommandLineError, _validate_input_modes, create_arg_parser
+from topiary.cli.targets import run_unified_target_pipeline, validate_target_space_args
+
+
+def _build_detached_cram_fixture(tmp_path: Path):
+    """Build a self-contained synthetic 1-gene Genome plus matching indexed BAM and detached CRAM.
+
+    The CRAM is written against a temporary FASTA that is immediately deleted and
+    moved to ``detached_ref.fa`` so ``@SQ UR:`` no longer resolves on disk; callers
+    must pass ``reference_filename`` / ``--cram-reference`` to decode the CRAM.
+    """
+    # 120-bp single-exon CDS on chr1 (positions 101..220, 40 aa), plus 100 bp flanking sequence.
+    flank_left = ("ACGT" * 25)  # 100 bp (1-based 1..100)
+    # Codon 1 (ATG=M), codons 2..19 (GCT=A, ...), codon 20 (GAA=E -> AAA=K at pos 158),
+    # codons 21..39, codon 40 (TAA=*).
+    codons = [
+        "ATG", "GCT", "AGC", "ATC", "CTG", "TTC", "GAG", "AAG", "CGT", "ACC",
+        "GTG", "GAC", "CCG", "CAG", "AAC", "TGG", "TAC", "CAT", "TCG", "GAA",
+        "ATG", "CGC", "TTC", "ATC", "CTG", "GGA", "ACC", "GTG", "GAC", "CCG",
+        "CAG", "AAC", "TGG", "TAC", "CAT", "TCG", "GCT", "AGC", "CTG", "TAA",
+    ]
+    cdna = "".join(codons)
+    assert len(cdna) == 120
+    flank_right = ("TGCA" * 25)  # 100 bp (1-based 221..320)
+    contig_seq = flank_left + cdna + flank_right
+
+    # Mutation at 1-based genomic pos 158 (first base of 0-based codon 19: GAA -> AAA, p.E20K).
+    mut_pos = 100 + 19 * 3 + 1  # 158
+    assert contig_seq[mut_pos - 1] == "G"
+    mut_cdna = cdna[: 19 * 3] + "A" + cdna[19 * 3 + 1 :]
+
+    # Translate reference protein (39 aa before stop codon).
+    table = {
+        "ATG": "M", "GCT": "A", "AGC": "S", "ATC": "I", "CTG": "L", "TTC": "F",
+        "GAG": "E", "AAG": "K", "CGT": "R", "ACC": "T", "GTG": "V", "GAC": "D",
+        "CCG": "P", "CAG": "Q", "AAC": "N", "TGG": "W", "TAC": "Y", "CAT": "H",
+        "TCG": "S", "GAA": "E", "CGC": "R", "GGA": "G",
+    }
+    ref_prot = "".join(table[c] for c in codons[:-1])
+
+    ref_dir = tmp_path / "genome_ref"
+    ref_dir.mkdir()
+    gtf_path = ref_dir / "tiny.gtf"
+    cdna_path = ref_dir / "tiny.cdna.fa"
+    pep_path = ref_dir / "tiny.pep.fa"
+    gtf_lines = [
+        '1\ttest\tgene\t101\t220\t.\t+\t.\tgene_id "ENSG00000000001"; gene_name "TINY1"; gene_biotype "protein_coding";',
+        '1\ttest\ttranscript\t101\t220\t.\t+\t.\tgene_id "ENSG00000000001"; transcript_id "ENST00000000001"; gene_name "TINY1"; transcript_name "TINY1-201"; gene_biotype "protein_coding"; transcript_biotype "protein_coding";',
+        '1\ttest\texon\t101\t220\t.\t+\t.\tgene_id "ENSG00000000001"; transcript_id "ENST00000000001"; exon_number "1"; exon_id "ENSE00000000001";',
+        '1\ttest\tCDS\t101\t217\t.\t+\t0\tgene_id "ENSG00000000001"; transcript_id "ENST00000000001"; protein_id "ENSP00000000001";',
+        '1\ttest\tstart_codon\t101\t103\t.\t+\t0\tgene_id "ENSG00000000001"; transcript_id "ENST00000000001";',
+        '1\ttest\tstop_codon\t218\t220\t.\t+\t0\tgene_id "ENSG00000000001"; transcript_id "ENST00000000001";',
+    ]
+    gtf_path.write_text("\n".join(gtf_lines) + "\n")
+    cdna_path.write_text(f">ENST00000000001\n{cdna}\n")
+    pep_path.write_text(f">ENSP00000000001 transcript:ENST00000000001\n{ref_prot}\n")
+
+    genome = Genome(
+        reference_name="TINY_CRAM_TEST",
+        annotation_name="tiny",
+        gtf_path_or_url=str(gtf_path),
+        transcript_fasta_paths_or_urls=[str(cdna_path)],
+        protein_fasta_paths_or_urls=[str(pep_path)],
+        cache_directory_path=str(ref_dir / "cache"),
+    )
+    genome.index()
+
+    # Write temporary FASTA for CRAM creation, then relocate it to break @SQ UR:.
+    orig_fasta = tmp_path / "original_location.fa"
+    orig_fasta.write_text(f">1\n{contig_seq}\n")
+    pysam.faidx(str(orig_fasta))
+
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": len(contig_seq)}]}
+    bam_path = tmp_path / "tumor.bam"
+    cram_path = tmp_path / "tumor.cram"
+
+    def _write_reads(handle):
+        for i in range(12):
+            seg = pysam.AlignedSegment(handle.header)
+            seg.query_name = f"alt_read_{i}"
+            seg.query_sequence = mut_cdna
+            seg.flag = 0
+            seg.reference_id = 0
+            seg.reference_start = 100  # 0-based start of exon (1-based 101)
+            seg.mapping_quality = 60
+            seg.cigar = [(0, len(mut_cdna))]
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(mut_cdna))
+            handle.write(seg)
+
+    with pysam.AlignmentFile(str(bam_path), "wb", header=header) as bam_out:
+        _write_reads(bam_out)
+    pysam.index(str(bam_path))
+
+    with pysam.AlignmentFile(
+        str(cram_path), "wc", header=header, reference_filename=str(orig_fasta),
+    ) as cram_out:
+        _write_reads(cram_out)
+    pysam.index(str(cram_path))
+
+    detached_fasta = tmp_path / "detached_ref.fa"
+    shutil.move(str(orig_fasta), str(detached_fasta))
+    shutil.move(str(orig_fasta) + ".fai", str(detached_fasta) + ".fai")
+    assert not orig_fasta.exists()
+
+    variant = Variant("1", mut_pos, "G", "A", genome=genome)
+    variants = VariantCollection([variant])
+    return variants, bam_path, cram_path, detached_fasta
+
+
+def test_cram_alignments_work_across_python_api_and_cli(tmp_path, monkeypatch):
+    """Detached CRAM + reference FASTA matches BAM across API, workers=2, reconstruct, and CLI."""
+    monkeypatch.setenv("REF_PATH", "")
+    monkeypatch.setenv("REF_CACHE", "")
+
+    variants, bam_path, cram_path, ref_fasta = _build_detached_cram_fixture(tmp_path)
+
+    # Confirm the old "rb" open without reference_filename cannot decode the detached CRAM
+    # (htslib either raises or yields zero reads on the broken @SQ UR: path).
+    try:
+        with pysam.AlignmentFile(str(cram_path), "rb") as bad:
+            decoded_without_ref = list(bad.fetch())
+    except (OSError, ValueError):
+        decoded_without_ref = []
+    assert decoded_without_ref == []
+
+    # Baseline from BAM.
+    bam_frags = fragments_from_variants(
+        variants, alignment_file=bam_path, sample_name="PT01",
+    )
+    assert len(bam_frags) == 1
+    assert "K" in bam_frags[0].sequence
+    assert bam_frags[0].n_rna_alt_reads == 12
+
+    # 1. fragments_from_variants with CRAM path + reference_filename (serial).
+    cram_frags = fragments_from_variants(
+        variants,
+        alignment_file=cram_path,
+        reference_filename=ref_fasta,
+        sample_name="PT01",
+    )
+    assert len(cram_frags) == 1
+    assert cram_frags[0].sequence == bam_frags[0].sequence
+    assert cram_frags[0].n_rna_alt_reads == bam_frags[0].n_rna_alt_reads
+    assert cram_frags[0].target_intervals == bam_frags[0].target_intervals
+
+    # 2. fragments_from_variants with CRAM path + reference_filename + num_workers=2.
+    cram_mp_frags = fragments_from_variants(
+        variants,
+        alignment_file=cram_path,
+        reference_filename=ref_fasta,
+        sample_name="PT01",
+        num_workers=2,
+    )
+    assert len(cram_mp_frags) == 1
+    assert cram_mp_frags[0].sequence == bam_frags[0].sequence
+    assert cram_mp_frags[0].n_rna_alt_reads == 12
+
+    # 3. fragments_from_variants with an already-open CRAM AlignmentFile.
+    with pysam.AlignmentFile(str(cram_path), "rc", reference_filename=str(ref_fasta)) as cram_handle:
+        cram_open_frags = fragments_from_variants(
+            variants, alignment_file=cram_handle, sample_name="PT01",
+        )
+    assert len(cram_open_frags) == 1
+    assert cram_open_frags[0].sequence == bam_frags[0].sequence
+
+    # 4. reconstruct_isovar_fragments with CRAM path + reference_filename matches BAM.
+    recon_bam_frags = reconstruct_isovar_fragments(
+        sample_name="PT01",
+        alignment_file=bam_path,
+        variants=variants,
+    )
+    recon_frags = reconstruct_isovar_fragments(
+        sample_name="PT01",
+        alignment_file=cram_path,
+        reference_filename=ref_fasta,
+        variants=variants,
+    )
+    assert len(recon_frags) == len(recon_bam_frags) == 1
+    assert recon_frags[0].sequence == recon_bam_frags[0].sequence
+    assert bam_frags[0].sequence in recon_frags[0].sequence
+    assert (
+        recon_frags[0].n_rna_alt_reads_supporting_protein_sequence
+        == recon_bam_frags[0].n_rna_alt_reads_supporting_protein_sequence
+        == 12
+    )
+
+    # 5. CLI --bam <cram> --cram-reference <ref.fa> matches --bam <bam>.
+    from topiary import TopiaryPredictor
+
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9]),
+        only_novel_epitopes=False,
+    )
+    cram_out_frags = tmp_path / "cram-frags.tsv"
+    bam_out_frags = tmp_path / "bam-frags.tsv"
+    parser = create_arg_parser()
+    cram_args = parser.parse_args([
+        "--bam", str(cram_path),
+        "--cram-reference", str(ref_fasta),
+        "--sample-name", "PT01",
+        "--output-fragments", str(cram_out_frags),
+    ])
+    bam_args = parser.parse_args([
+        "--bam", str(bam_path),
+        "--cram-reference", str(ref_fasta),  # tolerated harmlessly on BAM too
+        "--sample-name", "PT01",
+        "--output-fragments", str(bam_out_frags),
+    ])
+    cram_df = run_unified_target_pipeline(
+        cram_args,
+        predictor=predictor,
+        filter_by=None,
+        sort_by=None,
+        sort_direction="auto",
+        variants=variants,
+    )
+    bam_df = run_unified_target_pipeline(
+        bam_args,
+        predictor=predictor,
+        filter_by=None,
+        sort_by=None,
+        sort_direction="auto",
+        variants=variants,
+    )
+    assert len(cram_df) == len(bam_df) > 0
+    assert cram_df["peptide"].tolist() == bam_df["peptide"].tolist()
+    assert cram_out_frags.exists()
+
+    # 6. reconstruct_isovar_fragments with path-based CRAM + isoform_targets opens via
+    # isovar.alignment_open (since reconstruct_antigen_isoforms requires an open handle).
+    from isovar.antigen_isoforms import IsoformTarget
+    from isovar.fusion import FusionReference
+
+    tx = variants[0].genome.transcript_by_id("ENST00000000001")
+    isoform_target = IsoformTarget(
+        gene_id="ENSG00000000001",
+        gene_name="TINY1",
+        reference=FusionReference(
+            transcript_id="ENST00000000001",
+            reference_name="TINY_CRAM_TEST",
+            annotation="tiny",
+            contig="1",
+            strand="+",
+            exons=((100, 220),),
+            sequence=tx.sequence,
+            cds_start=0,
+            cds_end=len(tx.sequence),
+        ),
+    )
+    iso_bam_frags = reconstruct_isovar_fragments(
+        sample_name="PT01",
+        alignment_file=bam_path,
+        isoform_targets=[isoform_target],
+    )
+    iso_cram_frags = reconstruct_isovar_fragments(
+        sample_name="PT01",
+        alignment_file=cram_path,
+        reference_filename=ref_fasta,
+        isoform_targets=[isoform_target],
+    )
+    assert len(iso_cram_frags) == len(iso_bam_frags) >= 1
+    assert [f.sequence for f in iso_cram_frags] == [f.sequence for f in iso_bam_frags]
+
+    # 7. Auto-resolution via installed genome.genome_fasta_path works without --cram-reference.
+    monkeypatch.setattr(
+        type(variants[0].genome),
+        "genome_fasta_path",
+        property(lambda self: str(ref_fasta)),
+    )
+    auto_frags = fragments_from_variants(
+        variants, alignment_file=cram_path, sample_name="PT01",
+    )
+    assert len(auto_frags) == 1
+    assert auto_frags[0].sequence == bam_frags[0].sequence
+    auto_args = parser.parse_args(["--bam", str(cram_path), "--sample-name", "PT01"])
+    auto_df = run_unified_target_pipeline(
+        auto_args,
+        predictor=predictor,
+        filter_by=None,
+        sort_by=None,
+        sort_direction="auto",
+        variants=variants,
+    )
+    assert auto_df["peptide"].tolist() == bam_df["peptide"].tolist()
+
+
+def test_cram_reference_validation_fails_loudly(tmp_path):
+    """Misplaced --cram-reference / reference_filename raises clear errors."""
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(">1\nACGT\n")
+
+    parser = create_arg_parser()
+
+    # CLI: --cram-reference without --bam fails validation.
+    args = parser.parse_args(["--cram-reference", str(ref_fa)])
+    with pytest.raises(ValueError, match="--cram-reference requires --bam"):
+        validate_target_space_args(args)
+
+    # CLI: --cram-reference combined with --input-isovar fails validation.
+    args_iso = parser.parse_args([
+        "--input-isovar", "cand.json",
+        "--bam", "tumor.cram",
+        "--cram-reference", str(ref_fa),
+    ])
+    with pytest.raises(ValueError, match="--cram-reference"):
+        validate_target_space_args(args_iso)
+
+    # CLI: --cram-reference combined with direct sequence input fails validation.
+    fasta = tmp_path / "pep.fa"
+    fasta.write_text(">p1\nSIINFEKLAA\n")
+    args_seq = parser.parse_args(["--fasta", str(fasta), "--cram-reference", str(ref_fa)])
+    with pytest.raises(CommandLineError, match="--cram-reference"):
+        _validate_input_modes(args_seq)
+
+    # Python API: reference_filename without alignment_file fails loudly.
+    with pytest.raises(TypeError, match="reference_filename"):
+        fragments_from_variants([], reference_filename=ref_fa)
+
+    with pytest.raises(TypeError, match="reference_filename requires alignment_file"):
+        reconstruct_isovar_fragments(sample_name="PT01", reference_filename=ref_fa)
+
+    # Conflicting reference_filename between top-level arg and run_isovar_kwargs fails loudly.
+    with pytest.raises(ValueError, match="Conflicting reference_filename"):
+        reconstruct_isovar_fragments(
+            sample_name="PT01",
+            alignment_file=tmp_path / "tumor.cram",
+            reference_filename=ref_fa,
+            run_isovar_kwargs={"reference_filename": tmp_path / "other.fa"},
+        )

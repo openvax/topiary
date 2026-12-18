@@ -286,9 +286,10 @@ topiary \
   --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
   --output-csv predictions.csv
 
-# Reconstruct RNA-backed ORFs from somatic + SV VCFs + tumor RNA BAM + RNA fusions
+# Reconstruct RNA-backed ORFs from somatic + SV VCFs + tumor RNA BAM/CRAM + RNA fusions
+# (for offline/detached CRAMs, also pass --cram-reference /path/to/genome.fa)
 topiary \
-  --vcf somatic.vcf --vcf sv.vcf --bam tumor.rna.bam \
+  --vcf somatic.vcf --vcf sv.vcf --bam tumor.rna.cram --cram-reference GRCh38.fa \
   --fusions arriba_fusions.tsv --min-fusion-reads 3 \
   --min-flank-aa 14 --reference-fallback rna_alt \
   --nc-orf-catalog ncorfs.tsv.gz \

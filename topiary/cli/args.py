@@ -799,6 +799,8 @@ def _validate_input_modes(args):
         incompatible_flags.append("--fusions")
     if getattr(args, "bam", None):
         incompatible_flags.append("--bam")
+    if getattr(args, "cram_reference", None):
+        incompatible_flags.append("--cram-reference")
     if getattr(args, "nc_orf_catalog", None):
         incompatible_flags.append("--nc-orf-catalog")
 
