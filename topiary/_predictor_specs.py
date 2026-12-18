@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any
 
 import numpy as np
+from mhctools import Panel
 from mhctools.wrapper_base import AlleleFreePredictor
 
 from .io import model_version_str
@@ -397,6 +398,13 @@ def model_accepts_peptide_length(model, length: int) -> bool:
 def model_scan_peptide_lengths(model) -> list[int]:
     """Return peptide lengths *model* can scan on its own (or empty if unspecified)."""
     default_lengths = getattr(model, "default_peptide_lengths", None)
+    if default_lengths is None and isinstance(model, Panel):
+        # Panel scans all steps at the first configured step's lengths,
+        # defaulting to 9 when none declares them (openvax/mhctools#749).
+        default_lengths = next(
+            (step.default_peptide_lengths for step in model if getattr(step, "default_peptide_lengths", None)),
+            (9,),
+        )
     if default_lengths is not None:
         lengths = sorted({int(x) for x in default_lengths})
         if lengths:

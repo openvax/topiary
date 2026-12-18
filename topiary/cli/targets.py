@@ -312,7 +312,10 @@ def run_unified_target_pipeline(
     import pandas as pd
 
     from ..external_sources import ExternalSource, evaluate_external_source, load_external_source
-    from ..io_isovar import fragments_from_effects, fragments_from_isovar, fragments_from_variants
+    from ..io_isovar import (
+        DEFAULT_CLASS1_EPITOPE_LENGTHS, fragments_from_effects, fragments_from_isovar,
+        fragments_from_variants,
+    )
     from ..ranking import apply_filter, apply_sort
     from ..sources import cta_fragments, fragments_from_named_sequences
     from .references import (
@@ -405,13 +408,14 @@ def run_unified_target_pipeline(
             )
         )
     else:
+        lengths = getattr(predictor, "epitope_lengths", ()) or DEFAULT_CLASS1_EPITOPE_LENGTHS
+        padding = getattr(predictor, "padding_around_mutation", getattr(args, "padding_around_mutation", None))
         if protein_change_effects is not None:
             from ..protein_fragment import fragments_for_sample
 
-            padding = getattr(args, "padding_around_mutation", None)
             effect_frags = fragments_from_effects(
                 protein_change_effects,
-                padding_around_mutation=int(padding) if padding is not None else 11,
+                padding_around_mutation=int(padding) if padding is not None else max(lengths) - 1,
                 all_isoforms=bool(getattr(args, "all_isoforms", False)),
             )
             if sample_name is not None:
@@ -422,12 +426,17 @@ def run_unified_target_pipeline(
         nc_catalog = getattr(args, "nc_orf_catalog", None)
         if variants is not None:
             ctx = dict(variant_ctx or {})
+            if bam_path and padding is not None and padding > getattr(predictor, "candidate_padding", padding):
+                # Request more observed sequence without changing Isovar's
+                # peptide-length objective or enabling reference extension.
+                ctx.setdefault("protein_sequence_length", 2 * padding + 1)
             fragments.extend(
                 fragments_from_variants(
                     variants,
                     alignment_file=bam_path,
                     reference_filename=cram_ref,
-                    padding_around_mutation=getattr(args, "padding_around_mutation", None),
+                    epitope_lengths=lengths,
+                    padding_around_mutation=padding,
                     sample_name=sample_name,
                     nc_orf_catalog=nc_catalog,
                     include_nc_orf_candidates=bool(nc_catalog),

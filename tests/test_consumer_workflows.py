@@ -2036,6 +2036,123 @@ def test_cli_class_i_range_includes_both_colo829_12mers(tmp_path):
         )
 
 
+@pytest.mark.parametrize("kind", ["protein-change", "vcf"])
+@pytest.mark.parametrize("length,padding", [(9, None), (15, None), (9, 8)])
+def test_fragment_export_preserves_mutation_windows(tmp_path, kind, length, padding):
+    from topiary import read_fragments
+    from topiary.cli.script import main
+    from .test_api_consistency import MUTATION_CLI_PATHS
+
+    source = ["--protein-change", "EGFR", "T790M", "--genome", "grch37"]
+    if kind == "vcf":
+        vcf = tmp_path / "braf.vcf"
+        vcf.write_text(
+            "##fileformat=VCFv4.2\n##contig=<ID=7,length=159345973>\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            "7\t140753336\t.\tA\tT\t.\tPASS\t.\n"
+        )
+        source = ["--vcf", str(vcf), "--genome", "grch38"]
+    if padding is not None:
+        source.extend(["--padding-around-mutation", str(padding)])
+    outputs = []
+    path = tmp_path / "fragments.tsv"
+    for i, flags in enumerate(MUTATION_CLI_PATHS):
+        output = tmp_path / f"predictions-{i}.tsv"
+        main([*source, "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01",
+              "--mhc-peptide-lengths", str(length), "--output-csv", str(output), *flags(path)])
+        rows = pd.read_csv(output, sep="\t")
+        assert len(rows) == length and rows.overlaps_target.all()
+        outputs.append(sorted(rows.peptide))
+    fragment, = read_fragments(path)
+    assert len(fragment.sequence) == 2 * length - 1
+    assert outputs[0] == outputs[1] == sorted(
+        fragment.sequence[i:i + length] for i in range(length)
+    )
+
+
+@pytest.mark.parametrize("position", [1, 20])
+def test_mutation_context_respects_true_termini_with_multiple_scanners(position):
+    from mhctools import RandomBindingPredictor
+    from topiary import fragment_from_effect
+    from .test_predict_from_variants_refactor import _make_mock_effect
+    from .test_protein_fallback import ProteinModel
+
+    protein = "MAAGVTDVGMAVATGSWDSFLK"
+    effect = _make_mock_effect(mutant_protein=protein, mutation_start=position, mutation_end=position + 1)
+    predictor = TopiaryPredictor(models=[
+        ProteinModel(lengths=(9,)),
+        RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[12]),
+    ], only_novel_epitopes=True)
+    fragment = fragment_from_effect(effect, predictor.padding_around_mutation)
+    rows = predictor.predict_from_fragments([fragment])
+    assert sorted(rows.peptide_length) == [9, 9, 12, 12]
+    for row in rows[rows.peptide_length == 9].itertuples():
+        start = protein.index(row.peptide)
+        assert row.n_flank == protein[max(0, start - 2):start]
+        assert row.c_flank == protein[start + 9:start + 11]
+
+
+def test_mutation_flanks_match_whole_protein_and_replay(cancer_test_effects, tmp_path):
+    from mhctools.base_predictor import BasePredictor
+    from topiary import fragments_from_effects, read_fragments, write_fragments
+    from .test_protein_fallback import ProteinModel
+
+    class ContextModel(ProteinModel):
+        predict_proteins_dataframe = BasePredictor.predict_proteins_dataframe
+        n_flank_length = 5
+        c_flank_length = 3
+
+        def kind_support(self):
+            return {"pMHC_affinity": {"mhc_dependence": "single_allele", "mhc_class": "I"}}
+
+        def predict_with_flanks(self, peptides, n_flanks, c_flanks):
+            self.scans.append(len(peptides))
+            return super().predict_with_flanks(peptides, n_flanks, c_flanks)
+
+    model = ContextModel(lengths=(9, 12))
+    predictor = TopiaryPredictor(models=model, only_novel_epitopes=True, predict_wt=True)
+    rows = predictor.predict_from_mutation_effects(cancer_test_effects)
+    assert len(rows) == 2 * (9 + 12)
+    assert model.scans == [len(rows), len(rows)]
+    proteins = {e.transcript_id: e for e in cancer_test_effects
+                if e.transcript_id in set(rows.transcript_id)}
+    for row in rows.itertuples():
+        effect = proteins[row.transcript_id]
+        i, j = row.peptide_offset, row.peptide_offset + row.peptide_length
+        for sequence, value in [(effect.mutant_protein_sequence, row.value),
+                                (effect.original_protein_sequence, row.wt_value)]:
+            left, right = sequence[i-5:i], sequence[j:j+3]
+            assert (row.n_flank, row.c_flank) == (left, right)
+            assert value == 100 + sum(map(ord, left + right))
+
+    clipped = TopiaryPredictor(models=model, padding_around_mutation=11,
+                               only_novel_epitopes=True).predict_from_mutation_effects(cancer_test_effects)
+    assert sorted(rows.peptide) == sorted(clipped.peptide)
+    assert not clipped.value.equals(rows.value)
+
+    # Keep background candidates inside the original span even though
+    # translation now includes extra context for the outermost peptide.
+    fragments = fragments_from_effects(cancer_test_effects, predictor.padding_around_mutation)
+    write_fragments(fragments, tmp_path / "fragments.tsv")
+    restored = read_fragments(tmp_path / "fragments.tsv")
+    cache = CachedPredictor(fallback=model)
+    all_rows = TopiaryPredictor(models=cache).predict_from_fragments(restored)
+    assert len(all_rows) == 2 * ((23 - 9 + 1) + (23 - 12 + 1))
+    cache.save(tmp_path / "scores.parquet")
+    offline = CachedPredictor.from_topiary_output(tmp_path / "scores.parquet")
+    replay = TopiaryPredictor(models=offline, only_novel_epitopes=True).predict_from_fragments(restored)
+    cols = ["fragment_id", "peptide", "n_flank", "c_flank", "value"]
+    pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
+                                  replay[cols].sort_values(cols).reset_index(drop=True))
+
+    # An implicit Panel uses the first configured step's scan lengths.
+    from mhctools import Panel
+    panel = TopiaryPredictor(models=Panel([model]), only_novel_epitopes=True)
+    combined = panel.predict_from_mutation_effects(cancer_test_effects)
+    pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
+                                  combined[cols].sort_values(cols).reset_index(drop=True))
+
+
 def test_mhcflurry_batches_variants_and_restores_each_occurrence():
     """Exercise the real scanner and wrappers with a recording numerical backend."""
     from types import SimpleNamespace

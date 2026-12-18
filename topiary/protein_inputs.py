@@ -1,6 +1,7 @@
 """Shared input policy for protein scans, independent of antigen category."""
 
 import warnings
+from dataclasses import replace
 from typing import Any
 
 import pandas as pd
@@ -92,7 +93,7 @@ def protein_scan_flank_lengths(model):
     return None if None in parsed else parsed
 
 
-def x_free_protein_windows(named_sequences, peptide_lengths, *, flank_lengths=(0, 0)):
+def x_free_protein_windows(named_sequences, peptide_lengths, *, flank_lengths=(0, 0), windows=None):
     """Select original windows whose peptide and required context contain no X.
 
     Parameters
@@ -104,11 +105,14 @@ def x_free_protein_windows(named_sequences, peptide_lengths, *, flank_lengths=(0
     flank_lengths : pair of int, default (0, 0)
         Declared maximum N/C inference context. Context is shortened only at a
         true input boundary, never at an internal X. Matching is case insensitive.
+    windows : iterable of tuple, optional
+        Restrict the check to these (source, offset, length) triples.
 
     Returns
     -------
     list of tuple
-        ``(source_name, offset, length)`` triples in source/length/offset order.
+        ``(source_name, offset, length)`` triples in supplied order, or
+        source/length/offset order for an unrestricted scan.
         Empty inputs or all-excluded windows return an empty list. No residues
         are substituted or concatenated; other amino acids remain unchanged.
     """
@@ -126,7 +130,7 @@ def x_free_protein_windows(named_sequences, peptide_lengths, *, flank_lengths=(0
         raise ValueError("X-free selection requires both flank limits")
     return [
         (name, offset, length)
-        for name, offset, length in _protein_windows(named_sequences, peptide_lengths)
+        for name, offset, length in _protein_windows(named_sequences, peptide_lengths, windows)
         if "X"
         not in named_sequences[name][
             max(0, offset - n_limit) : offset + length + c_limit
@@ -196,23 +200,24 @@ def predict_protein_windows(model, named_sequences, windows):
             raise ValueError(
                 "Selected protein prediction returned an incorrect result count"
             )
-        frames = []
-        for key, result in zip(inputs, results):
-            frame = result.to_dataframe()
-            if frame.empty or not frame.peptide.eq(key[0]).all():
+        from mhctools import PeptideResult, peptide_results_dataframe
+
+        for (peptide, _, _), result in zip(inputs, results):
+            if not result.preds or any(p.peptide != peptide for p in result.preds):
                 raise ValueError(
                     "Selected protein prediction returned an incorrect peptide"
                 )
-            for name, offset in contexts[key]:
-                frames.append(
-                    frame.assign(
-                        source_sequence_name=name,
-                        offset=offset,
-                        n_flank=key[1],
-                        c_flank=key[2],
-                    )
-                )
-        raw = pd.concat(frames, ignore_index=True)
+        # Relocate immutable predictions before formatting. MHCTools preserves
+        # missing values per occurrence as well as the canonical column order.
+        raw = peptide_results_dataframe(
+            PeptideResult(preds=tuple(
+                replace(p, source_sequence_name=name, offset=offset,
+                        n_flank=key[1], c_flank=key[2])
+                for p in result.preds
+            ))
+            for key, result in zip(inputs, results)
+            for name, offset in contexts[key]
+        )
     else:
         records: list[dict[str, Any]] = []
         for (peptide, n_flank, c_flank), locations in contexts.items():
@@ -257,32 +262,10 @@ def predict_protein_batch(model, named_sequences):
         with no windows returns an empty table with the MHCTools columns.
         Custom DataFrame producers, including caches, keep their own schema.
     """
-    from mhctools.base_predictor import BasePredictor
-    from mhctools.pred import COLUMNS
-
-    scan = model.predict_proteins_dataframe
-    # Only replace the base formatter. A model or instance override may
-    # carry extra context, select windows or enforce coverage.
-    if (
-        getattr(scan, "__self__", None) is not model
-        or getattr(scan, "__func__", None) is not BasePredictor.predict_proteins_dataframe
-    ):
-        return scan(named_sequences)
-
-    # Avoid allocating and concatenating a DataFrame per peptide occurrence.
-    results = model.predict_proteins(named_sequences)
-    return pd.DataFrame.from_records(
-        (
-            prediction.to_row()
-            for occurrences in results.values()
-            for result in occurrences
-            for prediction in result.preds
-        ),
-        columns=COLUMNS,
-    )
+    return model.predict_proteins_dataframe(named_sequences)
 
 
-def predict_x_free_proteins(model, named_sequences):
+def predict_x_free_proteins(model, named_sequences, *, windows=None):
     """Scan original X-free windows, reusing identical inputs across all proteins.
 
     Parameters
@@ -293,12 +276,15 @@ def predict_x_free_proteins(model, named_sequences):
         clean inputs still use the native protein path.
     named_sequences : mapping of str to str
         Inputs kept under the explicit ``windows`` policy.
+    windows : iterable of tuple, optional
+        Score only the requested (source, offset, length) triples that
+        survive the X check, retaining their original flanking context.
 
     Returns
     -------
     pandas.DataFrame
         Selected original occurrences, batched together when X is present and
-        context is known. Clean-only inputs retain the native scan path.
+        context is known. Unrestricted clean inputs retain the native scan path.
         No backend call is made for an empty selection. Unrelated model errors
         and missing coverage for retained windows remain strict.
     """
@@ -308,6 +294,8 @@ def predict_x_free_proteins(model, named_sequences):
         return from_predictions([])
     unknown = {name: seq for name, seq in named_sequences.items() if "X" in seq.upper()}
     if not unknown:
+        if windows is not None:
+            return predict_protein_windows(model, named_sequences, windows)
         return predict_protein_batch(model, named_sequences)
     limits = protein_scan_flank_lengths(model)
     if limits is None:
@@ -321,10 +309,17 @@ def predict_x_free_proteins(model, named_sequences):
         clean = {
             name: seq for name, seq in named_sequences.items() if name not in unknown
         }
+        if windows is not None:
+            return predict_protein_windows(model, clean, [w for w in windows if w[0] in clean])
         return (
             predict_protein_batch(model, clean) if clean else from_predictions([])
         )
-    windows = x_free_protein_windows(
-        named_sequences, model.default_peptide_lengths, flank_lengths=limits
+    selected = x_free_protein_windows(
+        named_sequences, model.default_peptide_lengths, flank_lengths=limits, windows=windows
     )
-    return predict_protein_windows(model, named_sequences, windows)
+    # If only intact proteins survived, the ordinary batch already covers
+    # exactly the requested occurrences. Keep custom protein scanners intact.
+    if windows is None and not any(name in unknown for name, _, _ in selected):
+        clean = {name: seq for name, seq in named_sequences.items() if name not in unknown}
+        return predict_protein_batch(model, clean) if selected else from_predictions([])
+    return predict_protein_windows(model, named_sequences, selected)

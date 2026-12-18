@@ -12,6 +12,44 @@ CLEAN = "MASIINFEKLGGG"
 UNKNOWN = "XASIINFEKLGGG"
 
 
+def test_batch_formatter_used_once_for_clean_and_selected_windows(monkeypatch):
+    import mhctools
+    from mhctools import PeptideResult
+
+    model = ProteinModel(lengths=(8, 9), modes={
+        "pMHC_affinity": "single_allele", "antigen_processing": "none",
+    })
+    predictor = TopiaryPredictor(models=model, protein_x_policy="windows")
+    clean = {"first": CLEAN, "repeat": CLEAN}
+    calls = []
+    convert = mhctools.peptide_results_dataframe
+
+    def convert_batch(results, *args, **kwargs):
+        result = convert(results, *args, **kwargs)
+        calls.append(len(result))
+        return result
+
+    def per_result(*args, **kwargs):
+        pytest.fail("A single occurrence was converted separately")
+
+    monkeypatch.setattr(PeptideResult, "to_dataframe", per_result)
+    monkeypatch.setattr(mhctools, "peptide_results_dataframe", convert_batch)
+    monkeypatch.setattr(mhctools.base_predictor, "peptide_results_dataframe", convert_batch)
+    expected = predictor.predict_from_named_sequences(clean)
+    intact = predictor.predict_from_named_sequences({**clean, "unknown": "X" * 15})
+    selected = predictor.predict_from_named_sequences({**clean, "partial": UNKNOWN})
+    assert calls == [len(expected), len(expected), len(selected)]
+    pd.testing.assert_frame_equal(expected, intact)
+    assert set(selected.loc[selected.source_sequence_name == "partial", "peptide_offset"]) == {3, 4, 5}
+    selected = selected[selected.source_sequence_name != "partial"]
+    keys = ["source_sequence_name", "peptide_offset", "peptide", "kind"]
+    columns = keys + ["n_flank", "c_flank", "value", "score"]
+    pd.testing.assert_frame_equal(
+        expected[columns].sort_values(keys).reset_index(drop=True),
+        selected[columns].sort_values(keys).reset_index(drop=True),
+    )
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("unknown", [UNKNOWN, "MASIINXEKLGG", "MASIINFEKLx"])

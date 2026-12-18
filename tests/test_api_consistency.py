@@ -542,6 +542,15 @@ MUTATION_PREDICTION_PATHS = (
     ),
 )
 
+# Exporting the translated fragment must preserve the scanned peptide set.
+# The unified CLI uses fragment-relative offsets, the ordinary one uses
+# absolute protein offsets. Compare sequences and target overlap.
+MUTATION_CLI_PATHS = (
+    lambda path: [],
+    lambda path: ["--output-fragments", str(path)],
+)
+
+
 def _transcript_expression_data(expression):
     if not expression:
         return None
