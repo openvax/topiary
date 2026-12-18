@@ -177,7 +177,8 @@ def test_protein_wrapper_preserves_supported_windows_and_cache_replay(
                "allele", "kind", "value", "score", "prediction_method_name",
                "predictor_version", "n_flank", "c_flank"]
     frames = [door(producer, sequences) for door in PROTEIN_INPUT_PREDICTION_PATHS]
-    pd.testing.assert_frame_equal(frames[0][columns], frames[1][columns], check_dtype=False)
+    for frame in frames[1:]:
+        pd.testing.assert_frame_equal(frames[0][columns], frame[columns], check_dtype=False)
     assert len(frames[1]) == sum(len(seq) - 8 for seq in sequences.values())
     for row in frames[1].itertuples():
         source = sequences[row.source_sequence_name]
@@ -185,7 +186,7 @@ def test_protein_wrapper_preserves_supported_windows_and_cache_replay(
         assert row.peptide == source[start:end]
         assert row.n_flank == source[max(0, start - 2):start]
         assert row.c_flank == source[end:end + 2]
-    assert model.scans == ([] if cached else [sequences, sequences])
+    assert model.scans == ([] if cached else [sequences] * len(frames))
 
 
 @pytest.mark.parametrize("error", [ValueError("unsupported input"), RuntimeError("model failed")])
@@ -206,7 +207,7 @@ def test_protein_wrapper_preserves_model_errors(error):
         with pytest.raises(type(error)) as raised:
             door(model, sequences)
         assert raised.value is error
-    assert calls == [sequences, sequences]
+    assert calls == [sequences] * len(PROTEIN_INPUT_PREDICTION_PATHS)
 
 
 @pytest.mark.parametrize("source_type", ["cta", "variant:snv"])
@@ -1597,10 +1598,11 @@ def test_cli_default_preview_shows_the_filtered_and_ranked_results(
     assert "3 prediction rows (1 unique peptide, 1 named allele)" in captured.err
 
 
-@pytest.mark.parametrize("separator", [",", "\t"])
+@pytest.mark.parametrize("suffix,separator", [("tsv.gz", ","), ("csv.gz", "\t")])
 def test_cli_csv_stdout_and_file_carry_the_same_selected_results(
-    cli_output_request, tmp_path, capsys, separator,
+    cli_output_request, tmp_path, capsys, suffix, separator,
 ):
+    import gzip
     from topiary.cli.script import main
 
     options = cli_output_request + [
@@ -1608,12 +1610,13 @@ def test_cli_csv_stdout_and_file_carry_the_same_selected_results(
         "--subset-output-columns", "peptide", "kind", "value",
         "--rename-output-column", "value", "measurement", "--print-columns",
     ]
-    output = tmp_path / "results.csv"
+    output = tmp_path / f"results.{suffix}"
     main(options + ["--output-csv", str(output)])
     capsys.readouterr()
     main(options + ["--output-csv", "-"])
     captured = capsys.readouterr()
-    assert captured.out == output.read_text()
+    with gzip.open(output, "rt") as handle:
+        assert captured.out == handle.read()
     frame = pd.read_csv(StringIO(captured.out), sep=separator)
     assert list(frame.columns) == ["peptide", "kind", "measurement"]
     assert list(frame.peptide) == ["SIINFEKL"] * 3
@@ -2014,6 +2017,80 @@ def test_bad_cache_directory_shard_names_the_file_and_expected_format(
     assert str(bad) in message and "topiary_output" in message
 
 
+def test_cli_class_i_range_includes_both_colo829_12mers(tmp_path):
+    from topiary.cli.script import main
+    from topiary import read_tsv
+
+    fasta = tmp_path / "colo829.fa"
+    fasta.write_text(">first\nAELLLLHGGAQL\n>second\nLLESGGREDLTY\n")
+    for maximum in (11, 12):
+        path = tmp_path / f"epitopes-{maximum}.tsv.gz"
+        assert main([
+            "--fasta", str(fasta), "--predictor", "random", "--mhc-alleles", "HLA-A*01:01",
+            "--mhc-peptide-lengths", f"8-{maximum}", "--output-csv", str(path),
+        ]) == 0
+        rows = read_tsv(path).df
+        assert set(rows.peptide_length) == set(range(8, maximum + 1))
+        assert set(rows.loc[rows.peptide_length == 12, "peptide"]) == (
+            {"AELLLLHGGAQL", "LLESGGREDLTY"} if maximum == 12 else set()
+        )
+
+
+def test_mhcflurry_batches_variants_and_restores_each_occurrence():
+    """Exercise the real scanner and wrappers with a recording numerical backend."""
+    from types import SimpleNamespace
+    from mhctools import MHCflurry
+    from topiary import predict_protein_batch
+
+    alleles = ["HLA-A*01:01", "HLA-B*40:02"]
+    affinity_calls, presentation_calls = [], []
+
+    def affinity(peptides, alleles, **kwargs):
+        affinity_calls.append(list(zip(peptides, alleles)))
+        return pd.DataFrame(dict(peptide=peptides, prediction=100.0, prediction_percentile=1.0))
+
+    def presentation(peptides, n_flanks, c_flanks, **kwargs):
+        presentation_calls.append(list(zip(peptides, n_flanks, c_flanks)))
+        return pd.DataFrame(dict(
+            peptide=peptides, peptide_num=range(len(peptides)), best_allele=alleles[0],
+            presentation_score=[0.8 if n else 0.3 for n in n_flanks],
+            presentation_percentile=2.0, processing_score=0.4,
+        ))
+
+    backend = SimpleNamespace(
+        supported_alleles=alleles, predict=presentation,
+        affinity_predictor=SimpleNamespace(predict_to_dataframe=affinity),
+    )
+    model = MHCflurry(alleles=alleles, predictor=backend)
+    first, second = "AELLLLHGGAQL", "LLESGGREDLTY"
+    sequences = {"a": first, "b": second, "repeat": first, "shifted": "A" + first}
+    fragments = [
+        ProteinFragment(fragment_id=name, sequence=seq, source_type="variant:snv", variant=name)
+        for name, seq in sequences.items()
+    ]
+    rows = TopiaryPredictor(models=model).predict_from_fragments(fragments)
+    pairs, = affinity_calls
+    contexts, = presentation_calls
+    assert len(contexts) == len(set(contexts))
+    assert {len(p) for p, _, _ in contexts} == {8, 9, 10, 11, 12}
+    assert {(p, n, c) for p, n, c in contexts if p == first} == {
+        (first, "", ""), (first, "A", ""),
+    }
+    assert len(pairs) == len(alleles) * len(contexts)
+    assert {(p, a) for p, a in pairs if len(p) == 12} >= {
+        (p, a) for p in (first, second) for a in alleles
+    }
+    hits = rows[(rows.kind == "pMHC_presentation") & (rows.peptide == first)]
+    assert list(zip(hits.variant, hits.peptide_offset, hits.score)) == [
+        ("a", 0, 0.3), ("repeat", 0, 0.3), ("shifted", 1, 0.8),
+    ]
+    for inputs in (sequences, {"short": "AEL"}):
+        pd.testing.assert_frame_equal(
+            predict_protein_batch(model, inputs), model.predict_proteins_dataframe(inputs),
+            check_exact=True,
+        )
+
+
 @pytest.mark.parametrize("predictor_name", ["mhcflurry", "mhcflurry-affinity"])
 @pytest.mark.parametrize("input_kind", ["peptide", "protein"])
 def test_live_mhcflurry_cli_output_replays_with_identical_provenance_and_values(
@@ -2065,13 +2142,13 @@ def test_live_mhcflurry_cli_output_replays_with_identical_provenance_and_values(
     source = tmp_path / "input.fasta"
     source.write_text(">first\nSIINFEKLA\n>second\nGILGFVFTL\n")
     inputs = ["--peptide-fasta" if input_kind == "peptide" else "--fasta", str(source)]
-    live = tmp_path / "live.csv"
+    live = tmp_path / ("live.tsv.gz" if input_kind == "protein" else "live.csv.gz")
     assert main([
         *inputs, "--mhc-predictor", predictor_name, "--mhc-alleles", "HLA-A*02:01",
         "--mhc-peptide-lengths", "9", "--output-csv", str(live),
     ]) == 0
     capsys.readouterr()
-    stored = pd.read_csv(live)
+    stored = pd.read_csv(live, sep="\t" if input_kind == "protein" else ",")
     assert set(stored.predictor_version) == {"2.2.1+release-2.2.0"}
     assert set(stored.loc[stored.kind == "pMHC_affinity", "value"]) == {11.0, 22.0}
 
@@ -3953,7 +4030,8 @@ def test_known_junction_geometry_survives_novel_only_context_rescanning():
 
 
 
-def test_cli_output_can_be_read_back_by_topiary(cli_output_request, tmp_path, capsys):
+@pytest.mark.parametrize("compression", ["", ".gz"])
+def test_cli_output_can_be_read_back_by_topiary(cli_output_request, tmp_path, capsys, compression):
     """The CLI's own CSV/TSV must survive topiary's readers (#326).
 
     The row number was written under the header ``#``, so every reader that
@@ -3964,11 +4042,12 @@ def test_cli_output_can_be_read_back_by_topiary(cli_output_request, tmp_path, ca
     from topiary import read_csv, read_tsv
     from topiary.cli.script import main
 
-    for suffix, sep, reader in (("csv", ",", read_csv), ("tsv", "\t", read_tsv)):
-        written = tmp_path / f"cli-output.{suffix}"
-        main([*cli_output_request, "--output-csv", str(written),
-              "--output-csv-sep", sep])
+    for suffix, reader in (("csv", read_csv), ("tsv", read_tsv)):
+        written = tmp_path / f"cli-output.{suffix}{compression}"
+        assert main([*cli_output_request, "--output-csv", str(written)]) == 0
         capsys.readouterr()
+        with written.open("rb") as handle:
+            assert (handle.read(2) == b"\x1f\x8b") == bool(compression)
 
         reloaded = reader(written).df
         assert len(reloaded) == 6

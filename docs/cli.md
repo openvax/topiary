@@ -47,8 +47,11 @@ fallback. See [MHCTools' compatibility-wrapper requirements](https://openvax.git
 
 Alternatively, use `--mhc-alleles-file alleles.txt` with one allele per line.
 
-Peptide lengths for sliding-window scans come from the predictor unless you set
-them: `--mhc-peptide-lengths 8,9,10,11`.
+Peptide lengths for sliding-window scans come from the predictor.
+[MHCflurry](https://github.com/openvax/mhcflurry) scans 8 through 12 residues
+by default. Use `--mhc-peptide-lengths 8-12` to request that range explicitly
+or `--mhc-peptide-lengths 8-11` to exclude 12-mers. Choose lengths supported
+by the selected models.
 
 ## Input modes
 
@@ -439,15 +442,27 @@ preview. The summary on stderr counts prediction rows, unique peptide sequences,
 and named alleles in those rows; several prediction kinds can give one peptide
 several rows. Empty input and empty results are reported explicitly.
 
-Explicit CSV/HTML paths save all rows and suppress the automatic preview:
+An output path saves all rows that pass the filters and suppresses the preview.
+`--output-csv` infers tabs for `.tsv` and `.tsv.gz`, and commas for `.csv`
+and `.csv.gz`. The `.gz` suffix enables gzip compression. An explicit
+`--output-csv-sep` overrides the delimiter.
+
+For a large scan, pass all sequences in one FASTA file. With
+[MHCflurry](https://github.com/openvax/mhcflurry) and its models installed,
+the following command batches the scan and writes a compressed table of
+candidates that pass the affinity filter.
 
 ```bash
---output-csv results.csv
---output-html results.html
---output-csv-sep "\t"
---subset-output-columns peptide allele affinity
---rename-output-column value ic50
+topiary --fasta proteins.fasta --predictor mhcflurry \
+  --mhc-alleles 'HLA-A*01:01' 'HLA-B*40:02' \
+  --mhc-peptide-lengths 8-12 --ic50-cutoff 500 \
+  --output-csv epitopes.tsv.gz
 ```
+
+Use `--percentile-cutoff` for an affinity percentile threshold. These filters
+apply before export and retain the other prediction kinds for passing
+candidates. Use `--subset-output-columns` to reduce the table width,
+`--rename-output-column` to rename columns, or `--output-html` for an HTML table.
 
 `--output-csv -` sends every result row to stdout for a shell pipeline;
 progress messages, `--print-columns` and the summary then go to stderr:

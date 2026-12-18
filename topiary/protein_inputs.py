@@ -237,6 +237,51 @@ def predict_protein_windows(model, named_sequences, windows):
     )
 
 
+def predict_protein_batch(model, named_sequences):
+    """Scan named proteins together and build one table for the entire batch.
+
+    Parameters
+    ----------
+    model : predictor
+        Configured MHCTools protein predictor or compatible DataFrame producer.
+        The native scanner handles peptide lengths, deduplication, flanking
+        sequences and mapping predictions back to their source positions.
+    named_sequences : mapping of str to str
+        Protein names and sequences for one inference pass. Supply all
+        fragments together so the model can reuse inputs across variants.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The model's raw protein predictions in scan order. A native scan
+        with no windows returns an empty table with the MHCTools columns.
+        Custom DataFrame producers, including caches, keep their own schema.
+    """
+    from mhctools.base_predictor import BasePredictor
+    from mhctools.pred import COLUMNS
+
+    scan = model.predict_proteins_dataframe
+    # Only replace the base formatter. A model or instance override may
+    # carry extra context, select windows or enforce coverage.
+    if (
+        getattr(scan, "__self__", None) is not model
+        or getattr(scan, "__func__", None) is not BasePredictor.predict_proteins_dataframe
+    ):
+        return scan(named_sequences)
+
+    # Avoid allocating and concatenating a DataFrame per peptide occurrence.
+    results = model.predict_proteins(named_sequences)
+    return pd.DataFrame.from_records(
+        (
+            prediction.to_row()
+            for occurrences in results.values()
+            for result in occurrences
+            for prediction in result.preds
+        ),
+        columns=COLUMNS,
+    )
+
+
 def predict_x_free_proteins(model, named_sequences):
     """Scan original X-free windows, reusing identical inputs across all proteins.
 
@@ -263,7 +308,7 @@ def predict_x_free_proteins(model, named_sequences):
         return from_predictions([])
     unknown = {name: seq for name, seq in named_sequences.items() if "X" in seq.upper()}
     if not unknown:
-        return model.predict_proteins_dataframe(named_sequences)
+        return predict_protein_batch(model, named_sequences)
     limits = protein_scan_flank_lengths(model)
     if limits is None:
         warnings.warn(
@@ -277,7 +322,7 @@ def predict_x_free_proteins(model, named_sequences):
             name: seq for name, seq in named_sequences.items() if name not in unknown
         }
         return (
-            model.predict_proteins_dataframe(clean) if clean else from_predictions([])
+            predict_protein_batch(model, clean) if clean else from_predictions([])
         )
     windows = x_free_protein_windows(
         named_sequences, model.default_peptide_lengths, flank_lengths=limits

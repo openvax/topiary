@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.21.0
+
+- Infer tabs for `--output-csv` paths ending in `.tsv` or `.tsv.gz`. An explicit `--output-csv-sep` still takes precedence. Both CSV and TSV support gzip (#743).
+- Build one table per native MHCTools protein scan with `predict_protein_batch`. MHCflurry keeps its existing cross-variant batching, flank-aware scoring and 8–12-mer defaults (#743).
+
 ## 5.126.3
 
 - Sniff the 2-byte gzip magic header (`\x1f\x8b`) in `read_tsv`, `read_csv`, `read_lens`, and `read_pvacseq` so gzip-compressed tabular files load cleanly regardless of filename suffix (#641).
