@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.23.0
+
+- Pass somatic calls to Varcode for germline VCF scope and exact overlap handling in reference and RNA workflows. The default now uses Varcode's 10,000 bp window. Use `--germline-window-bp all` for the previous whole-file scope (#752).
+- Add `--normal-bam` and `--normal-cram-reference`. Keep Isovar's separate control status and read counts in fragments, prediction tables and replay. Tumor evidence and selection stay unchanged (#756).
+- Require Isovar 2.10.0 and Varcode 15.2.1 so the RNA candidate conversion path retains control observations (openvax/isovar#866).
+
 ## 6.22.2
 
 - Keep valid X-free windows in nested and mixed MHCTools panels. Each step checks its own flanks and records its inference settings for cache replay (#753, #755).

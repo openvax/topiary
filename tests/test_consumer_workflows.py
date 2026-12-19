@@ -2092,6 +2092,83 @@ def test_mutation_context_respects_true_termini_with_multiple_scanners(position)
         assert row.c_flank == protein[start + 9:start + 11]
 
 
+@pytest.mark.parametrize("status, count", [
+    (None, None), ("unresolved_contig", None), ("no_coverage", 0), ("alt_observed", 1),
+])
+def test_normal_rna_survives_assembly_export_and_cache(tmp_path, status, count):
+    import isovar
+    import pysam
+    from topiary import (
+        CachedPredictor, Column, TopiaryResult, fragments_from_variants,
+        read_fragments, read_tsv, reconstruct_isovar_fragments, write_fragments,
+    )
+    from topiary.isovar_rna_support import NORMAL_RNA_FIELDS
+    from .test_api_consistency import ISOVAR_HANDOFF_PATHS
+    from .test_cram_alignments import _build_detached_cram_fixture
+    from .test_protein_fallback import ProteinModel
+
+    variants, tumor, _, _ = _build_detached_cram_fixture(tmp_path)
+    control = tmp_path / "control.bam"
+    options = {}
+    if status:
+        with pysam.AlignmentFile(tumor, "rb") as source:
+            header = source.header.to_dict()
+            if status == "unresolved_contig":
+                # A compatible library can still lack this variant's contig.
+                header["SQ"] = header["SQ"][1:]
+            with pysam.AlignmentFile(control, "wb", header=header) as out:
+                if count:
+                    out.write(next(source))
+        pysam.index(str(control))
+        options["normal_bam"] = str(control)
+
+    assembly = dict(
+        variants=variants, alignment_file=tumor,
+        protein_sequence_creator=isovar.ProteinSequenceCreator(
+            protein_context_peptide_length=12, variant_sequence_assembly=True,
+        ),
+    )
+    baseline, = fragments_from_variants(**assembly)
+    result, = isovar.run_isovar(**assembly, **options)
+    expected = {} if not status else result.normal_rna.to_record()
+    if status:
+        assert result.normal_rna.status == status
+        assert result.normal_rna.alt == count
+    description = describe_isovar_result(result)
+    assert {k: description[k] for k in NORMAL_RNA_FIELDS if k in description} == expected
+    reconstructed, = reconstruct_isovar_fragments(
+        sample_name="patient", **assembly, run_isovar_kwargs=options,
+    )
+    assert {k: reconstructed.annotations[k] for k in NORMAL_RNA_FIELDS if k in reconstructed.annotations} == expected
+    predictor = TopiaryPredictor(models=ProteinModel(), only_novel_epitopes=True)
+    baseline_rows = predictor.predict_from_fragments([baseline]).sort_values("peptide_offset")
+    assert len(baseline_rows) == 9
+    for assemble in ISOVAR_HANDOFF_PATHS:
+        fragment, = assemble(**assembly, **options)
+        assert fragment.n_rna_alt_reads == baseline.n_rna_alt_reads == 12
+        path = tmp_path / "fragments.tsv"
+        write_fragments([fragment], path)
+        restored, = read_fragments(path)
+        for f in (fragment, restored):
+            assert {k: f.annotations[k] for k in NORMAL_RNA_FIELDS if k in f.annotations} == expected
+        rows = predictor.predict_from_fragments([restored])
+        table = tmp_path / "predictions.tsv.gz"
+        TopiaryResult(rows).to_tsv(table)
+        cache = CachedPredictor.from_topiary_output(table)
+        replay = TopiaryPredictor(models=cache, only_novel_epitopes=True).predict_from_fragments([restored])
+        if status == "alt_observed":
+            selected = TopiaryPredictor(models=cache, only_novel_epitopes=True,
+                                        filter_by=Column("num_normal_alt_reads") > 1)
+            assert selected.predict_from_fragments([restored]).empty
+        for frame in (rows, read_tsv(table).df, replay):
+            assert set(frame.columns).intersection(NORMAL_RNA_FIELDS) == set(expected)
+            for key, value in expected.items():
+                assert frame[key].isna().all() if value is None else frame[key].eq(value).all()
+            frame = frame.sort_values("peptide_offset")
+            for key in ("peptide", "peptide_offset", "n_rna_alt_reads", "value"):
+                assert frame[key].tolist() == baseline_rows[key].tolist()
+
+
 def test_mutation_flanks_match_whole_protein_and_replay(cancer_test_effects, tmp_path):
     from mhctools.base_predictor import BasePredictor
     from topiary import fragments_from_effects, read_fragments, write_fragments

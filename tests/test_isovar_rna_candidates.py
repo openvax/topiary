@@ -199,6 +199,23 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
     )
 
 
+def test_normal_rna_in_candidate_origin_survives_portable_json(tmp_path):
+    from dataclasses import replace
+
+    candidates = _build_all_six_family_candidate_set()
+    variant, other = candidates.candidates[:2]
+    control = isovar.NormalRNAEvidence("control.bam", "alt_observed", 3, 7, 1).to_record()
+    variant = replace(variant, origin={**variant.origin, "normal_rna": control})
+    candidates = replace(candidates, candidates=(variant, other))
+    path = tmp_path / "candidates.json.gz"
+    write_rna_candidates(candidates, path, write_tsv=False)
+    for source in (candidates, path):
+        observed, omitted = fragments_from_isovar(source)
+        assert control.items() <= observed.annotations.items()
+        assert not set(control).intersection(omitted.annotations)
+        assert observed.n_rna_alt_reads_supporting_protein_sequence == 18
+
+
 def test_fragments_from_isovar_covers_all_six_families_and_roundtrips_json_and_tsv(tmp_path):
     candidate_set = _build_all_six_family_candidate_set()
 

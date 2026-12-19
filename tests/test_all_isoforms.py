@@ -244,12 +244,16 @@ def test_all_isoforms_composes_across_variants_predictor_and_cli(tmp_path):
 
 def test_all_isoforms_applies_to_rna_alt_and_always_fallbacks(tmp_path, monkeypatch):
     """Both reference_fallback='rna_alt' and 'always' emit all distinct isoforms when assembly fails."""
+    from isovar import NormalRNAEvidence
+
+    normal = NormalRNAEvidence("control.bam", "ref_observed", 0, 6, 1)
     _genome, variants = _build_multi_isoform_genome(tmp_path)
     variant = variants[0]
     top_effect = variant.effects().top_priority_effect()
 
     # Unassembled IsovarResult with 4 measured alt reads (rna_alt fallback).
     rna_alt_result = SimpleNamespace(
+        normal_rna=normal,
         variant=variant,
         predicted_effect=top_effect,
         top_protein_sequence=None,
@@ -266,6 +270,7 @@ def test_all_isoforms_applies_to_rna_alt_and_always_fallbacks(tmp_path, monkeypa
     )
     # Unassembled IsovarResult with 0 alt reads (always fallback only).
     zero_alt_result = SimpleNamespace(
+        normal_rna=normal,
         variant=variant,
         predicted_effect=top_effect,
         top_protein_sequence=None,
@@ -341,6 +346,9 @@ def test_all_isoforms_applies_to_rna_alt_and_always_fallbacks(tmp_path, monkeypa
     )
     assert len(via_variants_always) == 3
     assert all(f.annotations["sequence_source"] == "varcode_translation" for f in via_variants_always)
+    for group in (single_rna_alt, multi_rna_alt, multi_always, via_variants_rna_alt, via_variants_always):
+        for fragment in group:
+            assert normal.to_record().items() <= fragment.annotations.items()
 
 
 def test_all_isoforms_validation_fails_loudly(tmp_path):

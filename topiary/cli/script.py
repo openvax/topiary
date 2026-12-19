@@ -129,7 +129,8 @@ def _cache_report_path(args):
         if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
                          "transcript_expression", "variant_expression", "output_html",
                          "output_provenance", "output_fragments", "germline_vcf", "phase_vcf",
-                         "bam", "input_isovar", "external_input", "fusions",
+                         "bam", "cram_reference", "normal_bam", "normal_cram_reference",
+                         "input_isovar", "external_input", "fusions",
                          "nc_orf_catalog")
                 or name.endswith(("_file", "_files", "_csv", "_fasta", "_path", "_directory"))):
             continue

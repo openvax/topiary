@@ -102,6 +102,107 @@ def synthetic_rna_phasing_fixture(tmp_path: Path):
         genome.close()
 
 
+@pytest.mark.parametrize("rna", [False, True])
+def test_cli_germline_scopes_and_exact_overlaps(synthetic_rna_phasing_fixture, tmp_path, monkeypatch, rna):
+    import json
+    import topiary.cli.args as cli
+    from varcode import load_vcf
+    from varcode.cli import germline_context_from_args
+    from topiary.cli.script import main
+    from topiary import read_tsv
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fx = synthetic_rna_phasing_fixture
+    genome = fx["genome"]
+    tumor = _write_vcf(tmp_path / "tumor.vcf", [
+        "1\t131\t.\tC\tT\t.\tPASS\t.\tGT\t0/1", "1\t140\t.\tC\tT\t.\tPASS\t.\tGT\t0/1",
+    ])
+    normal = _write_vcf(tmp_path / "normal.vcf", ["1\t122\t.\tC\tT\t.\tPASS\t.\tGT\t1/1"], sample="N")
+    calls = load_vcf(str(tumor), genome=genome)
+    monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: calls)
+    output, fragments = tmp_path / "pred.tsv.gz", tmp_path / "fragments.tsv"
+    base = ["--vcf", str(tumor), "--germline-vcf", str(normal), "--mhc-predictor", "random",
+            "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9", "--output-csv", str(output)]
+    if rna:
+        base += ["--bam", str(fx["bam_path"])]
+
+    def scan(*options):
+        argv = base + list(options)
+        args = cli.arg_parser.parse_args(argv)
+        expected = germline_context_from_args(args, genome=genome, somatic_variants=calls)
+        observed = cli._build_variant_context(args, calls)["germline"]
+        assert set(observed.variants) == set(expected.variants)
+        # The ordinary reference path and fragment export must agree.
+        rows = cli.predict_epitopes_from_args(args)
+        assert main(argv + ["--output-fragments", str(fragments)]) == 0
+        saved = read_tsv(output).df
+        assert sorted(rows.peptide) == sorted(saved.peptide)
+        return saved, read_fragments(fragments)
+
+    with pytest.warns(UserWarning, match="10000 bp"):
+        default, _ = scan()
+    with pytest.warns(UserWarning, match="with 0 bp"):
+        zero, excluded = scan("--germline-window-bp", "0")
+    full, included = scan("--germline-window-bp", "all")
+    assert default.wt_peptide.tolist() == full.wt_peptide.tolist() != zero.wt_peptide.tolist()
+    assert all(f.germline_sequence is None for f in excluded)
+    assert all("V" in f.germline_sequence for f in included)
+    if rna:
+        assert full.peptide.tolist() == zero.peptide.tolist()
+        assert all(json.loads(v) == [fx["v_germline"].short_description] for v in full.phased_germline_variants)
+        assert all(json.loads(v) == [] for v in zero.phased_germline_variants)
+    else:
+        assert sorted(full.peptide) != sorted(zero.peptide)
+
+    extra = tmp_path / "second.vcf"
+    options = ["--germline-vcf", str(extra), "--germline-window-bp", "all", "--germline-overlap"]
+    _write_vcf(extra, ["1\t131\t.\tC\tT\t.\tPASS\t.\tGT\t0/1"], sample="N")
+    kept, _ = scan(*options, "keep")
+    with pytest.warns(UserWarning, match="Dropping 1 exact"):
+        dropped, _ = scan(*options, "drop")
+    assert len(kept) == (13 if rna else 6)
+    assert dropped.wt_peptide.tolist() == full.wt_peptide.tolist() != kept.wt_peptide.tolist()
+    with pytest.raises(ValueError, match="1 exact somatic/germline overlap"):
+        cli.predict_epitopes_from_args(cli.arg_parser.parse_args(base + options + ["error"]))
+    _write_vcf(extra, ["1\t131\t.\tC\tA\t.\tPASS\t.\tGT\t0/1"], sample="N")
+    distinct, _ = scan(*options, "error")
+    assert set(distinct.variant) == set(full.variant)
+
+
+def test_normal_rna_keeps_per_locus_counts_when_fallback_merges_cis_snvs(synthetic_rna_phasing_fixture, tmp_path):
+    from varcode import load_vcf, VCFPhaseResolver
+    from topiary import TopiaryPredictor, TopiaryResult, read_tsv
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+    from .test_protein_fallback import ProteinModel
+
+    fx = synthetic_rna_phasing_fixture
+    vcf = _write_vcf(tmp_path / "phased.vcf", [
+        "1\t130\t.\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:130",
+        "1\t131\t.\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:130",
+    ])
+    calls = load_vcf(str(vcf), genome=fx["genome"])
+    empty = tmp_path / "tumor.bam"
+    with pysam.AlignmentFile(fx["bam_path"], "rb") as source:
+        with pysam.AlignmentFile(empty, "wb", template=source):
+            pass
+    pysam.index(str(empty))
+    fragment, = fragments_from_variants(
+        calls, alignment_file=empty, normal_bam=fx["bam_path"],
+        phase_resolver=VCFPhaseResolver(calls, sample="TUMOR"), reference_fallback="always",
+    )
+    assert fragment.effect == "p.A7I"
+    assert "num_normal_alt_reads" not in fragment.annotations
+    controls = fragment.annotations["normal_rna_by_variant"]
+    assert controls[calls[0].short_description]["num_normal_ref_reads"] == 4
+    assert controls[calls[1].short_description]["num_normal_alt_reads"] == 4
+    path = tmp_path / "phased.tsv"
+    write_fragments([fragment], path)
+    rows = TopiaryPredictor(models=ProteinModel()).predict_from_fragments(read_fragments(path))
+    table = tmp_path / "predicted.tsv"
+    TopiaryResult(rows).to_tsv(table)
+    assert read_tsv(table).df.normal_rna_by_variant.tolist() == [controls] * 7
+
+
 def test_isovar_rna_fragments_carry_completeness_germline_and_phasing_provenance(
     synthetic_rna_phasing_fixture, tmp_path: Path,
 ):

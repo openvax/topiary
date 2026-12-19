@@ -257,9 +257,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the Varcode 14.8–15.x / Isovar 2.8.1 floor and the latest Isovar 2.x
-        # release with the same original-read consumer regressions.
-        isovar: ["isovar==2.8.1", "isovar<3"]
+        # Check both ends of the supported matched-normal API range.
+        include:
+          - isovar: "isovar==2.10.0"
+            varcode: "varcode==15.2.1"
+          - isovar: "isovar<3"
+            varcode: "varcode<16"
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
@@ -273,7 +276,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest pytest-cov pytest-xdist
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e . '${{ matrix.isovar }}'
+          bash scripts/pip_install.sh -e . '${{ matrix.isovar }}' '${{ matrix.varcode }}'
           python -m pip check
           python scripts/check_cpu_torch.py
       - name: Verify Isovar imports
@@ -291,7 +294,11 @@ jobs:
       - name: Test Isovar integration
         run: |
           ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
-          python -m pytest --no-cov tests/test_cram_alignments.py tests/test_isovar_library_counts.py
+          # These tests build tiny genomes locally. The marked suite permits
+          # only the pinned original-read references during its offline audit.
+          python -m pytest --no-cov tests/test_cram_alignments.py tests/test_isovar_library_counts.py \
+            tests/test_isovar_phasing_provenance.py \
+            tests/test_consumer_workflows.py::test_normal_rna_survives_assembly_export_and_cache
 
   installed-wheel:
     needs: build

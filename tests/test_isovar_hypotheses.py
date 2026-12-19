@@ -25,6 +25,21 @@ def read_both(export, tmp_path):
     return [reader(export, path) for _, reader in ISOVAR_HYPOTHESIS_INPUT_PATHS]
 
 
+def test_normal_rna_is_locus_evidence_on_every_translation(tmp_path):
+    from isovar import NormalRNAEvidence
+
+    export = hypothesis_export()
+    control = NormalRNAEvidence("control.bam", "no_coverage", 0, 0, 0).to_record()
+    export["events"][0]["normal_rna"] = control
+    for result in read_both(export, tmp_path):
+        assert result.df.protein_reads.tolist() == [4, 4, 2, 1]
+        for key, value in control.items():
+            assert result.df[key].eq(value).all()
+    control["num_normal_alt_reads"] = -1
+    with pytest.raises(ValueError, match="num_normal_alt_reads"):
+        read_isovar_hypotheses(export)
+
+
 @pytest.mark.parametrize("name", ["protein-v2", "protein-v2-labelled"])
 def test_readers_keep_synonymous_alternative_and_partial_observations(tmp_path, name):
     export = hypothesis_export(name)
