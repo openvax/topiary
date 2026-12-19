@@ -50,6 +50,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    # The Panel integration test runs this optional MHCTools backend.
+    "pepsickle==0.1.3",
     "build",
     "twine",
     "ruff",

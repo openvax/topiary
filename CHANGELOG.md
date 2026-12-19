@@ -4,6 +4,7 @@
 
 - Add `VariantReport` and `--output-variants` for small and structural variants. Retain untranslated calls and link actual products to their inputs. Request detailed reference geometry separately with `--output-variant-exons` (Varcode 15.4.0).
 - Read structural variants when a VCF path is passed to Python reference translation, matching collection and CLI inputs (#763).
+- Install Pepsickle for Panel integration tests now that MHCTools 4.31.0 makes the runtime optional (#765).
 
 ## 6.23.1
 
