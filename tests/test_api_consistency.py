@@ -348,6 +348,54 @@ PROTEIN_INPUT_PREDICTION_PATHS = (
 )
 
 
+@pytest.mark.parametrize("sequence", ["MAAGVTDVGMXVATGSWDSFLK", "MAAGVTDVGMAVATGSWDSFLK"])
+def test_panel_step_windows_match_standalone_and_cache(sequence, tmp_path):
+    from mhctools import Panel
+    from topiary import protein_scan_flank_lengths, predict_x_free_proteins
+    from .test_protein_fallback import ProteinModel
+
+    left, right = ProteinModel(lengths=(9,)), ProteinModel(lengths=(9,))
+    left.method, left.n_flank_length, left.c_flank_length = "left", 3, 1
+    right.method, right.n_flank_length, right.c_flank_length = "right", 1, 2
+    panel = Panel([left, Panel([right])])
+    assert protein_scan_flank_lengths(panel) == (3, 2)
+    inputs = {"a": sequence, "b": "MAAGVTDVGMAV"}
+    cols = ["source_sequence_name", "peptide_offset", "peptide", "n_flank", "c_flank",
+            "value", "score", "prediction_n_flank_limit", "prediction_c_flank_limit"]
+
+    def scan(model):
+        return TopiaryPredictor(models=model, protein_x_policy="windows").predict_from_named_sequences(inputs)
+
+    mixed = scan(panel)
+    for step in (left, right):
+        expected = scan(step)[cols].set_index(cols[:2]).sort_index()
+        part = mixed.loc[mixed.prediction_method_name == step.method]
+        cache = CachedPredictor.from_dataframe(part)
+        path = tmp_path / f"{step.method}.parquet"
+        cache.save(path)
+        replay = CachedPredictor.from_topiary_output(path)
+        assert replay.protein_window_flank_limits() == step.protein_flank_lengths()
+        for frame in (part, scan(replay), predict_x_free_proteins(Panel([step]), inputs)):
+            observed = frame[cols].set_index(cols[:2]).sort_index()
+            pd.testing.assert_frame_equal(observed, expected, check_dtype=False)
+
+
+def test_panel_peptide_only_windows_use_outer_lengths_and_original_offsets():
+    from mhctools import Calis, Panel
+    from topiary import predict_protein_windows
+
+    step = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8])
+    panel = Panel([Panel([step]), Calis], default_peptide_lengths=9)
+    inputs = {"p": "MAAGVTDVGMXVATGSWDSFLK"}
+    df = TopiaryPredictor(models=panel, protein_x_policy="windows").predict_from_named_sequences(inputs)
+    assert df.peptide_offset.tolist() == [0, 0, 1, 1, 11, 11, 12, 12, 13, 13]
+    assert df.peptide_length.eq(9).all()
+    assert df.prediction_flanks_supplied.eq(False).all()
+    assert not df.peptide.str.contains("X").any()
+    assert step.default_peptide_lengths == [8]
+    assert predict_protein_windows(panel, inputs, []).empty
+
+
 HUMAN_REFERENCE_PATHS = (
     ("audit", lambda cache: reference_genome(sid_data_root("osteosarc_all_variants"), cache)),
     ("six-locus", lambda cache: next(iter(load_osteosarc(cache)[0].values())).genome),

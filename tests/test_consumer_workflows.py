@@ -2148,8 +2148,11 @@ def test_mutation_flanks_match_whole_protein_and_replay(cancer_test_effects, tmp
     # Nesting a configured scanner must preserve lengths and true input context.
     from mhctools import Panel
     for scanner in (Panel([model]), Panel([Panel([model])])):
-        panel = TopiaryPredictor(models=scanner, only_novel_epitopes=True)
+        model.scans.clear()
+        panel = TopiaryPredictor(models=scanner, only_novel_epitopes=True, predict_wt=True)
         combined = panel.predict_from_mutation_effects(cancer_test_effects)
+        assert model.scans == [len(rows), len(rows)]
+        assert combined.wt_value.tolist() == rows.wt_value.tolist()
         pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
                                       combined[cols].sort_values(cols).reset_index(drop=True))
 

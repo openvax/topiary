@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.22.2
+
+- Keep valid X-free windows in nested and mixed MHCTools panels. Each step checks its own flanks and records its inference settings for cache replay (#753, #755).
+- Batch only target-overlapping mutant and wild-type windows for eligible panel steps. Specialized scanners still receive intact proteins (#757).
+
 ## 6.22.1
 
 - Use MHCTools 4.30.0 to resolve scan lengths and input context for nested panels. Whole-protein steps retain the reference translation while RNA assembly stays bounded (openvax/mhctools#749).
