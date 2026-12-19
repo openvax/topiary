@@ -384,3 +384,47 @@ def test_cram_reference_validation_fails_loudly(tmp_path):
             reference_filename=ref_fa,
             run_isovar_kwargs={"reference_filename": tmp_path / "other.fa"},
         )
+
+
+def test_sv_scan_limit_and_completed_empty_scan(tmp_path):
+    from isovar import run_isovar
+    from varcode import StructuralVariant
+
+    from topiary import describe_isovar_result, fragments_from_isovar_result
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    deletion = StructuralVariant("1", 140, "DEL", 180, genome=variants[0].genome)
+    outcomes = []
+    for cap in (1, 100_000):
+        result, = run_isovar(
+            variants=VariantCollection([deletion]), alignment_file=str(bam),
+            sv_options={"max_scanned_records": cap},
+        )
+        assert not fragments_from_isovar_result(result)
+        outcomes.append(describe_isovar_result(result))
+    stopped, complete = outcomes
+    assert stopped["status"] == "unassessed"
+    assert stopped["sv_rna_budget_exceeded"] == "scanned_record_limit"
+    assert stopped["sv_rna_budget"]["scanned_records"] == 1
+    assert "sv_rna_within_budget" in stopped["failed_filters"]
+    assert complete["status"] == "no_usable_reads"
+    assert complete["sv_rna_budget_exceeded"] is None
+    assert complete["sv_rna_budget"]["scanned_records"] > 1
+    for unit in ("reads", "fragments"):
+        for category in ("total", "alt", "ref", "other"):
+            key = f"num_{category}_{unit}"
+            assert stopped[key] is None
+            assert complete[key] == 0
+
+
+def test_sv_evidence_guide_mixed_variants(tmp_path):
+    from varcode import StructuralVariant
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    deletion = StructuralVariant("1", 140, "DEL", 180, genome=variants[0].genome)
+    example = (Path(__file__).parents[1] / "docs/sv-interest.md").read_text()
+    snippet = example.split("```python\n", 1)[1].split("```", 1)[0]
+    scope = {"variants": VariantCollection([variants[0], deletion]), "bam": bam}
+    exec(snippet, scope)
+    assert sorted(row["status"] for row in scope["outcomes"]) == ["no_usable_reads", "passing"]
+    assert len(scope["fragments"]) == 1

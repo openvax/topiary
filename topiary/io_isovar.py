@@ -941,7 +941,9 @@ def describe_isovar_result(isovar_result):
         DNA effect and remains null when that effect has no single offset.
         ``mutation_start`` and ``mutation_end`` are compatibility aliases for
         the RNA-local interval.
-        Status distinguishes ``passing``, ``filtered``, ``no_usable_reads``,
+        A stopped SV scan is ``unassessed`` with null counts, its reason in
+        ``sv_rna_budget_exceeded`` and scan audit in ``sv_rna_budget``.
+        Other statuses distinguish ``passing``, ``filtered``, ``no_usable_reads``,
         ``no_alt_reads``, ``no_predicted_coding_change`` and
         ``no_protein_sequence``; a protein with unknown filter disposition has
         ``filter_status_unavailable``. Counts unavailable on an object remain null,
@@ -962,7 +964,9 @@ def describe_isovar_result(isovar_result):
     variant = getattr(result, "variant", None)
     counts = {key: extracted[key] for key in _ISOVAR_COUNT_KEYS}
     passing = extracted["passes_all_filters"]
-    if extracted["protein_sequence"]:
+    if extracted["sv_rna_status"] == "unassessed":
+        status = "unassessed"
+    elif extracted["protein_sequence"]:
         status = ("filter_status_unavailable" if passing is None else
                   "passing" if passing else "filtered")
     elif counts["num_total_reads"] == 0:
@@ -1016,6 +1020,9 @@ def describe_isovar_result(isovar_result):
     if extracted["is_sv_rna"]:
         described.update(
             is_sv_rna=True,
+            sv_rna_status=extracted["sv_rna_status"],
+            sv_rna_budget_exceeded=extracted["sv_rna_budget_exceeded"],
+            sv_rna_budget=extracted["sv_rna_budget"],
             sv_event_id=extracted["sv_event_id"],
             sv_type=extracted["sv_type"],
             sv_source_kind=extracted["sv_source_kind"],
@@ -1305,6 +1312,10 @@ def _extract_isovar_result(result, *, protein=None):
         tr for tr in translations if getattr(tr, "is_sv_translation", False)
     ]
     is_sv_rna = isinstance(sv_rna_result, dict) or bool(sv_translations)
+    sv_summary = sv_rna_result if isinstance(sv_rna_result, dict) else {}
+    # A stopped scan carries empty placeholder ReadEvidence. Neither counts
+    # nor library-normalized rates from it are observations.
+    assessed = sv_summary.get("status") != "unassessed"
     sv_event_id = None
     sv_type = None
     sv_gene_names = None
@@ -1367,11 +1378,15 @@ def _extract_isovar_result(result, *, protein=None):
         "aligned_fragments_per_million": getattr(result, "alt_aligned_fragments_per_million", None),
     }
     library_normalization = _extract_library_normalization_annotations(
-        rate_values,
+        rate_values if assessed else None,
         library_counts,
     )
     return dict(
-        {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
+        {key: _as_count(getattr(result, key, None)) if assessed else None
+         for key in _ISOVAR_COUNT_KEYS},
+        sv_rna_status=sv_summary.get("status"),
+        sv_rna_budget_exceeded=sv_summary.get("budget_exceeded"),
+        sv_rna_budget=sv_summary.get("budget"),
         normal_rna=normal_rna_annotations(getattr(result, "normal_rna", None)),
         protein_sequence=sequence,
         effect=getattr(effect, "short_description", None),
