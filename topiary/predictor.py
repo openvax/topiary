@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from .protein_inputs import (
-    filter_protein_sequences, predict_protein_batch, predict_protein_windows,
+    filter_protein_sequences, predict_panel_proteins, predict_protein_batch, predict_protein_windows,
     predict_x_free_proteins, protein_scan_flank_lengths,
 )
 
@@ -314,13 +314,9 @@ class TopiaryPredictor:
                 if not lengths:
                     continue
                 span = max(lengths) - 1 if only_novel_epitopes else self.candidate_padding
-                if isinstance(model, Panel):
-                    limits = model.protein_input_flank_lengths()
-                    if limits is None:
-                        full_protein = True
-                        continue
-                else:
-                    limits = protein_scan_flank_lengths(model)
+                limits = protein_scan_flank_lengths(model)
+                if isinstance(model, Panel) and limits is None:
+                    full_protein = True
                 if limits is not None:
                     padding = max(padding, span + max(limits))
 
@@ -656,6 +652,7 @@ class TopiaryPredictor:
     def _predict_raw_for_model(self, model, name_to_sequence_dict, model_key=None, stage="protein",
                                *, windows=None):
         """Run one model on proteins, preserving source-sequence context."""
+        from mhctools import Panel
         from mhctools.base_predictor import BasePredictor
         from .cached import CachedPredictor
 
@@ -666,14 +663,17 @@ class TopiaryPredictor:
             is BasePredictor.predict_proteins_dataframe
             and getattr(model.predict_proteins, "__func__", None) is BasePredictor.predict_proteins
         )
-        selected = native or isinstance(model, CachedPredictor)
+        selected = native or isinstance(model, (CachedPredictor, Panel))
 
         def predict_batch(inputs):
             batch = None
             if selected and windows is not None:
                 # Cache retries can cover a subset of the original inputs.
-                lengths = model.default_peptide_lengths
+                lengths = model_scan_peptide_lengths(model)
                 batch = [w for w in windows if w[0] in inputs and w[2] in lengths]
+            if isinstance(model, Panel):
+                return predict_panel_proteins(
+                    model, inputs, windows=batch, x_free=self.protein_x_policy == "windows")
             if self.protein_x_policy == "windows":
                 return predict_x_free_proteins(model, inputs, windows=batch)
             if batch is not None:
@@ -685,6 +685,10 @@ class TopiaryPredictor:
             name_to_sequence_dict,
             on_miss=self.cache_miss_handler,
             context=self._cache_miss_context(model, model_key, stage))
+        if isinstance(model, Panel):
+            # The panel path already normalized each step with its own
+            # inference context and genotype before combining the results.
+            return self._attach_model_key(model_df, model_key)
         from .protein_predictions import annotate_protein_prediction_context
         model_df = annotate_protein_prediction_context(model_df, model)
         formatted = self._format_prediction_df(model_df)
@@ -819,7 +823,8 @@ class TopiaryPredictor:
         df[_MODEL_KEY_COLUMN] = model_key
         return df
 
-    def _attach_allele_set(self, df, model):
+    @staticmethod
+    def _attach_allele_set(df, model):
         """Record the genotype a haplotype-mode prediction was scored against.
 
         MHCflurry's presentation predictor in haplotype mode scores a

@@ -208,14 +208,20 @@ class RejectingProteinModel(ProteinModel):
         ("AXA", []),
     ],
 )
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("route", ["direct", "cache", "panel", "nested"])
 def test_windows_override_preserves_original_context_and_offline_replay(
-    tmp_path, sequence, offsets, cached
+    tmp_path, sequence, offsets, route
 ):
+    from mhctools import Panel
     from topiary import CachedPredictor
 
     model = RejectingProteinModel()
-    producer = CachedPredictor(fallback=model) if cached else model
+    producer = {
+        "direct": model,
+        "cache": CachedPredictor(fallback=model),
+        "panel": Panel([model]),
+        "nested": Panel([Panel([model])], default_peptide_lengths=9),
+    }[route]
     inputs = {"gene|transcript": sequence, "control": CLEAN}
     result = TopiaryPredictor(
         models=producer, protein_x_policy="windows"
@@ -231,7 +237,10 @@ def test_windows_override_preserves_original_context_and_offline_replay(
         assert row.c_flank == sequence[row.peptide_offset + 9 : row.peptide_offset + 11]
         assert row.value == 100 + sum(map(ord, row.n_flank + row.c_flank))
     assert len(model.batches) == 1
-    if cached:
+    if route != "direct":
+        if route != "cache":
+            producer = CachedPredictor.from_dataframe(result)
+        assert producer.protein_window_flank_limits() == (2, 2)
         path = tmp_path / "selected.tsv"
         producer.save(path)
         restored = CachedPredictor.from_topiary_output(path)
@@ -253,6 +262,23 @@ def test_windows_override_preserves_original_context_and_offline_replay(
             replay.sort_values(sort)[columns].reset_index(drop=True),
             check_dtype=False,
         )
+
+
+def test_mixed_panel_restricts_native_windows_but_keeps_cleavage_context():
+    from mhctools import ITCellCleavage, Panel
+    from topiary import ProteinInputWarning, predict_panel_proteins
+
+    native = RejectingProteinModel()
+    cleavage = ITCellCleavage("S").as_peptide_predictor(scoring="cterm_minus_max_internal")
+    panel = Panel([Panel([native]), cleavage])
+    windows = [("a", 1, 9), ("b", 1, 9), ("b", 3, 9)]
+    with pytest.warns(ProteinInputWarning, match="intact proteins"):
+        rows = predict_panel_proteins(panel, {"a": CLEAN, "b": UNKNOWN}, windows=windows, x_free=True)
+    assert native.batches == [[("ASIINFEKL", "M", "GG"), ("IINFEKLGG", "AS", "G")]]
+    assert list(zip(rows.source_sequence_name, rows.peptide_offset)) == [("a", 1), ("a", 1), ("b", 3)]
+    whole = cleavage.predict_proteins_dataframe({"a": CLEAN}, peptide_lengths=[9])
+    observed = rows.loc[rows.kind == "endolysosomal_cleavage", "score"].item()
+    assert observed == pytest.approx(whole.loc[whole.offset == 1, "score"].item())
 
 
 def test_asymmetric_context_lengths_repeats_and_batching():

@@ -27,7 +27,8 @@ class ProteinModel(BasePredictor):
         self.corrupt = lambda frame: frame
 
     def kind_support(self):
-        return {kind: {"mhc_dependence": mode} for kind, mode in self.modes.items()}
+        return {kind: {"mhc_dependence": mode, "mhc_class": "none" if mode == "none" else "I"}
+                for kind, mode in self.modes.items()}
 
     def predict_with_flanks(self, peptides, n_flanks, c_flanks):
         results = []

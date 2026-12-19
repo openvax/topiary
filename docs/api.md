@@ -150,10 +150,18 @@ For a [MHCTools](https://github.com/openvax/mhctools) panel,
 `Panel.resolve_peptide_lengths()` applies the panel default or finds the first
 configured step, including nested steps. `Panel.protein_input_flank_lengths()`
 reports the maximum required context on each side. When it returns `None`,
-automatic padding retains the full reference translation. Each step still
-scores its own context. The CLI requests only finite lengths from
+automatic padding retains the full reference translation. The CLI requests only finite lengths from
 [Isovar](https://github.com/openvax/isovar) and uses the sequence recovered
 from reads unless you explicitly enable reference fallback.
+
+`predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_lengths=None, x_free=False)` uses the
+panel's shared peptide lengths. Set `x_free=True` to check each peptide and
+only the flanks used by that step. A peptide can therefore pass one step and
+fail another. A step that needs the entire protein skips inputs containing X
+and emits a warning. For a selected scan, these steps score intact proteins
+before Topiary selects rows. Native window predictors score only the requested
+occurrences. Each row keeps the producing step's inference settings for replay.
+Build a separate `CachedPredictor` per prediction method and version.
 
 `predict_protein_windows(model, sequences, windows)` scores selected occurrences
 with original context. Native mhctools inputs are deduplicated and batched;

@@ -4,6 +4,7 @@ import warnings
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 
@@ -64,6 +65,7 @@ def protein_scan_flank_lengths(model):
         A live producer or CachedPredictor. Peptide-only producers may declare
         ``uses_flanking_sequences=False``; others declare
         ``protein_flank_lengths()``. Caches combine stored and fallback limits.
+        Panels report the maximum input requirement across their steps.
 
     Returns
     -------
@@ -71,8 +73,11 @@ def protein_scan_flank_lengths(model):
         Maximum N/C context lengths, or None when context is unknown. Unknown
         is not zero; observed short flanks never establish a scanner limit.
     """
+    from mhctools import Panel
     from .cached import CachedPredictor, prediction_flank_limits
 
+    if isinstance(model, Panel):
+        return model.protein_input_flank_lengths()
     if isinstance(model, CachedPredictor):
         return model.protein_window_flank_limits()
     resolver = getattr(model, "protein_flank_lengths", None)
@@ -138,7 +143,16 @@ def x_free_protein_windows(named_sequences, peptide_lengths, *, flank_lengths=(0
     ]
 
 
-def predict_protein_windows(model, named_sequences, windows):
+def _peptide_only_step(model):
+    """MHCTools Panel dispatches steps without a scanner via predict()."""
+    return (
+        not callable(getattr(model, "predict_proteins", None))
+        and callable(getattr(model, "predict", None))
+        and not getattr(model, "uses_flanking_sequences", False)
+    )
+
+
+def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=None):
     """Score selected original occurrences without introducing new termini.
 
     Parameters
@@ -153,6 +167,9 @@ def predict_protein_windows(model, named_sequences, windows):
     windows : iterable of tuple
         ``(source_name, offset, length)`` triples at configured peptide lengths.
         Empty selections return an empty prediction table without inference.
+    peptide_lengths : iterable of int, optional
+        Scan lengths for this call. A panel supplies its shared lengths to
+        each step without changing the step's own defaults.
 
     Returns
     -------
@@ -161,19 +178,26 @@ def predict_protein_windows(model, named_sequences, windows):
         context. Missing/malformed live predictions and cache misses remain
         errors. Cache-only scans retain their native sparse-kind semantics.
     """
+    from mhctools import Panel
     from mhctools.base_predictor import BasePredictor
     from .cached import CachedPredictor
     from .peptide_occurrences import predict_peptide_occurrences
     from .predictor import from_predictions
     from .protein_predictions import _protein_windows, validate_protein_predictions
 
-    lengths = model.default_peptide_lengths
+    if isinstance(model, Panel):
+        return predict_panel_proteins(model, named_sequences, windows=windows,
+                                      peptide_lengths=peptide_lengths)
+    lengths = list(model.default_peptide_lengths if peptide_lengths is None else peptide_lengths)
     windows = _protein_windows(named_sequences, lengths, windows)
     if not windows:
         return from_predictions([])
     if isinstance(model, CachedPredictor):
         return model.predict_proteins_dataframe(named_sequences, windows=windows)
-    limits = protein_scan_flank_lengths(model)
+    # A panel can include a peptide-only step (e.g. Calis) that supplies
+    # predict() and kind_support(), but no protein scanner.
+    peptide_only = peptide_lengths is not None and _peptide_only_step(model)
+    limits = (0, 0) if peptide_only else protein_scan_flank_lengths(model)
     if limits is None:
         raise ValueError("Selected protein windows require declared model flank limits")
     n_limit, c_limit = limits
@@ -186,9 +210,9 @@ def predict_protein_windows(model, named_sequences, windows):
             sequence[offset + length : offset + length + c_limit],
         )
         contexts.setdefault(key, []).append((name, offset))
-    if isinstance(model, BasePredictor):
+    if isinstance(model, BasePredictor) or peptide_only:
         inputs = list(contexts)
-        if model.uses_flanking_sequences:
+        if not peptide_only and model.uses_flanking_sequences:
             results = model.predict_with_flanks(
                 [p for p, _, _ in inputs],
                 n_flanks=[n for _, n, _ in inputs],
@@ -218,6 +242,8 @@ def predict_protein_windows(model, named_sequences, windows):
             for key, result in zip(inputs, results)
             for name, offset in contexts[key]
         )
+        if peptide_only:
+            raw["prediction_flanks_supplied"] = False
     else:
         records: list[dict[str, Any]] = []
         for (peptide, n_flank, c_flank), locations in contexts.items():
@@ -240,6 +266,95 @@ def predict_protein_windows(model, named_sequences, windows):
     return validate_protein_predictions(
         raw, named_sequences, model, peptide_lengths=lengths, windows=windows
     )
+
+
+def predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_lengths=None, x_free=False):
+    """Scan a panel at shared lengths while retaining each producer's context.
+
+    Parameters
+    ----------
+    panel : mhctools.Panel
+        A configured panel, possibly containing nested panels.
+    named_sequences : mapping of str to str
+        Original protein inputs. No subsequences are spliced or renumbered.
+    windows : iterable of tuple, optional
+        Limit results to these (name, offset, length) occurrences. Ordinary
+        native scanners score only those inputs. Specialized scanners still
+        see the original proteins and their outputs are selected afterwards.
+    peptide_lengths : iterable of int, optional
+        Override the panel's resolved lengths for this scan.
+    x_free : bool, default False
+        Exclude X-containing windows using each native step's own limits.
+        Steps requiring an intact protein skip affected inputs with a warning.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Long-form predictions in occurrence and step order. Empty inputs or
+        selections return an empty table. Inference limits belong to each
+        producer, including at termini where the observed flanks are shorter.
+    """
+    from mhctools import Panel
+    from mhctools.base_predictor import BasePredictor
+    from ._predictor_frames import _normalize_prediction_frame
+    from .predictor import TopiaryPredictor, from_predictions
+    from .protein_predictions import _protein_windows, annotate_protein_prediction_context
+    from .wide import concat_frames
+
+    lengths = list(dict.fromkeys(panel.resolve_peptide_lengths(peptide_lengths)))
+    if windows is not None:
+        windows = _protein_windows(named_sequences, lengths, windows)
+    if not named_sequences or (windows is not None and not windows):
+        return from_predictions([])
+
+    def leaves(group):
+        for step in group:
+            if isinstance(step, Panel):
+                yield from leaves(step)
+            else:
+                yield step() if isinstance(step, type) else step
+
+    frames = []
+    unknown = {name: seq for name, seq in named_sequences.items() if "X" in seq.upper()} if x_free else {}
+    for step in leaves(panel):
+        # Panel dispatches through predict_proteins. An override can model
+        # whole-protein effects or intentionally omit terminal predictions.
+        scanner = getattr(step, "predict_proteins", None)
+        native = getattr(scanner, "__func__", None) is BasePredictor.predict_proteins
+        peptide_only = _peptide_only_step(step)
+        limits = protein_scan_flank_lengths(step) if native else None
+        if peptide_only:
+            limits = (0, 0)
+        selected = windows
+        if unknown and limits is not None:
+            selected = x_free_protein_windows(named_sequences, lengths, flank_lengths=limits, windows=windows)
+        if selected is not None and limits is not None:
+            frame = predict_protein_windows(step, named_sequences, selected, peptide_lengths=lengths)
+        else:
+            inputs = _intact_proteins(step, named_sequences, unknown) if unknown else named_sequences
+            if not inputs:
+                continue
+            # Delegate specialized and peptide-only dispatch to MHCTools.
+            raw = Panel([step]).predict_proteins_dataframe(inputs, peptide_lengths=lengths)
+            if peptide_only:
+                raw["prediction_flanks_supplied"] = False
+            frame = _normalize_prediction_frame(annotate_protein_prediction_context(raw, step))
+            if windows is not None and not frame.empty:
+                keys = pd.MultiIndex.from_frame(frame[["source_sequence_name", "peptide_offset", "peptide_length"]])
+                frame = frame.loc[keys.isin(windows)].reset_index(drop=True)
+        if not frame.empty:
+            frames.append(TopiaryPredictor._attach_allele_set(frame, step))
+    if not frames:
+        return from_predictions([])
+    if len(frames) == 1:
+        return frames[0]
+    # Match MHCTools' source / length / offset traversal, retaining step
+    # order for ties even when two steps declare the same prediction kind.
+    combined = concat_frames(frames)
+    names = pd.Categorical(combined.source_sequence_name, categories=list(named_sequences), ordered=True)
+    sizes = pd.Categorical(combined.peptide_length, categories=lengths, ordered=True)
+    order = np.lexsort((combined.peptide_offset, sizes.codes, names.codes))
+    return combined.iloc[order].reset_index(drop=True)
 
 
 def predict_protein_batch(model, named_sequences):
@@ -265,6 +380,17 @@ def predict_protein_batch(model, named_sequences):
     return model.predict_proteins_dataframe(named_sequences)
 
 
+def _intact_proteins(model, named_sequences, unknown):
+    warnings.warn(
+        f"Skipped {len(unknown)} protein scan input(s) containing X because "
+        f"{type(model).__name__} requires intact proteins or has unknown protein flank limits; "
+        f"example source names: {list(unknown)[:3]!r}.",
+        ProteinInputWarning,
+        stacklevel=3,
+    )
+    return {name: seq for name, seq in named_sequences.items() if name not in unknown}
+
+
 def predict_x_free_proteins(model, named_sequences, *, windows=None):
     """Scan original X-free windows, reusing identical inputs across all proteins.
 
@@ -288,8 +414,11 @@ def predict_x_free_proteins(model, named_sequences, *, windows=None):
         No backend call is made for an empty selection. Unrelated model errors
         and missing coverage for retained windows remain strict.
     """
+    from mhctools import Panel
     from .predictor import from_predictions
 
+    if isinstance(model, Panel):
+        return predict_panel_proteins(model, named_sequences, windows=windows, x_free=True)
     if not named_sequences:
         return from_predictions([])
     unknown = {name: seq for name, seq in named_sequences.items() if "X" in seq.upper()}
@@ -299,16 +428,7 @@ def predict_x_free_proteins(model, named_sequences, *, windows=None):
         return predict_protein_batch(model, named_sequences)
     limits = protein_scan_flank_lengths(model)
     if limits is None:
-        warnings.warn(
-            f"Skipped {len(unknown)} protein scan input(s) containing X because "
-            f"{type(model).__name__} has unknown protein flank limits; "
-            f"example source names: {list(unknown)[:3]!r}.",
-            ProteinInputWarning,
-            stacklevel=2,
-        )
-        clean = {
-            name: seq for name, seq in named_sequences.items() if name not in unknown
-        }
+        clean = _intact_proteins(model, named_sequences, unknown)
         if windows is not None:
             return predict_protein_windows(model, clean, [w for w in windows if w[0] in clean])
         return (

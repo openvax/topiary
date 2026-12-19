@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.22.1"
+__version__ = "6.22.2"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from .protein_inputs import (
         filter_protein_sequences as filter_protein_sequences,
         predict_protein_batch as predict_protein_batch,
+        predict_panel_proteins as predict_panel_proteins,
         predict_x_free_proteins as predict_x_free_proteins,
         ProteinInputWarning as ProteinInputWarning,
         protein_scan_flank_lengths as protein_scan_flank_lengths,
@@ -471,6 +472,7 @@ LAZY_EXPORTS = {
     'predict_with_cache_miss_report': ('.prediction_batch', 'predict_with_cache_miss_report'),
     'filter_protein_sequences': ('.protein_inputs', 'filter_protein_sequences'),
     'predict_protein_batch': ('.protein_inputs', 'predict_protein_batch'),
+    'predict_panel_proteins': ('.protein_inputs', 'predict_panel_proteins'),
     'predict_x_free_proteins': ('.protein_inputs', 'predict_x_free_proteins'),
     'protein_scan_flank_lengths': ('.protein_inputs', 'protein_scan_flank_lengths'),
     'x_free_protein_windows': ('.protein_inputs', 'x_free_protein_windows'),
