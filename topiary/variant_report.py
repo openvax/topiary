@@ -230,9 +230,11 @@ class VariantReport:
 
     def record_rna(self, result, outcome):
         """Keep the complete Isovar outcome, including failed filters and controls."""
+        # Keep the RNA prediction distinct from full reference fallback.
+        reason = getattr(result.predicted_effect, "reason", None)
+        if reason:
+            outcome = dict(outcome, predicted_effect_reason=str(reason))
         self._rna[result.variant].append(outcome)
-        # The predicted DNA effect is already in the RNA outcome. Keep it
-        # separate from the full set of effects evaluated during fallback.
 
     def rows(self):
         """Yield input outcomes in order, including calls with no fragment.

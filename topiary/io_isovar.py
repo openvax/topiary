@@ -1000,7 +1000,6 @@ def _describe_result(result, extracted):
         failed_filters=sorted(name for name, passed in filters.items() if not passed),
         predicted_effect_class=extracted["effect_type"],
         predicted_effect=extracted["effect"],
-        predicted_effect_reason=getattr(extracted["_resolved_effect"], "reason", None),
         protein_sequence=extracted["protein_sequence"],
         protein_sequence_mutation_start_idx=rna_start,
         protein_sequence_mutation_end_idx=rna_end,
