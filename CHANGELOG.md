@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.25.0
+
+- Add optional matched-normal sequence comparisons to variant reports with `compare_normal_dna` and `--compare-normal-dna`. Retain original calls and distinguish equivalent, different, unresolved and unassessed comparisons. Exact germline overlap policy, RNA evidence and peptide selection are unchanged.
+
 ## 6.24.0
 
 - Add `VariantReport` and `--output-variants` for small and structural variants. Retain untranslated calls and link actual products to their inputs. Request detailed reference geometry separately with `--output-variant-exons` (Varcode 15.4.0).

@@ -1684,7 +1684,7 @@ class TopiaryPredictor:
         from .io_isovar import _effects_for
 
         if variant_report is not None:
-            variants = variant_report.start(variants)
+            variants = variant_report.start(variants, phase_resolver=phase_resolver)
         effects = _effects_for(
             variants,
             raise_on_error=self.raise_on_error,

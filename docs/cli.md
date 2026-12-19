@@ -392,6 +392,51 @@ including distant alleles on long transcripts.
 the run. Another ALT at the same position is distinct. These settings apply
 to both reference translation and RNA assembly.
 
+### Compare alternate DNA sequences
+
+```bash
+topiary --vcf tumor.vcf --germline-vcf normal.vcf \
+  --genome-fasta reference.fa --compare-normal-dna \
+  --output-variants variants.tsv.gz
+```
+
+This opt-in comparison uses a second, local read of the original normal
+VCF, including structural alleles and calls excluded from the translation
+baseline by `--germline-overlap drop`. Varcode may warn that it skipped
+symbolic alleles while loading the translation baseline. The separate
+comparison includes them. The `error` policy still stops on exact overlap. Use the same assembly for the calls and reference FASTA.
+The FASTA is optional when [Varcode](https://github.com/openvax/varcode)
+can recover the full comparison interval from the loaded reference.
+
+For example, a caller can place a deletion of one A at either end of
+the run in `CAAAAG`. Both resulting sequences are `CAAAG`. A comparison
+can therefore be `equivalent` with `exact_overlap` false. See
+[Tan et al. on variant representation](https://pmc.ncbi.nlm.nih.gov/articles/PMC4481842/).
+
+| `normal_dna_status` | Meaning |
+|---|---|
+| `equivalent` | At least one comparison produced identical local DNA. |
+| `different` | All tested pairs produced different sequences. |
+| `unresolved` | Evidence such as phase, placement or reference sequence was insufficient to decide. |
+| `unassessed` | No eligible comparison, ambiguous control sample or search limit reached. |
+
+The `normal_dna` JSON cell holds original normal calls and comparisons.
+Each `normal_indices` array refers to the zero-based positions in its
+`calls` array. Compare a single normal sample at a time. With sample
+genotypes, only called alternate alleles participate. A sites-only VCF
+supports allele comparison without establishing a genotype. Use
+`--phase-sample` to identify cis tumor edits. Multiple edits are combined
+only with evidence that they occur on the same copy, following the
+[VCF genotype and phase-set conventions](https://samtools.github.io/hts-specs/VCFv4.5.pdf).
+
+The search includes up to 100 flanking bases on either side, subject to
+a narrower `--germline-window-bp`. It limits each nomination to 64 local
+candidates per side, 64 comparisons and 10,000 bases per reference interval
+or inserted sequence. A shifted equivalent outside that scope may be
+missed. No comparison establishes somatic origin, normal expression
+or absence from the normal. Topiary keeps the tumor calls and RNA support
+unchanged.
+
 ### Report matched-normal RNA
 
 Supply an indexed normal RNA BAM or CRAM alongside the tumor alignment.

@@ -5639,3 +5639,49 @@ def test_variant_report_rejects_overwrites_and_dangling_options(tmp_path):
             "--vcf", str(calls), "--output-variant-exons", "exons.tsv",
             "--output-fragments", "products.tsv",
         ]))
+
+
+def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypatch):
+    import json
+    from topiary import read_tsv
+    from varcode import load_vcf
+    from topiary.cli import args as cli
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _make_synthetic_genome, _write_vcf
+
+    genome = _make_synthetic_genome(tmp_path)
+    tumor = _write_vcf(tmp_path / "tumor.vcf", [
+        "1\t112\tt_del\tGC\tG\t.\tPASS\t.\tGT\t0/1",
+        "1\t124\tt_snv\tG\tA\t.\tPASS\t.\tGT\t0/1",
+    ])
+    normal = _write_vcf(tmp_path / "normal.vcf", [
+        "1\t113\tn_del\tCC\tC\t.\tPASS\t.\tGT\t0/1",
+        "1\t124\tn_snv\tG\tA\t.\tPASS\t.\tGT\t0/1",
+    ], sample="NORMAL")
+    calls = load_vcf(tumor, genome=genome)
+    monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: calls)
+    output = tmp_path / "variants.tsv.gz"
+    peptides = tmp_path / "peptides.tsv"
+    argv = [
+        "--vcf", str(tumor), "--germline-vcf", str(normal), "--germline-overlap", "drop",
+        "--germline-window-bp", "all",
+        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+        "--output-csv", str(peptides),
+    ]
+    with pytest.warns(UserWarning, match="Dropping"):
+        assert main(argv) == 0
+    expected = read_tsv(peptides).df
+    with pytest.warns(UserWarning, match="Dropping"):
+        assert main(argv + ["--output-variants", str(output), "--compare-normal-dna"]) == 0
+    observed = read_tsv(peptides).df
+    assert not expected.empty
+    assert expected.peptide.tolist() == observed.peptide.tolist()
+    rows = pd.read_csv(output, sep="\t")
+    assert rows.normal_dna_status.tolist() == ["equivalent", "equivalent"]
+    for i, name in enumerate(["del", "snv"]):
+        comparison = json.loads(rows.at[i, "normal_dna"])
+        match, = [p for p in comparison["comparisons"] if p["status"] == "equivalent"]
+        assert match["exact_overlap"] is (name == "snv")
+        normal_call = comparison["calls"][match["normal_indices"][0]]
+        assert normal_call["sources"][0]["metadata"]["id"] == "n_" + name
+        assert json.loads(rows.at[i, "sources"])[0]["metadata"]["id"] == "t_" + name

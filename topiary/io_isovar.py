@@ -2200,6 +2200,7 @@ def fragments_from_variants(
     if variant_report is not None:
         variants = variant_report.start(
             variants, sample_name=sample_name, rna=alignment_file is not None,
+            phase_resolver=phase_resolver,
         )
     if alignment_file is None:
         rejected = sorted(

@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.24.0"
+__version__ = "6.25.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -262,6 +262,7 @@ if TYPE_CHECKING:
         validate_protein_predictions as validate_protein_predictions,
         annotate_protein_prediction_context as annotate_protein_prediction_context,
     )
+    from .normal_dna import compare_normal_dna as compare_normal_dna
     from .variant_report import (
         VariantReport as VariantReport,
         variant_call_record as variant_call_record,
@@ -638,6 +639,7 @@ LAZY_EXPORTS = {
     'fragments_from_isovar': ('.io_isovar', 'fragments_from_isovar'),
     'reconstruct_isovar_fragments': ('.io_isovar', 'reconstruct_isovar_fragments'),
     'ISOVAR_KIND_TO_SOURCE_TYPE': ('.io_isovar', 'ISOVAR_KIND_TO_SOURCE_TYPE'),
+    'compare_normal_dna': ('.normal_dna', 'compare_normal_dna'),
     'VariantReport': ('.variant_report', 'VariantReport'),
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),

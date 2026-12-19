@@ -58,6 +58,35 @@ either table as TSV, optionally gzip compressed. See the
 [variant reporting guide](sv-interest.md). `variant_call_record(variant, collection)`
 returns the original and trimmed coordinates and available source metadata.
 
+### Matched-normal DNA
+
+`compare_normal_dna(variant, germline, *, sequence_provider=None, flank=100,
+max_bases=10000, max_candidates=64, tumor_neighbors=(), phase_resolver=None)`
+compares one tumor allele with local calls in a Varcode `GermlineContext`.
+A custom reference provider takes a contig and one-based inclusive bounds.
+For example, this comparison of two deletions uses a short reference in memory.
+
+```python
+from varcode import GermlineContext, Variant
+from topiary import compare_normal_dna
+
+tumor = Variant("1", 1, "CA", "C", genome=81)
+normal = GermlineContext.from_variants([Variant("1", 4, "AA", "A", genome=81)])
+comparison = compare_normal_dna(
+    tumor, normal,
+    sequence_provider=lambda contig, start, end: "CAAAAG"[start - 1:end],
+)
+assert comparison["status"] == "equivalent"
+assert not comparison["comparisons"][0]["exact_overlap"]
+```
+
+For a whole run, pass `VariantReport(normal_dna=normal)` to the variant
+workflow. The normal calls for annotation are independent of the
+`germline` argument used for translation. Supply a context retaining the
+original alleles if you excluded exact matches from that baseline.
+The [CLI guide](cli.md#compare-alternate-dna-sequences) explains the
+scope, evidence fields and outcomes.
+
 ### Matched-normal RNA
 
 `fragments_from_variants(variants, alignment_file=tumor, normal_bam=control)`

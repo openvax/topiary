@@ -143,6 +143,11 @@ def add_target_space_args(arg_parser):
              "Can run without an MHC predictor.",
     )
     group.add_argument(
+        "--compare-normal-dna", action="store_true",
+        help="Annotate local sequence equivalence in --output-variants using --germline-vcf. "
+             "Leaves translation, overlap policy, RNA counts and filtering unchanged.",
+    )
+    group.add_argument(
         "--output-variant-exons",
         help="Write reference exon contexts to a separate TSV[.gz]. Requires --output-variants.",
     )
@@ -193,6 +198,10 @@ def mhc_source_optional(args) -> bool:
 
 def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
+    if getattr(args, "compare_normal_dna", False) and not (
+        getattr(args, "output_variants", None) and getattr(args, "germline_vcf", None)
+    ):
+        raise ValueError("--compare-normal-dna requires --output-variants and --germline-vcf.")
     if getattr(args, "output_variant_exons", None) and not getattr(args, "output_variants", None):
         raise ValueError("--output-variant-exons requires --output-variants.")
     if getattr(args, "output_variants", None):
