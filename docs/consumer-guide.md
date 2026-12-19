@@ -205,17 +205,14 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=1.122.0,<3` and `osteosarc>=0.15.5,<0.16`.
-The Isovar minimum preserves Varcode 11 candidate alternatives and their
-patient baselines. It also includes the high-depth read-support optimization;
-it does not bound assembly time for every input. Historical shared bundles and
-their producer versions remain pinned independently of these runtime versions.
-The Isovar range is enforced at run time as well as at install time:
-an older release can import cleanly and still return wrong evidence (1.17.x
-miscounts reads at insertion boundaries), so Topiary refuses it with an
-upgrade instruction. Upgrade with `pip install --upgrade topiary`.
+Topiary requires `isovar>=2.10.0,<3` and `osteosarc>=0.15.5,<0.16`.
+Isovar 2.10.0 retains [matched-normal RNA observations](api.md#matched-normal-rna)
+when it converts results to portable RNA candidates. For example,
+`fragments_from_variants(variants, alignment_file=bam, normal_bam=control)`
+keeps the control counts separate from `fragment.n_rna_alt_reads`.
+Historical shared bundles keep their original producer versions.
 
-Topiary supports `varcode>=14.2.3,<15`. Its default `"dna"` annotator
+Topiary supports `varcode>=15.2.1,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.

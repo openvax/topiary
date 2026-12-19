@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.22.2"
+__version__ = "6.23.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -328,6 +328,7 @@ if TYPE_CHECKING:
         read_exacto_fragments as read_exacto_fragments,
     )
     from .isovar_rna_support import normalize_isovar_rna_support as normalize_isovar_rna_support
+    from .isovar_rna_support import normal_rna_annotations as normal_rna_annotations
     from .io_pvacseq import (
         detect_pvacseq_format as detect_pvacseq_format,
         fragments_from_pvacseq as fragments_from_pvacseq,
@@ -424,6 +425,7 @@ LAZY_EXPORTS = {
     'prediction_matches_protein_context': ('.cached', 'prediction_matches_protein_context'),
     'validate_protein_predictions': ('.protein_predictions', 'validate_protein_predictions'),
     'normalize_isovar_rna_support': ('.isovar_rna_support', 'normalize_isovar_rna_support'),
+    'normal_rna_annotations': ('.isovar_rna_support', 'normal_rna_annotations'),
     'read_isovar_hypotheses': ('.io_isovar_hypotheses', 'read_isovar_hypotheses'),
     'read_isovar_patient_background_pairs': ('.io_isovar_hypotheses', 'read_isovar_patient_background_pairs'),
     'read_exacto': ('.io_exacto', 'read_exacto'),

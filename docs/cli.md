@@ -368,9 +368,34 @@ topiary \
   --cryptic-splice --cryptic-splice-min-delta 0.2
 ```
 
-Use `--phase-vcf` when phasing genotypes live in a separate VCF from `--vcf`
-(paired with `--phase-sample`). `--germline-vcf` is repeatable (inherited from
-`varcode.cli`).
+Use `--phase-vcf` with `--phase-sample` when phasing genotypes come from a
+separate VCF. Repeat `--germline-vcf` to combine normal DNA calls.
+[Varcode](https://github.com/openvax/varcode) loads calls within 10,000 bases
+of each somatic span and breakend mate by default. Use `--germline-window-bp 0`
+for the spans alone or `--germline-window-bp all` for the entire normal VCF,
+including distant alleles on long transcripts.
+
+`--germline-overlap keep` retains exact shared alleles in the patient baseline.
+`drop` removes those alleles from the normal with a warning and `error` stops
+the run. Another ALT at the same position is distinct. These settings apply
+to both reference translation and RNA assembly.
+
+### Report matched-normal RNA
+
+Supply an indexed normal RNA BAM or CRAM alongside the tumor alignment.
+The normal DNA VCF and the normal RNA library are independent inputs.
+
+```bash
+topiary --vcf somatic.vcf --germline-vcf normal.vcf \
+  --bam tumor.bam --normal-bam normal.cram --normal-cram-reference GRCh38.fa \
+  --mhc-predictor mhcflurry --mhc-alleles 'HLA-A*02:01' \
+  --output-fragments fragments.tsv --output-csv predictions.tsv.gz
+```
+
+`--cram-reference` decodes the tumor input. `--normal-cram-reference` decodes
+the control. [Isovar](https://github.com/openvax/isovar) measures control reads
+at each supported locus separately. The control adds [five fields](api.md#matched-normal-rna)
+without filtering tumor candidates or adding to tumor support.
 
 For non-destructive nearest-self comparison (attaching `self_nearest_*` columns
 instead of dropping matching rows as `--exclude-*` does):

@@ -32,6 +32,7 @@ from .evidence import (
     RNA_ALIGNMENT,
 )
 from .dependencies import require_dependency
+from .isovar_rna_support import normal_rna_annotations
 from .serialization import normalize_python_types
 
 
@@ -238,6 +239,7 @@ def _attach_rna_alt_metadata(base: ProteinFragment, extracted: dict) -> ProteinF
     annotations["sequence_source"] = PREDICTED_EFFECT_RNA_ALT_CONFIRMED
     annotations["rna_evidence_method"] = RNA_ALIGNMENT
     annotations["rna_assembly_failed"] = True
+    annotations.update(extracted["normal_rna"])
     library_norm = extracted.get("library_normalization")
     if library_norm:
         annotations.update(library_norm)
@@ -537,12 +539,14 @@ def _fragment_from_extracted(
             or _effect_protein_interval(predicted_effect) is None
         ):
             return None
-        return fragment_from_effect(
+        fragment = fragment_from_effect(
             predicted_effect,
             pad,
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
         )
+        fragment.annotations.update(extracted["normal_rna"])
+        return fragment
 
     # isovar reports both units for every count, so carry both under
     # names that say which is which. Putting the fragment count in a
@@ -594,6 +598,7 @@ def _fragment_from_extracted(
         annotations["rna_assembled_interval"] = rna_assembled_interval
         annotations["rna_assembled_sequence"] = rna_assembled_sequence
     annotations.update(variant_coordinate_annotations(variant))
+    annotations.update(extracted["normal_rna"])
     for key in (
         "protein_completeness",
         "phased_germline_variants",
@@ -693,13 +698,16 @@ def fragments_from_isovar_result(
         )
         if rna_alt_frags or reference_fallback == "rna_alt":
             return rna_alt_frags
-        return _build_fallback_base_fragments(
+        fallback = _build_fallback_base_fragments(
             isovar_result,
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
             padding_around_mutation=pad,
             all_isoforms=True,
         )
+        for fragment in fallback:
+            fragment.annotations.update(extracted["normal_rna"])
+        return fallback
     if len(proteins) <= 1:
         fragment = fragment_from_isovar_result(
             isovar_result,
@@ -860,6 +868,7 @@ def nc_orf_fragments_from_isovar_result(
             "rna_evidence_method": RNA_ALIGNMENT,
         }
         annotations.update(variant_coords)
+        annotations.update(extracted["normal_rna"])
         library_counts = getattr(isovar_result, "library_counts", None)
         if library_counts is not None:
             nc_rates = None
@@ -978,6 +987,7 @@ def describe_isovar_result(isovar_result):
         ref=getattr(variant, "ref", None),
         alt=getattr(variant, "alt", None),
         **counts,
+        **extracted["normal_rna"],
         passes_all_filters=passing,
         filter_values=filters,
         failed_filters=sorted(name for name, passed in filters.items() if not passed),
@@ -1362,6 +1372,7 @@ def _extract_isovar_result(result, *, protein=None):
     )
     return dict(
         {key: _as_count(getattr(result, key, None)) for key in _ISOVAR_COUNT_KEYS},
+        normal_rna=normal_rna_annotations(getattr(result, "normal_rna", None)),
         protein_sequence=sequence,
         effect=getattr(effect, "short_description", None),
         effect_type=type(effect).__name__ if effect is not None else None,
@@ -1897,6 +1908,8 @@ def fragments_from_variants(
     alignment_file=None,
     *,
     reference_filename: Optional[str | os.PathLike[str]] = None,
+    normal_bam: Optional[str | os.PathLike[str]] = None,
+    normal_cram_reference: Optional[str | os.PathLike[str]] = None,
     protein_sequence_length: Optional[int] = None,
     protein_context_peptide_length: Optional[int] = None,
     protein_sequence_preference: Optional[str] = None,
@@ -1960,6 +1973,12 @@ def fragments_from_variants(
         ``REF_PATH`` / ``@SQ UR:`` headers do not resolve locally. Forwarded
         to :func:`isovar.run_isovar` (including multiprocessing workers).
         Requires *alignment_file*.
+    normal_bam : str or os.PathLike, optional
+        Indexed matched-normal RNA BAM or CRAM, separate from the tumor
+        *alignment_file*. Isovar reports control status and allele counts
+        as annotations without changing tumor assembly or selection.
+    normal_cram_reference : str or os.PathLike, optional
+        Reference FASTA used only to decode *normal_bam*.
     protein_sequence_length : int, optional
         Explicit positive RNA context target, in amino acids. When omitted,
         Isovar derives the target from *protein_context_peptide_length*.
@@ -2048,9 +2067,8 @@ def fragments_from_variants(
         different evidence, which prediction refuses. Checked before any
         alignment is read.
     germline : varcode.GermlineContext, optional
-        Patient-germline context forwarded to Varcode on the reference (no-RNA
-        or fallback) arm so somatic effects are computed against the germline
-        baseline and populate :attr:`ProteinFragment.germline_sequence`.
+        Patient-germline context passed to Varcode for reference translation
+        and to Isovar for RNA phasing, retaining its scope and VCF metadata.
     phase_resolver : object, optional
         Varcode phase resolver forwarded on the reference (no-RNA or fallback)
         arm to collapse cis in-codon SNVs with ``varcode.combine_cis_snvs``
@@ -2144,12 +2162,15 @@ def fragments_from_variants(
             padding_around_mutation, epitope_lengths
         )
 
+    if normal_cram_reference is not None and normal_bam is None:
+        raise ValueError("normal_cram_reference requires normal_bam.")
     if alignment_file is None:
         rejected = sorted(
             set(isovar_kwargs)
             | (set(creator_options) - {"protein_sequence_length"})
             | {k for k, v in (
                 ("reference_filename", reference_filename),
+                ("normal_bam", normal_bam),
                 ("transcript_id_whitelist", transcript_id_whitelist),
                 ("filter_thresholds", filter_thresholds),
                 ("protein_sequence_creator", protein_sequence_creator),
@@ -2247,6 +2268,12 @@ def fragments_from_variants(
             reconstruction_annotations[f"isovar_{name}"] = normalize_python_types(value)
 
     run_kwargs = dict(isovar_kwargs)
+    if normal_bam is not None:
+        run_kwargs["normal_bam"] = os.fspath(normal_bam)
+        if sample_name is not None:
+            run_kwargs.setdefault("sample_id", sample_name)
+    if normal_cram_reference is not None:
+        run_kwargs["normal_cram_reference"] = os.fspath(normal_cram_reference)
     if nc_orf_catalog is not None:
         if "nc_orf_catalog" in run_kwargs:
             raise ValueError("Pass nc_orf_catalog once, not duplicated in kwargs.")
@@ -2256,9 +2283,7 @@ def fragments_from_variants(
             raise ValueError(
                 "Pass either germline or germline_variants, not both."
             )
-        run_kwargs["germline_variants"] = (
-            germline.variants if hasattr(germline, "variants") else germline
-        )
+        run_kwargs["germline_variants"] = germline
     if hasattr(variants, "partition_structural_variants"):
         small_variants, partitioned_svs = variants.partition_structural_variants()
         if len(partitioned_svs) > 0:
@@ -2312,6 +2337,7 @@ def fragments_from_variants(
     gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
     fragments = []
     unsupported = []
+    fallback_controls = {}
     for result in results:
         extracted = _extract_isovar_result(result)
         gene_expr = (
@@ -2395,7 +2421,10 @@ def fragments_from_variants(
                 fragments.append(nc_fragment)
                 emitted_any = True
         if not emitted_any:
-            unsupported.append(getattr(result, "variant", None))
+            variant = getattr(result, "variant", None)
+            unsupported.append(variant)
+            if variant is not None and extracted["normal_rna"]:
+                fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
 
     if unsupported and reference_fallback == "always":
         fallback_variants = [v for v in unsupported if v is not None]
@@ -2406,13 +2435,25 @@ def fragments_from_variants(
             annotate_noncanonical_coding=annotate_noncanonical_coding,
             cryptic_splice_policy=cryptic_splice_policy,
         )
-        fragments.extend(fragments_from_effects(
+        fallback = fragments_from_effects(
             fallback_effects,
             padding_around_mutation,
             gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
             all_isoforms=all_isoforms,
-        ))
+        )
+        for fragment in fallback:
+            if fragment.variant in fallback_controls:
+                fragment.annotations.update(fallback_controls[fragment.variant])
+            elif fallback_controls:
+                # A phased effect may combine calls into a new allele. Its
+                # component observations cannot be pooled into one count.
+                members = (fragment.annotations.get("source_variants")
+                           or fragment.annotations.get("phased_variants") or ())
+                observations = {key: fallback_controls[key] for key in members if key in fallback_controls}
+                if observations:
+                    fragment.annotations["normal_rna_by_variant"] = observations
+        fragments.extend(fallback)
     fragments = _attach_optional_gene_expression(fragments, gene_expression)
     return _labelled(fragments, sample_name)
 
@@ -2688,6 +2729,7 @@ def fragment_from_rna_candidate(
         "isovar_translation_table": int(candidate.translation_table),
         "nucleotide_sequence": str(candidate.nucleotide_sequence),
     }
+    annotations.update(normal_rna_annotations(origin.get("normal_rna")))
     if candidate.starts_at_reference_start is not None:
         annotations["isovar_starts_at_reference_start"] = bool(
             candidate.starts_at_reference_start

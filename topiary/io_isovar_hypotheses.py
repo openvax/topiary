@@ -12,7 +12,10 @@ from typing import Any
 import pandas as pd
 
 from .result import TopiaryResult
-from .isovar_rna_support import normalize_isovar_rna_support, RNA_SUPPORT_COUNTS, RNA_SUPPORT_FLAGS
+from .isovar_rna_support import (
+    NORMAL_RNA_FIELDS, RNA_SUPPORT_COUNTS, RNA_SUPPORT_FLAGS,
+    normal_rna_annotations, normalize_isovar_rna_support,
+)
 
 
 _SCHEMA = "isovar.protein_hypotheses.v2"
@@ -260,6 +263,7 @@ def _parse_hypothesis_event(event, sample, source, export, event_ids):
 
     rows = []
     hypothesis_ids: set[str] = set()
+    control = normal_rna_annotations(event.get("normal_rna"))
     for protein in event["protein_hypotheses"]:
         hypothesis_id = _named(protein["hypothesis_id"], "hypothesis_id")
         if hypothesis_id in hypothesis_ids:
@@ -288,6 +292,7 @@ def _parse_hypothesis_event(event, sample, source, export, event_ids):
             protein_sequence_limit=event["protein_sequence_limit"],
             passes_all_filters=passing,
             isovar_source=source,
+            **control,
             **_support_columns(protein["rna_support"], "protein", export),
         )
         rows.extend(_parse_hypothesis_translations(protein, common, export))
@@ -378,7 +383,10 @@ def read_isovar_hypotheses(
             rows.extend(_parse_hypothesis_event(event, sample, source, export, event_ids))
     except (KeyError, TypeError) as error:
         raise ValueError(f"Malformed Isovar hypothesis export: {error}") from error
-    return TopiaryResult(pd.DataFrame(rows, columns=_COLUMNS), sources=[tag or label],
+    columns = _COLUMNS
+    if any(event.get("normal_rna") is not None for event in export["events"]):
+        columns += NORMAL_RNA_FIELDS
+    return TopiaryResult(pd.DataFrame(rows, columns=columns), sources=[tag or label],
                          extra={"isovar_hypotheses": export})
 
 

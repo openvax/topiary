@@ -79,10 +79,11 @@ def _build_detached_cram_fixture(tmp_path: Path):
 
     # Write temporary FASTA for CRAM creation, then relocate it to break @SQ UR:.
     orig_fasta = tmp_path / "original_location.fa"
-    orig_fasta.write_text(f">1\n{contig_seq}\n")
+    orig_fasta.write_text(f">1\n{contig_seq}\n>2\nACGTACGT\n")
     pysam.faidx(str(orig_fasta))
 
-    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": len(contig_seq)}]}
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "1", "LN": len(contig_seq)}, {"SN": "2", "LN": 8}]}
     bam_path = tmp_path / "tumor.bam"
     cram_path = tmp_path / "tumor.cram"
 
@@ -294,6 +295,50 @@ def test_cram_alignments_work_across_python_api_and_cli(tmp_path, monkeypatch):
         variants=variants,
     )
     assert auto_df["peptide"].tolist() == bam_df["peptide"].tolist()
+
+
+def test_cli_normal_cram_uses_its_own_reference_and_preserves_tumor(tmp_path, monkeypatch):
+    import topiary.cli.args as cli
+    from topiary.cli.script import main
+    from topiary import read_fragments, read_tsv
+
+    monkeypatch.setenv("REF_PATH", "")
+    monkeypatch.setenv("REF_CACHE", "")
+    variants, tumor, control, reference = _build_detached_cram_fixture(tmp_path)
+    monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: variants)
+    table, fragments = tmp_path / "rows.tsv.gz", tmp_path / "fragments.tsv"
+    assert main([
+        "--variant", "1", "158", "G", "A", "--bam", str(tumor),
+        "--normal-bam", str(control), "--normal-cram-reference", str(reference),
+        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+        "--output-csv", str(table), "--output-fragments", str(fragments),
+    ]) == 0
+    fragment, = read_fragments(fragments)
+    frame = read_tsv(table).df
+    assert len(frame) == 9
+    assert frame.n_rna_alt_reads.eq(12).all()
+    for name, value in dict(normal_rna_source=control.name, normal_rna_status="alt_observed",
+                            num_normal_alt_reads=12, num_normal_ref_reads=0, num_normal_other_reads=0).items():
+        assert fragment.annotations[name] == value
+        assert frame[name].eq(value).all()
+
+
+def test_normal_bam_requires_tumor_and_control_reference_requires_control():
+    parser = create_arg_parser()
+    for flag in ("--normal-bam", "--normal-cram-reference"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "first", flag, "second"])
+    for flags, message in [
+        (["--normal-bam", "control.bam"], "--normal-bam requires --bam"),
+        (["--bam", "tumor.bam", "--normal-bam", "control.bam"], "--normal-bam requires genomic variants"),
+        (["--normal-cram-reference", "ref.fa"], "--normal-cram-reference requires --normal-bam"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            validate_target_space_args(parser.parse_args(flags))
+    with pytest.raises(ValueError, match="normal_cram_reference requires normal_bam"):
+        fragments_from_variants([], alignment_file="tumor.bam", normal_cram_reference="ref.fa")
+    with pytest.raises(TypeError, match="normal_bam"):
+        fragments_from_variants([], normal_bam="control.bam")
 
 
 def test_cram_reference_validation_fails_loudly(tmp_path):

@@ -45,6 +45,37 @@ filters, not clinical suitability. Acquisition failures are not biological
 results. See [the all-variant audit](https://github.com/openvax/topiary/blob/master/tests/data/osteosarc_audits/osteosarc-variant-outcomes.md)
 in `tests/data/osteosarc_audits/`.
 
+### Matched-normal RNA
+
+`fragments_from_variants(variants, alignment_file=tumor, normal_bam=control)`
+accepts a separate, indexed control alignment. Pass `normal_cram_reference`
+for a detached control CRAM. Use `germline` independently for a Varcode
+patient DNA baseline.
+
+`normal_rna_annotations(evidence)` accepts an [Isovar](https://github.com/openvax/isovar)
+`NormalRNAEvidence` or its `to_record()` mapping. It returns an empty dictionary
+when the control is absent. Otherwise, `describe_isovar_result`, fragment
+annotations and prediction rows carry the following values.
+
+| Field | Meaning |
+|---|---|
+| `normal_rna_source` | Control alignment filename |
+| `normal_rna_status` | Isovar's locus assessment |
+| `num_normal_alt_reads` | Reads supporting the alternate allele |
+| `num_normal_ref_reads` | Reads supporting the reference allele |
+| `num_normal_other_reads` | Reads supporting neither allele |
+
+`no_coverage` has three measured zeros. Unassessed loci such as
+`unresolved_contig` and `unsupported_variant` have null counts. These fields
+describe a locus and do not count reads supporting a particular protein.
+When reference fallback combines phased calls, `normal_rna_by_variant`
+maps each original variant label to its own record. Reads spanning both
+calls can contribute to both observations.
+
+For offline replay, save the fragments with `write_fragments`, reload them
+with `read_fragments` and pass them to `predict_from_fragments` with the
+cached predictor. This keeps sample observations with the fragments.
+
 ## Amino-acid data
 
 Topiary exposes one encoding shared by sequence consumers:

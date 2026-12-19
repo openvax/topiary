@@ -814,6 +814,11 @@ def _validate_input_modes(args):
 
 
 def _validate_variant_context_args(args):
+    if not getattr(args, "germline_vcf", None):
+        if getattr(args, "germline_window_bp", None) is not None:
+            raise CommandLineError("--germline-window-bp requires --germline-vcf.")
+        if getattr(args, "germline_overlap", "keep") != "keep":
+            raise CommandLineError("--germline-overlap requires --germline-vcf.")
     phase_sample = getattr(args, "phase_sample", None)
     phase_vcf = getattr(args, "phase_vcf", None)
     if phase_vcf and not phase_sample:
@@ -941,7 +946,9 @@ def _build_variant_context(args, variants):
             ref_genome = genome_from_args(args)
 
         if germline_vcf:
-            germline = germline_context_from_args(args, genome=ref_genome)
+            germline = germline_context_from_args(
+                args, genome=ref_genome, somatic_variants=variants,
+            )
 
         if phase_sample:
             phase_vc = load_vcf(phase_vcf, genome=ref_genome) if phase_vcf else variants

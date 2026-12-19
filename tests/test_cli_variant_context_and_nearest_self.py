@@ -183,11 +183,12 @@ def test_cli_phase_sample_and_germline_vcf_end_to_end(tmp_path, monkeypatch):
         df_unphased = predict_epitopes_from_args(arg_parser.parse_args(base_cli))
         assert set(df_unphased["effect"]) == {"p.A6T", "p.A6V"}
 
-        df_phased_germline = predict_epitopes_from_args(
-            arg_parser.parse_args(
-                base_cli + ["--phase-sample", "TUMOR", "--germline-vcf", str(germline_vcf)]
+        with pytest.warns(UserWarning, match="Limiting the germline baseline"):
+            df_phased_germline = predict_epitopes_from_args(
+                arg_parser.parse_args(
+                    base_cli + ["--phase-sample", "TUMOR", "--germline-vcf", str(germline_vcf)]
+                )
             )
-        )
         assert set(df_phased_germline["effect"]) == {"p.A6I"}
         # Mutant peptides carry germline V4 alongside somatic I6; WT comparator carries germline V4.
         vi_rows = df_phased_germline[
@@ -212,7 +213,8 @@ def test_cli_phase_sample_and_germline_vcf_end_to_end(tmp_path, monkeypatch):
             ]
         )
         assert parsed_multi.germline_vcf == [str(germline_vcf), str(germline_vcf_2)]
-        df_multi_germline = predict_epitopes_from_args(parsed_multi)
+        with pytest.warns(UserWarning, match="Limiting the germline baseline"):
+            df_multi_germline = predict_epitopes_from_args(parsed_multi)
         assert set(df_multi_germline["effect"]) == {"p.A6I"}
         # Codon 4 (V) and codon 8 (V) from both germline VCFs appear together on mutant & WT peptides.
         both_v_rows = df_multi_germline[

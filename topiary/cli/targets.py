@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+from argparse import Action
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import pandas as pd
+
+
+class SingleControlPath(Action):
+    """Reject repeated controls without importing Isovar during CLI startup."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"Specify {option_string} once.")
+        setattr(namespace, self.dest, values)
 
 
 def add_target_space_args(arg_parser):
@@ -22,6 +32,15 @@ def add_target_space_args(arg_parser):
         "--bam",
         default=None,
         help="Tumor RNA BAM/CRAM alignment for Isovar ORF assembly alongside genomic variants (--vcf / --maf / --variant, including SV VCFs).",
+    )
+    group.add_argument(
+        "--normal-bam", action=SingleControlPath, metavar="PATH",
+        help="Indexed matched-normal RNA BAM or CRAM. Requires --bam and genomic variants. "
+             "Report separate control counts without filtering tumor candidates.",
+    )
+    group.add_argument(
+        "--normal-cram-reference", action=SingleControlPath, metavar="FASTA",
+        help="Reference FASTA for decoding the control alignment supplied with --normal-bam.",
     )
     group.add_argument(
         "--cram-reference",
@@ -175,6 +194,13 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--fusion-padding requires --fusions.")
     if getattr(args, "cram_reference", None) and not getattr(args, "bam", None):
         raise ValueError("--cram-reference requires --bam.")
+    if getattr(args, "normal_cram_reference", None) and not getattr(args, "normal_bam", None):
+        raise ValueError("--normal-cram-reference requires --normal-bam.")
+    if getattr(args, "normal_bam", None):
+        if not getattr(args, "bam", None):
+            raise ValueError("--normal-bam requires --bam.")
+        if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
+            raise ValueError("--normal-bam requires genomic variants.")
     if getattr(args, "reference_fallback", None) and not getattr(args, "bam", None):
         raise ValueError("--reference-fallback requires --bam.")
     if getattr(args, "min_rna_alt_reads", None) is not None and not getattr(
@@ -426,6 +452,9 @@ def run_unified_target_pipeline(
         nc_catalog = getattr(args, "nc_orf_catalog", None)
         if variants is not None:
             ctx = dict(variant_ctx or {})
+            for name in ("normal_bam", "normal_cram_reference"):
+                if getattr(args, name, None) is not None:
+                    ctx[name] = getattr(args, name)
             assembly_length = getattr(predictor, "rna_protein_sequence_length", None)
             if bam_path and assembly_length is not None:
                 # Request more observed sequence without changing Isovar's

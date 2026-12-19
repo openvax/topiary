@@ -6,6 +6,50 @@ from copy import deepcopy
 
 RNA_SUPPORT_COUNTS = ("reads", "fragments", "umis", "cells", "unlabeled_reads", "unknown_library_reads")
 RNA_SUPPORT_FLAGS = ("umis_complete", "cells_complete")
+NORMAL_RNA_FIELDS = (
+    "normal_rna_source", "normal_rna_status",
+    "num_normal_alt_reads", "num_normal_ref_reads", "num_normal_other_reads",
+)
+
+
+def normal_rna_annotations(evidence):
+    """Read the separate matched-normal RNA observations for one locus.
+
+    Parameters
+    ----------
+    evidence : isovar.NormalRNAEvidence, mapping or None
+        A live Isovar observation or its portable ``to_record()`` mapping.
+
+    Returns
+    -------
+    dict
+        Isovar's source, status and three read counts. An omitted control
+        gives an empty mapping. Unassessed counts stay null and measured
+        zeros stay zero. No tumor or protein-support fields are populated.
+
+    Raises
+    ------
+    ValueError
+        The record lacks a required field or contains invalid counts.
+    """
+    if evidence is None:
+        return {}
+    if isinstance(evidence, Mapping):
+        record = evidence
+    elif callable(getattr(evidence, "to_record", None)):
+        record = evidence.to_record()
+    else:
+        raise ValueError("Expected Isovar normal_rna evidence or a record")
+    if not isinstance(record, Mapping) or not all(key in record for key in NORMAL_RNA_FIELDS):
+        raise ValueError("Incomplete Isovar normal_rna record")
+    for key in NORMAL_RNA_FIELDS[:2]:
+        if not isinstance(record[key], str) or not record[key].strip():
+            raise ValueError(f"Expected a nonempty {key}")
+    for key in NORMAL_RNA_FIELDS[2:]:
+        count = record[key]
+        if count is not None and (type(count) is not int or count < 0):
+            raise ValueError(f"Expected nonnegative {key} or null")
+    return {key: record[key] for key in NORMAL_RNA_FIELDS}
 
 
 def normalize_isovar_rna_support(support, *, evidence_sets=None, evidence_scope=None):
