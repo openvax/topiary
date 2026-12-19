@@ -1,0 +1,172 @@
+"""Bounded, annotation-only comparisons of tumor and matched-normal alleles."""
+
+from __future__ import annotations
+
+from numbers import Integral
+
+from .variant_report import variant_call_record
+
+DEFAULT_COMPARISON_FLANK = 100
+DEFAULT_MAX_CANDIDATES = 64
+DEFAULT_MAX_BASES = 10_000
+
+
+def compare_normal_dna(
+    variant, germline, *, sequence_provider=None, flank=DEFAULT_COMPARISON_FLANK,
+    max_bases=DEFAULT_MAX_BASES, max_candidates=DEFAULT_MAX_CANDIDATES,
+    tumor_neighbors=(), phase_resolver=None,
+):
+    """Compare one nominated allele with local matched-normal DNA calls.
+
+    Parameters
+    ----------
+    variant : varcode.Variant
+        One tumor allele, including a structural allele.
+    germline : varcode.GermlineContext
+        Indexed normal calls on the same assembly. Prefer the original calls
+        before any overlap exclusion. A sites-only file describes alleles,
+        without establishing their presence in any individual.
+    sequence_provider : callable, optional
+        Forward reference DNA for (contig, start, end), one-based inclusive.
+        Defaults to Varcode's reference lookup on the supplied genomes.
+    flank : int, default 100
+        Bases on each side for finding shifted representations. Query scope
+        is also limited by the records actually loaded into the context.
+    max_bases : int, default 10000
+        Upper bound on a common reference interval or inserted sequence.
+    max_candidates : int, default 64
+        Maximum local records per side and comparisons per nomination.
+    tumor_neighbors : iterable of varcode.Variant, optional
+        Other local tumor edits to consider within a longer normal allele.
+    phase_resolver : varcode.VCFPhaseResolver, optional
+        Tumor copy evidence. Multiple edits are only replayed together when
+        the resolver places them on the same chromosome copy.
+
+    Returns
+    -------
+    dict
+        Status, reason, normal calls and pairwise results. Each comparison
+        lists zero-based indices into the original normal calls. An equivalent
+        pair spells the same forward DNA over its common interval. A difference
+        applies only to the tested pairs. Unresolved comparisons and unassessed
+        searches do not establish absence. No input is filtered or rewritten.
+    """
+    from varcode import VCFPhaseResolver, compare_variant_sequences
+    from varcode.germline import detect_germline_overlap
+
+    for name, limit, minimum in (
+        ("flank", flank, 0), ("max_bases", max_bases, 1), ("max_candidates", max_candidates, 1),
+    ):
+        if isinstance(limit, bool) or not isinstance(limit, Integral) or limit < minimum:
+            raise ValueError(f"{name} must be an integer >= {minimum}")
+
+    if germline.metadata.get("window_bp") is not None:
+        flank = min(flank, germline.metadata["window_bp"])
+    result = dict(
+        status="unassessed", reason=None, sample=germline.sample, calls=[], comparisons=[],
+        flank=flank, max_bases=max_bases, max_candidates=max_candidates,
+    )
+    if variant is None:
+        return dict(result, reason="unresolved_input")
+    if (variant.end - variant.start + 1 > max_bases
+            or len(variant.alt) > max_bases
+            or len(getattr(variant, "alt_assembly", None) or "") > max_bases):
+        return dict(result, reason="span_limit")
+    nearby = germline.variants_in_window(
+        variant.contig, max(1, variant.start - flank), variant.end + flank,
+    )
+    result["candidate_count"] = len(nearby)
+    if not nearby:
+        return dict(result, reason="no_local_calls")
+    if len(nearby) > max_candidates:
+        return dict(result, reason="candidate_limit")
+
+    calls = [variant_call_record(v, germline.variants) for v in nearby]
+    result["calls"] = calls
+    resolver = None
+    if germline.sample is not None:
+        resolver = VCFPhaseResolver(germline.variants, sample=germline.sample)
+        copies = resolver.cis_groups(nearby, min_group_size=1)
+        carried = {id(v) for group in copies for v in group}
+        selected = [i for i, v in enumerate(nearby) if id(v) in carried]
+        if not selected:
+            return dict(result, reason="no_called_alternate")
+    elif any(s["metadata"].get("sample_info") for call in calls for s in call["sources"]):
+        return dict(result, reason="ambiguous_normal_sample")
+    else:
+        selected = list(range(len(nearby)))
+
+    # Test compound alleles in both directions. Only edits inside the
+    # opposite allele can participate. A phased neighbor outside that
+    # interval must not change the candidate being compared.
+    uncertain_phase = False
+
+    def components(allele, edits, phase):
+        nonlocal uncertain_phase
+        local = [v for v in edits if allele.start <= v.start and v.end <= allele.end]
+        if len({v.start for v in local}) < 2:
+            return ()
+        if not hasattr(phase, "cis_groups"):
+            uncertain_phase = True
+            return ()
+        if any(phase.in_cis(a, b) is None
+               for i, a in enumerate(local) for b in local[i + 1:] if a.start != b.start):
+            uncertain_phase = True
+        return phase.cis_groups(local)
+
+    pairs: list[tuple[tuple, tuple[int, ...]]] = [((variant,), (i,)) for i in selected]
+    indices_by_id = {id(nearby[i]): i for i in selected}
+    inside = [i for i in selected if variant.start <= nearby[i].start and nearby[i].end <= variant.end]
+    # A phase-set number is local to its source file.
+    sources = {s["source"] for i in inside for s in calls[i]["sources"]}
+    for group in components(variant, [nearby[i] for i in inside], resolver if len(sources) <= 1 else None):
+        pairs.append(((variant,), tuple(indices_by_id[id(v)] for v in group)))
+
+    enclosing = [i for i in selected if nearby[i].start <= variant.start
+                 and variant.end <= nearby[i].end and nearby[i].end > nearby[i].start]
+    if enclosing:
+        neighbors = [variant]
+        for other in tumor_neighbors:
+            if other != variant and other.contig == variant.contig:
+                neighbors.append(other)
+                if len(neighbors) > max_candidates:
+                    return dict(result, reason="candidate_limit")
+        for i in enclosing:
+            for group in components(nearby[i], neighbors, phase_resolver):
+                if variant in group:
+                    pairs.append((group, (i,)))
+    if len(pairs) > max_candidates:
+        return dict(result, reason="comparison_limit")
+
+    results = []
+    for tumor, indices in pairs:
+        edits = tuple(nearby[i] for i in indices)
+        pair = (*tumor, *edits)
+        low = min(min(v.start, v.original_start) for v in pair)
+        high = max(max(v.end, v.original_start + len(v.original_ref) - 1) for v in pair)
+        if high - low + 1 > max_bases or any(
+            len(v.alt) > max_bases or len(getattr(v, "alt_assembly", None) or "") > max_bases
+            for v in pair
+        ):
+            results.append(dict(normal_indices=list(indices), status="unassessed", reason="span_limit"))
+            continue
+        comparison = compare_variant_sequences(tumor, edits, sequence_provider=sequence_provider)
+        results.append(dict(
+            normal_indices=list(indices),
+            tumor_group=[variant_call_record(v) for v in tumor] if len(tumor) > 1 else None,
+            exact_overlap=len(tumor) == len(edits) == 1 and detect_germline_overlap(variant, edits),
+            status=comparison.status, reason=comparison.reason,
+            contig=comparison.contig, start=comparison.start, end=comparison.end,
+        ))
+    result["comparisons"] = results
+    states = {row["status"] for row in results}
+    if "equivalent" in states:
+        return dict(result, status="equivalent")
+    if "unassessed" in states:
+        return dict(result, reason="span_limit")
+    if "unresolved" in states:
+        reason = next(r["reason"] for r in results if r["status"] == "unresolved")
+        return dict(result, status="unresolved", reason=reason)
+    if uncertain_phase:
+        return dict(result, status="unresolved", reason="phase_unknown")
+    return dict(result, status="different")

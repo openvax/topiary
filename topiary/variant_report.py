@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
 import gzip
@@ -84,6 +85,11 @@ class VariantReport:
     ----------
     sample_name : str, optional
         Sample label for the run. Must agree with any label on the fragments.
+    normal_dna : varcode.GermlineContext, optional
+        Include local allele comparisons against these normal calls. This
+        annotation is independent of the germline baseline for translation.
+    sequence_provider : callable, optional
+        Reference lookup passed to ``compare_normal_dna``.
     """
 
     columns = (
@@ -100,8 +106,13 @@ class VariantReport:
         "overlapping_exons", "exonic_intervals", "intronic_intervals", "distance_to_nearest_exon",
     )
 
-    def __init__(self, sample_name=None):
+    def __init__(self, sample_name=None, *, normal_dna=None, sequence_provider=None):
+        if sequence_provider is not None and normal_dna is None:
+            raise ValueError("sequence_provider requires normal_dna.")
         self.sample_name = sample_name
+        self.normal_dna = normal_dna
+        self.sequence_provider = sequence_provider
+        self._phase_resolver = None
         self._inputs: list[tuple[Any, Any]] | None = None
         self._rna_requested = False
         self._effects = defaultdict(Counter)
@@ -109,7 +120,7 @@ class VariantReport:
         self._rna = defaultdict(list)
         self._products = defaultdict(dict)
 
-    def start(self, variants, *, sample_name=None, rna=False):
+    def start(self, variants, *, sample_name=None, rna=False, phase_resolver=None):
         """Register inputs before selection and return a reusable variant iterable."""
         from varcode import load_vcf
 
@@ -128,6 +139,7 @@ class VariantReport:
             variants = tuple(variants)
         self._inputs = [(v, variants) for v in variants]
         self._rna_requested = rna
+        self._phase_resolver = phase_resolver
         if vcf_path is not None:
             self.retain_source_records(vcf=[vcf_path])
         return variants
@@ -248,10 +260,30 @@ class VariantReport:
         """
         if self._inputs is None:
             raise ValueError("Supply this report to a variant workflow first.")
+        from .normal_dna import compare_normal_dna, DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_CANDIDATES
+
+        tumor = defaultdict(list)
+        if self.normal_dna is not None:
+            for v in dict.fromkeys(v for v, _ in self._inputs if v is not None):
+                tumor[v.contig].append(v)
+            for calls in tumor.values():
+                calls.sort(key=lambda v: v.start)
         for index, (variant, collection) in enumerate(self._inputs, 1):
             call = variant_call_record(variant, collection) if variant is not None else {"sources": []}
             if hasattr(collection, "record_id"):
                 call["sources"].append(collection.to_dict())
+            if self.normal_dna is not None:
+                neighbors = ()
+                if variant is not None:
+                    calls = tumor[variant.contig]
+                    lo = bisect_left(calls, variant.start - DEFAULT_COMPARISON_FLANK, key=lambda v: v.start)
+                    hi = bisect_right(calls, variant.start + DEFAULT_COMPARISON_FLANK, key=lambda v: v.start)
+                    neighbors = calls[lo:min(hi, lo + DEFAULT_MAX_CANDIDATES + 1)]
+                comparison = compare_normal_dna(
+                    variant, self.normal_dna, sequence_provider=self.sequence_provider,
+                    tumor_neighbors=neighbors, phase_resolver=self._phase_resolver,
+                )
+                call.update(normal_dna_status=comparison["status"], normal_dna=comparison)
             outcomes = self._rna.get(variant, [])
             statuses = {r["status"] for r in outcomes}
             status = "missing_result" if self._rna_requested else "not_run"
@@ -321,6 +353,9 @@ class VariantReport:
             a, b = (Path(p).expanduser().resolve() for p in (path, exon_path))
             if a == b or (a.exists() and b.exists() and a.samefile(b)):
                 raise ValueError("Variant and exon outputs require different paths.")
-        _write_table(path, self.rows(), self.columns)
+        columns = self.columns
+        if self.normal_dna is not None:
+            columns += ("normal_dna_status", "normal_dna")
+        _write_table(path, self.rows(), columns)
         if exon_path is not None:
             _write_table(exon_path, self.exon_rows(), self.exon_columns)

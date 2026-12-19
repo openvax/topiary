@@ -1224,6 +1224,24 @@ def predict_epitopes_from_args(args):
 
     variant_ctx = _build_variant_context(args, variants) if variants is not None else {}
     if variant_report is not None:
+        if getattr(args, "compare_normal_dna", False) and variants:
+            from varcode import GermlineContext
+            from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES
+
+            # The baseline can exclude exact overlaps and structural calls.
+            # Read an independent, bounded set of original alleles for review.
+            scope = getattr(args, "germline_window_bp", None)
+            eligible = [v for v in variants if v.end - v.start + 1 <= DEFAULT_MAX_BASES]
+            if eligible:
+                variant_report.normal_dna = GermlineContext.from_germline_vcf(
+                    args.germline_vcf, genome=variants[0].genome, somatic_variants=eligible,
+                    window_bp=(DEFAULT_COMPARISON_FLANK if scope in (None, "all")
+                               else min(int(scope), DEFAULT_COMPARISON_FLANK)),
+                    only_passing=not args.include_filtered, parse_structural_variants=True,
+                    distinct=False,
+                )
+            else:
+                variant_report.normal_dna = GermlineContext.empty()
         variant_ctx["variant_report"] = variant_report
     if unified_mode:
         df = run_unified_target_pipeline(
