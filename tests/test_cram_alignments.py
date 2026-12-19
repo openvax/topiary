@@ -423,8 +423,11 @@ def test_sv_evidence_guide_mixed_variants(tmp_path):
     variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
     deletion = StructuralVariant("1", 140, "DEL", 180, genome=variants[0].genome)
     example = (Path(__file__).parents[1] / "docs/sv-interest.md").read_text()
-    snippet = example.split("```python\n", 1)[1].split("```", 1)[0]
+    snippets = [block.split("```", 1)[0] for block in example.split("```python\n")[1:]]
     scope = {"variants": VariantCollection([variants[0], deletion]), "bam": bam}
-    exec(snippet, scope)
+    for snippet in snippets:
+        exec(snippet, scope)
+    assert sorted(row["rna_status"] for row in scope["rows"]) == ["no_usable_reads", "passing"]
+    assert [f.sequence for f in scope["products"]] == [f.sequence for f in scope["fragments"]]
     assert sorted(row["status"] for row in scope["outcomes"]) == ["no_usable_reads", "passing"]
     assert len(scope["fragments"]) == 1

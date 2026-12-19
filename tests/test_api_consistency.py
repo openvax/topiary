@@ -2455,3 +2455,24 @@ def test_peptide_properties_paths_refuse_invalid_options_identically():
     for bad_peptide in (None, 123, ["SIINFEKL"], pd.DataFrame({"peptide": ["SIINFEKL"]})):
         with pytest.raises(TypeError, match="peptide must be a str"):
             peptide_properties(bad_peptide)
+
+
+def test_variant_report_preserves_prediction_and_fragment_selection(cancer_test_variants):
+    from mhctools import RandomBindingPredictor
+    from topiary import TopiaryPredictor, VariantReport, fragments_from_variants
+
+    predictor = TopiaryPredictor(
+        models=[RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])],
+    )
+    expected = predictor.predict_from_variants(cancer_test_variants)
+    predicted = VariantReport()
+    observed = predictor.predict_from_variants(cancer_test_variants, variant_report=predicted)
+    for column in ("fragment_id", "peptide", "peptide_offset", "mutation_start_in_peptide"):
+        assert expected[column].tolist() == observed[column].tolist()
+    translated = VariantReport()
+    fragments_from_variants(
+        cancer_test_variants, variant_report=translated,
+        padding_around_mutation=predictor.padding_around_mutation, epitope_lengths=[9],
+    )
+    assert list(predicted.rows()) == list(translated.rows())
+    assert {fid for row in predicted.rows() for fid in row["fragment_ids"]} == set(observed.fragment_id)

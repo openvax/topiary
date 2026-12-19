@@ -959,8 +959,11 @@ def describe_isovar_result(isovar_result):
     it must not silently become an accepted prediction input. Native read and
     fragment counts remain separate and are not independent-molecule counts.
     """
-    result = isovar_result
-    extracted = _extract_isovar_result(result)
+    return _describe_result(isovar_result, _extract_isovar_result(isovar_result))
+
+
+def _describe_result(result, extracted):
+    """Format fields already extracted for fragment selection."""
     variant = getattr(result, "variant", None)
     counts = {key: extracted[key] for key in _ISOVAR_COUNT_KEYS}
     passing = extracted["passes_all_filters"]
@@ -1443,6 +1446,7 @@ def fragments_from_effects(
     gene_expression=None,
     transcript_expression=None,
     all_isoforms: bool = False,
+    variant_report=None,
 ):
     """Fragments translated from reference, one per variant effect group (or per distinct isoform window).
 
@@ -1511,6 +1515,8 @@ def fragments_from_effects(
     # per-variant ghost effects on transcripts covered by a joint haplotype,
     # including silent, Unresolved, or Failure joint haplotypes.
     effects = effects.collapse_cis_haplotypes()
+    if variant_report is not None:
+        variant_report.record_effects(effects)
 
     effects = filter_silent_and_noncoding_effects(effects)
     if len(effects) == 0:
@@ -1672,6 +1678,8 @@ def fragments_from_effects(
         )
         for group in joint_groups.values():
             group_frags, members = _fragments_for_group(group)
+            if variant_report is not None:
+                variant_report.record_group(group, group_frags)
             fragments.extend(group_frags)
             if not all_isoforms and group_frags:
                 covered_variants.update(members)
@@ -1697,6 +1705,8 @@ def fragments_from_effects(
             )
             for group in groups.values():
                 group_frags, _members = _fragments_for_group(group)
+                if variant_report is not None:
+                    variant_report.record_group(group, group_frags)
                 fragments.extend(group_frags)
     return fragments
 
@@ -1711,6 +1721,7 @@ def fragments_from_ncorf_variants(
     transcript_expression=None,
     sample_name: Optional[str] = None,
     transcripts=None,
+    variant_report=None,
     **varcode_orf_kwargs,
 ) -> list[ProteinFragment]:
     """Build DNA-only :class:`~topiary.ProteinFragment` records for ncORF/uORF variants.
@@ -1789,6 +1800,7 @@ def fragments_from_ncorf_variants(
 
     fragments: list[ProteinFragment] = []
     for variant in variant_list:
+        before = len(fragments)
         annotations_list = predict_orf_effects(
             variant,
             catalog=resolved_catalog,
@@ -1909,6 +1921,8 @@ def fragments_from_ncorf_variants(
                         annotations=frag_annotations,
                     )
                 )
+        if variant_report is not None:
+            variant_report.record_fragments(variant, fragments[before:])
 
     if gene_expression is not None and not isinstance(gene_expression, dict):
         from .rna.proxy_expression import attach_expression_to_fragments
@@ -1954,6 +1968,7 @@ def fragments_from_variants(
     sv_genome=None,
     sv_options=None,
     library_counts=None,
+    variant_report=None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -2112,6 +2127,9 @@ def fragments_from_variants(
         ``rna_aligned_reads_per_million``, ``rna_aligned_fragments_per_million``
         (``N_aligned``), and ``rna_library_*`` provenance annotations.
         Requires *alignment_file*.
+    variant_report : topiary.VariantReport, optional
+        Fresh report to receive each input, including cases without a
+        translated product. Observes the same selection and fallback run.
     **isovar_kwargs
         Passed to ``run_isovar``, for example ``read_collector`` and
         ``filter_flags``. Creator options above are not passed here. Rejected when no
@@ -2179,6 +2197,10 @@ def fragments_from_variants(
 
     if normal_cram_reference is not None and normal_bam is None:
         raise ValueError("normal_cram_reference requires normal_bam.")
+    if variant_report is not None:
+        variants = variant_report.start(
+            variants, sample_name=sample_name, rna=alignment_file is not None,
+        )
     if alignment_file is None:
         rejected = sorted(
             set(isovar_kwargs)
@@ -2225,6 +2247,7 @@ def fragments_from_variants(
         out_fragments = fragments_from_effects(
             effects,
             padding_around_mutation,
+            variant_report=variant_report,
             gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
             all_isoforms=all_isoforms,
@@ -2234,6 +2257,7 @@ def fragments_from_variants(
                 fragments_from_ncorf_variants(
                     variants,
                     nc_orf_catalog,
+                    variant_report=variant_report,
                     padding_around_mutation=padding_around_mutation,
                     epitope_lengths=epitope_lengths,
                     gene_expression=gene_expr_dict,
@@ -2299,6 +2323,11 @@ def fragments_from_variants(
                 "Pass either germline or germline_variants, not both."
             )
         run_kwargs["germline_variants"] = germline
+    if variant_report is not None and sv_variants is not None:
+        sv_variants = variant_report.add_structural_inputs(
+            sv_variants, genome=sv_genome or (variants[0].genome if variants else None),
+            profile=sv_source_profile,
+        )
     if hasattr(variants, "partition_structural_variants"):
         small_variants, partitioned_svs = variants.partition_structural_variants()
         if len(partitioned_svs) > 0:
@@ -2355,6 +2384,9 @@ def fragments_from_variants(
     fallback_controls = {}
     for result in results:
         extracted = _extract_isovar_result(result)
+        before = len(fragments)
+        if variant_report is not None:
+            variant_report.record_rna(result, _describe_result(result, extracted))
         gene_expr = (
             gene_expr_dict.get(extracted["gene_id"])
             if gene_expr_dict else None
@@ -2435,6 +2467,8 @@ def fragments_from_variants(
                 nc_fragment.annotations.update(reconstruction_annotations)
                 fragments.append(nc_fragment)
                 emitted_any = True
+        if variant_report is not None:
+            variant_report.record_fragments(result.variant, fragments[before:])
         if not emitted_any:
             variant = getattr(result, "variant", None)
             unsupported.append(variant)
@@ -2453,6 +2487,7 @@ def fragments_from_variants(
         fallback = fragments_from_effects(
             fallback_effects,
             padding_around_mutation,
+            variant_report=variant_report,
             gene_expression=gene_expr_dict,
             transcript_expression=transcript_expression,
             all_isoforms=all_isoforms,
@@ -2533,7 +2568,7 @@ def _effects_for(
     )
 
     if isinstance(variants, (str, Path)):
-        variants = load_vcf(str(variants))
+        variants = load_vcf(str(variants), parse_structural_variants=True)
 
     annotator = (
         DNAEffectAnnotator(

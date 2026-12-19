@@ -5514,3 +5514,128 @@ def test_oncoref_antigen_filters_change_self_proteome_and_target_sources_togethe
     assert {f.gene_id for f in frags_male} == {kept_in_male}
     assert set(non_cta_all) == {f"P_{healthy_gene}"}
     assert set(non_cta_male) == {f"P_{healthy_gene}", f"P_{protected_in_male}"}
+
+
+def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
+    import json
+    from varcode import StructuralVariant, Variant, VariantCollection
+    from topiary import VariantReport
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    genome = variants[0].genome
+    deletion = StructuralVariant("1", 140, "DEL", 180, genome=genome)
+    unresolved = StructuralVariant("1", 130, "CPX", 161, genome=genome)
+    intergenic = Variant("1", 9, "A", "G", genome=genome)
+    mixed = VariantCollection([variants[0], deletion, unresolved, intergenic])
+    report = VariantReport()
+    fragments = fragments_from_variants(
+        mixed, alignment_file=str(bam), sample_name="tumor",
+        sv_options={"max_scanned_records": 1}, variant_report=report,
+    )
+    assert len(fragments) == 1
+    report.write(tmp_path / "variants.tsv.gz", exon_path=tmp_path / "exons.tsv")
+    rows = pd.read_csv(tmp_path / "variants.tsv.gz", sep="\t").set_index("variant_start")
+    assert rows["sample_name"].to_list() == ["tumor"] * 4
+    assert rows["rna_status"].to_dict() == {
+        9: "no_usable_reads", 130: "unresolved_geometry", 140: "unassessed", 158: "passing",
+    }
+    assert rows["fragment_count"].to_dict() == {9: 0, 130: 0, 140: 0, 158: 1}
+    assert json.loads(rows.at[158, "fragment_ids"]) == [fragments[0].fragment_id]
+    assert json.loads(rows.at[9, "rna_outcomes"])[0]["num_total_reads"] == 0
+    assert json.loads(rows.at[130, "rna_outcomes"]) == []
+    stopped, = json.loads(rows.at[140, "rna_outcomes"])
+    assert stopped["num_total_reads"] is None
+    assert stopped["sv_rna_budget_exceeded"] == "scanned_record_limit"
+    exons = pd.read_csv(tmp_path / "exons.tsv", sep="\t").set_index("input_index")
+    assert set(exons.index) == set(rows.loc[[130, 140, 158], "input_index"])
+    locus = exons.loc[rows.at[130, "input_index"]]
+    assert locus.locus_kind == "reported_span"
+    assert json.loads(locus.overlapping_exons) == ["ENSE00000000001"]
+
+    fallback = VariantReport()
+    products = fragments_from_variants(
+        mixed, alignment_file=str(bam), reference_fallback="always", variant_report=fallback,
+    )
+    by_start = {r["variant_start"]: r for r in fallback.rows()}
+    assert len(products) == 2
+    assert by_start[140]["fragment_count"] == 1
+    assert by_start[140]["rna_status"] == "no_usable_reads"
+    assert by_start[140]["dna_effects"] == {"FrameShift": 1}
+    assert by_start[130]["fragment_count"] == 0
+
+    separate = VariantReport()
+    fragments_from_variants(
+        variants, alignment_file=str(bam), sv_variants=[unresolved, deletion],
+        variant_report=separate,
+    )
+    assert [row["rna_status"] for row in separate.rows()] == [
+        "passing", "unresolved_geometry", "no_usable_reads",
+    ]
+
+
+def test_variant_report_cli_and_api_keep_untranslated_calls(tmp_path):
+    import json
+    from varcode import load_vcf
+    from topiary import VariantReport
+    from topiary.cli.script import main
+
+    vcf = tmp_path / "mixed.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##reference=GRCh37\n"
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "7\t140453136\tBRAF\tA\tT\t.\tPASS\t.\n"
+        "7\t140453140\tcomplex\tN\t<CPX>\t.\tPASS\tEND=140453154\n"
+    )
+    table = tmp_path / "report.tsv"
+    base = ["--genome", "GRCh37", "--vcf", str(vcf)]
+    assert main([*base, "--output-variants", str(table)]) == 0
+    rows = pd.read_csv(table, sep="\t")
+    assert rows.rna_status.to_list() == ["not_run", "not_run"]
+    assert rows.fragment_count.to_list() == [1, 0]
+    assert json.loads(rows.loc[1, "sources"])[0]["metadata"]["id"] == "complex"
+    assert json.loads(rows.loc[1, "dna_effects"])["Unresolved"] > 0
+    assert json.loads(rows.loc[1, "dna_reasons"])
+    report = VariantReport()
+    fragments = fragments_from_variants(
+        load_vcf(vcf, genome="GRCh37", parse_structural_variants=True), variant_report=report,
+    )
+    assert [row["fragment_ids"] for row in report.rows()] == rows.fragment_ids.map(json.loads).to_list()
+    assert fragments[0].effect == "p.V600E"
+
+    # A path and an explicitly parsed collection must translate the same SV.
+    deletion = tmp_path / "deletion.vcf"
+    deletion.write_text(vcf.read_text().split("7\t140453136")[0] +
+                        "7\t140453134\tdel\tN\t<DEL>\t50\tPASS\tEND=140453137\n")
+    from_path = fragments_from_variants(str(deletion))
+    from_collection = fragments_from_variants(load_vcf(deletion, parse_structural_variants=True))
+    assert len(from_path) == 1
+    assert from_path[0].sequence == from_collection[0].sequence
+    deletion.write_text(deletion.read_text() +
+                        "7\t140453134\tsecond\tN\t<DEL>\t50\tPASS\tEND=140453137\n")
+    with pytest.warns(UserWarning, match="Kept the first record"):
+        assert main(["--vcf", str(deletion), "--output-variants", str(table)]) == 0
+    repeated = pd.read_csv(table, sep="\t")
+    assert [json.loads(s)[0]["metadata"]["id"] for s in repeated.sources] == ["del", "second"]
+    assert repeated.fragment_ids.tolist() == [json.dumps([from_path[0].fragment_id])] * 2
+
+
+def test_variant_report_rejects_overwrites_and_dangling_options(tmp_path):
+    from topiary.cli.args import predict_epitopes_from_args, arg_parser
+    from topiary.cli.script import main
+
+    calls = tmp_path / "source.vcf"
+    calls.write_text("preserve")
+    with pytest.raises(SystemExit):
+        main(["--vcf", str(calls), "--output-variants", str(calls)])
+    assert calls.read_text() == "preserve"
+    with pytest.raises(ValueError, match="requires genomic"):
+        predict_epitopes_from_args(arg_parser.parse_args([
+            "--fasta", "unrelated.fa", "--output-variants", "report.tsv",
+        ]))
+    with pytest.raises(ValueError, match="requires --output-variants"):
+        predict_epitopes_from_args(arg_parser.parse_args([
+            "--vcf", str(calls), "--output-variant-exons", "exons.tsv",
+            "--output-fragments", "products.tsv",
+        ]))

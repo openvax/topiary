@@ -1555,7 +1555,7 @@ class TopiaryPredictor:
         return df.rename(columns={"source_sequence_name": "source_sequence"})
 
     def predict_from_mutation_effects(
-        self, effects, expression_data=None, *, all_isoforms: bool = False,
+        self, effects, expression_data=None, *, all_isoforms: bool = False, variant_report=None,
     ):
         """Given a Varcode.EffectCollection of predicted protein effects,
         return predicted epitopes around each mutation.
@@ -1590,6 +1590,7 @@ class TopiaryPredictor:
             self.padding_around_mutation,
             transcript_expression=effective_transcript_expr,
             all_isoforms=all_isoforms,
+            variant_report=variant_report,
         )
 
         if not fragments:
@@ -1623,6 +1624,7 @@ class TopiaryPredictor:
         annotate_noncanonical_coding: bool = False,
         cryptic_splice_policy=None,
         all_isoforms: bool = False,
+        variant_report=None,
     ):
         """
         Predict epitopes from a Variant collection, filtering options, and
@@ -1631,6 +1633,10 @@ class TopiaryPredictor:
         Parameters
         ----------
         variants : varcode.VariantCollection
+
+        variant_report : topiary.VariantReport, optional
+            Capture DNA effects and fragment IDs for every genomic input
+            before peptide scoring and filtering.
 
         expression_data : dict, optional
             From expression_data_from_args(). Keys: 'gene', 'transcript',
@@ -1677,6 +1683,8 @@ class TopiaryPredictor:
         """
         from .io_isovar import _effects_for
 
+        if variant_report is not None:
+            variants = variant_report.start(variants)
         effects = _effects_for(
             variants,
             raise_on_error=self.raise_on_error,
@@ -1694,6 +1702,7 @@ class TopiaryPredictor:
             effects=effects,
             expression_data=expression_data,
             all_isoforms=all_isoforms,
+            variant_report=variant_report,
         )
 
 

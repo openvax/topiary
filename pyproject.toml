@@ -35,7 +35,7 @@ dependencies = [
     "isovar>=2.10.0,<3",
     "pirlygenes>=6.4.10",
     "oncoref>=1.67.18",
-    "varcode>=15.2.1,<16",
+    "varcode>=15.4.0,<16",
     "serializable>=1.1.0,<2",
     "gtfparse>=3.4.4,<4.0.0",
     "mhcgnomes>=3.104.1",
@@ -50,6 +50,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    # The Panel integration test runs this optional MHCTools backend.
+    "pepsickle==0.1.3",
     "build",
     "twine",
     "ruff",

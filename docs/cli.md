@@ -347,6 +347,18 @@ topiary \
 Passing `--output-fragments PATH` without `--mhc-predictor` runs fragment construction and
 writes the TSV cleanly without invoking an MHC predictor.
 
+## Audit variant outcomes
+
+```bash
+topiary --vcf tumor.vcf --bam tumor.bam \
+  --output-variants variants.tsv.gz --output-fragments products.tsv \
+  --output-variant-exons exons.tsv.gz
+```
+
+The [variant report](sv-interest.md) includes inputs with no product.
+Omit `--bam` for DNA translation. Omit `--output-variant-exons` to skip
+detailed transcript annotation. These outputs can accompany MHC scoring.
+
 ## Variant context and nearest-self annotation
 
 For VCF variant inputs, Topiary forwards cis phasing, patient germline baselines,

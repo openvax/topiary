@@ -117,18 +117,22 @@ def format_actionable_error(error):
     return message
 
 
-def _cache_report_path(args):
-    """Keep the new sidecar from overwriting any input or prediction output."""
-    value = getattr(args, "cache_miss_report", None)
+def _report_path(args, field):
+    value = getattr(args, field, None)
+    flag = "--" + field.replace("_", "-")
     if value is None:
         return None
     if not value or value == "-":
-        raise CommandLineError("--cache-miss-report requires a JSON file path, not stdout")
+        kind = "JSON " if field == "cache_miss_report" else ""
+        raise CommandLineError(f"{flag} requires a {kind}file path, not stdout")
     path = Path(value).expanduser().resolve()
     for name, values in vars(args).items():
+        if name == field:
+            continue
         if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
                          "transcript_expression", "variant_expression", "output_html",
-                         "output_provenance", "output_fragments", "germline_vcf", "phase_vcf",
+                         "output_provenance", "output_fragments", "output_variants", "output_variant_exons",
+                         "cache_miss_report", "germline_vcf", "phase_vcf",
                          "bam", "cram_reference", "normal_bam", "normal_cram_reference",
                          "input_isovar", "external_input", "fusions",
                          "nc_orf_catalog")
@@ -142,11 +146,12 @@ def _cache_report_path(args):
             other = Path(item).expanduser()
             if other.is_file() or name in (
                 "output_csv", "output_html", "output_provenance", "output_fragments", "mhc_cache_directory",
+                "output_variants", "output_variant_exons", "cache_miss_report",
             ):
                 other = other.resolve()
                 if (path == other or (path.exists() and other.exists() and path.samefile(other))
                         or name == "mhc_cache_directory" and other in path.parents):
-                    raise CommandLineError("--cache-miss-report must differ from inputs, cache directories and outputs")
+                    raise CommandLineError(f"{flag} must differ from inputs, cache directories and outputs")
     return path
 
 
@@ -161,6 +166,8 @@ def _check_paths_before_predicting(args):
         ("--output-html", args.output_html),
         ("--output-provenance", getattr(args, "output_provenance", None)),
         ("--output-fragments", getattr(args, "output_fragments", None)),
+        ("--output-variants", getattr(args, "output_variants", None)),
+        ("--output-variant-exons", getattr(args, "output_variant_exons", None)),
     ):
         if not value or value == "-":
             continue
@@ -199,7 +206,9 @@ def main(args_list=None):
         return 0
     cache_misses = []
     try:
-        report_path = _cache_report_path(args)
+        report_path = _report_path(args, "cache_miss_report")
+        for name in ("output_variants", "output_variant_exons"):
+            _report_path(args, name)
         _check_paths_before_predicting(args)
         # Predictor and input-reader progress belongs with diagnostics; stdout
         # is reserved for the result table, including parseable CSV pipelines.
@@ -232,7 +241,7 @@ def main(args_list=None):
         _exit_with_error(format_actionable_error(e))
 
     fragments_only = (
-        bool(getattr(args, "output_fragments", None))
+        bool(getattr(args, "output_fragments", None) or getattr(args, "output_variants", None))
         and not cached_predictor_in_use(args)
         and not getattr(args, "mhc_predictor", None)
         and not getattr(args, "input_external", None)
