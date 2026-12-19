@@ -1098,9 +1098,18 @@ def predict_epitopes_from_args(args):
     cache_misses: list[Any] = []
     report_cache_misses = bool(getattr(args, "cache_miss_report", None))
     reference_options = None
+    variant_report = None
+    variants = None
 
     def finish(df):
         df = _apply_exclusion(df, args, reference_options=reference_options)
+        if variant_report is not None:
+            variant_report.retain_source_records(
+                vcf=args.vcf, maf=args.maf,
+                genome=variants[0].genome if variants else args.genome,
+                only_passing=not args.include_filtered,
+            )
+            variant_report.write(args.output_variants, exon_path=args.output_variant_exons)
         if report_cache_misses:
             df.attrs["topiary_cache_misses"] = cache_misses
         return df
@@ -1114,6 +1123,14 @@ def predict_epitopes_from_args(args):
     validate_cta_options(args)
     validate_target_space_args(args)
     unified_mode = uses_unified_target_pipeline(args)
+    if getattr(args, "output_variants", None):
+        from ..variant_report import VariantReport
+
+        variant_report = VariantReport(sample_name=getattr(args, "sample_name", None))
+        # Observe the original prediction path, including expression-based
+        # transcript selection. Only a standalone export needs a new route.
+        if not cached_predictor_in_use(args) and not getattr(args, "mhc_predictor", None):
+            unified_mode = True
     direct_input, is_peptides = (
         (None, None)
         if (getattr(args, "input_isovar", None) or getattr(args, "external_input", None)
@@ -1122,7 +1139,6 @@ def predict_epitopes_from_args(args):
         else _get_direct_input(args)
     )
     protein_change_effects = None
-    variants = None
     expr_data = None
     if direct_input is None and not has_target_space_input(args) and not (unified_mode and getattr(args, "cta", False)):
         _require_variant_input(args)
@@ -1206,12 +1222,10 @@ def predict_epitopes_from_args(args):
             cache_miss_handler=cache_misses.append if report_cache_misses else None,
         )
 
+    variant_ctx = _build_variant_context(args, variants) if variants is not None else {}
+    if variant_report is not None:
+        variant_ctx["variant_report"] = variant_report
     if unified_mode:
-        variant_ctx = (
-            _build_variant_context(args, variants)
-            if variants is not None
-            else None
-        )
         df = run_unified_target_pipeline(
             args,
             predictor=predictor,
@@ -1244,7 +1258,6 @@ def predict_epitopes_from_args(args):
     if getattr(args, "all_isoforms", False):
         shared["all_isoforms"] = True
     if variants is not None:
-        variant_ctx = _build_variant_context(args, variants)
         df = predictor.predict_from_variants(
             variants=variants,
             additional_effects=protein_change_effects,

@@ -1,0 +1,324 @@
+"""Audit genomic inputs independently of translation and peptide scoring."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import csv
+import gzip
+import json
+from pathlib import Path
+from typing import Any
+
+from .protein_fragment import format_variant_label, variant_coordinate_annotations
+from .serialization import normalize_python_types
+
+
+def variant_call_record(variant, collection=None):
+    """Describe an input allele without losing its original representation.
+
+    Parameters
+    ----------
+    variant : varcode.Variant
+        A small or structural variant.
+    collection : varcode.VariantCollection, optional
+        Source of record IDs, ALT indices, genotype and caller metadata.
+
+    Returns
+    -------
+    dict
+        Original and trimmed coordinates, structural geometry when supplied,
+        and separate source observations.
+    """
+    sources = []
+    for source, records in getattr(collection, "source_to_metadata_dict", {}).items():
+        metadata = records.get(variant)
+        if metadata is not None:
+            sources.append(dict(source=str(source), metadata=normalize_python_types(metadata)))
+    return dict(
+        variant=format_variant_label(variant),
+        **variant_coordinate_annotations(variant),
+        variant_original_contig=variant.original_contig,
+        variant_end=variant.end,
+        sv_type=getattr(variant, "sv_type", None),
+        mate_contig=getattr(variant, "mate_contig", None),
+        mate_start=getattr(variant, "mate_start", None),
+        mate_orientation=getattr(variant, "mate_orientation", None),
+        alt_assembly=getattr(variant, "alt_assembly", None),
+        ci_start=getattr(variant, "ci_start", None),
+        ci_end=getattr(variant, "ci_end", None),
+        sources=sources,
+    )
+
+
+def _members(effect):
+    """Trace a joint haplotype or collapsed substitution to its input calls."""
+    variants = getattr(effect, "variants", None) or (effect.variant,)
+    return tuple(
+        source for variant in variants if variant is not None
+        for source in (getattr(variant, "source_variants", None) or (variant,))
+    )
+
+
+def _write_table(path, rows, columns):
+    path = Path(path).expanduser()
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "wt", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                key: json.dumps(value, separators=(",", ":"), allow_nan=False)
+                if isinstance(value, (dict, list, tuple)) else value
+                for key, value in row.items()
+            })
+
+
+class VariantReport:
+    """Collect one run's variant outcomes without retaining protein or effect objects.
+
+    Pass a fresh report as ``variant_report`` to ``fragments_from_variants`` or
+    ``TopiaryPredictor.predict_from_variants``. Inspect ``rows()`` after the call.
+    Only ``exon_rows()`` requests detailed exon annotation.
+
+    Parameters
+    ----------
+    sample_name : str, optional
+        Sample label for the run. Must agree with any label on the fragments.
+    """
+
+    columns = (
+        "input_index", "sample_name", "variant", "variant_reference_name",
+        "variant_contig", "variant_start", "variant_end", "variant_ref", "variant_alt",
+        "variant_original_contig", "variant_original_start", "variant_original_ref", "variant_original_alt",
+        "sv_type", "mate_contig", "mate_start", "mate_orientation", "alt_assembly",
+        "ci_start", "ci_end", "sources", "dna_effects", "dna_reasons",
+        "rna_status", "rna_outcomes", "fragment_count", "fragment_ids", "fragment_sources",
+    )
+    exon_columns = (
+        "input_index", "sample_name", "transcript_id", "gene_id", "contig", "strand",
+        "start", "end", "locus_kind", "upstream_exon", "downstream_exon",
+        "overlapping_exons", "exonic_intervals", "intronic_intervals", "distance_to_nearest_exon",
+    )
+
+    def __init__(self, sample_name=None):
+        self.sample_name = sample_name
+        self._inputs: list[tuple[Any, Any]] | None = None
+        self._rna_requested = False
+        self._effects = defaultdict(Counter)
+        self._reasons = defaultdict(set)
+        self._rna = defaultdict(list)
+        self._products = defaultdict(dict)
+
+    def start(self, variants, *, sample_name=None, rna=False):
+        """Register inputs before selection and return a reusable variant iterable."""
+        from varcode import load_vcf
+
+        if self._inputs is not None:
+            raise ValueError("Use a fresh VariantReport for each run.")
+        if sample_name is not None:
+            if self.sample_name is not None and self.sample_name != sample_name:
+                raise ValueError("Variant report and fragment sample names disagree.")
+            self.sample_name = sample_name
+        vcf_path = variants if isinstance(variants, (str, Path)) else None
+        if vcf_path is not None:
+            variants = load_vcf(str(vcf_path), parse_structural_variants=True)
+        elif variants is None:
+            variants = ()
+        elif not hasattr(variants, "source_to_metadata_dict"):
+            variants = tuple(variants)
+        self._inputs = [(v, variants) for v in variants]
+        self._rna_requested = rna
+        if vcf_path is not None:
+            self.retain_source_records(vcf=[vcf_path])
+        return variants
+
+    def retain_source_records(self, *, vcf=(), maf=(), genome=None, only_passing=True):
+        """Expand the CLI's union back to the contributing source records.
+
+        Parameters
+        ----------
+        vcf, maf : iterable of paths
+            Original call files. Varcode loads them with duplicate retention.
+            Each source allele points to the same evaluated variant as in
+            the ordinary CLI union, so repeated records never repeat scoring.
+        genome : optional
+            Same reference as the input VCF reader.
+        only_passing : bool
+            Apply the same VCF filter as input loading.
+        """
+        from varcode import load_maf, load_vcf
+
+        if self._inputs is None:
+            raise ValueError("Register genomic variants first.")
+        by_call = defaultdict(list)
+        for path in vcf:
+            calls = load_vcf(
+                path, genome=genome, parse_structural_variants=True,
+                only_passing=only_passing, distinct=False,
+            )
+            for v in calls:
+                by_call[v].append((v, calls))
+        for path in maf:
+            calls = load_maf(path, distinct=False)
+            for v in calls:
+                by_call[v].append((v, calls))
+        self._inputs = [
+            record for v, source in self._inputs
+            for record in by_call.get(v, [(v, source)])
+        ]
+
+    def add_structural_inputs(self, inputs, *, genome, profile):
+        """Capture original nominations before Isovar skips unresolved geometry."""
+        from isovar import SVSourceRecord, load_sv_source_records, read_sv_source
+        from isovar.file_identity import file_sha256
+        from varcode import ContigResolver, StructuralVariant
+
+        if self._inputs is None:
+            raise ValueError("Register genomic variants first.")
+        if isinstance(inputs, (str, Path, SVSourceRecord, StructuralVariant)):
+            inputs = [inputs]
+        elif not hasattr(inputs, "source_to_metadata_dict"):
+            inputs = tuple(inputs)
+        resolver = None
+        for item in inputs:
+            if isinstance(item, (str, Path)):
+                if genome is None:
+                    raise ValueError("SV file input requires an annotation genome.")
+                records = read_sv_source(
+                    item, sha256=file_sha256(item), profile=profile,
+                    reference_name=getattr(genome, "reference_name", genome),
+                )
+                # Isovar can recover standard INS/TRA/CNV geometry from
+                # INFO even when the strict source reader leaves it unset.
+                recovered = {}
+                if profile == "standard" and any(r.variant is None for r in records):
+                    resolved, genome = load_sv_source_records(item, genome=genome)
+                    recovered = {r.line_number: r for r in resolved}
+            elif isinstance(item, SVSourceRecord):
+                records, recovered = (item,), {}
+            else:
+                self._inputs.append((item, inputs))
+                continue
+            for original in records:
+                record = recovered.get(original.line_number, original)
+                variant = record.variant
+                if variant is not None and hasattr(genome, "contigs"):
+                    if resolver is None:
+                        resolver = ContigResolver(genome.contigs(), reference_name=genome.reference_name)
+                    variant = record.for_annotation(genome, resolver)
+                self._inputs.append((variant, original))
+        return inputs
+
+    def record_effects(self, effects):
+        """Count DNA annotations before silent and noncoding effects are excluded."""
+        for effect in effects:
+            for variant in _members(effect):
+                self._effects[variant][type(effect).__name__] += 1
+                reason = getattr(effect, "reason", None) or getattr(effect, "error", None)
+                if reason:
+                    self._reasons[variant].add(str(reason))
+
+    def record_fragments(self, variant, fragments):
+        """Link emitted fragment IDs to an input allele without pooling support."""
+        for fragment in fragments:
+            self._products[variant][fragment.fragment_id] = fragment.source_type
+
+    def record_group(self, group, fragments):
+        """Link each component of a phased effect to the same emitted products."""
+        for variant in {v for effect in group for v in _members(effect)}:
+            self.record_fragments(variant, fragments)
+
+    def record_rna(self, result, outcome):
+        """Keep the complete Isovar outcome, including failed filters and controls."""
+        self._rna[result.variant].append(outcome)
+        # The predicted DNA effect is already in the RNA outcome. Keep it
+        # separate from the full set of effects evaluated during fallback.
+
+    def rows(self):
+        """Yield input outcomes in order, including calls with no fragment.
+
+        Returns
+        -------
+        iterator of dict
+            The one-based input index links exon details within a run. RNA
+            outcomes retain individual filters and counts, even for rejected
+            proteins. Fragment IDs join to the optional fragment export.
+        """
+        if self._inputs is None:
+            raise ValueError("Supply this report to a variant workflow first.")
+        for index, (variant, collection) in enumerate(self._inputs, 1):
+            call = variant_call_record(variant, collection) if variant is not None else {"sources": []}
+            if hasattr(collection, "record_id"):
+                call["sources"].append(collection.to_dict())
+            outcomes = self._rna.get(variant, [])
+            statuses = {r["status"] for r in outcomes}
+            status = "missing_result" if self._rna_requested else "not_run"
+            if statuses:
+                status = next(iter(statuses)) if len(statuses) == 1 else "multiple"
+            if not outcomes and self._rna_requested:
+                if variant is None:
+                    status = "unresolved_source"
+                elif getattr(variant, "is_structural", False):
+                    from isovar.sv_source_preparation import resolve_sv_adjacencies
+
+                    info = next((s["metadata"]["info"] for s in call["sources"]
+                                 if s.get("metadata", {}).get("info")), None)
+                    if not resolve_sv_adjacencies(variant, vcf_info=info).is_actionable:
+                        status = "unresolved_geometry"
+            products = self._products.get(variant, {})
+            yield dict(
+                input_index=index, sample_name=self.sample_name, **call,
+                dna_effects=dict(self._effects.get(variant, {})),
+                dna_reasons=sorted(self._reasons.get(variant, ())),
+                rna_status=status, rna_outcomes=outcomes,
+                fragment_count=len(products), fragment_ids=list(products),
+                fragment_sources=list(products.values()),
+            )
+
+    def exon_rows(self):
+        """Yield Varcode reference geometry for one input at a time.
+
+        Returns
+        -------
+        iterator of dict
+            Zero or more transcript loci per input. Exon order follows
+            transcription. Coordinates are one-based and inclusive. A
+            reported interval or breakend does not assert an adjacency.
+        """
+        if self._inputs is None:
+            raise ValueError("Supply this report to a variant workflow first.")
+        for index, (variant, _) in enumerate(self._inputs, 1):
+            if variant is None:
+                continue
+            for locus in variant.exon_contexts():
+                tx = locus.transcript
+                yield dict(
+                    input_index=index, sample_name=self.sample_name,
+                    transcript_id=tx.id, gene_id=tx.gene_id, contig=tx.contig, strand=tx.strand,
+                    start=locus.start, end=locus.end, locus_kind=locus.locus_kind,
+                    upstream_exon=getattr(locus.upstream_exon, "id", None),
+                    downstream_exon=getattr(locus.downstream_exon, "id", None),
+                    overlapping_exons=[exon.id for exon in locus.overlapping_exons],
+                    exonic_intervals=locus.exonic_intervals, intronic_intervals=locus.intronic_intervals,
+                    distance_to_nearest_exon=locus.distance_to_nearest_exon,
+                )
+
+    def write(self, path, *, exon_path=None):
+        """Stream a tab-separated report with nested values encoded as JSON.
+
+        Parameters
+        ----------
+        path : str or Path
+            Variant table. A .gz suffix selects gzip compression.
+        exon_path : str or Path, optional
+            Separate transcript-locus table. Omit to skip exon annotation.
+        """
+        if self._inputs is None:
+            raise ValueError("Supply this report to a variant workflow first.")
+        if exon_path is not None:
+            a, b = (Path(p).expanduser().resolve() for p in (path, exon_path))
+            if a == b or (a.exists() and b.exists() and a.samefile(b)):
+                raise ValueError("Variant and exon outputs require different paths.")
+        _write_table(path, self.rows(), self.columns)
+        if exon_path is not None:
+            _write_table(exon_path, self.exon_rows(), self.exon_columns)

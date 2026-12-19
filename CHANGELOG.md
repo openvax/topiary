@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.24.0
+
+- Add `VariantReport` and `--output-variants` for small and structural variants. Retain untranslated calls and link actual products to their inputs. Request detailed reference geometry separately with `--output-variant-exons` (Varcode 15.4.0).
+- Read structural variants when a VCF path is passed to Python reference translation, matching collection and CLI inputs (#763).
+
 ## 6.23.1
 
 - Preserve Isovar's `unassessed` status, stopping reason and scan budget for interrupted structural variant searches. Keep placeholder counts missing and report measured zeros for completed scans (#760).

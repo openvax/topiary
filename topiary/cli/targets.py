@@ -138,6 +138,15 @@ def add_target_space_args(arg_parser):
         ),
     )
     group.add_argument(
+        "--output-variants",
+        help="Write one outcome per genomic input to TSV[.gz], including untranslated calls. "
+             "Can run without an MHC predictor.",
+    )
+    group.add_argument(
+        "--output-variant-exons",
+        help="Write reference exon contexts to a separate TSV[.gz]. Requires --output-variants.",
+    )
+    group.add_argument(
         "--output-fragments",
         default=None,
         help="Write constructed ProteinFragment records to this TSV path (can run standalone without --mhc-predictor).",
@@ -177,13 +186,18 @@ def mhc_source_optional(args) -> bool:
         if policy in ("augment", "rescore"):
             return False
         return True
-    if getattr(args, "output_fragments", None):
+    if getattr(args, "output_fragments", None) or getattr(args, "output_variants", None):
         return True
     return False
 
 
 def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
+    if getattr(args, "output_variant_exons", None) and not getattr(args, "output_variants", None):
+        raise ValueError("--output-variant-exons requires --output-variants.")
+    if getattr(args, "output_variants", None):
+        if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
+            raise ValueError("--output-variants requires genomic variants.")
     if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
         raise ValueError("--isovar-kinds requires --input-isovar.")
     if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):

@@ -186,11 +186,18 @@ def test_normal_rna_keeps_per_locus_counts_when_fallback_merges_cis_snvs(synthet
         with pysam.AlignmentFile(empty, "wb", template=source):
             pass
     pysam.index(str(empty))
+    from topiary import VariantReport
+
+    report = VariantReport()
     fragment, = fragments_from_variants(
-        calls, alignment_file=empty, normal_bam=fx["bam_path"],
+        calls, alignment_file=empty, normal_bam=fx["bam_path"], variant_report=report,
         phase_resolver=VCFPhaseResolver(calls, sample="TUMOR"), reference_fallback="always",
     )
     assert fragment.effect == "p.A7I"
+    first, second = report.rows()
+    assert first["fragment_ids"] == second["fragment_ids"] == [fragment.fragment_id]
+    assert first["rna_outcomes"][0]["num_normal_ref_reads"] == 4
+    assert second["rna_outcomes"][0]["num_normal_alt_reads"] == 4
     assert "num_normal_alt_reads" not in fragment.annotations
     controls = fragment.annotations["normal_rna_by_variant"]
     assert controls[calls[0].short_description]["num_normal_ref_reads"] == 4

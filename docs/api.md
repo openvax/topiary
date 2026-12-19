@@ -48,6 +48,16 @@ filters, not clinical suitability. Acquisition failures are not biological
 results. See [the all-variant audit](https://github.com/openvax/topiary/blob/master/tests/data/osteosarc_audits/osteosarc-variant-outcomes.md)
 in `tests/data/osteosarc_audits/`.
 
+### Variant outcomes
+
+Pass a fresh `VariantReport()` as `variant_report=` to
+`fragments_from_variants` or `TopiaryPredictor.predict_from_variants`.
+Iterate `report.rows()` for call-level outcomes and `report.exon_rows()`
+for reference annotation. `report.write(path, exon_path=None)` streams
+either table as TSV, optionally gzip compressed. See the
+[variant reporting guide](sv-interest.md). `variant_call_record(variant, collection)`
+returns the original and trimmed coordinates and available source metadata.
+
 ### Matched-normal RNA
 
 `fragments_from_variants(variants, alignment_file=tumor, normal_bam=control)`
