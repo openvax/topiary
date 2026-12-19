@@ -2145,12 +2145,41 @@ def test_mutation_flanks_match_whole_protein_and_replay(cancer_test_effects, tmp
     pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
                                   replay[cols].sort_values(cols).reset_index(drop=True))
 
-    # An implicit Panel uses the first configured step's scan lengths.
+    # Nesting a configured scanner must preserve lengths and true input context.
     from mhctools import Panel
-    panel = TopiaryPredictor(models=Panel([model]), only_novel_epitopes=True)
-    combined = panel.predict_from_mutation_effects(cancer_test_effects)
-    pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
-                                  combined[cols].sort_values(cols).reset_index(drop=True))
+    for scanner in (Panel([model]), Panel([Panel([model])])):
+        panel = TopiaryPredictor(models=scanner, only_novel_epitopes=True)
+        combined = panel.predict_from_mutation_effects(cancer_test_effects)
+        pd.testing.assert_frame_equal(rows[cols].sort_values(cols).reset_index(drop=True),
+                                      combined[cols].sort_values(cols).reset_index(drop=True))
+
+
+def test_whole_protein_panel_retains_reference_without_adding_candidates(cancer_test_effects):
+    from mhctools import ITCellCleavage, Panel
+    from topiary import fragments_from_effects
+
+    model = ITCellCleavage("S").as_peptide_predictor(scoring="cterm_minus_max_internal")
+    panel = Panel([model], default_peptide_lengths=[9])
+    predictor = TopiaryPredictor(models=panel)
+    fragments = fragments_from_effects(cancer_test_effects, predictor.padding_around_mutation)
+    assert sorted(len(f.sequence) for f in fragments) == [393, 766]
+    rows = predictor.predict_from_mutation_effects(cancer_test_effects)
+    assert len(rows) == 18 and rows.overlaps_target.all()
+    for fragment in fragments:
+        expected = model.predict_proteins_dataframe({fragment.fragment_id: fragment.sequence},
+                                                    peptide_lengths=[9]).set_index("offset")
+        actual = rows[rows.fragment_id == fragment.fragment_id].set_index("peptide_offset")
+        assert len(actual) == 9
+        assert actual.peptide.tolist() == expected.loc[actual.index].peptide.tolist()
+        np.testing.assert_allclose(
+            actual.score.to_numpy(dtype=float),
+            expected.loc[actual.index].score.to_numpy(dtype=float),
+            equal_nan=False,
+        )
+
+    clipped = TopiaryPredictor(models=panel, padding_around_mutation=8)
+    short = fragments_from_effects(cancer_test_effects, clipped.padding_around_mutation)
+    assert [len(f.sequence) for f in short] == [17, 17]
 
 
 def test_mhcflurry_batches_variants_and_restores_each_occurrence():

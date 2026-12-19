@@ -63,6 +63,7 @@ jobs:
       # The cache below is only useful if it names the directory pyensembl
       # actually writes to, and "~/.pyensembl" was not it.
       PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
+      ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
       # Tests read Sid alignments from the shared openvax-v1 test data.
       OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
     strategy:
@@ -187,6 +188,21 @@ jobs:
           # Exercise both runtime references, including their protein data,
           # after cache hits and new installs.
           python scripts/check_default_ensembl.py
+      # Exercise real downloads on a clean runner. Snapshot just the pinned
+      # wheel inputs before pytest populates any other OncoRef caches.
+      - name: Download and verify the OncoRef wheel references
+        if: matrix.python-version == '3.12'
+        run: python tests/check_oncoref_references.py --fetch
+      - name: Save verified OncoRef references for the installed wheel
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v7
+        with:
+          name: oncoref-test-references
+          path: ${{ env.ONCOREF_CACHE_DIR }}/sources
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
       - name: Test with pytest
         env:
           # Cap CI workers at 2 across all Python legs (4 workers OOMs 14 GB runners on 3.11).
@@ -282,6 +298,8 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
+      ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
+      ONCOREF_OFFLINE: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -291,6 +309,10 @@ jobs:
         with:
           name: ensembl-test-references
           path: ${{ env.PYENSEMBL_CACHE_DIR }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: oncoref-test-references
+          path: ${{ env.ONCOREF_CACHE_DIR }}/sources
       - name: Install the normal wheel
         run: |
           python -m pip install build
@@ -304,6 +326,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/topiary-wheel-check"
           cp -R tests scripts pyproject.toml "$RUNNER_TEMP/topiary-wheel-check/"
           cd "$RUNNER_TEMP/topiary-wheel-check"
+          python tests/check_oncoref_references.py
           python -c "from pathlib import Path; import topiary; assert 'site-packages' in topiary.__file__, topiary.__file__; assert (Path(topiary.__file__).parent / 'py.typed').is_file()"
           python -m pytest -q --strict-markers \
             tests/test_sources.py \

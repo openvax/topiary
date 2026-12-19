@@ -16,6 +16,25 @@ from topiary.sources import (
 )
 
 
+def test_wheel_preflight_rejects_missing_and_corrupt_references(tmp_path, monkeypatch):
+    from oncoref import reference_data
+    from .check_oncoref_references import check_references
+
+    monkeypatch.delenv("CANCERDATA_DATA_DIR", raising=False)
+    monkeypatch.setenv("ONCOREF_CACHE_DIR", str(tmp_path))
+    name = "dog-target-selection"
+    with pytest.raises(reference_data.ReferenceDataError, match=name):
+        check_references()
+
+    # A restored artifact can be the right length with the wrong content.
+    path = reference_data.local_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as stream:
+        stream.truncate(reference_data.preflight(name)["bytes"])
+    with pytest.raises(RuntimeError, match=name):
+        check_references()
+
+
 def test_sequences_from_gene_names():
     seqs = sequences_from_gene_names(["BRAF", "TP53"])
     assert len(seqs) == 2
