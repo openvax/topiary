@@ -40,7 +40,10 @@ offsets even when RNA assembly resolved a local interval. The shorter
 `mutation_start` / `mutation_end` names remain compatibility aliases for the
 RNA-local interval. Missing counts stay null. Status is `passing`, `filtered`,
 `filter_status_unavailable`, `no_usable_reads`, `no_alt_reads`,
-`no_predicted_coding_change` or `no_protein_sequence`. This reports recorded
+`no_predicted_coding_change`, `no_protein_sequence` or `unassessed`.
+For [structural variants](sv-interest.md), `sv_rna_budget_exceeded` gives
+the stop reason and `sv_rna_budget` records scan work and limits. An
+interrupted scan leaves RNA counts null. This reports recorded
 filters, not clinical suitability. Acquisition failures are not biological
 results. See [the all-variant audit](https://github.com/openvax/topiary/blob/master/tests/data/osteosarc_audits/osteosarc-variant-outcomes.md)
 in `tests/data/osteosarc_audits/`.

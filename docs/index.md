@@ -120,7 +120,7 @@ TPRVTGGGAM             antigen_processing       NaN 0.300611              NaN
 | Attach RNA expression, peptide properties, or cleavage maps | [RNA Expression](expression.md), [Peptide Properties](properties.md), and [Cleavage Evidence](cleavage.md) |
 | Filter or score cross-reactivity against self proteomes | [Cross-reactivity](self_proteome.md) |
 | Read pVACseq, LENS, or Exacto outputs and combine sources | [Reading pVACseq](pvacseq.md), [Reading Exacto](exacto.md), and [Combining Sources](combined-sources.md) |
-| Inspect structural-variant evidence reports | [SV Evidence Reports](sv-interest.md) |
+| Inspect RNA reconstruction outcomes | [Structural variant evidence](sv-interest.md) |
 
 ## Start here
 

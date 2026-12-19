@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.23.1
+
+- Preserve Isovar's `unassessed` status, stopping reason and scan budget for interrupted structural variant searches. Keep placeholder counts missing and report measured zeros for completed scans (#760).
+- Replace the retired structural variant report commands with a tested example using the shared variant workflow (#761).
+
 ## 6.23.0
 
 - Pass somatic calls to Varcode for germline VCF scope and exact overlap handling in reference and RNA workflows. The default now uses Varcode's 10,000 bp window. Use `--germline-window-bp all` for the previous whole-file scope (#752).

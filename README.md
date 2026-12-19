@@ -161,7 +161,7 @@ In reading order:
 Other guides cover [RNA expression](https://openvax.github.io/topiary/expression/),
 [peptide properties](https://openvax.github.io/topiary/properties/),
 [cross-reactivity](https://openvax.github.io/topiary/self_proteome/),
-[structural-variant evidence reports](https://openvax.github.io/topiary/sv-interest/),
+[structural variant evidence](https://openvax.github.io/topiary/sv-interest/),
 reading [pVACseq](https://openvax.github.io/topiary/pvacseq/), LENS and
 [Exacto](https://openvax.github.io/topiary/exacto/) reports, and
 [combining those sources](https://openvax.github.io/topiary/combined-sources/)
