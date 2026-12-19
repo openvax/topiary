@@ -1,9 +1,10 @@
 # Command-line interface
 
-The `topiary` command runs the whole pipeline: read an antigen source, call one
-or more MHC predictors, filter and rank the predictions, write a table. Every
-run needs an input, a predictor (or a [cache](cached.md)) and, for allele-specific
-models, a list of alleles.
+The `topiary` command reads an antigen source, runs MHC predictors, filters
+and ranks predictions, and writes a table. For prediction, specify a model
+or a [cache](cached.md) and any alleles the model requires. You can also
+[audit variants](#audit-variant-outcomes) and export protein fragments
+without scoring peptides.
 
 ```bash
 topiary \
