@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.26.1
+
+- Matched-normal DNA comparisons apply a repeated edit once per phased chromosome copy and retain each supporting VCF record. Tumor report rows use their own genotypes even when calls repeat (#777).
+
 ## 6.26.0
 
 - **Report migration (#774).** In `VariantReport.rows()` and `--output-variants`, replace filters on `rna_status == "unresolved_geometry"` with `rna_status == "no_reconstruction_target"`. Accept both values when reading mixed versions. The label means Isovar had no target for RNA reconstruction. Read counts and assessment rules are unchanged.

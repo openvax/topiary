@@ -144,7 +144,7 @@ class VariantReport:
             self.retain_source_records(vcf=[vcf_path])
         return variants
 
-    def retain_source_records(self, *, vcf=(), maf=(), genome=None, only_passing=True):
+    def retain_source_records(self, *, vcf=(), maf=(), genome=None, only_passing=True, phase_sample=None):
         """Expand the CLI's union back to the contributing source records.
 
         Parameters
@@ -157,19 +157,30 @@ class VariantReport:
             Same reference as the input VCF reader.
         only_passing : bool
             Apply the same VCF filter as input loading.
+        phase_sample : str, optional
+            Resolve tumor phase from the original VCF records for matched-normal
+            comparison. Omit when using a separate source of phase evidence.
         """
-        from varcode import load_maf, load_vcf
+        from varcode import load_maf, load_vcf, VCFPhaseResolver
 
         if self._inputs is None:
             raise ValueError("Register genomic variants first.")
         by_call = defaultdict(list)
+        vcf_calls = []
         for path in vcf:
             calls = load_vcf(
                 path, genome=genome, parse_structural_variants=True,
                 only_passing=only_passing, distinct=False,
             )
+            vcf_calls.append(calls)
             for v in calls:
                 by_call[v].append((v, calls))
+        if self.normal_dna is not None and phase_sample and any(len(rows) > 1 for rows in by_call.values()):
+            # The prediction union keeps only the first genotype for a
+            # repeated allele. The report needs each record's own genotype.
+            first, *others = vcf_calls
+            phased = first.union(*others) if others else first
+            self._phase_resolver = VCFPhaseResolver(phased, sample=phase_sample)
         for path in maf:
             calls = load_maf(path, distinct=False)
             for v in calls:
@@ -267,8 +278,9 @@ class VariantReport:
 
         tumor = defaultdict(list)
         if self.normal_dna is not None:
-            for v in dict.fromkeys(v for v, _ in self._inputs if v is not None):
-                tumor[v.contig].append(v)
+            for v, _ in self._inputs:
+                if v is not None:
+                    tumor[v.contig].append(v)
             for calls in tumor.values():
                 calls.sort(key=lambda v: v.start)
         for index, (variant, collection) in enumerate(self._inputs, 1):

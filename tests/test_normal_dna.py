@@ -71,6 +71,32 @@ def test_no_call_does_not_confirm_shared_sequence(tmp_path):
     assert [call["sources"][0]["metadata"]["id"] for call in result["calls"]] == ["ref", "missing"]
 
 
+def test_repeated_normal_edit_only_uses_records_on_the_supported_copy(tmp_path):
+    path = _write_vcf(tmp_path / "normal.vcf", [
+        "1\t2\tref\tC\tT\t.\tPASS\t.\tGT:PS\t0|0:2",
+        "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
+        "1\t2\ta2\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
+        "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
+    ], sample="N")
+    normal = GermlineContext.from_germline_vcf(path, genome=81, distinct=False)
+    result = compare_normal_dna(allele(2, "CG", "TA"), normal, sequence_provider=reference("ACGT"))
+    assert result["status"] == "equivalent"
+    assert [call["sources"][0]["metadata"]["id"] for call in result["calls"]] == ["ref", "a", "a2", "b"]
+    assert [c["normal_indices"] for c in result["comparisons"] if c["status"] == "equivalent"] == [[1, 2, 3]]
+
+
+def test_repeated_normalized_edit_still_checks_each_original_reference(tmp_path):
+    path = _write_vcf(tmp_path / "normal.vcf", [
+        "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
+        "1\t2\tbad\tCA\tTA\t.\tPASS\t.\tGT:PS\t0|1:2",
+        "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
+    ], sample="N")
+    normal = GermlineContext.from_germline_vcf(path, genome=81, distinct=False)
+    result = compare_normal_dna(allele(2, "CG", "TA"), normal, sequence_provider=reference("ACGT"))
+    assert result["status"] == "unresolved"
+    assert "REF mismatch" in result["reason"]
+
+
 def test_tandem_placement_and_bounded_replay():
     def duplication(tag, end=5):
         return parse_symbolic_alt("1", 2, "A", tag, {"END": end}, genome=81)

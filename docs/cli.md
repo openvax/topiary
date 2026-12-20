@@ -444,6 +444,14 @@ depends on unknown phase, the report records `unresolved` with reason
 occur on the same copy, following the
 [VCF genotype and phase-set conventions](https://samtools.github.io/hts-specs/VCFv4.5.pdf).
 
+Repeated VCF records keep their caller IDs. For example, a comparison
+can list `normal_indices=[0, 1, 2]` even if it takes only two edits to
+produce the sequence. If records 0 and 1 report the same edit on the
+same chromosome copy, Topiary applies that edit once. A record assigned
+to the opposite copy stays out of that comparison. On the tumor side,
+each record gets its own report row. An explicit `--phase-vcf` remains
+the source of tumor phase evidence.
+
 The search includes up to 100 flanking bases on either side, subject to
 a narrower `--germline-window-bp`. It limits each nomination to 64 local
 candidates per side, 64 comparisons and 10,000 bases per reference interval
