@@ -84,6 +84,13 @@ assert comparison["status"] == "equivalent"
 assert not comparison["comparisons"][0]["exact_overlap"]
 ```
 
+Use `GermlineContext.from_germline_vcf(..., distinct=False)` to retain
+repeated normal records. In a compound match, `normal_indices` refers to
+all contributing records, including repeats. Topiary applies an identical
+edit once per phased copy. For repeated tumor calls, load the VCF with
+`distinct=False` and build the phase resolver from that same collection
+to preserve each record's genotype.
+
 For a whole run, pass `VariantReport(normal_dna=normal)` to the variant
 workflow. The normal calls for annotation are independent of the
 `germline` argument used for translation. Supply a context retaining the

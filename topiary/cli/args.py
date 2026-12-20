@@ -1108,6 +1108,7 @@ def predict_epitopes_from_args(args):
                 vcf=args.vcf, maf=args.maf,
                 genome=variants[0].genome if variants else args.genome,
                 only_passing=not args.include_filtered,
+                phase_sample=None if getattr(args, "phase_vcf", None) else getattr(args, "phase_sample", None),
             )
             variant_report.write(args.output_variants, exon_path=args.output_variant_exons)
         if report_cache_misses:

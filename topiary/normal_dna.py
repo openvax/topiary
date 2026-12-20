@@ -46,10 +46,12 @@ def compare_normal_dna(
     -------
     dict
         Status, reason, normal calls and pairwise results. Each comparison
-        lists zero-based indices into the original normal calls. An equivalent
-        pair spells the same forward DNA over its common interval. A difference
-        applies only to the tested pairs. Unresolved comparisons and unassessed
-        searches do not establish absence. No input is filtered or rewritten.
+        lists zero-based indices into the original normal calls. Repeated
+        observations on the same copy retain all their indices but contribute
+        the identical edit once. An equivalent pair spells the same forward
+        DNA over its common interval. A difference applies only to the
+        tested pairs. Unresolved comparisons and unassessed searches do
+        not establish absence. No input is filtered or rewritten.
     """
     from varcode import VCFPhaseResolver, compare_variant_sequences
     from varcode.germline import detect_germline_overlap
@@ -101,45 +103,56 @@ def compare_normal_dna(
     # interval must not change the candidate being compared.
     uncertain_phase = False
 
-    def components(allele, edits, phase):
+    def components(allele, records, phase):
         nonlocal uncertain_phase
-        local = [v for v in edits if allele.start <= v.start and v.end <= allele.end]
+        local = [v for v in records if allele.start <= v.start and v.end <= allele.end]
         if len({v.start for v in local}) < 2:
-            return ()
+            return
         if not hasattr(phase, "cis_groups"):
             uncertain_phase = True
-            return ()
+            return
         if any(phase.in_cis(a, b) is None
                for i, a in enumerate(local) for b in local[i + 1:] if a.start != b.start):
             uncertain_phase = True
-        return phase.cis_groups(local)
+        # Group source records before collapsing edits. Equal alleles can
+        # have different genotypes or occupy different chromosome copies.
+        for group in phase.cis_groups(local):
+            edits = []
+            for record in group:
+                # Normalized equality alone can hide distinct original REF
+                # fields or structural annotations that Varcode must check.
+                if not any(record == v and record.to_dict() == v.to_dict() for v in edits):
+                    edits.append(record)
+            if len(edits) > 1:
+                yield group, tuple(edits)
 
-    pairs: list[tuple[tuple, tuple[int, ...]]] = [((variant,), (i,)) for i in selected]
+    pairs: list[tuple[tuple, tuple, tuple[int, ...]]] = [
+        ((variant,), (nearby[i],), (i,)) for i in selected
+    ]
     indices_by_id = {id(nearby[i]): i for i in selected}
     # Varcode scopes phase sets to the VCF that supplies the genotypes.
     # This also preserves homozygous calls that need no relative phasing.
-    for group in components(variant, [nearby[i] for i in selected], resolver):
-        pairs.append(((variant,), tuple(indices_by_id[id(v)] for v in group)))
+    for group, edits in components(variant, [nearby[i] for i in selected], resolver):
+        pairs.append(((variant,), edits, tuple(indices_by_id[id(v)] for v in group)))
 
     enclosing = [i for i in selected if nearby[i].start <= variant.start
                  and variant.end <= nearby[i].end and nearby[i].end > nearby[i].start]
     if enclosing:
         neighbors = [variant]
         for other in tumor_neighbors:
-            if other != variant and other.contig == variant.contig:
+            if other is not variant and other.contig == variant.contig:
                 neighbors.append(other)
                 if len(neighbors) > max_candidates:
                     return dict(result, reason="candidate_limit")
         for i in enclosing:
-            for group in components(nearby[i], neighbors, phase_resolver):
-                if variant in group:
-                    pairs.append((group, (i,)))
+            for group, edits in components(nearby[i], neighbors, phase_resolver):
+                if any(v is variant for v in group):
+                    pairs.append((edits, (nearby[i],), (i,)))
     if len(pairs) > max_candidates:
         return dict(result, reason="comparison_limit")
 
     results = []
-    for tumor, indices in pairs:
-        edits = tuple(nearby[i] for i in indices)
+    for tumor, edits, indices in pairs:
         pair = (*tumor, *edits)
         low = min(min(v.start, v.original_start) for v in pair)
         high = max(max(v.end, v.original_start + len(v.original_ref) - 1) for v in pair)

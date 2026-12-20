@@ -5801,6 +5801,7 @@ def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
     right = "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2"
     files = {
         "a": [left], "b": [right], "joint": [left, right],
+        "repeated": [left, left.replace("\ta\t", "\ta2\t"), right],
         "no_ps_a": [left.replace("GT:PS\t0|1:2", "GT\t0|1")],
         "no_ps_b": [right.replace("GT:PS\t0|1:2", "GT\t0|1")],
         "opposite": [left, right.replace("0|1", "1|0")],
@@ -5816,6 +5817,8 @@ def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
         (["mnv"], ["no_ps_a", "no_ps_b"], None, "unresolved"),
         (["a", "b"], ["mnv"], "joint", "equivalent"),
         (["a", "b"], ["mnv"], "opposite", "different"),
+        # An explicit phase source still takes precedence when calls repeat.
+        (["repeated"], ["mnv"], "opposite", "different"),
         (["mnv"], ["joint"], None, "equivalent"),
         (["mnv"], ["a", "hom"], None, "equivalent"),
     ]:
@@ -5826,12 +5829,73 @@ def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
                 args.extend([flag, paths[key]])
         if phase:
             args.extend(["--phase-vcf", paths[phase]])
-        with pytest.warns(UserWarning, match="Limiting the germline"):
+        with pytest.warns(UserWarning, match="Limiting the germline|Kept the first record"):
             assert main(args) == 0
         rows = pd.read_csv(output, sep="\t")
-        assert rows.normal_dna_status.tolist() == [expected] * len(tumor)
+        assert rows.normal_dna_status.tolist() == [expected] * sum(len(files[key]) for key in tumor)
         if expected == "unresolved":
             assert all(json.loads(cell)["reason"] == "phase_unknown" for cell in rows.normal_dna)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("second_alt, second_gt, expected", [
+    ("T", "0|1", "equivalent"),   # Same edit and copy, separate observations.
+    ("T", "1|0", "equivalent"),   # Only a, not a2, shares b's copy.
+    ("A", "0|1", "unresolved"),   # Two different edits overlap.
+])
+def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_alt, second_gt, expected):
+    import json
+    from varcode import GermlineContext, VCFPhaseResolver, load_vcf
+    from topiary import VariantReport
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">1\nACGT\n")
+    left = [
+        "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
+        f"1\t2\ta2\tC\t{second_alt}\t.\tPASS\t.\tGT:PS\t{second_gt}:2",
+    ]
+    if reverse:
+        left.reverse()
+    edits = _write_vcf(tmp_path / "edits.vcf", [
+        *left, "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
+    ])
+    mnv = _write_vcf(tmp_path / "mnv.vcf", ["1\t2\tmnv\tCG\tTA\t.\tPASS\t.\tGT\t0/1"])
+    for tumor, normal in [(mnv, edits), (edits, mnv)]:
+        calls = load_vcf(tumor, genome="GRCh37", distinct=False)
+        report = VariantReport(
+            normal_dna=GermlineContext.from_germline_vcf(normal, genome="GRCh37", distinct=False),
+            sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],
+        )
+        report.start(calls, phase_resolver=VCFPhaseResolver(calls, "TUMOR"))
+        output = tmp_path / "calls.tsv.gz"
+        with pytest.warns(UserWarning, match="Limiting the germline|Kept the first record"):
+            assert main([
+                "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
+                "--vcf", str(tumor), "--germline-vcf", str(normal), "--compare-normal-dna",
+                "--output-variants", str(output),
+            ]) == 0
+        table = pd.read_csv(output, sep="\t")
+        for column in ("normal_dna", "sources"):
+            table[column] = table[column].map(json.loads)
+        for rows in (list(report.rows()), table.to_dict("records")):
+            by_id = {r["sources"][0]["metadata"]["id"]: r["normal_dna_status"] for r in rows}
+            if tumor == edits:
+                assert len(rows) == 3
+                assert by_id == {
+                    "a": expected, "a2": "different" if second_gt == "1|0" else expected, "b": expected,
+                }
+                continue
+            assert by_id == {"mnv": expected}
+            evidence = rows[0]["normal_dna"]
+            ids = [call["sources"][0]["metadata"]["id"] for call in evidence["calls"]]
+            assert sorted(ids) == ["a", "a2", "b"]
+            compound, = [c for c in evidence["comparisons"] if len(c["normal_indices"]) > 1]
+            assert compound["status"] == expected
+            assert {ids[i] for i in compound["normal_indices"]} == (
+                {"a", "b"} if second_gt == "1|0" else {"a", "a2", "b"}
+            )
 
 
 def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypatch):
