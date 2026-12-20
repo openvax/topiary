@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.25.1
+
+- Keep `normal_dna_status` and `normal_dna` in the `--compare-normal-dna` report header when the tumor VCF is empty or all records are filtered out (#767).
+
 ## 6.25.0
 
 - Add optional matched-normal sequence comparisons to variant reports with `compare_normal_dna` and `--compare-normal-dna`. Retain original calls and distinguish equivalent, different, unresolved and unassessed comparisons. Exact germline overlap policy, RNA evidence and peptide selection are unchanged.
