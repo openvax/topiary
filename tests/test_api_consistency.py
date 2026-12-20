@@ -1645,6 +1645,16 @@ STRUCTURED_CONTEXT_CASES = (
 
 
 CACHE_CASES = {
+    "conflicting weights for one key": (
+        [_cache_row(weights_sha256="a" * 64)], [_cache_row(weights_sha256="b" * 64)], "raise",
+    ),
+    "conflicting weights across disjoint peptides": (
+        [_cache_row(weights_sha256="a" * 64)],
+        [_cache_row(peptide="ACDEFGHIK", weights_sha256="b" * 64)], "raise",
+    ),
+    "archived and identified rows retain individual provenance": (
+        [_cache_row()], [_cache_row(peptide="ACDEFGHIK", software_version="2.10")], "accept",
+    ),
     **{
         name: ([_cache_row(measurement_context=left)],
                [_cache_row(measurement_context=right)], "raise")
@@ -1728,6 +1738,31 @@ def test_the_cache_doors_agree_about_a_repeated_key(case):
             caches["concat"]._df,
             check_like=True,
         )
+
+
+def test_wide_replay_preserves_per_model_weight_identity(tmp_path):
+    from topiary import TopiaryResult, read_tsv, MODEL_IDENTITY_COLUMNS, prediction_model_identity
+
+    models = {"one": "1" * 64, "two": "2" * 64}
+    rows = pd.DataFrame([
+        _cache_row(prediction_method_name=method, model_name=method, software_version="2.10",
+                   weights_version="0007", weights_sha256=digest)
+        for method, digest in models.items()
+    ])
+    wide = TopiaryResult(rows).to_wide()
+    assert len(wide.df) == 1
+    path = tmp_path / "models.tsv.gz"
+    wide.to_tsv(path)
+    restored = read_tsv(path).to_long().df
+    assert len(restored) == len(rows)
+    for method, group in restored.groupby("prediction_method_name"):
+        assert prediction_model_identity(group) == {
+            "software_version": "2.10", "model_name": method,
+            "weights_version": "0007", "weights_sha256": models[method],
+        }
+    assert prediction_model_identity(rows.drop(columns=list(MODEL_IDENTITY_COLUMNS))) == {}
+    with pytest.raises(ValueError, match="identity"):
+        TopiaryResult(rows.assign(prediction_method_name="one")).to_wide()
 
 
 def test_every_cache_column_is_classified_as_key_value_or_context():

@@ -23,6 +23,7 @@ import pandas as pd
 from mhctools import PeptideInput
 from mhctools.unsupported_residue import UnsupportedResidueError
 
+from .prediction_columns import MODEL_IDENTITY_COLUMNS
 from .ranking import is_stated
 from .serialization import normalize_python_types
 from .wide import group_token
@@ -39,6 +40,7 @@ _CACHE_COLUMNS = (
     "peptide", "allele", "peptide_length", "kind",
     "score", "affinity", "percentile_rank", "value",
     "prediction_method_name", "predictor_version",
+    *MODEL_IDENTITY_COLUMNS,
     # Provenance / context — carried through when the source file has
     # them.  n_flank / c_flank matter for mhcflurry's processing
     # prediction (flanking residues influence the score);
@@ -86,6 +88,7 @@ PROTEIN_SCAN_COLUMNS = tuple(
 PREDICTION_VALUE_COLUMNS = (
     "score", "affinity", "percentile_rank", "value",
     "prediction_method_name", "predictor_version",
+    *MODEL_IDENTITY_COLUMNS,
     "measurement_context",
 )
 
@@ -115,6 +118,43 @@ PREDICTION_KEY_COLUMNS = (
     "prediction_n_flank_limit", "prediction_c_flank_limit",
     "peptide_inference_identity",
 )
+
+
+def prediction_model_identity(*frames: pd.DataFrame) -> dict[str, str]:
+    """Collect the stated software and weight identifiers for one predictor.
+
+    Parameters
+    ----------
+    *frames : pandas.DataFrame
+        One or more prediction batches for the same predictor. The software
+        release and the trained weights can change independently.
+
+    Returns
+    -------
+    dict of str to str
+        Known fields from ``MODEL_IDENTITY_COLUMNS``. Empty or historical
+        batches with no stated identity contribute nothing. This check
+        never fills missing values on individual predictions.
+
+    Raises
+    ------
+    ValueError
+        If two batches or rows disagree on any stated identifier, even if
+        they cover different peptides or have the same predictor version.
+    """
+    identity = {}
+    for frame in frames:
+        for field in MODEL_IDENTITY_COLUMNS:
+            if field not in frame:
+                continue
+            for value in frame[field].unique():
+                if not is_stated(value):
+                    continue
+                text = str(value).strip()
+                previous = identity.setdefault(field, text)
+                if previous != text:
+                    raise ValueError(f"Conflicting {field} for one predictor: {previous!r} and {text!r}")
+    return identity
 
 
 def _clean_peptide_input_mapping(mapping: Mapping[Any, Any]) -> dict[str, Any]:

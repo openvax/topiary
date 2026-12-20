@@ -15,8 +15,8 @@ including kind, inference flanks and MHC scope.
 Core invariant
 --------------
 A single :class:`CachedPredictor` holds predictions from exactly one
-``(prediction_method_name, predictor_version)`` pair — never mixes
-versions.  Enforced at load and on fallback-predictor attachment.
+``(prediction_method_name, predictor_version)`` pair by default. Known
+software and weight identifiers must agree across all rows and fallback batches.
 
 Fallback semantics
 ------------------
@@ -43,6 +43,7 @@ from mhctools import PeptideInput
 
 from .alleles import canonical_allele_name
 from .io import _float_precision_kwargs
+from .prediction_columns import MODEL_IDENTITY_COLUMNS
 from .serialization import normalize_python_types
 from .wide import group_token
 from .ranking import (
@@ -68,6 +69,7 @@ from ._cached_identity import (
     peptide_chemical_identity,
     peptide_inference_identity,
     peptide_record_identity,
+    prediction_model_identity,
     prediction_flank_limits,
     prediction_flanks_match,
     prediction_peptide_input_matches,
@@ -104,6 +106,7 @@ __all__ = [
     "peptide_chemical_identity",
     "peptide_inference_identity",
     "peptide_record_identity",
+    "prediction_model_identity",
     "prediction_flank_limits",
     "prediction_flanks_match",
     "prediction_matches_protein_context",
@@ -181,6 +184,7 @@ class CachedPredictor:
             return
 
         self._df = self._normalize(df)
+        prediction_model_identity(self._df)
         # The same check concat makes, from the same function, so the two
         # doors into a cache cannot disagree about what a repeated key
         # means. A key with two different answers has no defined lookup
@@ -1351,6 +1355,7 @@ class CachedPredictor:
 
     def _verify_fallback_version(self, fb_df: pd.DataFrame):
         fb_pair = self._unique_version_pair(fb_df)
+        prediction_model_identity(self._df, fb_df)
 
         # Empty-cache mode: adopt the fallback's identity on first call.
         if self.prediction_method_name is None:
@@ -1563,7 +1568,7 @@ class CachedPredictor:
         else:
             df = pd.read_csv(path, sep=sep, converters={
                 (columns or {}).get(column, column): str
-                for column in ("prediction_method_name", "predictor_version")
+                for column in ("prediction_method_name", "predictor_version", *MODEL_IDENTITY_COLUMNS)
             }, **_float_precision_kwargs())
         if columns:
             df = df.rename(columns={v: k for k, v in columns.items()})
@@ -1856,6 +1861,8 @@ class CachedPredictor:
             else caches[0]._df.iloc[:0].copy()
         )
         key_cols = list(PREDICTION_KEY_COLUMNS)
+        # Check before any overlap policy can discard the conflicting source.
+        prediction_model_identity(combined)
 
         # A repeated key is only a problem when the rows disagree, which
         # is the constructor's rule too, from the same function. concat

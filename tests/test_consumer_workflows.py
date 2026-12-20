@@ -305,6 +305,40 @@ def test_weirdo_model_mixed_ranking_and_cache_replay(tmp_path):
 
 
 @pytest.mark.weirdo
+def test_model_identity_survives_panel_and_cache_replay(tmp_path):
+    from mhctools import Panel, WEIRDO
+
+    model = WEIRDO()
+    peptides = {"first": "ACDEFGHIK", "second": "MTMDKSELV"}
+    prediction = model.predict([peptides["first"]])[0].preds[0]
+    if not hasattr(prediction, "identity_fields"):
+        pytest.skip("Model identity is supplied by MHCTools 4.32 and later")
+    identity = prediction.identity_fields()
+    assert identity["weights_sha256"]
+
+    for producer in (model, Panel([model]), Panel([Panel([model])])):
+        live = TopiaryPredictor(models=producer).predict_from_named_peptides(peptides)
+        cache = CachedPredictor(live)
+        path = tmp_path / "model.tsv.gz"
+        cache.save(path)
+        restored = CachedPredictor.from_topiary_output(path)
+        replay = TopiaryPredictor(models=restored).predict_from_named_peptides(peptides)
+        for frame in (live, replay, restored.predict_proteins_dataframe(peptides)):
+            assert frame.set_index("peptide").score.to_dict() == live.set_index("peptide").score.to_dict()
+            for field, value in identity.items():
+                assert frame[field].tolist() == [value, value]
+
+    # Verify the identity reported by the actual fallback batch before adding it.
+    stale = live.iloc[:1].assign(weights_sha256="0" * 64)
+    for method in ("predict_peptides_dataframe", "predict_contextual_peptides_dataframe"):
+        cache = CachedPredictor(stale, fallback=model)
+        before = cache.to_dataframe()
+        with pytest.raises(ValueError, match="weights_sha256"):
+            getattr(cache, method)([peptides["second"]])
+        pd.testing.assert_frame_equal(cache.to_dataframe(), before)
+
+
+@pytest.mark.weirdo
 @pytest.mark.parametrize("identity_part", ["artifact", "policy", "host"])
 def test_weirdo_cache_refuses_cross_identity_fallback(identity_part):
     from mhctools import WEIRDO

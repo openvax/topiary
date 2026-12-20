@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.25.1"
+__version__ = "6.25.2"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -249,6 +249,7 @@ if TYPE_CHECKING:
         PROTEIN_SCAN_COLUMNS as PROTEIN_SCAN_COLUMNS,
         coerce_peptide_input as coerce_peptide_input,
         conflicting_predictions as conflicting_predictions,
+        prediction_model_identity as prediction_model_identity,
         peptide_chemical_identity as peptide_chemical_identity,
         peptide_inference_identity as peptide_inference_identity,
         peptide_record_identity as peptide_record_identity,
@@ -396,6 +397,7 @@ if TYPE_CHECKING:
         combine_predictions as combine_predictions,
     )
     from .prediction_columns import (
+        MODEL_IDENTITY_COLUMNS as MODEL_IDENTITY_COLUMNS,
         PredictionMetric as PredictionMetric,
         parse_prediction_metric as parse_prediction_metric,
     )
@@ -424,6 +426,8 @@ LAZY_EXPORTS = {
     'representative_transcript': ('.sources', 'representative_transcript'),
     'ensembl_genome': ('.sources', 'ensembl_genome'),
     'PROTEIN_SCAN_METADATA_COLUMNS': ('.wide', 'PROTEIN_SCAN_METADATA_COLUMNS'),
+    'MODEL_IDENTITY_COLUMNS': ('.prediction_columns', 'MODEL_IDENTITY_COLUMNS'),
+    'prediction_model_identity': ('.cached', 'prediction_model_identity'),
     'peptide_occurrence_flanks': ('.sequence_helpers', 'peptide_occurrence_flanks'),
     'prediction_flank_limits': ('.cached', 'prediction_flank_limits'),
     'annotate_protein_prediction_context': ('.protein_predictions', 'annotate_protein_prediction_context'),

@@ -21,6 +21,7 @@ import json
 import sys
 from pathlib import Path
 
+from ..prediction_columns import MODEL_IDENTITY_COLUMNS
 from .help import style_table_header
 
 
@@ -61,6 +62,7 @@ _CORE_OUTPUT_COLUMNS = (
     "percentile_rank",
     "prediction_method_name",
     "predictor_version",
+    *MODEL_IDENTITY_COLUMNS,
     "measurement_context",
     "peptide_input",
     "cache_key",
