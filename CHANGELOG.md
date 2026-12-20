@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.25.2
+
+- Preserve predictor software and weight identifiers during cache replay. Reject conflicting identifiers when loading, merging or extending a cache (#769).
+- Store these identifiers alongside each model’s scores in wide tables (#771).
+
 ## 6.25.1
 
 - Keep `normal_dna_status` and `normal_dna` in the `--compare-normal-dna` report header when the tumor VCF is empty or all records are filtered out (#767).

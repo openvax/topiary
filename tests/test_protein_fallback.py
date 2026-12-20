@@ -98,6 +98,17 @@ def test_partial_allele_hit_is_authoritative_even_when_fallback_recomputes_it():
     assert result.loc[result.allele == B, "value"].tolist() == (before.sort_values("peptide").value * 2).tolist()
 
 
+def test_protein_fallback_checks_weights_before_inserting_a_new_peptide():
+    model = ProteinModel()
+    model.corrupt = lambda frame: frame.assign(weights_sha256="a" * 64)
+    cache, _ = filled_cache(model)
+    before = cache.to_dataframe()
+    model.corrupt = lambda frame: frame.assign(weights_sha256="b" * 64)
+    with pytest.raises(ValueError, match="weights_sha256"):
+        cache.predict_proteins_dataframe({"new": "ACDEFGHIK"})
+    pd.testing.assert_frame_equal(cache.to_dataframe(), before)
+
+
 @pytest.mark.parametrize("selected", [False, True])
 def test_selected_lengths_do_not_change_fallback_configuration(selected):
     model = ProteinModel(lengths=(8, 9))

@@ -18,10 +18,12 @@ import numpy as np
 import pandas as pd
 
 from .io import model_version_str
+from .prediction_columns import MODEL_IDENTITY_COLUMNS
 from .ranking import known_kinds, kind_name, kind_short_name, KIND_ALIASES
 
 # Columns that are prediction-specific and get pivoted in wide form.
 PREDICTION_COLUMNS = frozenset({
+    *MODEL_IDENTITY_COLUMNS,
     "kind", "score", "value", "percentile_rank",
     "prediction_method_name", "predictor_version", "prediction_run_name",
     "affinity", "wt_value", "wt_score", "wt_percentile_rank",
@@ -34,6 +36,7 @@ PREDICTION_COLUMNS = frozenset({
 PROTEIN_SCAN_METADATA_COLUMNS = (
     "prediction_flanks_supplied", "prediction_n_flank_limit", "prediction_c_flank_limit",
 )
+MODEL_METADATA_COLUMNS = PROTEIN_SCAN_METADATA_COLUMNS + MODEL_IDENTITY_COLUMNS
 
 # Combined-source tables retain measurement identity even when all scores are
 # absent. These columns also prevent sparse unions from inventing model rows.
@@ -57,7 +60,7 @@ LONG_TO_WIDE_FIELD = {
     "wt_percentile_rank": "wt_rank",
     "wt_prediction_method_name": "wt_method",
     "wt_predictor_version": "wt_version",
-    **{column: column.removeprefix("prediction_") for column in PROTEIN_SCAN_METADATA_COLUMNS},
+    **{column: column.removeprefix("prediction_") for column in MODEL_METADATA_COLUMNS},
 }
 
 # Wide field suffix → long column name.
@@ -350,10 +353,9 @@ def to_wide(df):
         ``{model_key}_{kind}_{field}`` columns. Wildtype fields use
         ``wt_value``, ``wt_score``, ``wt_rank``, ``wt_method``, and
         ``wt_version`` as their field suffixes.
-        Scanner declarations use per-model/kind fields and a ``present`` bit
-        so absent measurements cannot acquire another model's input policy.
-        Conflicting scanner policies for one slot raise ValueError; retain
-        long form or export those policies separately.
+        Scanner declarations and model identity use per-model/kind fields
+        and a ``present`` bit. Conflicting metadata for one slot raises
+        ValueError. Retain long form or export those models separately.
     """
     if hasattr(df, "wide_df") and hasattr(df, "metadata") and hasattr(df, "df"):
         return df.wide_df
@@ -451,12 +453,12 @@ def to_wide(df):
     # have to survive the trip.
     group_ids = _group_ids(work, group_cols)
     work["_topiary_group_id"] = group_ids
-    context_columns = [column for column in PROTEIN_SCAN_METADATA_COLUMNS if column in work]
+    context_columns = [column for column in MODEL_METADATA_COLUMNS if column in work]
     if context_columns and work.groupby(
             ["_topiary_group_id", "_model_key", "_kind_short"], dropna=False
             )[context_columns].nunique(dropna=False).gt(1).any(axis=None):
-        raise ValueError("Conflicting scanner input policies for one wide model/kind slot; "
-                         "retain long form or convert each input policy separately")
+        raise ValueError("Conflicting scanner input policies or model identity for one wide model/kind slot. "
+                         "Retain long form or convert each separately.")
     if group_cols:
         group_index = _distinct_group_rows(work, group_cols, ids=group_ids)
         group_index["_topiary_group_id"] = range(len(group_index))
@@ -474,7 +476,7 @@ def to_wide(df):
         temp["_wide_col"] = (
             temp["_model_key"] + "_" + temp["_kind_short"] + "_" + wide_field
         )
-        if long_field in PROTEIN_SCAN_METADATA_COLUMNS:
+        if long_field in MODEL_METADATA_COLUMNS:
             context_wide_columns.update(temp["_wide_col"])
         temp = temp.rename(columns={long_field: "_wide_val"})
         records.append(temp[["_topiary_group_id", "_wide_col", "_wide_val"]])
@@ -520,7 +522,7 @@ def to_wide(df):
         parsed = _parse_wide_column(column)
         if parsed is not None and parsed[2] in {"flanks_supplied", "present"}:
             wide_values[column] = pd.array(wide_values[column], dtype="boolean")
-        elif parsed is not None and parsed[2] not in {"wt_method", "wt_version"}:
+        elif parsed is not None and parsed[2] not in ("wt_method", "wt_version", *MODEL_IDENTITY_COLUMNS):
             wide_values[column] = pd.to_numeric(wide_values[column], errors="coerce")
     # An annotation column carried through from the long frame can be
     # named exactly like a column about to be generated. pandas would
@@ -654,10 +656,10 @@ def from_wide(df, metadata=None):
             if long_col is None:
                 continue
             if wide_field in field_map:
-                if long_col in PROTEIN_SCAN_METADATA_COLUMNS and long_col in group_cols:
-                    raise ValueError(f"Both flat and model-specific scanner metadata supplied for {long_col}")
+                if long_col in MODEL_METADATA_COLUMNS and long_col in group_cols:
+                    raise ValueError(f"Both flat and model-specific metadata supplied for {long_col}")
                 chunk[long_col] = df[field_map[wide_field]].values
-            elif long_col not in PROTEIN_SCAN_METADATA_COLUMNS:
+            elif long_col not in MODEL_METADATA_COLUMNS:
                 chunk[long_col] = np.nan
 
         # Old wide frames have only numeric WT fields. Preserve their

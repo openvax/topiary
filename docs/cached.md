@@ -303,18 +303,22 @@ some other way, or intermediates in a larger pipeline.
 
 ## Version invariant
 
-A single `CachedPredictor` holds predictions from exactly one
-`(prediction_method_name, predictor_version)` pair. Scores from
-different model versions aren't interchangeable — even percentile
-ranks aren't directly comparable across versions. Mixing them would
-produce an output that passes every downstream filter invisibly.
+Each cache requires a single `prediction_method_name` and `predictor_version`
+when loaded. Both must be present on every row. Topiary checks them again
+when combining shards or adding a batch from a live predictor.
 
-This is enforced in three places. On construction, a DataFrame with several
-`(name, version)` pairs raises, and so do `None`, `NaN` and empty-string
-values — a silent "I don't know" would mask the invariant. On fallback
-attachment (below), the fallback's pair must equal the cache's, verified on
-every fallback batch. On `concat` and `from_directory`, every shard must
-agree.
+[MHCTools](https://github.com/openvax/mhctools) 4.32 and later can also
+report `software_version`, `model_name`, `weights_version` and
+`weights_sha256`. Topiary preserves these fields on replay and keeps them
+with each model's scores in wide output. Known values must agree throughout
+the cache, even on disjoint peptides. For example, if two batches report
+different weight digests for the same predictor version, the merge fails
+before any duplicate rows are removed.
+
+Older tables can lack these fields. Topiary leaves missing identifiers
+unknown, even if the currently installed predictor supplies them for new
+rows. Use `topiary.prediction_model_identity(*frames)` to check the known
+identifiers across batches from one predictor before merging.
 
 ### Explicit opt-in equivalence
 
@@ -330,9 +334,8 @@ cache = CachedPredictor.from_mhcflurry(
 )
 ```
 
-A fallback or shard passes if its version equals the cache's *or* is
-in `also_accept_versions`. Names are still strict — mixing mhcflurry
-and NetMHCpan is a real type mismatch, not a version wiggle.
+The option applies to the fallback's `predictor_version` only. The method
+name and all known software and weight identifiers must still agree.
 
 ## mhcflurry version composition
 

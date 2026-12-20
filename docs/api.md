@@ -362,6 +362,11 @@ Drop-in replacement for a live predictor that serves scores from a
 pre-computed table. Pass as `models=cache` to `TopiaryPredictor`. See
 [Cached Predictions](cached.md) for full detail.
 
+`prediction_model_identity(*frames)` checks prediction batches from one
+predictor and returns a dictionary of known software and weight identifiers.
+It raises `ValueError` on conflicting values. `MODEL_IDENTITY_COLUMNS` lists
+the four optional fields. Missing identifiers stay missing on replay.
+
 | Loader | Source |
 |--------|--------|
 | `CachedPredictor.from_topiary_output(path)` | Parquet / TSV / CSV previously written from a topiary run. |

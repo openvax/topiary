@@ -48,6 +48,30 @@ def _df(rows):
     return pd.DataFrame(rows)
 
 
+@pytest.mark.parametrize("field", ["software_version", "model_name", "weights_version", "weights_sha256"])
+def test_cache_checks_known_model_identity_before_overlap_resolution(field):
+    left = _df([dict(_row(), **{field: "a" * 64})])
+    right = _df([dict(_row(), **{field: "b" * 64})])
+    for overlap in ("raise", "first", "last", lambda a, b: a):
+        with pytest.raises(ValueError, match=field):
+            CachedPredictor.concat([CachedPredictor(left), CachedPredictor(right)], on_overlap=overlap)
+    with pytest.raises(ValueError, match=field):
+        CachedPredictor(pd.concat([left, right.assign(peptide="ACDEFGHIK")]))
+
+
+def test_legacy_cache_keeps_unknown_weight_identity_separate(tmp_path):
+    path = tmp_path / "untyped.tsv"
+    _df([_row()]).assign(software_version="2.10", model_name="001",
+                         weights_version="0007", weights_sha256="0" * 64).to_csv(path, sep="\t", index=False)
+    fresh = CachedPredictor.from_tsv(path)
+    old = CachedPredictor(_df([_row(peptide="ACDEFGHIK")]))
+    cache = CachedPredictor.concat([old, fresh])
+    replay = cache.predict_peptides_dataframe(["ACDEFGHIK", "SIINFEKLA"])
+    fields = ["software_version", "model_name", "weights_version", "weights_sha256"]
+    assert replay.iloc[0][fields].isna().all()
+    assert replay.iloc[1][fields].tolist() == ["2.10", "001", "0007", "0" * 64]
+
+
 def test_scan_length_selection_can_be_changed_and_reset_without_losing_rows(tmp_path):
     cache = CachedPredictor(_df([_row(peptide="SIINFEKL"), _row(peptide="SIINFEKLA")]))
     original = cache.to_dataframe()

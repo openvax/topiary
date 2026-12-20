@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 import pandas as pd
 
+from .prediction_columns import MODEL_IDENTITY_COLUMNS
 from .serialization import normalize_python_types
 
 
@@ -478,9 +479,9 @@ def _read_delimited(path: str | PathLike[str], sep: str, tag: str | None = None)
         version_types = {}
         for column in columns:
             parsed = _parse_wide_column(column)
-            if (column in ("prediction_method_name", "predictor_version")
+            if (column in ("prediction_method_name", "predictor_version", *MODEL_IDENTITY_COLUMNS)
                     or column.endswith("_predictor_version")
-                    or (parsed is not None and parsed[2] == "wt_version")):
+                    or (parsed is not None and parsed[2] in ("wt_version", *MODEL_IDENTITY_COLUMNS))):
                 version_types[column] = str
         # Pandas 3.1 applies NA inference even to converter results. Box each
         # explicitly encoded cell until after parsing so its missing sentinel,

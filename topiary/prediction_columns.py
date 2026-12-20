@@ -6,6 +6,10 @@ import re
 from dataclasses import dataclass
 
 
+# Optional fields supplied by MHCTools in addition to predictor_version.
+MODEL_IDENTITY_COLUMNS = ("software_version", "model_name", "weights_version", "weights_sha256")
+
+
 @dataclass(frozen=True)
 class PredictionMetric:
     """Meaning recovered from a model name and metric label.
