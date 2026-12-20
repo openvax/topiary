@@ -357,6 +357,9 @@ topiary --vcf tumor.vcf --bam tumor.bam \
 ```
 
 The [variant report](sv-interest.md) includes inputs with no product.
+If Isovar cannot identify a target for RNA reconstruction, the structural
+call has `rna_status=no_reconstruction_target`. See the
+[migration note for older reports](sv-interest.md#update-filters-for-topiary-6260).
 Omit `--bam` for DNA translation. Omit `--output-variant-exons` to skip
 detailed transcript annotation. These outputs can accompany MHC scoring.
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.26.0
+
+- **Report migration (#774).** In `VariantReport.rows()` and `--output-variants`, replace filters on `rna_status == "unresolved_geometry"` with `rna_status == "no_reconstruction_target"`. Accept both values when reading mixed versions. The label means Isovar had no target for RNA reconstruction. Read counts and assessment rules are unchanged.
+
 ## 6.25.3
 
 - Use Varcode's source-aware phasing for translation and matched-normal DNA comparisons. Independent VCFs can reuse a phase-set number without establishing which edits share a chromosome copy (#770).

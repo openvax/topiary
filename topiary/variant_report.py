@@ -27,8 +27,8 @@ def variant_call_record(variant, collection=None):
     Returns
     -------
     dict
-        Original and trimmed coordinates, available breakpoint locations
-        and orientations, and separate source observations.
+        Original and trimmed coordinates, available breakpoint positions
+        and breakend orientations, and separate source observations.
     """
     sources = []
     for source, records in getattr(collection, "source_to_metadata_dict", {}).items():
@@ -180,7 +180,7 @@ class VariantReport:
         ]
 
     def add_structural_inputs(self, inputs, *, genome, profile):
-        """Retain calls even when Isovar cannot determine which DNA ends join."""
+        """Retain calls even when Isovar cannot identify a reconstruction target."""
         from isovar import SVSourceRecord, load_sv_source_records, read_sv_source
         from isovar.file_identity import file_sha256
         from varcode import ContigResolver, StructuralVariant
@@ -256,7 +256,10 @@ class VariantReport:
         iterator of dict
             The one-based input index links exon details within a run. RNA
             outcomes retain individual filters and counts, even for rejected
-            proteins. Fragment IDs join to the optional fragment export.
+            proteins. If RNA was requested but a structural call gives Isovar
+            no target to assess, ``rna_status`` is ``no_reconstruction_target``
+            and ``rna_outcomes`` is empty. Fragment IDs join to the optional
+            fragment export.
         """
         if self._inputs is None:
             raise ValueError("Supply this report to a variant workflow first.")
@@ -298,7 +301,7 @@ class VariantReport:
                     info = next((s["metadata"]["info"] for s in call["sources"]
                                  if s.get("metadata", {}).get("info")), None)
                     if not resolve_sv_adjacencies(variant, vcf_info=info).is_actionable:
-                        status = "unresolved_geometry"
+                        status = "no_reconstruction_target"
             products = self._products.get(variant, {})
             yield dict(
                 input_index=index, sample_name=self.sample_name, **call,
@@ -317,7 +320,8 @@ class VariantReport:
         iterator of dict
             Zero or more transcript loci per input. Exon order follows
             transcription. Coordinates are one-based and inclusive. A
-            reported interval or breakend does not assert an adjacency.
+            reported interval or single breakend does not establish a
+            genomic adjacency or an RNA splice junction.
         """
         if self._inputs is None:
             raise ValueError("Supply this report to a variant workflow first.")
