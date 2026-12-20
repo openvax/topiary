@@ -381,8 +381,13 @@ topiary \
   --cryptic-splice --cryptic-splice-min-delta 0.2
 ```
 
-Use `--phase-vcf` with `--phase-sample` when phasing genotypes come from a
-separate VCF. Repeat `--germline-vcf` to combine normal DNA calls.
+If two calls come from independent VCFs, matching sample names and phase-set
+numbers alone cannot establish whether the edits occur on the same
+chromosome copy. To supply that evidence, use `--phase-vcf` with a jointly
+phased VCF containing both calls and select the tumor with `--phase-sample`.
+This applies to translation and matched-normal sequence comparison.
+
+Repeat `--germline-vcf` to combine normal DNA calls.
 [Varcode](https://github.com/openvax/varcode) loads calls within 10,000 bases
 of each somatic span and breakend mate by default. Use `--germline-window-bp 0`
 for the spans alone or `--germline-window-bp all` for the entire normal VCF,
@@ -430,8 +435,10 @@ Each `normal_indices` array refers to the zero-based positions in its
 `calls` array. Compare a single normal sample at a time. With sample
 genotypes, only called alternate alleles participate. A sites-only VCF
 supports allele comparison without establishing a genotype. Use
-`--phase-sample` to identify cis tumor edits. Multiple edits are combined
-only with evidence that they occur on the same copy, following the
+`--phase-sample` to identify cis tumor edits. If a possible compound match
+depends on unknown phase, the report records `unresolved` with reason
+`phase_unknown`. Multiple edits are combined only with evidence that they
+occur on the same copy, following the
 [VCF genotype and phase-set conventions](https://samtools.github.io/hts-specs/VCFv4.5.pdf).
 
 The search includes up to 100 flanking bases on either side, subject to
