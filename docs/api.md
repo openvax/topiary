@@ -186,7 +186,7 @@ policy composition and interpretation of missing results.
 | `sort_by` | DSLNode or list of DSLNode | Sort expression(s). Lexicographic tiebreakers; NaN falls through. |
 | `sort_direction` | "auto", "asc", or "desc" | Direction for sort keys (auto infers per-key: percentile ranks and raw affinity ascending, everything else descending). |
 | `padding_around_mutation` | int | Residues retained on each side of a mutation. Automatic padding includes the model's flanks. A positive value sets the total explicitly. |
-| `only_novel_epitopes` | bool | Keep known mutation/target/junction overlaps; exclude unknown geometry. Does not establish tumor specificity. |
+| `only_novel_epitopes` | bool | Keep peptides with a known mutation, target or junction overlap. Exclude peptides with unknown overlap. Does not establish tumor specificity. |
 | `raise_on_error` | bool | Raise on variant-effect errors vs. skip. |
 | `protein_x_policy` | "skip", "windows", "allow" | Default `skip`: exclude whole X-containing scan inputs with a warning. `windows`: score only X-free peptides and required context. `allow`: pass through unchanged with strict errors. Applies to fragment and WT scans. |
 

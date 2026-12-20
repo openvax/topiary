@@ -5714,6 +5714,96 @@ def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix
         assert {"normal_dna_status", "normal_dna"}.isdisjoint(populated.columns)
 
 
+@pytest.mark.parametrize("second", ["0|1", "1|0"])
+def test_split_vcf_translation_requires_shared_phase_evidence(tmp_path, second, request):
+    from varcode import GermlineContext, Variant, VariantCollection, VCFPhaseResolver, load_vcf
+    from topiary import VariantReport
+    from topiary.cli.args import arg_parser, predict_epitopes_from_args
+    from .test_cli_variant_context_and_nearest_self import _make_synthetic_genome, _write_vcf
+
+    genome = _make_synthetic_genome(tmp_path)
+    request.addfinalizer(genome.close)
+    left = "1\t124\ta\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:124"
+    right = f"1\t125\tb\tC\tT\t.\tPASS\t.\tGT:PS\t{second}:124"
+    a = _write_vcf(tmp_path / "a.vcf", [left])
+    b = _write_vcf(tmp_path / "b.vcf", [right])
+    joint = _write_vcf(tmp_path / "joint.vcf", [left, right])
+    calls = VariantCollection.union(load_vcf(a, genome=genome), load_vcf(b, genome=genome))
+    normal = GermlineContext.from_variants([Variant("1", 124, "GC", "AT", genome=genome)])
+    predictor = TopiaryPredictor(models=RandomBindingPredictor(
+        alleles=["HLA-A*02:01"], default_peptide_lengths=[9],
+    ))
+    for phase_file, status in [(None, "unresolved"), (joint, "equivalent" if second == "0|1" else "different")]:
+        source = calls if phase_file is None else load_vcf(phase_file, genome=genome)
+        resolver = VCFPhaseResolver(source, "TUMOR")
+        report = VariantReport(normal_dna=normal)
+        products = fragments_from_variants(
+            calls, phase_resolver=resolver, variant_report=report, epitope_lengths=(9,),
+            padding_around_mutation=predictor.padding_around_mutation,
+        )
+        scored = VariantReport(normal_dna=normal)
+        predictions = predictor.predict_from_variants(calls, phase_resolver=resolver, variant_report=scored)
+        assert len(products) == (1 if status == "equivalent" else 2)
+        assert set(predictions.fragment_id) == {p.fragment_id for p in products}
+        args = arg_parser.parse_args([
+            "--vcf", str(a), "--vcf", str(b), "--phase-sample", "TUMOR",
+            "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+            *(["--phase-vcf", str(phase_file)] if phase_file else []),
+        ])
+        args.genome = genome
+        cli = predict_epitopes_from_args(args)
+        expected = {"p.A6I"} if status == "equivalent" else {"p.A6T", "p.A6V"}
+        assert set(cli.effect) == set(predictions.effect) == expected
+        for result in (report, scored):
+            rows = list(result.rows())
+            assert [row["normal_dna_status"] for row in rows] == [status, status]
+            assert (rows[0]["fragment_ids"] == rows[1]["fragment_ids"]) == (status == "equivalent")
+
+
+def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
+    import json
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">1\nACGT\n")
+    left = "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2"
+    right = "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2"
+    files = {
+        "a": [left], "b": [right], "joint": [left, right],
+        "no_ps_a": [left.replace("GT:PS\t0|1:2", "GT\t0|1")],
+        "no_ps_b": [right.replace("GT:PS\t0|1:2", "GT\t0|1")],
+        "opposite": [left, right.replace("0|1", "1|0")],
+        "hom": [right.replace("0|1", "1/1")],
+        "mnv": ["1\t2\tmnv\tCG\tTA\t.\tPASS\t.\tGT\t0/1"],
+    }
+    paths = {key: str(_write_vcf(tmp_path / f"{key}.vcf", rows)) for key, rows in files.items()}
+    output = tmp_path / "calls.tsv"
+    for tumor, normal, phase, expected in [
+        (["a", "b"], ["mnv"], None, "unresolved"),
+        (["mnv"], ["a", "b"], None, "unresolved"),
+        (["no_ps_a", "no_ps_b"], ["mnv"], None, "unresolved"),
+        (["mnv"], ["no_ps_a", "no_ps_b"], None, "unresolved"),
+        (["a", "b"], ["mnv"], "joint", "equivalent"),
+        (["a", "b"], ["mnv"], "opposite", "different"),
+        (["mnv"], ["joint"], None, "equivalent"),
+        (["mnv"], ["a", "hom"], None, "equivalent"),
+    ]:
+        args = ["--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
+                "--compare-normal-dna", "--output-variants", str(output)]
+        for flag, inputs in [("--vcf", tumor), ("--germline-vcf", normal)]:
+            for key in inputs:
+                args.extend([flag, paths[key]])
+        if phase:
+            args.extend(["--phase-vcf", paths[phase]])
+        with pytest.warns(UserWarning, match="Limiting the germline"):
+            assert main(args) == 0
+        rows = pd.read_csv(output, sep="\t")
+        assert rows.normal_dna_status.tolist() == [expected] * len(tumor)
+        if expected == "unresolved":
+            assert all(json.loads(cell)["reason"] == "phase_unknown" for cell in rows.normal_dna)
+
+
 def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypatch):
     import json
     from topiary import read_tsv

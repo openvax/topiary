@@ -116,10 +116,9 @@ def compare_normal_dna(
 
     pairs: list[tuple[tuple, tuple[int, ...]]] = [((variant,), (i,)) for i in selected]
     indices_by_id = {id(nearby[i]): i for i in selected}
-    inside = [i for i in selected if variant.start <= nearby[i].start and nearby[i].end <= variant.end]
-    # A phase-set number is local to its source file.
-    sources = {s["source"] for i in inside for s in calls[i]["sources"]}
-    for group in components(variant, [nearby[i] for i in inside], resolver if len(sources) <= 1 else None):
+    # Varcode scopes phase sets to the VCF that supplies the genotypes.
+    # This also preserves homozygous calls that need no relative phasing.
+    for group in components(variant, [nearby[i] for i in selected], resolver):
         pairs.append(((variant,), tuple(indices_by_id[id(v)] for v in group)))
 
     enclosing = [i for i in selected if nearby[i].start <= variant.start

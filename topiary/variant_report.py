@@ -27,8 +27,8 @@ def variant_call_record(variant, collection=None):
     Returns
     -------
     dict
-        Original and trimmed coordinates, structural geometry when supplied,
-        and separate source observations.
+        Original and trimmed coordinates, available breakpoint locations
+        and orientations, and separate source observations.
     """
     sources = []
     for source, records in getattr(collection, "source_to_metadata_dict", {}).items():
@@ -180,7 +180,7 @@ class VariantReport:
         ]
 
     def add_structural_inputs(self, inputs, *, genome, profile):
-        """Capture original nominations before Isovar skips unresolved geometry."""
+        """Retain calls even when Isovar cannot determine which DNA ends join."""
         from isovar import SVSourceRecord, load_sv_source_records, read_sv_source
         from isovar.file_identity import file_sha256
         from varcode import ContigResolver, StructuralVariant
@@ -200,8 +200,8 @@ class VariantReport:
                     item, sha256=file_sha256(item), profile=profile,
                     reference_name=getattr(genome, "reference_name", genome),
                 )
-                # Isovar can recover standard INS/TRA/CNV geometry from
-                # INFO even when the strict source reader leaves it unset.
+                # Isovar can recover INS/TRA/CNV breakpoints from INFO
+                # even when the strict source reader leaves them unset.
                 recovered = {}
                 if profile == "standard" and any(r.variant is None for r in records):
                     resolved, genome = load_sv_source_records(item, genome=genome)
@@ -310,7 +310,7 @@ class VariantReport:
             )
 
     def exon_rows(self):
-        """Yield Varcode reference geometry for one input at a time.
+        """Yield reference exon and intron locations for one input at a time.
 
         Returns
         -------

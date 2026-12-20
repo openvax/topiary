@@ -37,8 +37,8 @@ def add_filter_args(arg_parser):
 
     filter_group.add_argument(
         "--only-novel-epitopes",
-        help=("Keep epitopes overlapping known mutation or junction targets; "
-              "exclude unknown geometry. This does not check the self-proteome."),
+        help=("Keep epitopes overlapping known mutation or junction targets. "
+              "Exclude peptides with unknown overlap. This does not check the self-proteome."),
         default=False,
         action="store_true",
     )

@@ -36,9 +36,12 @@ rows = list(report.rows())
 - `dna_effects` counts effects evaluated on the reference or fallback path
   before protein selection. `dna_reasons` records unresolved annotations.
   Isovar's own predicted effect stays with its RNA result in `rna_outcomes`.
-- `rna_status` distinguishes `not_run`, `unresolved_geometry`, `unresolved_source`,
-  `missing_result`, and completed or interrupted assessments. Multiple
-  dispositions remain separate in `rna_outcomes`.
+- `rna_status` records whether Isovar assessed the call. A call can specify
+  an interval but leave the breakpoint locations or connections unknown.
+  If Isovar lacks enough information to start reconstruction, the report
+  uses `unresolved_geometry`. This status says nothing about read support.
+  Other cases include `not_run`, `unresolved_source` and `missing_result`.
+  Multiple outcomes remain separate in `rna_outcomes`.
 - `fragment_ids` joins to the fragment export before peptide filtering.
   Phased variants may share a product. A reference fallback can produce
   a fragment even when RNA assembly failed.

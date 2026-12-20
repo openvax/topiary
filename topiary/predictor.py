@@ -228,8 +228,8 @@ class TopiaryPredictor:
 
         only_novel_epitopes : bool
             Keep only peptides with known overlap of a fragment's target
-            intervals, including mutation and junction targets. Unknown
-            geometry is excluded; this flag does not establish somatic
+            intervals, including mutation and junction targets. Peptides
+            with unknown overlap are excluded. This flag does not establish somatic
             origin or absence from the reference proteome.
 
         raise_on_error : bool
@@ -1656,7 +1656,9 @@ class TopiaryPredictor:
 
         phase_resolver : object, optional
             Optional Varcode phase resolver (e.g. ``VCFPhaseResolver`` or
-            ``MolecularPhaseResolver``). When supplied, cis in-codon SNVs
+            ``MolecularPhaseResolver``). For calls from independent VCFs,
+            supply a resolver built from a jointly phased file to establish
+            their relative phase. When supplied, cis in-codon SNVs
             are collapsed with ``varcode.combine_cis_snvs`` and joint
             cis-haplotype effects are predicted instead of duplicate
             unphased per-variant fragments.

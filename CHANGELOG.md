@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.25.3
+
+- Use Varcode's source-aware phasing for translation and matched-normal DNA comparisons. Independent VCFs can reuse a phase-set number without establishing which edits share a chromosome copy (#770).
+- Clarify when unknown breakpoint locations or connections prevent RNA reconstruction. The exported status code stays unchanged.
+
 ## 6.25.2
 
 - Preserve predictor software and weight identifiers during cache replay. Reject conflicting identifiers when loading, merging or extending a cache (#769).

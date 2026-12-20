@@ -212,7 +212,7 @@ when it converts results to portable RNA candidates. For example,
 keeps the control counts separate from `fragment.n_rna_alt_reads`.
 Historical shared bundles keep their original producer versions.
 
-Topiary supports `varcode>=15.4.0,<16`. Its default `"dna"` annotator
+Topiary supports `varcode>=15.5.0,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.
