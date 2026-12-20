@@ -5572,7 +5572,7 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     rows = pd.read_csv(tmp_path / "variants.tsv.gz", sep="\t").set_index("variant_start")
     assert rows["sample_name"].to_list() == ["tumor"] * 4
     assert rows["rna_status"].to_dict() == {
-        9: "no_usable_reads", 130: "unresolved_geometry", 140: "unassessed", 158: "passing",
+        9: "no_usable_reads", 130: "no_reconstruction_target", 140: "unassessed", 158: "passing",
     }
     assert rows["fragment_count"].to_dict() == {9: 0, 130: 0, 140: 0, 158: 1}
     assert json.loads(rows.at[158, "fragment_ids"]) == [fragments[0].fragment_id]
@@ -5604,8 +5604,38 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
         variant_report=separate,
     )
     assert [row["rna_status"] for row in separate.rows()] == [
-        "passing", "unresolved_geometry", "no_usable_reads",
+        "passing", "no_reconstruction_target", "no_usable_reads",
     ]
+
+
+def test_variant_report_missing_target_matches_cli_and_api(tmp_path):
+    import json
+    from varcode import load_vcf
+    from topiary import VariantReport
+    from topiary.cli.script import main
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    _, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    vcf = tmp_path / "complex.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##reference=GRCh37\n"
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t130\tcomplex\tN\t<CPX>\t.\tPASS\tEND=161\n"
+    )
+    calls = load_vcf(vcf, genome="GRCh37", parse_structural_variants=True)
+    for alignment, expected in [(None, "not_run"), (str(bam), "no_reconstruction_target")]:
+        report = VariantReport()
+        fragments_from_variants(calls, alignment_file=alignment, variant_report=report)
+        row, = report.rows()
+        output = tmp_path / "report.tsv.gz"
+        args = ["--genome", "GRCh37", "--vcf", str(vcf), "--output-variants", str(output)]
+        if alignment:
+            args.extend(["--bam", alignment])
+        assert main(args) == 0
+        exported, = pd.read_csv(output, sep="\t").to_dict("records")
+        assert row["rna_status"] == exported["rna_status"] == expected
+        assert row["rna_outcomes"] == json.loads(exported["rna_outcomes"]) == []
 
 
 def test_variant_report_cli_and_api_keep_untranslated_calls(tmp_path):

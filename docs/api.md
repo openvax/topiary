@@ -58,6 +58,10 @@ either table as TSV, optionally gzip compressed. See the
 [variant reporting guide](sv-interest.md). `variant_call_record(variant, collection)`
 returns the original and trimmed coordinates and available source metadata.
 
+In Topiary 6.26.0, `rna_status="no_reconstruction_target"` replaces
+`"unresolved_geometry"`. This call-level status has an empty `rna_outcomes`
+list. See [how to update filters for existing reports](sv-interest.md#update-filters-for-topiary-6260).
+
 ### Matched-normal DNA
 
 `compare_normal_dna(variant, germline, *, sequence_provider=None, flank=100,
