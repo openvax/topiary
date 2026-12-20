@@ -401,7 +401,11 @@ topiary --vcf tumor.vcf --germline-vcf normal.vcf \
   --output-variants variants.tsv.gz
 ```
 
-This opt-in comparison uses a second, local read of the original normal
+With `--compare-normal-dna`, the report includes `normal_dna_status` and
+`normal_dna` even if no tumor alleles pass the input filters. In that
+case, the file contains only the header.
+
+For eligible tumor alleles, Topiary reads nearby calls from the original normal
 VCF, including structural alleles and calls excluded from the translation
 baseline by `--germline-overlap drop`. Varcode may warn that it skipped
 symbolic alleles while loading the translation baseline. The separate

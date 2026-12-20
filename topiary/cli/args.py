@@ -1224,7 +1224,7 @@ def predict_epitopes_from_args(args):
 
     variant_ctx = _build_variant_context(args, variants) if variants is not None else {}
     if variant_report is not None:
-        if getattr(args, "compare_normal_dna", False) and variants:
+        if getattr(args, "compare_normal_dna", False) and variants is not None:
             from varcode import GermlineContext
             from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES
 
@@ -1241,6 +1241,7 @@ def predict_epitopes_from_args(args):
                     distinct=False,
                 )
             else:
+                # Keep the requested columns even when no tumor alleles passed.
                 variant_report.normal_dna = GermlineContext.empty()
         variant_ctx["variant_report"] = variant_report
     if unified_mode:

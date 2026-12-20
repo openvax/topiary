@@ -5641,6 +5641,45 @@ def test_variant_report_rejects_overwrites_and_dangling_options(tmp_path):
         ]))
 
 
+@pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz"])
+@pytest.mark.parametrize("compare", [False, True])
+def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix, compare):
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">1\nCAAAAGAAGTCACGT\n")
+    normal = _write_vcf(tmp_path / "normal.vcf", [
+        "1\t3\tnormal\tAA\tA\t.\tPASS\t.\tGT\t0/1",
+    ], sample="NORMAL")
+    passing = "1\t1\ttumor\tCA\tC\t.\tPASS\t.\tGT\t0/1"
+    reports = []
+    for name, records in [
+        ("passing", [passing]), ("filtered", [passing.replace("PASS", "FAIL")]), ("empty", []),
+    ]:
+        tumor = _write_vcf(tmp_path / f"{name}.vcf", records)
+        output = tmp_path / f"{name}{suffix}"
+        args = [
+            "--genome", "GRCh37", "--genome-fasta", str(fasta), "--vcf", str(tumor),
+            "--germline-vcf", str(normal), "--output-variants", str(output),
+        ]
+        if compare:
+            args.append("--compare-normal-dna")
+        with pytest.warns(UserWarning, match="Limiting the germline|Skipped 1 VCF record"):
+            assert main(args) == 0
+        reports.append(pd.read_csv(output, sep="\t"))
+
+    populated, filtered, empty = reports
+    assert len(populated) == 1
+    assert filtered.empty and empty.empty
+    assert populated.columns.tolist() == filtered.columns.tolist() == empty.columns.tolist()
+    if compare:
+        assert populated.normal_dna_status.tolist() == ["equivalent"]
+        assert populated.normal_dna.notna().all()
+    else:
+        assert {"normal_dna_status", "normal_dna"}.isdisjoint(populated.columns)
+
+
 def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypatch):
     import json
     from topiary import read_tsv
