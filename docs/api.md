@@ -109,15 +109,20 @@ Pass `VariantReport(compare_transcript_products=True)` to add
 explains which products are compared. Two Python functions also accept
 explicit normal products, including phased copies from the same locus.
 
-- `compare_normal_products(product, *, normals=())` accepts a [Varcode](https://github.com/openvax/varcode)
+- `compare_normal_products(product, *, normals=(), peptide_lengths=(9,))`
+  accepts a [Varcode](https://github.com/openvax/varcode)
   `RealizedTranscriptProduct` or `ClassifiedOutcome`. Supply at least one
   normal product for a standalone prediction. A classified outcome adds
   its paired baseline after the supplied products.
 - `compare_effect_products(effect, *, normals=None, germline=None,
+  patient_germline=None, peptide_lengths=(9,),
   phase_resolver=None, cryptic_splice_policy=None, annotate_noncanonical_coding=False)`
   returns one entry per modeled hypothesis. Omit `normals` to include the
   annotated isoforms of the gene. Pass `normals=[]` for paired baselines
   alone. Existing enumerated outcomes keep their own context.
+  Supply the original calls as `patient_germline` for a separate comparison
+  to the patient's copies of this transcript. Use `germline` to model the
+  translation baseline, which may exclude calls that overlap the tumor.
 
 With Ensembl release 75 installed, this example compares a synonymous
 CFTR substitution with the reference transcript.
@@ -143,6 +148,56 @@ junctions and residues relative to that panel. Intervals are zero-based
 and half-open. Junctions are cDNA cut positions. A missing
 `absent_intervals` entry means the corresponding normal sequence could
 not be fully compared.
+
+For patient comparisons, `normal_product_record(product, *, paired_baseline=False)`
+preserves the sample, source, edits, phase assignment, number of assignments
+and germline coverage. Check `ambiguity_reasons` before interpreting a match.
+A match in just one of two possible assignments is `unresolved`.
+
+Each entry in `peptides` gives a protein offset (`start`), sequence, cDNA
+interval, crossed junctions and a status of `shared`, `novel` or `ambiguous`.
+Residue intervals are relative to that peptide. `normal_matches` indexes
+the enclosing panel. A `possible_encodings` pair gives a normal index and
+a cDNA offset where an incomplete normal product could encode the peptide.
+An empty list of windows does not establish equivalence of the entire cDNA.
+Pass `peptide_lengths=()` to omit windows. A `VariantReport` uses the
+workflow's peptide lengths unless you supply an override. Its patient panel
+defaults to the workflow's `germline` and then to the report's `normal_dna`.
+Supply `patient_germline` explicitly if either input omits calls.
+
+### Inspect predicted initiation
+
+For a DNA catalog run with `fragments_from_variants`, read `orf_outcomes`
+in each report row. The ORF ID, transcript ID and zero-based outcome index
+identify the comparison. A change near a start codon can affect the
+estimate even if the protein sequence stays the same. Only protein-changing
+outcomes with a usable sequence produce catalog fragments.
+
+Pass `germline` and, when available, `phase_resolver` to
+`fragments_from_variants` or `fragments_from_ncorf_variants` to use
+patient baselines. The `phase` entries in each report outcome also
+appear as `orf_phase` on the fragment. Two different baselines can
+give the same protein sequence. Those hypotheses retain separate
+fragment IDs and separate predicted changes.
+
+`initiation_annotations(prediction)` accepts a Varcode ORF product or an
+[Isovar](https://github.com/openvax/isovar) initiation prediction.
+`orf_initiation_annotations(outcome)` includes the paired DNA baseline.
+The same fields appear in fragment annotations and prediction rows.
+
+| Field | Meaning |
+|---|---|
+| `initiation_context` | Eleven transcript-oriented bases from −6 to +5, with the A of AUG at +1. |
+| `initiation_model` | [ORFdata](https://github.com/openvax/orfdata) model identifier. |
+| `initiation_efficiency` | Relative reporter estimate. Values can exceed 100. |
+| `initiation_lower_bound`, `initiation_upper_bound` | Published 95% bounds in the same units. |
+| `baseline_initiation_*` | Corresponding values for the paired DNA baseline. |
+| `initiation_efficiency_delta` | Mutant minus baseline, null if either prediction is unavailable. |
+
+The [Noderer model](https://doi.org/10.15252/msb.20145136) describes
+reporter activity. It does not establish that translation occurred in the
+sample. Missing context or a lost start can leave the score absent.
+See [RNA paths](sv-interest.md#interpret-rna-paths) for exploratory starts.
 
 ### Matched-normal RNA
 

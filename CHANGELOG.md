@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.28.0
+
+- Fix #783. A phase-dependent whole-product match or sparse germline coverage now gives `unresolved`. Matching indices, modeled chromosome copies, coverage and reasons remain available.
+- Add peptide windows to transcript comparisons. With `--germline-vcf`, inspect `patient` separately from annotated isoforms and paired baselines. The local DNA comparison still accepts multiple VCFs.
+- Expose splice overlap lengths and witness reads through `sv_junction_evidence`. Keep exact window counts separate and link fragments to their own RNA paths.
+- Report paired initiation predictions for DNA catalog open reading frames and per-occurrence predictions for exploratory RNA starts. `orf_outcomes` retains catalog effects even when no fragment is emitted. These fields leave selection and ranking unchanged.
+- Fix #784. Apply inherited calls to DNA catalog ORFs and keep distinct fragment IDs for alternative outcomes that encode the same protein. Single-outcome IDs are unchanged.
+- Require Varcode 15.8.0 and Isovar 2.19.0. They supply the [ORFdata](https://github.com/openvax/orfdata) initiation model.
+
 ## 6.27.0
 
 - Use `--compare-transcript-products` or `VariantReport(compare_transcript_products=True)` to compare predicted cDNA and protein sequences separately with annotated isoforms and paired baselines. The comparison leaves fragment selection unchanged.

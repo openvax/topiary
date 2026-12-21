@@ -216,6 +216,36 @@ def test_normal_rna_in_candidate_origin_survives_portable_json(tmp_path):
         assert observed.n_rna_alt_reads_supporting_protein_sequence == 18
 
 
+def test_exploratory_initiation_survives_candidate_and_fragment_replay(tmp_path):
+    from dataclasses import replace
+    from isovar.orf_start import initiation_prediction
+
+    candidates = _build_all_six_family_candidate_set()
+    sv = candidates.candidates[2]
+    prediction = initiation_prediction("ACCAAAATGGC", 6)
+    origin = dict(sv.origin, sv_mode="exploratory_orf", path_id="p2", initiation_efficiency=prediction)
+    sv = replace(sv, origin=origin)
+    missing = replace(sv, candidate_id="missing", origin=dict(origin, initiation_efficiency=None))
+    path = tmp_path / "candidates.json.gz"
+    write_rna_candidates(replace(candidates, candidates=(sv, missing)), path, write_tsv=False)
+    fragments = fragments_from_isovar(path)
+    model = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])
+    for ext in ("json", "tsv"):
+        out = tmp_path / ("fragments." + ext)
+        write_fragments(fragments, out)
+        scored, unknown = read_fragments(out)
+        assert scored.annotations["isovar_origin"] == origin
+        assert scored.annotations["sv_path_id"] == "p2"
+        assert "initiation_efficiency" not in unknown.annotations
+        frame = TopiaryPredictor(models=model).predict_from_fragments([scored, unknown])
+        selected = apply_filter(frame, Column("initiation_efficiency").eq(prediction["efficiency"]))
+        assert 0 < len(selected) < len(frame)
+        assert set(selected.initiation_context) == {prediction["context"]}
+        assert set(selected.initiation_model) == {"noderer2014"}
+        assert set(selected.initiation_lower_bound) == {prediction["lower_bound"]}
+        assert set(selected.initiation_upper_bound) == {prediction["upper_bound"]}
+
+
 def test_fragments_from_isovar_covers_all_six_families_and_roundtrips_json_and_tsv(tmp_path):
     candidate_set = _build_all_six_family_candidate_set()
 

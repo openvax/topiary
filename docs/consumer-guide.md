@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.17.2,<3` and `osteosarc>=0.15.5,<0.16`.
+Topiary requires `isovar>=2.19.0,<3` and `osteosarc>=0.15.5,<0.16`.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)
 and retains [matched-normal RNA observations](api.md#matched-normal-rna)
 when it converts results to portable RNA candidates. For example,
@@ -213,7 +213,7 @@ when it converts results to portable RNA candidates. For example,
 keeps the control counts separate from `fragment.n_rna_alt_reads`.
 Historical shared bundles keep their original producer versions.
 
-Topiary supports `varcode>=15.6.1,<16`. Its default `"dna"` annotator
+Topiary supports `varcode>=15.8.0,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.

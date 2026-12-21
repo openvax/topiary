@@ -487,6 +487,25 @@ and Isovar's DNA prediction. For the last case, `rna_outcome_index`
 identifies the corresponding entry in `rna_outcomes`, starting at zero.
 The analysis can add runtime and leaves fragment selection unchanged.
 
+With `--germline-vcf`, each hypothesis also has a `patient` comparison
+against the patient's modeled copies of the same transcript. It uses
+original calls even when `--germline-overlap drop` excludes them from the
+translation baseline. A single genotyped VCF with one selected sample is
+required for these copies. Multiple files leave `patient.status` set to
+`unassessed` with a reason. Local DNA comparison still accepts multiple files.
+
+The default germline window gives sparse coverage. Use
+`--germline-window-bp all` only when the full file can be treated as complete.
+Sparse coverage or a match limited to some phase assignments gives
+`unresolved`. The `normal_indices` still identify exact matches within
+the listed copies. Check `ambiguity_reasons` for the limitation.
+
+The [peptide records](api.md#compare-transcript-products) use the predictor's
+scan lengths. For a standalone report, set `--mhc-peptide-lengths 8,9,10`
+to override the default 8 through 12. Each comparison has its own
+`normals` list and peptide matches. These records describe sequences
+independently of MHC binding.
+
 Check `cdna.status` and `protein.status` independently. A complete match
 is `equivalent`. A complete comparison without a match is `different`.
 An incomplete prediction or normal panel can leave the answer
@@ -494,6 +513,9 @@ An incomplete prediction or normal panel can leave the answer
 `no_transcript`. An empty list means no DNA effect was available for
 comparison. The separate `--compare-normal-dna` option compares local
 genomic sequences. Neither analysis measures RNA expression.
+
+DNA catalog runs also include [ORF outcomes](api.md#inspect-predicted-initiation)
+in `orf_outcomes`, including silent changes and unavailable predictions.
 
 ### Report matched-normal RNA
 

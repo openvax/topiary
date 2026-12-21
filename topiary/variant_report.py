@@ -95,6 +95,13 @@ class VariantReport:
         Include a separate Varcode transcript-model comparison against
         annotated gene isoforms and each hypothesis's paired baseline.
         This extra analysis leaves fragment selection unchanged.
+    patient_germline : varcode.GermlineContext, optional
+        Original normal calls for the patient transcript copies, independent
+        of overlap exclusions in the translation baseline. Defaults to the
+        workflow's germline context, then to ``normal_dna`` when available.
+    peptide_lengths : iterable of int, optional
+        Override the workflow's peptide lengths for the comparison alone.
+        Pass an empty iterable to skip peptide windows.
     """
 
     columns = (
@@ -112,14 +119,20 @@ class VariantReport:
     )
 
     def __init__(self, sample_name=None, *, normal_dna=None, sequence_provider=None,
-                 compare_transcript_products=False):
+                 compare_transcript_products=False, patient_germline=None, peptide_lengths=None):
         if sequence_provider is not None and normal_dna is None:
             raise ValueError("sequence_provider requires normal_dna.")
         self.sample_name = sample_name
         self.normal_dna = normal_dna
         self.sequence_provider = sequence_provider
         self.compare_transcript_products = compare_transcript_products
+        if patient_germline is not None and not compare_transcript_products:
+            raise ValueError("patient_germline requires compare_transcript_products.")
+        self.patient_germline = patient_germline
+        self.peptide_lengths = peptide_lengths
         self._transcript_products = defaultdict(list)
+        self._orf_outcomes = defaultdict(list)
+        self._dna_orfs = False
         self._product_options = {}
         self._phase_resolver = None
         self._inputs: list[tuple[Any, Any]] | None = None
@@ -130,7 +143,8 @@ class VariantReport:
         self._products = defaultdict(dict)
 
     def start(self, variants, *, sample_name=None, rna=False, phase_resolver=None,
-              germline=None, cryptic_splice_policy=None, annotate_noncanonical_coding=False):
+              germline=None, cryptic_splice_policy=None, annotate_noncanonical_coding=False,
+              peptide_lengths=(9,)):
         """Register inputs before selection and return a reusable variant iterable."""
         from varcode import load_vcf
 
@@ -151,8 +165,12 @@ class VariantReport:
         self._rna_requested = rna
         self._phase_resolver = phase_resolver
         if self.compare_transcript_products:
+            patient = self.patient_germline
+            if patient is None:
+                patient = germline if germline is not None else self.normal_dna
             self._product_options = dict(
-                germline=germline, phase_resolver=phase_resolver,
+                germline=germline, patient_germline=patient, phase_resolver=phase_resolver,
+                peptide_lengths=tuple(peptide_lengths if self.peptide_lengths is None else self.peptide_lengths),
                 cryptic_splice_policy=cryptic_splice_policy,
                 annotate_noncanonical_coding=annotate_noncanonical_coding,
             )
@@ -266,6 +284,17 @@ class VariantReport:
                 if reason:
                     self._reasons[variant].add(str(reason))
 
+    def start_catalog(self, variants, *, sample_name=None):
+        """Register a standalone catalog run or extend an existing DNA report."""
+        if self._inputs is None:
+            variants = self.start(variants, sample_name=sample_name)
+        self._dna_orfs = True
+        return variants
+
+    def record_orf(self, variant, record):
+        """Keep a catalog consequence even if it yields no altered protein."""
+        self._orf_outcomes[variant].append(record)
+
     def record_fragments(self, variant, fragments):
         """Link emitted fragment IDs to an input allele without pooling support."""
         for fragment in fragments:
@@ -322,6 +351,8 @@ class VariantReport:
                 call["sources"].append(collection.to_dict())
             if self.compare_transcript_products:
                 call["transcript_products"] = self._transcript_products.get(variant, [])
+            if self._dna_orfs:
+                call["orf_outcomes"] = self._orf_outcomes.get(variant, [])
             if self.normal_dna is not None:
                 neighbors = ()
                 if variant is not None:
@@ -413,6 +444,8 @@ class VariantReport:
             columns += ("normal_dna_status", "normal_dna")
         if self.compare_transcript_products:
             columns += ("transcript_products",)
+        if self._dna_orfs:
+            columns += ("orf_outcomes",)
         tables = [(path, self.rows(), columns)]
         if exon_path is not None:
             tables.append((exon_path, self.exon_rows(), self.exon_columns))

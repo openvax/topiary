@@ -1135,6 +1135,10 @@ def predict_epitopes_from_args(args):
         # transcript selection. Only a standalone export needs a new route.
         if not cached_predictor_in_use(args) and not getattr(args, "mhc_predictor", None):
             unified_mode = True
+            # Standalone comparisons have no predictor to supply lengths.
+            # Keep the fragment padding independent of this report option.
+            variant_report.peptide_lengths = (getattr(args, "mhc_peptide_lengths", None)
+                                              or getattr(args, "mhc_epitope_lengths", None))
     direct_input, is_peptides = (
         (None, None)
         if (getattr(args, "input_isovar", None) or getattr(args, "external_input", None)
@@ -1228,6 +1232,18 @@ def predict_epitopes_from_args(args):
 
     variant_ctx = _build_variant_context(args, variants) if variants is not None else {}
     if variant_report is not None:
+        baseline = variant_ctx.get("germline")
+        if variant_report.compare_transcript_products and baseline is not None and variants:
+            from varcode import GermlineContext
+
+            # Use the same scope as Varcode's translation baseline, before
+            # excluding overlaps. Keep repeated and structural calls.
+            variant_report.patient_germline = GermlineContext.from_germline_vcf(
+                baseline.metadata["source_paths"], genome=variants[0].genome,
+                somatic_variants=variants, window_bp=baseline.metadata.get("window_bp"),
+                only_passing=not args.include_filtered, parse_structural_variants=True,
+                distinct=False, metadata=baseline.metadata,
+            )
         if getattr(args, "compare_normal_dna", False) and variants is not None:
             from varcode import GermlineContext
             from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES
@@ -1236,7 +1252,11 @@ def predict_epitopes_from_args(args):
             # Read an independent, bounded set of original alleles for review.
             scope = getattr(args, "germline_window_bp", None)
             eligible = [v for v in variants if v.end - v.start + 1 <= DEFAULT_MAX_BASES]
-            if eligible:
+            if eligible and variant_report.patient_germline is not None:
+                # compare_normal_dna applies its own narrower bound to the
+                # indexed calls. Avoid a third pass over the same VCF.
+                variant_report.normal_dna = variant_report.patient_germline
+            elif eligible:
                 variant_report.normal_dna = GermlineContext.from_germline_vcf(
                     args.germline_vcf, genome=variants[0].genome, somatic_variants=eligible,
                     window_bp=(DEFAULT_COMPARISON_FLANK if scope in (None, "all")

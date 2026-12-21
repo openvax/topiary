@@ -497,12 +497,33 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
         source_kind="sv_rna_annotated",
     )
     annotated_ps = ProteinSequence.from_translations([annotated_tr])
+    # Two orientations reuse the same local path ID. Only the first
+    # supports this protein. Overlap witnesses cannot fill an exact window.
+    views = []
+    for orientation in ("fusion_view_0", "fusion_view_1"):
+        views.append(dict(
+            event_id="sv-bcr-abl1:" + orientation, status="event_linked_candidates", limitations=[],
+            event_provenance=dict(record_id="sv-bcr-abl1", view_id=orientation),
+            observations={"a": {"identity": ["sample", "splice"]},
+                          "b": {"identity": ["sample", "junction"]}},
+            paths=[dict(
+                path_id="path_0", sequence=annotated_tr.cdna_sequence,
+                frame_status="translated", event_linkage={"status": "linked"}, blocks=[], translations=[],
+                junctions=[dict(query_interval=[30, 30], relation="chimeric_junction", unplaced_bases=0,
+                                direct_support={"fragments": 1},
+                                path_support={"windows": {"upstream": {"fragments": 0}}})],
+                sequence_evidence={"splice_overlaps": [
+                    dict(junction_interval=[30, 30], side="upstream", overlap_interval=[5, 25],
+                         splice_observation="a", junction_observation="b", transcript_ids=[tx.id]),
+                ]},
+            )],
+        ))
     sv_summary = {
         "event_id": "sv-bcr-abl1",
         "sv_type": "BND",
         "gene_names": ["BCR", "ABL1"],
         "limitations": ["short_flank"],
-        "views": [],
+        "views": views,
         "exploratory_orfs": None,
     }
     annotated_result = IsovarResult(
@@ -536,6 +557,27 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     assert frag.annotations["sv_departure_relations"] == ["chimeric_junction"]
     assert frag.annotations["sv_gene_names"] == ["BCR", "ABL1"]
     assert frag.annotations["sv_limitations"] == ["short_flank"]
+    assert len(topiary.sv_junction_evidence(described)) == 2
+    join, = frag.annotations["sv_junctions"]
+    assert join["event_id"] == views[0]["event_id"]
+    assert join["upstream_fragments"] == 0 and join["upstream_overlap_bases"] == 20
+    assert join["upstream_splice_read"] == "splice" and join["upstream_junction_read"] == "junction"
+    assert join["upstream_splice_transcripts"] == tx.id
+    from isovar.json_files import write_json
+
+    view = dict(views[0], schema="isovar.sv_rna_candidates.v5", reference_name="GRCh38",
+                sample_id="sample", source="rna", donor={}, acceptor={}, reference_models=[], parameters={})
+    path = dict(view["paths"][0], exploratory_orfs={"candidates": []}, translations=[dict(
+        amino_acids="M" * 22, translation_start=0, translation_end=66,
+        complete_5prime=True, translation_observed=False, ends_with_stop_codon=False,
+        transcript_ids=[tx.id], frame_evidence=[],
+    )])
+    view["paths"] = [path]
+    native = tmp_path / "view.json.gz"
+    write_json(native, view)
+    for source in (view, native):
+        converted, = topiary.fragments_from_isovar(source)
+        assert converted.annotations["sv_junctions"] == [join]
 
     # 2. Exploratory SV ORF (empty reference_context -> falls back to BCR::ABL1).
     exploratory_tr = SVTranslation(
@@ -554,13 +596,25 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
         departure_relations=("exploratory_orf",),
         source_kind="sv_rna_exploratory_orf",
     )
+    from isovar.orf_start import initiation_prediction
+    prediction = initiation_prediction("TCTTTGATGAT", 6)
+    candidate = dict(
+        candidate_id="exploratory-1", nucleotide_sequence=exploratory_tr.cdna_sequence,
+        amino_acids=exploratory_tr.amino_acids, ends_with_stop_codon=False,
+        initiation_observed=False, translation_observed=False, uncertainty_flags=[],
+        initiation_efficiency=prediction,
+        occurrences=[dict(path_id="path_0", query_interval=[6, 66],
+                          start_evidence={"initiation_efficiency": prediction})],
+    )
+    export = dict(event_id=views[1]["event_id"], event_provenance=views[1]["event_provenance"],
+                  candidates=[candidate])
     exploratory_result = IsovarResult(
         variant=sv,
         read_evidence=read_ev,
         predicted_effect=None,
         sorted_protein_sequences=[ProteinSequence.from_translations([exploratory_tr])],
         filter_values={"min_alt_rna_reads": True},
-        sv_rna_result=sv_summary,
+        sv_rna_result=dict(sv_summary, exploratory_orfs=[export]),
     )
     exp_frag = fragment_from_isovar_result(exploratory_result)
     assert exp_frag is not None
@@ -568,6 +622,18 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     assert exp_frag.gene == "BCR::ABL1"
     assert exp_frag.annotations["sv_source_kind"] == "sv_rna_exploratory_orf"
     assert exp_frag.annotations["sv_departure_relations"] == ["exploratory_orf"]
+    assert exp_frag.annotations["initiation_efficiency"] == prediction["efficiency"]
+    assert exp_frag.annotations["sv_junctions"][0]["event_id"] == views[1]["event_id"]
+    candidate["occurrences"].append(dict(path_id="path_1", query_interval=[0, 60],
+                                         start_evidence={"initiation_efficiency": None}))
+    candidate["initiation_efficiency"] = None
+    # An ORF with conflicting or incomplete contexts keeps occurrence evidence only.
+    record, = describe_isovar_result(exploratory_result)["sv_orfs"]
+    assert record["initiation_observed"] is False and record["translation_observed"] is False
+    assert "initiation_efficiency" not in record
+    assert record["occurrences"][0]["initiation_efficiency"] == prediction["efficiency"]
+    assert "initiation_efficiency" not in record["occurrences"][1]
+    assert "initiation_efficiency" not in fragment_from_isovar_result(exploratory_result).annotations
 
     # 3. Forwarding through fragments_from_variants, TSV round-trip, and prediction.
     captured = {}
@@ -604,6 +670,7 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     reloaded = read_fragments(tsv_path)
     assert len(reloaded) == 1
     assert reloaded[0].source_type == "variant:sv_rna_assembled"
+    assert reloaded[0].annotations["sv_junctions"] == [join]
     assert reloaded[0].annotations["sv_event_id"] == "sv-bcr-abl1"
     assert reloaded[0].annotations["sv_departure_relations"] == ["chimeric_junction"]
 
