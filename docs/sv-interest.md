@@ -75,6 +75,13 @@ when the full genomic adjacency is unknown. An empty list says nothing
 about read support. A completed assessment with zero usable reads has
 an outcome with status `no_usable_reads`.
 
+[Isovar 2.21](https://github.com/openvax/isovar/pull/898) can also
+assess precise deletions using local reads. For example, if all 12
+observed reads carry a different change, `num_other_reads` and
+`num_total_reads` are both 12. With zero alternate reads, Topiary
+reports `no_alt_reads`. A scan stopped by its budget remains
+`unassessed` and leaves the counts unknown.
+
 ### Update filters for Topiary 6.26.0
 
 In `VariantReport.rows()` and `--output-variants`, `no_reconstruction_target`

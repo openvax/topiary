@@ -261,7 +261,7 @@ jobs:
       matrix:
         # Check both ends of the supported matched-normal API range.
         include:
-          - isovar: "isovar==2.20.1"
+          - isovar: "isovar==2.21.0"
             varcode: "varcode==15.9.0"
           - isovar: "isovar<3"
             varcode: "varcode<16"

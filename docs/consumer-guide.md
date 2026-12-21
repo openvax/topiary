@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.20.1,<3` and `osteosarc>=0.15.5,<0.16`.
+Topiary requires `isovar>=2.21.0,<3` and `osteosarc>=0.15.5,<0.16`.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)
 and retains [paired initiation predictions](api.md#inspect-predicted-initiation)
 and [matched-normal RNA observations](api.md#matched-normal-rna)

@@ -2,6 +2,7 @@
 
 ## 6.28.2
 
+- Require Isovar 2.21.0. A completed deletion scan can now report non-supporting local reads even when no junction is reconstructed. Distinguish zero alternate reads from zero total reads (#792).
 - Import mixed transcript and extra open reading frame (ORF) effects from Varcode 15.9.0 and later, including JSON and CSV archives (#789). Preserve each protein-changing ORF outcome alongside the ordinary transcript selection.
 - `fragments_from_orf_annotations` also accepts ORF annotations directly. Use `orf_outcome_index` to find each paired comparison in `varcode_orf_annotation`.
 - DNA ORF fragment IDs now include the bound coding model in the hash. Regenerate IDs when joining newly computed results with earlier exports. For runs containing ORF annotations, `--output-provenance` keys records by fragment ID.

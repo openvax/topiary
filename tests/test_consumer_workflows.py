@@ -5959,7 +5959,10 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     by_start = {r["variant_start"]: r for r in fallback.rows()}
     assert len(products) == 2
     assert by_start[140]["fragment_count"] == 1
-    assert by_start[140]["rna_status"] == "no_usable_reads"
+    assert by_start[140]["rna_status"] == "no_alt_reads"
+    observed, = by_start[140]["rna_outcomes"]
+    assert observed["num_total_reads"] == observed["num_other_reads"] == 12
+    assert observed["num_alt_reads"] == observed["num_ref_reads"] == 0
     assert by_start[140]["dna_effects"] == {"FrameShift": 1}
     comparison = by_start[140]["transcript_products"]
     assert {r["source"] for r in comparison} == {"isovar_predicted_effect", "reference_fallback"}
@@ -5973,7 +5976,7 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
         variant_report=separate,
     )
     assert [row["rna_status"] for row in separate.rows()] == [
-        "passing", "no_reconstruction_target", "no_usable_reads",
+        "passing", "no_reconstruction_target", "no_alt_reads",
     ]
 
 
