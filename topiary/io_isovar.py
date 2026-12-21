@@ -943,6 +943,12 @@ def describe_isovar_result(isovar_result):
         the RNA-local interval.
         A stopped SV scan is ``unassessed`` with null counts, its reason in
         ``sv_rna_budget_exceeded`` and scan audit in ``sv_rna_budget``.
+        ``sv_path_rows`` preserves Isovar's per-orientation status, retained
+        paths, junction support and translations. Join records by event and
+        path ID. The same reads can contribute to multiple orientations.
+        With zero event reads a retained path can still be an
+        ``event_linked_candidates``, ``splice_ambiguous_candidates`` or
+        ``regional_candidates_only`` result.
         Other statuses distinguish ``passing``, ``filtered``, ``no_usable_reads``,
         ``no_alt_reads``, ``no_predicted_coding_change`` and
         ``no_protein_sequence``; a protein with unknown filter disposition has
@@ -967,13 +973,20 @@ def _describe_result(result, extracted):
     variant = getattr(result, "variant", None)
     counts = {key: extracted[key] for key in _ISOVAR_COUNT_KEYS}
     passing = extracted["passes_all_filters"]
+    summary = getattr(result, "sv_rna_result", None)
+    views = summary.get("views", ()) if isinstance(summary, dict) else ()
     if extracted["sv_rna_status"] == "unassessed":
         status = "unassessed"
     elif extracted["protein_sequence"]:
         status = ("filter_status_unavailable" if passing is None else
                   "passing" if passing else "filtered")
     elif counts["num_total_reads"] == 0:
-        status = "no_usable_reads"
+        # Reads that establish a local RNA path may not qualify as
+        # evidence for the DNA event. Retain the strongest view separately.
+        observed = {view["status"] for view in views if view["paths"]}
+        status = next((label for label in (
+            "event_linked_candidates", "splice_ambiguous_candidates", "regional_candidates_only",
+        ) if label in observed), "no_usable_reads")
     elif counts["num_alt_reads"] == 0:
         status = "no_alt_reads"
     elif getattr(result, "has_protein_changing_predicted_effect", None) is False:
@@ -1021,6 +1034,8 @@ def _describe_result(result, extracted):
         nc_orf_candidate_count=extracted["nc_orf_candidate_count"],
     )
     if extracted["is_sv_rna"]:
+        from isovar import sv_path_rows
+
         described.update(
             is_sv_rna=True,
             sv_rna_status=extracted["sv_rna_status"],
@@ -1032,6 +1047,7 @@ def _describe_result(result, extracted):
             sv_departure_relations=extracted["sv_departure_relations"],
             sv_gene_names=extracted["sv_gene_names"],
             sv_limitations=extracted["sv_limitations"],
+            sv_path_rows=[row for view in views for row in sv_path_rows(view)],
         )
     if extracted.get("library_normalization"):
         described.update(extracted["library_normalization"])
@@ -2200,7 +2216,9 @@ def fragments_from_variants(
     if variant_report is not None:
         variants = variant_report.start(
             variants, sample_name=sample_name, rna=alignment_file is not None,
-            phase_resolver=phase_resolver,
+            phase_resolver=phase_resolver, germline=germline,
+            cryptic_splice_policy=cryptic_splice_policy,
+            annotate_noncanonical_coding=annotate_noncanonical_coding,
         )
     if alignment_file is None:
         rejected = sorted(

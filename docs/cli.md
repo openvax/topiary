@@ -466,6 +466,35 @@ missed. No comparison establishes somatic origin, normal expression
 or absence from the normal. Topiary keeps the tumor calls and RNA support
 unchanged.
 
+### Compare transcript products
+
+Add `--compare-transcript-products` to compare predicted cDNA and protein
+sequences separately. A synonymous change can alter cDNA while leaving the
+protein unchanged. A predicted exon skip can also match a different
+annotated isoform of the gene.
+
+```bash
+topiary --vcf tumor.vcf --genome GRCh37 \
+  --compare-transcript-products --output-variants variants.tsv.gz
+```
+
+The `transcript_products` JSON list preserves each [Varcode](https://github.com/openvax/varcode)
+transcript-model hypothesis, including its phase assignment. Topiary
+compares it with the gene's annotated isoforms and its own paired baseline.
+The baseline can include patient variants when you pass `--germline-vcf`.
+The `source` field distinguishes a reference effect, a reference fallback
+and Isovar's DNA prediction. For the last case, `rna_outcome_index`
+identifies the corresponding entry in `rna_outcomes`, starting at zero.
+The analysis can add runtime and leaves fragment selection unchanged.
+
+Check `cdna.status` and `protein.status` independently. A complete match
+is `equivalent`. A complete comparison without a match is `different`.
+An incomplete prediction or normal panel can leave the answer
+`unresolved`. A record with `status=unassessed` gives a reason, such as
+`no_transcript`. An empty list means no DNA effect was available for
+comparison. The separate `--compare-normal-dna` option compares local
+genomic sequences. Neither analysis measures RNA expression.
+
 ### Report matched-normal RNA
 
 Supply an indexed normal RNA BAM or CRAM alongside the tumor alignment.

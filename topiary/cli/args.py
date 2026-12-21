@@ -1127,7 +1127,10 @@ def predict_epitopes_from_args(args):
     if getattr(args, "output_variants", None):
         from ..variant_report import VariantReport
 
-        variant_report = VariantReport(sample_name=getattr(args, "sample_name", None))
+        variant_report = VariantReport(
+            sample_name=getattr(args, "sample_name", None),
+            compare_transcript_products=getattr(args, "compare_transcript_products", False),
+        )
         # Observe the original prediction path, including expression-based
         # transcript selection. Only a standalone export needs a new route.
         if not cached_predictor_in_use(args) and not getattr(args, "mhc_predictor", None):
