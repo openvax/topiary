@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.28.0"
+__version__ = "6.28.1"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -274,6 +274,7 @@ if TYPE_CHECKING:
         ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
         REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
         describe_isovar_result as describe_isovar_result,
+        rna_initiation_annotations as rna_initiation_annotations,
         sv_junction_evidence as sv_junction_evidence,
         sv_orf_evidence as sv_orf_evidence,
         sv_translation_annotations as sv_translation_annotations,
@@ -660,6 +661,7 @@ LAZY_EXPORTS = {
     'VariantReport': ('.variant_report', 'VariantReport'),
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),
+    'rna_initiation_annotations': ('.io_isovar', 'rna_initiation_annotations'),
     'sv_junction_evidence': ('.io_isovar', 'sv_junction_evidence'),
     'sv_orf_evidence': ('.io_isovar', 'sv_orf_evidence'),
     'sv_translation_annotations': ('.io_isovar', 'sv_translation_annotations'),

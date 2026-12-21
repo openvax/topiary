@@ -600,6 +600,7 @@ def _fragment_from_extracted(
         annotations["rna_assembled_sequence"] = rna_assembled_sequence
     annotations.update(variant_coordinate_annotations(variant))
     annotations.update(extracted["normal_rna"])
+    annotations.update(extracted["rna_initiation"])
     if extracted["sv_translations"]:
         annotations.update(sv_translation_annotations(
             extracted["sv_summary"], extracted["sv_translations"],
@@ -874,6 +875,7 @@ def nc_orf_fragments_from_isovar_result(
         }
         annotations.update(variant_coords)
         annotations.update(extracted["normal_rna"])
+        annotations.update(rna_initiation_annotations(cand))
         library_counts = getattr(isovar_result, "library_counts", None)
         if library_counts is not None:
             nc_rates = None
@@ -926,14 +928,41 @@ def nc_orf_fragments_from_isovar_result(
     return fragments
 
 
+def rna_initiation_annotations(record):
+    """Expose an Isovar start prediction and its focal-reference comparison.
+
+    Parameters
+    ----------
+    record : mapping
+        Result of ``isovar.protein_initiation``, an RNA candidate's
+        ``origin``, or an individual RNA ORF candidate.
+
+    Returns
+    -------
+    dict
+        Observed-context prediction and, when available, the prediction
+        with only the focal variant reverted on the same RNA background.
+        The latter fields start with ``reference_initiation_``. Preserve
+        Isovar's signed difference, including zero. An unscored or
+        conflicting context supplies no prediction. These are predicted
+        reporter values and do not establish translation.
+    """
+    fields = initiation_annotations(record.get("initiation_efficiency"))
+    reference = initiation_annotations(record.get("reference_initiation_efficiency"))
+    fields.update({"reference_" + k: v for k, v in reference.items()})
+    if "initiation_efficiency_delta" in record:
+        fields["initiation_efficiency_delta"] = record["initiation_efficiency_delta"]
+    return fields
+
+
 def sv_junction_evidence(outcome):
     """Select individual RNA junctions from an Isovar outcome or variant row.
 
     Parameters
     ----------
-    outcome : dict
-        A native Isovar RNA view, the output of ``describe_isovar_result``
-        or one decoded ``VariantReport`` row.
+    outcome : dict or isovar.RNACandidateSet
+        A native Isovar RNA view, a portable candidate set or its mapping,
+        the output of ``describe_isovar_result`` or one decoded ``VariantReport`` row.
 
     Returns
     -------
@@ -944,10 +973,12 @@ def sv_junction_evidence(outcome):
         zero and an unassessed window with a null count remain distinct.
         Returns an empty list when no junction was reported.
     """
-    if outcome.get("schema") == "isovar.sv_rna_candidates.v5":
+    if not isinstance(outcome, Mapping):
+        outcome = dict(sv_path_rows=outcome.sv_path_rows)
+    elif outcome.get("schema") == "isovar.sv_rna_candidates.v5":
         from isovar import sv_path_rows
 
-        outcome = dict(sv_path_rows=sv_path_rows(outcome))
+        outcome = dict(sv_path_rows=sv_path_rows(outcome, junctions_only=True))
     return [
         {k: v for k, v in row.items() if k != "row_type" and v != ""}
         for result in outcome.get("rna_outcomes", [outcome])
@@ -1048,7 +1079,7 @@ def sv_translation_annotations(summary, translations):
         path_ids = {path for record, orientation, path in paths
                     if record == source.get("record_id") and orientation == source.get("view_id")}
         if path_ids:
-            rows = sv_junction_evidence({"sv_path_rows": sv_path_rows(view)})
+            rows = sv_junction_evidence({"sv_path_rows": sv_path_rows(view, junctions_only=True)})
             junctions.extend(row for row in rows if row["path_id"] in path_ids)
     if junctions:
         annotations["sv_junctions"] = normalize_python_types(junctions)
@@ -1166,6 +1197,7 @@ def _describe_result(result, extracted):
         unexplained_edit_count=extracted["unexplained_edit_count"],
         nc_orf_status=extracted["nc_orf_status"],
         nc_orf_candidate_count=extracted["nc_orf_candidate_count"],
+        **extracted["rna_initiation"],
     )
     if extracted["is_sv_rna"]:
         from isovar import sv_path_rows
@@ -1467,6 +1499,11 @@ def _extract_isovar_result(result, *, protein=None):
         tr for tr in translations if getattr(tr, "is_sv_translation", False)
     ]
     is_sv_rna = isinstance(sv_rna_result, dict) or bool(sv_translations)
+    initiation = {}
+    if translations and not is_sv_rna:
+        from isovar import protein_initiation
+
+        initiation = rna_initiation_annotations(protein_initiation(protein))
     sv_summary = sv_rna_result if isinstance(sv_rna_result, dict) else {}
     # A stopped scan carries empty placeholder ReadEvidence. Neither counts
     # nor library-normalized rates from it are observations.
@@ -1543,6 +1580,7 @@ def _extract_isovar_result(result, *, protein=None):
         sv_rna_budget_exceeded=sv_summary.get("budget_exceeded"),
         sv_rna_budget=sv_summary.get("budget"),
         normal_rna=normal_rna_annotations(getattr(result, "normal_rna", None)),
+        rna_initiation=initiation,
         protein_sequence=sequence,
         effect=getattr(effect, "short_description", None),
         effect_type=type(effect).__name__ if effect is not None else None,
@@ -3017,7 +3055,7 @@ def fragment_from_rna_candidate(
         annotations["coding_support"] = normalize_python_types(coding_support)
     if origin:
         annotations["isovar_origin"] = normalize_python_types(origin)
-        annotations.update(initiation_annotations(origin.get("initiation_efficiency")))
+        annotations.update(rna_initiation_annotations(origin))
         if origin.get("sv_mode"):
             for key in ("event_id", "path_id"):
                 if origin.get(key) is not None:
@@ -3135,13 +3173,9 @@ def fragments_from_isovar(
                 f"{sorted(ISOVAR_KIND_TO_SOURCE_TYPE)}."
             )
 
-    if isinstance(source, (str, Path)):
-        from isovar.json_files import read_json
-
-        source = read_json(source)
     if isinstance(source, isovar.RNACandidateSet):
         candidate_set = source
-    elif isinstance(source, Mapping):
+    elif isinstance(source, (str, Path, Mapping)):
         candidate_set = isovar.load_rna_candidates(
             source,
             sample_id=sample_name,
@@ -3154,12 +3188,11 @@ def fragments_from_isovar(
             source=source_label,
         )
 
-    # Isovar 2.19 portable candidates omit path-level splice overlaps
-    # (openvax/isovar#894). Keep them when we have the original RNA view.
+    # Reciprocal orientations can have the same path ID. Each path can
+    # have several junctions, shared by multiple translated candidates.
     by_path: dict[tuple, list] = {}
-    if isinstance(source, Mapping) and source.get("schema") == "isovar.sv_rna_candidates.v5":
-        for row in sv_junction_evidence(source):
-            by_path.setdefault((row["event_id"], row["path_id"]), []).append(row)
+    for row in sv_junction_evidence(candidate_set):
+        by_path.setdefault((row["event_id"], row["path_id"]), []).append(row)
     effective_sample = (
         require_sample_name(sample_name)
         if sample_name is not None

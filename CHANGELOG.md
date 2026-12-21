@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.28.1
+
+- Retain splice overlaps and exact support from portable Isovar RNA candidate sets, including merged sets and JSON replay. A junction belongs to one oriented event and path (#787).
+- Keep both initiation predictions, contexts, bounds and the signed change in RNA reports, fragments and prediction tables. The RNA comparison restores only the focal allele on the observed background (#788).
+- Require Isovar 2.20.1. Older exchange files without splice evidence still load and leave the missing observations unknown.
+
 ## 6.28.0
 
 - Fix #783. A phase-dependent whole-product match or sparse germline coverage now gives `unresolved`. Matching indices, modeled chromosome copies, coverage and reasons remain available.

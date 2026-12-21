@@ -185,6 +185,15 @@ fragment IDs and separate predicted changes.
 `orf_initiation_annotations(outcome)` includes the paired DNA baseline.
 The same fields appear in fragment annotations and prediction rows.
 
+For small variants, `rna_initiation_annotations(record)` takes an
+[Isovar protein comparison](https://github.com/openvax/isovar/pull/895),
+a candidate's `origin` or an RNA ORF candidate. It reports the observed
+context and a comparison that restores only the focal allele. Other
+changes on the observed RNA remain in both contexts. If the contributing
+translations disagree, there is no shared protein-level estimate.
+`describe_isovar_result` reports the top protein's comparison. Each
+assembled fragment carries the comparison for its own protein.
+
 | Field | Meaning |
 |---|---|
 | `initiation_context` | Eleven transcript-oriented bases from −6 to +5, with the A of AUG at +1. |
@@ -192,7 +201,8 @@ The same fields appear in fragment annotations and prediction rows.
 | `initiation_efficiency` | Relative reporter estimate. Values can exceed 100. |
 | `initiation_lower_bound`, `initiation_upper_bound` | Published 95% bounds in the same units. |
 | `baseline_initiation_*` | Corresponding values for the paired DNA baseline. |
-| `initiation_efficiency_delta` | Mutant minus baseline, null if either prediction is unavailable. |
+| `reference_initiation_*` | Values for the focal reference allele on the same RNA background. |
+| `initiation_efficiency_delta` | Signed change from the corresponding baseline. Zero means equal estimates. Missing estimates leave the difference unknown. |
 
 The [Noderer model](https://doi.org/10.15252/msb.20145136) describes
 reporter activity. It does not establish that translation occurred in the

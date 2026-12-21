@@ -238,6 +238,9 @@ def test_isovar_rna_fragments_carry_completeness_germline_and_phasing_provenance
         assert frag.gene_id == "G1"
         assert desc["protein_completeness"] == "start_to_stop"
         assert frag.annotations["protein_completeness"] == "start_to_stop"
+        # Both focal variants are outside the AUG model window.
+        assert desc["initiation_efficiency_delta"] == frag.annotations["initiation_efficiency_delta"] == 0
+        assert desc["initiation_context"] == desc["reference_initiation_context"]
         assert desc["phased_germline_variants"] == [fx["v_germline"].short_description]
         assert frag.annotations["phased_germline_variants"] == [fx["v_germline"].short_description]
         assert len(desc["phased_co_somatic_variants"]) == 1
@@ -312,6 +315,7 @@ def test_fragments_from_variants_forwards_germline_on_rna_arm_and_rejects_duplic
 def test_nc_orf_fragments_and_describe_from_isovar_result(monkeypatch):
     """Isovar 1.106+ ncORF candidates become variant:ncorf_rna_assembled fragments."""
     from types import SimpleNamespace
+    from isovar.orf_start import initiation_prediction
     import topiary
     from topiary import (
         describe_isovar_result,
@@ -321,6 +325,9 @@ def test_nc_orf_fragments_and_describe_from_isovar_result(monkeypatch):
 
     cand = {
         "candidate_id": "orf_candidate:abc123",
+        "initiation_efficiency": initiation_prediction("CCCCCCATGGC", 6),
+        "reference_initiation_efficiency": None,
+        "initiation_efficiency_delta": None,
         "model_id": "model:uorf1",
         "orf_id": "uORF:ENST000001:10-70",
         "transcript_id": "ENST000001",
@@ -381,6 +388,9 @@ def test_nc_orf_fragments_and_describe_from_isovar_result(monkeypatch):
     assert described["nc_orf_candidate_count"] == 1
 
     nc_frags = nc_orf_fragments_from_isovar_result(fake_result)
+    assert nc_frags[0].annotations["initiation_context"] == "CCCCCCATGGC"
+    assert nc_frags[0].annotations["initiation_efficiency_delta"] is None
+    assert "reference_initiation_efficiency" not in nc_frags[0].annotations
     assert len(nc_frags) == 1
     frag = nc_frags[0]
     assert frag.source_type == "variant:ncorf_rna_assembled"
@@ -575,9 +585,36 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     view["paths"] = [path]
     native = tmp_path / "view.json.gz"
     write_json(native, view)
-    for source in (view, native):
+    from isovar import candidates_from_result, write_rna_candidates
+
+    candidates = candidates_from_result(view)
+    exchange = tmp_path / "candidates.json.gz"
+    write_rna_candidates(candidates, exchange, write_tsv=False)
+    assert topiary.sv_junction_evidence(candidates) == topiary.sv_junction_evidence(view) == [join]
+    for source in (view, native, candidates, candidates.to_dict(), exchange):
         converted, = topiary.fragments_from_isovar(source)
         assert converted.annotations["sv_junctions"] == [join]
+
+    # Merging two views must not pool witnesses from reciprocal orientations.
+    # One path has two junctions, one of them unassessed.
+    from dataclasses import replace
+
+    opposite = candidates_from_result(dict(view, event_id=views[1]["event_id"],
+                                           event_provenance=views[1]["event_provenance"]))
+    other, = opposite.sv_path_rows
+    second = dict(other, query_start=45, query_end=45, junction_fragments=None,
+                  junction_unassessed="short_flank")
+    merged = candidates.merge(replace(opposite, sv_path_rows=(dict(other, upstream_fragments=2), second)))
+    write_rna_candidates(merged, exchange, write_tsv=False)
+    forward, reverse = topiary.fragments_from_isovar(exchange)
+    assert forward.annotations["sv_junctions"] == [join]
+    right, short = reverse.annotations["sv_junctions"]
+    assert right["upstream_fragments"] == 2 and right["event_id"] == views[1]["event_id"]
+    assert short["junction_fragments"] is None and short["junction_unassessed"] == "short_flank"
+    old = candidates.to_dict()
+    del old["sv_path_rows"]
+    legacy, = topiary.fragments_from_isovar(old)
+    assert "sv_junctions" not in legacy.annotations
 
     # 2. Exploratory SV ORF (empty reference_context -> falls back to BCR::ABL1).
     exploratory_tr = SVTranslation(
