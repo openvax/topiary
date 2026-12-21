@@ -39,9 +39,9 @@ _PREVIEW_COLUMNS = (
 #: Verbose per-variant provenance columns omitted from CLI CSV/HTML rows by
 #: default so multi-variant runs do not repeat tens of kilobytes of JSON on
 #: every peptide row (#570). Opt in with ``--include-provenance`` (or name the
-#: column in ``--subset-output-columns``), or write deduplicated per-variant
+#: column in ``--subset-output-columns``), or write deduplicated
 #: records once with ``--output-provenance PATH``.
-PROVENANCE_COLUMNS = ("varcode_candidate_selection",)
+PROVENANCE_COLUMNS = ("varcode_candidate_selection", "varcode_orf_annotation")
 
 _CORE_OUTPUT_COLUMNS = (
     "sample_name",
@@ -267,15 +267,15 @@ def add_output_args(arg_parser):
         "--include-provenance",
         default=False,
         action="store_true",
-        help="Include verbose per-variant provenance columns (such as "
-             "varcode_candidate_selection) in CSV/HTML output rows",
+        help="Include varcode_candidate_selection and varcode_orf_annotation "
+             "in CSV/HTML output rows",
     )
 
     output_group.add_argument(
         "--output-provenance",
         default=None,
-        help="Path to sidecar JSON file storing deduplicated per-variant "
-             "provenance once per variant instead of repeating it on every row",
+        help="Write deduplicated JSON provenance by variant. Runs with extra "
+             "ORF annotations use fragment IDs to distinguish coding models.",
     )
 
     return output_group
@@ -313,7 +313,7 @@ def default_output_columns(args=None, *, include_variant=True, expression_data=N
     args : argparse.Namespace, optional
         Parsed CLI options. Controls optional columns (``output_row`` when
         ``--sort-by`` is set, ``wt_*`` when ``--predict-wt`` is set,
-        ``varcode_candidate_selection`` when ``--include-provenance`` is set)
+        verbose provenance when ``--include-provenance`` is set)
         as well as ``--subset-output-columns`` and ``--rename-output-column``.
     include_variant : bool, default True
         Whether to include variant / mutation-effect columns alongside the
@@ -440,6 +440,10 @@ def print_default_columns(args):
 
 
 def _provenance_key_column(df):
+    # A single call can have both a CDS and several additional coding frames.
+    if ("varcode_orf_annotation" in df and df["varcode_orf_annotation"].notna().any()
+            and "fragment_id" in df):
+        return "fragment_id"
     for candidate in ("variant", "fragment_id", "source_sequence_name"):
         if candidate in df.columns and df[candidate].notna().any():
             return candidate
@@ -447,7 +451,7 @@ def _provenance_key_column(df):
 
 
 def _write_provenance_sidecar(df, path, provenance_columns):
-    """Write deduplicated per-variant provenance JSON once per variant (#570, #690).
+    """Write deduplicated provenance JSON once per key (#570, #690).
 
     Identical normalized records under the same key are deduplicated to one
     entry. Conflicting records under the same key — or a missing-key fallback
@@ -465,7 +469,7 @@ def _write_provenance_sidecar(df, path, provenance_columns):
     for row_idx, row in df.iterrows():
         entry = {}
         for col in provenance_columns:
-            value = row[col]
+            value = row.get(col)
             if isinstance(value, (dict, list, tuple)) or bool(pd.notna(value)):
                 entry[col] = value
         if not entry:
