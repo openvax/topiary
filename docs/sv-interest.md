@@ -129,8 +129,9 @@ Check `anchor_bases` and `support_scope` before comparing counts. Avoid
 adding counts across orientations or paths because the same read can
 contribute to more than one.
 
-Use `sv_junction_evidence(outcome)` on a native Isovar RNA view, a decoded RNA
-outcome or a row from `VariantReport.rows()`. For example, `upstream_overlap_bases` can
+Use `sv_junction_evidence(outcome)` on a native Isovar RNA view, an
+`RNACandidateSet` or its dictionary, a decoded RNA outcome or a row from
+`VariantReport.rows()`. For example, `upstream_overlap_bases` can
 be positive when `upstream_fragments` is zero. Two reads can overlap even
 when neither spans the entire window. Check `upstream_splice_read`,
 `upstream_junction_read` and `upstream_splice_transcripts` for the read
@@ -139,9 +140,11 @@ names and compatible transcripts. The downstream fields work the same way.
 fragment to junctions on its supporting paths in `sv_junctions`. A path
 can include junctions outside the translated interval.
 
-For replay, retain the native Isovar SV RNA JSON or Topiary fragments.
-The [Isovar 2.19 portable candidate set](https://github.com/openvax/isovar/issues/894)
-omits the overlap records. Their absence leaves support unknown.
+For replay, [Isovar 2.20.1](https://github.com/openvax/isovar/pull/896)
+stores the junctions in `RNACandidateSet.sv_path_rows`.
+`fragments_from_isovar` matches both `event_id` and `path_id` when attaching
+these rows to a fragment. Reciprocal views can share a path ID.
+Earlier exchange files without these records leave support unknown.
 
 When Isovar exports exploratory open reading frames, `sv_orf_evidence(summary)`
 returns the records found in `sv_orfs` on the RNA outcome. Each occurrence

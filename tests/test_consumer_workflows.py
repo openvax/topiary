@@ -5197,6 +5197,80 @@ def test_normal_products_preserve_assignment_and_coverage(tmp_path, gt, sparse, 
                    for p in result["normals"])
 
 
+def test_tp53_rna_initiation_agrees_across_live_exchange_and_prediction(tmp_path):
+    import json
+    import isovar
+    from isovar.dna import reverse_complement_dna
+    from isovar.isovar_result import IsovarResult
+    from pyensembl import ensembl_grch38
+    from varcode import Variant
+    from topiary import (
+        VariantReport, describe_isovar_result, fragment_from_isovar_result,
+        fragments_from_isovar, read_fragments, write_fragments,
+    )
+
+    # TP53 on the minus strand. A second change upstream of AUG must
+    # survive when Isovar restores just the focal reference allele.
+    tx = ensembl_grch38.transcript_by_id("ENST00000269305")
+    pos = min(tx.start_codon_positions) - 1
+    offset = tx.spliced_offset(pos)
+    assert tx.strand == "-" and tx.sequence[offset - 3:offset + 2] == "ATGGA"
+    variant = Variant(tx.contig, pos, "C", "G", ensembl_grch38)
+    before = tx.sequence[offset - 21:offset]
+    before = before[:-6] + "C" + before[-5:]
+    after = tx.sequence[offset + 1:offset + 37]
+    reads = [isovar.AlleleRead(reverse_complement_dna(after), variant.alt, reverse_complement_dna(before),
+                               name=f"read{i}") for i in range(3)]
+    evidence = isovar.ReadEvidence.from_variant_and_allele_reads(variant, reads)
+    proteins = isovar.ProteinSequenceCreator().sorted_protein_sequences_for_variant(
+        variant, evidence, transcript_id_whitelist={tx.id},
+    )
+    result = IsovarResult(variant=variant, read_evidence=evidence, predicted_effect=None,
+                          sorted_protein_sequences=proteins)
+    report = VariantReport()
+    report.start([variant], rna=True)
+    report.record_rna(result, describe_isovar_result(result))
+    table = tmp_path / "calls.tsv.gz"
+    report.write(table)
+    outcome, = json.loads(pd.read_csv(table, sep="\t").rna_outcomes.item())
+    assert outcome["initiation_efficiency_delta"] == result.to_record()["initiation_efficiency_delta"] == 13
+    assert outcome["reference_initiation_context"] == "ACTCCCATGGA"
+    assert outcome["reference_initiation_context"] != tx.sequence[offset - 9:offset + 2]
+    assert outcome["initiation_context"] == "ACTCCCATGCA"
+    assert outcome["reference_initiation_efficiency"] == 61 and outcome["initiation_efficiency"] == 74
+    assert outcome["reference_initiation_lower_bound"] == 56
+    assert outcome["reference_initiation_upper_bound"] == 66
+    assert outcome["reference_initiation_model"] == outcome["initiation_model"] == "noderer2014"
+    expected = {k: v for k, v in outcome.items() if "initiation_" in k}
+    export = isovar.export_protein_hypotheses([result], sample_id="sample", source="library")
+    portable, = fragments_from_isovar(export)
+    live = fragment_from_isovar_result(result)
+    for fragment in (live, portable):
+        assert expected.items() <= fragment.annotations.items()
+        assert "baseline_initiation_efficiency" not in fragment.annotations
+    path = tmp_path / "fragments.tsv.gz"
+    write_fragments([portable], path)
+    model = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8])
+    frame = TopiaryPredictor(models=model).predict_from_fragments(read_fragments(path))
+    assert len(frame) and all(frame[key].eq(value).all() for key, value in expected.items())
+
+    # The same protein on two different upstream RNA backgrounds has
+    # no single context. Do not select the first translation's prediction.
+    from isovar.protein_sequence import ProteinSequence
+    original = tx.sequence[offset - 21:offset]
+    other_reads = [isovar.AlleleRead(reverse_complement_dna(after), variant.alt, reverse_complement_dna(original),
+                                     name=f"other{i}") for i in range(3)]
+    other = isovar.ProteinSequenceCreator().sorted_protein_sequences_for_variant(
+        variant, isovar.ReadEvidence.from_variant_and_allele_reads(variant, other_reads),
+        transcript_id_whitelist={tx.id},
+    )[0]
+    assert isovar.protein_initiation(other)["initiation_efficiency"]["context"] != outcome["initiation_context"]
+    mixed = ProteinSequence.from_translations([*proteins[0].translations, *other.translations])
+    ambiguous = result.clone_with_updates(sorted_protein_sequences=[mixed])
+    assert not expected.keys() & describe_isovar_result(ambiguous).keys()
+    assert not expected.keys() & fragment_from_isovar_result(ambiguous).annotations.keys()
+
+
 def test_normal_products_distinguish_junction_windows_and_possible_encodings():
     from pyensembl import ensembl_grch38
     from varcode import RealizedTranscriptProduct, transcript_product
