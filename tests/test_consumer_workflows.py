@@ -5166,12 +5166,11 @@ def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path
     ("1|0:8", True, "unresolved", ["incomplete_germline"]),
 ])
 def test_normal_products_preserve_assignment_and_coverage(tmp_path, gt, sparse, status, reasons):
-    from pyensembl import EnsemblRelease
+    from pyensembl import ensembl_grch38 as genome
     from varcode import Completeness, GermlineContext, Variant, germline_transcript_products, transcript_product
     from topiary import compare_normal_products
     from .test_cli_variant_context_and_nearest_self import _write_vcf
 
-    genome = EnsemblRelease(81)
     tx = genome.transcript_by_id("ENST00000357162")
     vcf = _write_vcf(tmp_path / "normal.vcf", [
         "8\t99013811\ta\tC\tG\t.\tPASS\t.\tGT:PS\t0|1:8",
@@ -5199,30 +5198,34 @@ def test_normal_products_preserve_assignment_and_coverage(tmp_path, gt, sparse, 
 
 
 def test_normal_products_distinguish_junction_windows_and_possible_encodings():
-    from pyensembl import EnsemblRelease
+    from pyensembl import ensembl_grch38
     from varcode import RealizedTranscriptProduct, transcript_product
     from topiary import compare_normal_products
 
-    tx = EnsemblRelease(81).transcript_by_id("ENST00000357162")
+    tx = ensembl_grch38.transcript_by_id("ENST00000357162")
+    # The VPS13B 5' UTR length varies by Ensembl release. Skipping exon 3
+    # places the junction immediately after the last base of exon 2.
+    cut = tx.spliced_offset(tx.exons[1].end) + 1
     reference = transcript_product(tx)
     skip = transcript_product(tx, skip_exons=[3])
     result = compare_normal_products(skip, normals=[reference])
     windows = result["peptides"]
-    assert len(windows) == 8 and all(w["junctions"] == [258] for w in windows)
-    assert windows[0]["cdna_interval"] == [234, 261]
+    assert len(windows) == 8 and all(w["junctions"] == [cut] for w in windows)
+    assert windows[0]["sequence"] == "LKLDVLEQD"
+    assert windows[0]["cdna_interval"] == [cut - 24, cut + 3]
     assert windows[-1]["status"] == "shared" and windows[-1]["normal_matches"] == [0]
     assert not any(w["novel_residues"] for w in windows)
     partial = RealizedTranscriptProduct(
-        tx, "A" + skip.cdna_sequence[234:261], None, evidence={"partial_sequence": True},
+        tx, "A" + skip.cdna_sequence[cut - 24:cut + 3], None, evidence={"partial_sequence": True},
     )
     first = compare_normal_products(skip, normals=[reference, partial])["peptides"][0]
     assert first["status"] == "ambiguous" and first["normal_matches"] == []
-    assert first["ambiguous_junctions"] == [258] and first["possible_encodings"] == [[1, 1]]
+    assert first["ambiguous_junctions"] == [cut] and first["possible_encodings"] == [[1, 1]]
     assert first["ambiguity_reasons"] == ["incomplete_normal_protein"]
     assert compare_normal_products(skip, normals=[reference, skip])["peptides"] == []
     assert compare_normal_products(skip, normals=[reference], peptide_lengths=())["peptides"] == []
 
-    tx = EnsemblRelease(81).transcript_by_id("ENST00000269305")
+    tx = ensembl_grch38.transcript_by_id("ENST00000269305")
     shifted = compare_normal_products(transcript_product(tx, skip_exons=[3, 4]),
                                       normals=[transcript_product(tx)])["peptides"]
     assert shifted[0]["novel_residues"] == [[8, 9]]
