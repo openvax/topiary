@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.26.2"
+__version__ = "6.27.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -287,6 +287,8 @@ if TYPE_CHECKING:
     )
     from .io_osteosarc import osteosarc_fixture_paths as osteosarc_fixture_paths
     from .varcode_evidence import varcode_candidate_provenance as varcode_candidate_provenance
+    from .varcode_evidence import compare_effect_products as compare_effect_products
+    from .varcode_evidence import compare_normal_products as compare_normal_products
     from .protein_fragment import (
         APPROXIMATED as APPROXIMATED,
         MEASURED as MEASURED,
@@ -507,6 +509,8 @@ LAZY_EXPORTS = {
     'iter_fasta_records': ('.inputs', 'iter_fasta_records'),
     'fragment_from_effect': ('.predictor', 'fragment_from_effect'),
     'varcode_candidate_provenance': ('.varcode_evidence', 'varcode_candidate_provenance'),
+    'compare_effect_products': ('.varcode_evidence', 'compare_effect_products'),
+    'compare_normal_products': ('.varcode_evidence', 'compare_normal_products'),
     'CachedPredictor': ('.cached', 'CachedPredictor'),
     'CachedPredictorCoverageError': ('.cached', 'CachedPredictorCoverageError'),
     'HistoricalPredictor': ('.historical', 'HistoricalPredictor'),

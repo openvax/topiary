@@ -406,10 +406,13 @@ def test_sv_scan_limit_and_completed_empty_scan(tmp_path):
     assert stopped["status"] == "unassessed"
     assert stopped["sv_rna_budget_exceeded"] == "scanned_record_limit"
     assert stopped["sv_rna_budget"]["scanned_records"] == 1
+    assert stopped["sv_path_rows"] == []
     assert "sv_rna_within_budget" in stopped["failed_filters"]
     assert complete["status"] == "no_usable_reads"
     assert complete["sv_rna_budget_exceeded"] is None
     assert complete["sv_rna_budget"]["scanned_records"] > 1
+    assert complete["sv_path_rows"]
+    assert all(row["row_type"] == "status" for row in complete["sv_path_rows"])
     for unit in ("reads", "fragments"):
         for category in ("total", "alt", "ref", "other"):
             key = f"num_{category}_{unit}"

@@ -148,6 +148,11 @@ def add_target_space_args(arg_parser):
              "Leaves translation, overlap policy, RNA counts and filtering unchanged.",
     )
     group.add_argument(
+        "--compare-transcript-products", action="store_true",
+        help="Compare predicted cDNA and protein sequences with annotated isoforms and each "
+             "paired baseline in --output-variants. Runs an additional Varcode transcript model.",
+    )
+    group.add_argument(
         "--output-variant-exons",
         help="Write reference exon contexts to a separate TSV[.gz]. Requires --output-variants.",
     )
@@ -198,6 +203,8 @@ def mhc_source_optional(args) -> bool:
 
 def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
+    if getattr(args, "compare_transcript_products", False) and not getattr(args, "output_variants", None):
+        raise ValueError("--compare-transcript-products requires --output-variants.")
     if getattr(args, "compare_normal_dna", False) and not (
         getattr(args, "output_variants", None) and getattr(args, "germline_vcf", None)
     ):

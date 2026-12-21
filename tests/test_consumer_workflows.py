@@ -5159,6 +5159,85 @@ def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path
     assert restored.sequence == fragment.sequence
 
 
+def test_transcript_products_preserve_paired_baselines_and_uncertainty():
+    from dataclasses import replace
+    from pyensembl import EnsemblRelease
+    from varcode import GermlineContext, Variant, annotate_transcript_with_context, transcript_product
+    from topiary import compare_effect_products, compare_normal_products
+
+    genome = EnsemblRelease(75)
+    tx = genome.transcript_by_id("ENST00000003084")
+    tumor = Variant("7", 117171154, "T", "A", genome)
+    inherited = Variant("7", 117171155, "T", "C", genome)
+    germline = GermlineContext.from_variants([inherited])
+    effect = annotate_transcript_with_context([tumor], tx, germline)
+    records = compare_effect_products(effect, normals=[])
+    assert sorted(r["phase"][0][1] for r in records) == ["cis", "trans"]
+    for record in records:
+        assert record["normals"] == [{"transcript_id": tx.id, "paired_baseline": True}]
+        assert record["protein"]["status"] == "different"
+    assert records == compare_effect_products(tumor.effect_on_transcript(tx), germline=germline, normals=[])
+
+    ref = transcript_product(tx)
+    candidate = transcript_product(tx, variants=[tumor])
+    incomplete = replace(ref, protein_sequence=None)
+    first = compare_normal_products(candidate, normals=[ref])
+    unknown = compare_normal_products(candidate, normals=[ref, incomplete])
+    matched = compare_normal_products(candidate, normals=[ref, incomplete, candidate])
+    assert first["protein"]["status"] == "different"
+    assert unknown["cdna"]["status"] == "different"
+    assert unknown["protein"]["status"] == "unresolved"
+    assert unknown["protein"]["incomplete_normal_indices"] == [1]
+    assert matched["protein"]["status"] == "equivalent"
+    assert matched["protein"]["normal_indices"] == [2]
+    assert matched["cdna"]["normal_indices"] == [2]
+    assert first["novel_residues"] and not matched["novel_residues"]
+
+
+def test_variant_report_compares_transcript_products_without_changing_selection(tmp_path):
+    import json
+    from varcode import load_vcf
+    from topiary import VariantReport, fragments_from_variants
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    tumor = _write_vcf(tmp_path / "cftr.vcf", [
+        "7\t117171154\tsilent\tT\tC\t.\tPASS\t.\tGT\t0/1",
+        "7\t117171168\tsplice\tG\tT\t.\tPASS\t.\tGT\t0/1",
+    ])
+    report = VariantReport(compare_transcript_products=True)
+    variants = load_vcf(tumor, genome="GRCh37")
+    before = fragments_from_variants(variants)
+    after = fragments_from_variants(variants, variant_report=report)
+    assert before and [f.sequence for f in before] == [f.sequence for f in after]
+    output = tmp_path / "variants.tsv.gz"
+    args = ["--genome", "GRCh37", "--vcf", str(tumor), "--output-variants", str(output)]
+    assert main(args) == 0
+    default = pd.read_csv(output, sep="\t")
+    assert "transcript_products" not in default
+    assert main(args + ["--compare-transcript-products"]) == 0
+    table = pd.read_csv(output, sep="\t")
+    pd.testing.assert_frame_equal(default, table.drop(columns="transcript_products"))
+    silent, splice = table.transcript_products.map(json.loads)
+    assert [silent, splice] == [row["transcript_products"] for row in report.rows()]
+    synonymous, = [p for p in silent if p["transcript_id"] == "ENST00000003084"]
+    assert synonymous["cdna"]["status"] == "different"
+    assert synonymous["protein"]["status"] == "equivalent"
+    assert any(not synonymous["normals"][i]["paired_baseline"]
+               for i in synonymous["protein"]["normal_indices"])
+    assert any(p.get("novel_junctions") for p in splice)
+    assert any(p.get("effect_type") == "Unresolved" and p["cdna"]["status"] == "unresolved"
+               for p in splice)
+    assert any(p.get("status") == "unassessed" for p in splice)
+
+    empty = _write_vcf(tmp_path / "empty.vcf", [])
+    assert main(["--vcf", str(empty), "--genome", "GRCh37", "--compare-transcript-products",
+                 "--output-variants", str(output)]) == 0
+    assert pd.read_csv(output, sep="\t").columns.tolist() == table.columns.tolist()
+    with pytest.raises(SystemExit):
+        main(["--vcf", str(tumor), "--genome", "GRCh37", "--compare-transcript-products"])
+
+
 def test_varcode11_patient_baseline_and_unavailable_comparisons():
     from types import SimpleNamespace
     from pyensembl import EnsemblRelease
@@ -5587,7 +5666,7 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     assert locus.locus_kind == "reported_span"
     assert json.loads(locus.overlapping_exons) == ["ENSE00000000001"]
 
-    fallback = VariantReport()
+    fallback = VariantReport(compare_transcript_products=True)
     products = fragments_from_variants(
         mixed, alignment_file=str(bam), reference_fallback="always", variant_report=fallback,
     )
@@ -5596,6 +5675,10 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     assert by_start[140]["fragment_count"] == 1
     assert by_start[140]["rna_status"] == "no_usable_reads"
     assert by_start[140]["dna_effects"] == {"FrameShift": 1}
+    comparison = by_start[140]["transcript_products"]
+    assert {r["source"] for r in comparison} == {"isovar_predicted_effect", "reference_fallback"}
+    assert any(r.get("rna_outcome_index") == 0 for r in comparison)
+    assert any(r.get("novel_junctions") for r in comparison)
     assert by_start[130]["fragment_count"] == 0
 
     separate = VariantReport()
@@ -5606,6 +5689,65 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     assert [row["rna_status"] for row in separate.rows()] == [
         "passing", "no_reconstruction_target", "no_usable_reads",
     ]
+
+
+@pytest.mark.parametrize("exact, reason", [(None, "short_flank"), (0, None), (1, None)])
+def test_variant_report_keeps_exact_and_ambiguous_sv_support(tmp_path, exact, reason):
+    import json
+    import random
+    import pysam
+    from isovar import run_isovar
+    from varcode import StructuralVariant, VariantCollection
+    from topiary import VariantReport, describe_isovar_result, fragments_from_variants
+    from .test_cram_alignments import _build_detached_cram_fixture
+
+    calls, *_ = _build_detached_cram_fixture(tmp_path)
+    variants = VariantCollection([StructuralVariant("1", 2000, "DEL", 3000, genome=calls[0].genome)])
+    # Each short read crosses the join but covers only 16 bases on one side.
+    seq = "".join(random.Random(40).choices("ACGT", k=80))
+    reads = [("left", 1955, "40M1001N16M", seq[:56])]
+    if exact == 1:
+        reads.append(("both", 1955, "40M1001N40M", seq))
+    if exact is None:
+        reads.append(("left2", 1955, "40M1001N16M", seq[:56]))
+    else:
+        reads.append(("right", 1979, "16M1001N40M", seq[24:]))
+    bam = tmp_path / "join.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "1", "LN": 5000}]}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as stream:
+        for name, start, cigar, bases in reads:
+            read = pysam.AlignedSegment(stream.header)
+            read.query_name = name
+            read.reference_id = 0
+            read.reference_start = start - 1
+            read.query_sequence = bases
+            read.query_qualities = pysam.qualitystring_to_array("I" * len(bases))
+            read.mapping_quality = 60
+            read.cigarstring = cigar
+            stream.write(read)
+    pysam.index(str(bam))
+
+    result, = run_isovar(variants=variants, alignment_file=str(bam))
+    report = VariantReport()
+    assert not fragments_from_variants(variants, alignment_file=str(bam), variant_report=report)
+    path = tmp_path / "variants.tsv.gz"
+    report.write(path)
+    row, = pd.read_csv(path, sep="\t").to_dict("records")
+    exported, = json.loads(row["rna_outcomes"])
+    assert row["rna_status"] == exported["status"] == "splice_ambiguous_candidates"
+    assert exported["num_total_reads"] == exported["num_alt_fragments"] == 0
+    rows = exported["sv_path_rows"]
+    assert rows == describe_isovar_result(result)["sv_path_rows"]
+    joins = [row for row in rows if row["row_type"] == "junction"]
+    assert len({row["event_id"] for row in joins}) == 2
+    for join in joins:
+        assert join["relation"] == "splice_ambiguous_event_junction"
+        assert join["status"] == "splice_ambiguous_candidates"
+        assert join["support_scope"] == "built_direct_observations"
+        assert join["anchor_bases"] == 18
+        assert join["direct_fragments"] == len(reads)
+        assert join["junction_fragments"] == exact
+        assert join["junction_unassessed"] == reason
 
 
 def test_variant_report_missing_target_matches_cli_and_api(tmp_path):

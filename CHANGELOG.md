@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.27.0
+
+- Use `--compare-transcript-products` or `VariantReport(compare_transcript_products=True)` to compare predicted cDNA and protein sequences separately with annotated isoforms and paired baselines. The comparison leaves fragment selection unchanged.
+- **RNA status migration (#781).** For structural variants with zero event reads, a retained RNA path can now give `event_linked_candidates`, `splice_ambiguous_candidates` or `regional_candidates_only` in place of `no_usable_reads`. Use the event counts for allele support. Inspect `sv_path_rows` within each RNA outcome for exact window counts, unassessed reasons and splice ambiguity. Requires Isovar 2.17.2.
+
 ## 6.26.2
 
 - Preserve existing variant and exon reports when a comparison or table write fails. Failed runs no longer leave a header that looks like a valid empty result (#779).

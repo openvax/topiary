@@ -91,6 +91,10 @@ class VariantReport:
         annotation is independent of the germline baseline for translation.
     sequence_provider : callable, optional
         Reference lookup passed to ``compare_normal_dna``.
+    compare_transcript_products : bool, default False
+        Include a separate Varcode transcript-model comparison against
+        annotated gene isoforms and each hypothesis's paired baseline.
+        This extra analysis leaves fragment selection unchanged.
     """
 
     columns = (
@@ -107,12 +111,16 @@ class VariantReport:
         "overlapping_exons", "exonic_intervals", "intronic_intervals", "distance_to_nearest_exon",
     )
 
-    def __init__(self, sample_name=None, *, normal_dna=None, sequence_provider=None):
+    def __init__(self, sample_name=None, *, normal_dna=None, sequence_provider=None,
+                 compare_transcript_products=False):
         if sequence_provider is not None and normal_dna is None:
             raise ValueError("sequence_provider requires normal_dna.")
         self.sample_name = sample_name
         self.normal_dna = normal_dna
         self.sequence_provider = sequence_provider
+        self.compare_transcript_products = compare_transcript_products
+        self._transcript_products = defaultdict(list)
+        self._product_options = {}
         self._phase_resolver = None
         self._inputs: list[tuple[Any, Any]] | None = None
         self._rna_requested = False
@@ -121,7 +129,8 @@ class VariantReport:
         self._rna = defaultdict(list)
         self._products = defaultdict(dict)
 
-    def start(self, variants, *, sample_name=None, rna=False, phase_resolver=None):
+    def start(self, variants, *, sample_name=None, rna=False, phase_resolver=None,
+              germline=None, cryptic_splice_policy=None, annotate_noncanonical_coding=False):
         """Register inputs before selection and return a reusable variant iterable."""
         from varcode import load_vcf
 
@@ -141,6 +150,12 @@ class VariantReport:
         self._inputs = [(v, variants) for v in variants]
         self._rna_requested = rna
         self._phase_resolver = phase_resolver
+        if self.compare_transcript_products:
+            self._product_options = dict(
+                germline=germline, phase_resolver=phase_resolver,
+                cryptic_splice_policy=cryptic_splice_policy,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+            )
         if vcf_path is not None:
             self.retain_source_records(vcf=[vcf_path])
         return variants
@@ -235,8 +250,17 @@ class VariantReport:
 
     def record_effects(self, effects):
         """Count DNA annotations before silent and noncoding effects are excluded."""
+        from .varcode_evidence import compare_effect_products
+
         for effect in effects:
+            products = []
+            if self.compare_transcript_products:
+                source = "reference_fallback" if self._rna_requested else "reference"
+                products = [dict(record, source=source)
+                            for record in compare_effect_products(effect, **self._product_options)]
             for variant in _members(effect):
+                if products:
+                    self._transcript_products[variant].extend(products)
                 self._effects[variant][type(effect).__name__] += 1
                 reason = getattr(effect, "reason", None) or getattr(effect, "error", None)
                 if reason:
@@ -258,6 +282,14 @@ class VariantReport:
         reason = getattr(result.predicted_effect, "reason", None)
         if reason:
             outcome = dict(outcome, predicted_effect_reason=str(reason))
+        if self.compare_transcript_products and result.predicted_effect is not None:
+            from .varcode_evidence import compare_effect_products
+
+            index = len(self._rna[result.variant])
+            self._transcript_products[result.variant].extend(
+                dict(record, source="isovar_predicted_effect", rna_outcome_index=index)
+                for record in compare_effect_products(result.predicted_effect, **self._product_options)
+            )
         self._rna[result.variant].append(outcome)
 
     def rows(self):
@@ -288,6 +320,8 @@ class VariantReport:
             call = variant_call_record(variant, collection) if variant is not None else {"sources": []}
             if hasattr(collection, "record_id"):
                 call["sources"].append(collection.to_dict())
+            if self.compare_transcript_products:
+                call["transcript_products"] = self._transcript_products.get(variant, [])
             if self.normal_dna is not None:
                 neighbors = ()
                 if variant is not None:
@@ -377,6 +411,8 @@ class VariantReport:
         columns = self.columns
         if self.normal_dna is not None:
             columns += ("normal_dna_status", "normal_dna")
+        if self.compare_transcript_products:
+            columns += ("transcript_products",)
         tables = [(path, self.rows(), columns)]
         if exon_path is not None:
             tables.append((exon_path, self.exon_rows(), self.exon_columns))

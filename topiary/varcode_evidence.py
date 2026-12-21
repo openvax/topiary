@@ -11,6 +11,134 @@ from serializable.helpers import to_json
 _MISSING = object()
 
 
+def compare_normal_products(product, *, normals=()):
+    """Compare a predicted transcript and its translation with normal products.
+
+    Parameters
+    ----------
+    product : varcode.RealizedTranscriptProduct or varcode.ClassifiedOutcome
+        One predicted path. A classified outcome adds its own paired baseline
+        after the supplied normals, keeping competing phase hypotheses apart.
+    normals : iterable of varcode.RealizedTranscriptProduct, optional
+        Compatible annotated isoforms or explicitly phased normal products at
+        this locus. Varcode requires a normal product or a paired outcome.
+
+    Returns
+    -------
+    dict
+        Compact JSON evidence. Each molecule has its own whole-sequence
+        status and zero-based indices into ``normals``. An exact complete match
+        suffices. A missing or partial product prevents a definitive negative.
+        Varcode's intervals are zero-based and half-open, and its junctions
+        are cDNA cut positions. No expression or germline origin is inferred.
+    """
+    from varcode import compare_transcript_products
+    from varcode.product_comparison import complete_protein, partial_cdna
+
+    normals = tuple(normals)
+    comparison = compare_transcript_products([product], normals=normals, peptide_lengths=())
+    path, = comparison.paths
+    predicted = path.product
+    panel = comparison.normals
+    result = dict(
+        transcript_id=getattr(predicted.transcript, "id", None),
+        normals=[dict(transcript_id=getattr(p.transcript, "id", None), paired_baseline=i == len(normals))
+                 for i, p in enumerate(panel)],
+        novel_junctions=list(path.novel_junctions),
+        ambiguous_junctions=list(path.ambiguous_junctions),
+        absent_intervals=[None if runs is None else [list(run) for run in runs]
+                          for runs in path.absent_intervals],
+    )
+    for key in ("novel_bases", "ambiguous_bases", "novel_residues", "ambiguous_residues", "shifted_residues"):
+        result[key] = [list(run) for run in getattr(path, key)]
+    for molecule in ("cdna", "protein"):
+        sequences = []
+        for p in (*panel, predicted):
+            sequence = getattr(p, molecule + "_sequence")
+            complete = (complete_protein(p) if molecule == "protein"
+                        else sequence and set(sequence) <= set("ACGT"))
+            sequences.append(sequence if complete and not partial_cdna(p) else None)
+        query = sequences.pop()
+        missing = [i for i, s in enumerate(sequences) if s is None]
+        matches = [i for i, s in enumerate(sequences) if query is not None and query == s]
+        if matches:
+            status = "equivalent"
+        elif query is None or missing:
+            status = "unresolved"
+        else:
+            status = "different"
+        result[molecule] = dict(status=status, normal_indices=matches,
+                                incomplete_normal_indices=missing, complete=query is not None)
+    return result
+
+
+def compare_effect_products(effect, *, normals=None, germline=None, phase_resolver=None,
+                            cryptic_splice_policy=None, annotate_noncanonical_coding=False):
+    """Report each Varcode transcript-model hypothesis for a DNA effect.
+
+    Parameters
+    ----------
+    effect : varcode.MutationEffect
+        Transcript effect, including a known-cis group. Reuse enumerated
+        outcomes when available. Otherwise model the same edits separately
+        from the effect used for fragment selection.
+    normals : iterable of varcode.RealizedTranscriptProduct, optional
+        Normal panel for this locus. Defaults to annotated isoforms of the
+        gene. Pass an empty iterable for the paired baseline alone.
+    germline : varcode.GermlineContext, optional
+        Patient baseline for newly modeled outcomes.
+    phase_resolver : optional
+        Phase evidence for the patient baseline.
+    cryptic_splice_policy : varcode.CrypticSplicePolicy, optional
+        Splice search policy for newly modeled outcomes.
+    annotate_noncanonical_coding : bool
+        Include noncanonical coding annotations in the transcript model.
+
+    Returns
+    -------
+    list of dict
+        Comparisons in Varcode candidate and hypothesis order, or a record
+        explaining why an effect could not be assessed. Each comparison is
+        conditional on its own baseline and phase assignment.
+    """
+    from varcode import (
+        annotate_transcript_with_context, iter_candidate_paths,
+        predict_transcript_model_effect, transcript_product,
+    )
+    from .protein_fragment import format_variant_label
+
+    tx = getattr(effect, "transcript", None)
+    if tx is None:
+        return [dict(status="unassessed", reason="no_transcript")]
+    if not any(c.outcomes for c in effect.candidates):
+        edits = getattr(effect, "variants", None) or (effect.variant,)
+        options = dict(phase_resolver=phase_resolver, cryptic_policy=cryptic_splice_policy,
+                       annotate_noncanonical_coding=annotate_noncanonical_coding)
+        if germline is None:
+            effect = predict_transcript_model_effect(edits, tx, **options)
+        else:
+            effect = annotate_transcript_with_context(edits, tx, germline, **options)
+    if effect is NotImplemented:
+        return [dict(transcript_id=tx.id, status="unassessed", reason="unsupported_edit")]
+    if normals is None:
+        normals = map(transcript_product, tx.gene.transcripts)
+    panel = tuple(normals)
+    records = []
+    for index, (_, path) in enumerate(iter_candidate_paths(effect)):
+        for outcome in (path[-1].outcomes if path else ()):
+            hypothesis = outcome.hypothesis
+            records.append(dict(
+                **compare_normal_products(outcome, normals=panel),
+                candidate_index=index, hypothesis_index=hypothesis.enumeration_index,
+                effect_type=type(outcome.effect).__name__,
+                phase=[[format_variant_label(v), state] for v, state in hypothesis.phase],
+            ))
+    if not records:
+        return [dict(transcript_id=tx.id, status="unassessed",
+                     reason=getattr(effect, "reason", None) or "no_transcript_product")]
+    return records
+
+
 def _compact_genomic_positions(positions: list[Any]) -> tuple[int, str]:
     """Replace huge per-base genomic coordinate arrays with a deterministic digest."""
     payload = json.dumps(positions, separators=(",", ":")).encode("utf-8")

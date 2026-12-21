@@ -111,6 +111,38 @@ Each entry in `outcomes` describes one returned result. To audit an
 entire input catalogue, also account for calls that never reached
 Isovar. A failed input or missing alignment cannot establish zero support.
 
+## Interpret RNA paths
+
+In Topiary 6.27.0, `describe_isovar_result` and each structural variant
+entry in `rna_outcomes` include `sv_path_rows`. These are
+[Isovar's path records](https://github.com/openvax/isovar/pull/891).
+Use `event_id` and `path_id` together to link a sequence to its junctions
+and translation candidates. A completed orientation without a retained
+path has a status row. A stopped search can have no rows.
+
+For a junction, `direct_fragments` counts fragments crossing the join.
+`junction_fragments` counts exact support across the requested anchors.
+Two reads can cross the join but each fall short on one side. In that
+case the exact count can be zero. A null count with a reason such as
+`junction_unassessed="short_flank"` means the window could not be assessed.
+Check `anchor_bases` and `support_scope` before comparing counts. Avoid
+adding counts across orientations or paths because the same read can
+contribute to more than one.
+
+Update filters that previously used `no_usable_reads` to identify zero
+event reads. Use `num_total_reads == 0` for that test. When an RNA path
+remains, the report now uses the strongest available Isovar status in
+the order below. The individual views retain their own statuses.
+
+| Status | Evidence retained |
+|---|---|
+| `event_linked_candidates` | A path linked to the event. |
+| `splice_ambiguous_candidates` | An RNA junction also consistent with splicing. |
+| `regional_candidates_only` | A local path without an established link to the event. |
+
+These statuses leave the event counts unchanged. Even an exact RNA
+window match can be ambiguous about the underlying DNA event.
+
 ## Interpret an empty result
 
 | Status | Interpretation |

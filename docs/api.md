@@ -102,6 +102,48 @@ original alleles if you excluded exact matches from that baseline.
 The [CLI guide](cli.md#compare-alternate-dna-sequences) explains the
 scope, evidence fields and outcomes.
 
+### Compare transcript products
+
+Pass `VariantReport(compare_transcript_products=True)` to add
+`transcript_products` to each row. The [CLI guide](cli.md#compare-transcript-products)
+explains which products are compared. Two Python functions also accept
+explicit normal products, including phased copies from the same locus.
+
+- `compare_normal_products(product, *, normals=())` accepts a [Varcode](https://github.com/openvax/varcode)
+  `RealizedTranscriptProduct` or `ClassifiedOutcome`. Supply at least one
+  normal product for a standalone prediction. A classified outcome adds
+  its paired baseline after the supplied products.
+- `compare_effect_products(effect, *, normals=None, germline=None,
+  phase_resolver=None, cryptic_splice_policy=None, annotate_noncanonical_coding=False)`
+  returns one entry per modeled hypothesis. Omit `normals` to include the
+  annotated isoforms of the gene. Pass `normals=[]` for paired baselines
+  alone. Existing enumerated outcomes keep their own context.
+
+With Ensembl release 75 installed, this example compares a synonymous
+CFTR substitution with the reference transcript.
+
+```python
+from pyensembl import EnsemblRelease
+from varcode import Variant, transcript_product
+from topiary import compare_normal_products
+
+genome = EnsemblRelease(75)
+tx = genome.transcript_by_id("ENST00000003084")
+change = Variant("7", 117171154, "T", "C", genome)
+candidate = transcript_product(tx, variants=[change])
+result = compare_normal_products(candidate, normals=[transcript_product(tx)])
+assert result["cdna"]["status"] == "different"
+assert result["protein"]["status"] == "equivalent"
+```
+
+Each molecule reports whether the prediction is complete, the zero-based
+indices of exact matches in `normals` and the indices of incomplete controls.
+The `novel_*` and `ambiguous_*` fields describe differences in mapped bases,
+junctions and residues relative to that panel. Intervals are zero-based
+and half-open. Junctions are cDNA cut positions. A missing
+`absent_intervals` entry means the corresponding normal sequence could
+not be fully compared.
+
 ### Matched-normal RNA
 
 `fragments_from_variants(variants, alignment_file=tumor, normal_bam=control)`
