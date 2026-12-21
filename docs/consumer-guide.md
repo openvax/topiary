@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.20.1,<3` and `osteosarc>=0.15.5,<0.16`.
+Topiary requires `isovar>=2.21.0,<3` and `osteosarc>=0.15.5,<0.16`.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)
 and retains [paired initiation predictions](api.md#inspect-predicted-initiation)
 and [matched-normal RNA observations](api.md#matched-normal-rna)
@@ -214,7 +214,7 @@ when it converts results to portable RNA candidates. For example,
 keeps the control counts separate from `fragment.n_rna_alt_reads`.
 Historical shared bundles keep their original producer versions.
 
-Topiary supports `varcode>=15.8.0,<16`. Its default `"dna"` annotator
+Topiary supports `varcode>=15.9.0,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.
@@ -236,6 +236,19 @@ probabilities. A candidate's comparator is its own recorded baseline, which
 may include inherited alleles; it is not necessarily the canonical annotated
 protein. Topiary uses the selected upstream annotator without silently
 switching to a legacy implementation.
+
+[Extra ORF effects](api.md#import-transcript-and-extra-orf-effects) retain
+Varcode's public `ORFAnnotation.to_dict()` export in
+`annotations["varcode_orf_annotation"]`. The bound ORF model contributes to
+the fragment ID hash as of 6.28.2. Regenerate related tables together
+when joining by fragment ID across that version boundary. Existing
+fragment files keep their saved IDs on replay.
+
+The CLI omits verbose provenance from CSV and HTML rows by default.
+Use `--include-provenance` to include it or `--output-provenance PATH`
+to write it separately. When the results include ORF annotations, the
+JSON keys are fragment IDs because one DNA call can have several coding
+frames. Ordinary variant runs retain their variant keys.
 
 Reading an existing versioned Isovar comparison export does not run RNA
 assembly. `read_isovar_hypotheses` imports all protein hypotheses, while

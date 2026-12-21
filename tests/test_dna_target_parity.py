@@ -166,6 +166,61 @@ def test_paired_orf_initiation_report_includes_silent_and_lost_starts(tmp_path):
     assert set(selected.initiation_efficiency) == {60}
 
 
+def test_unbound_orf_stays_in_report_without_replacing_the_coding_effect():
+    from dataclasses import replace
+
+    genome, _, record, missense = _find_stopped_uorf_on_grch38()
+    mismatch = replace(record, protein_sequence="A" + record.protein_sequence[1:])
+    catalog = orfdata.ORFCatalog([mismatch], metadata={
+        "genome_build": genome.reference_name, "species": "human",
+        "taxon_id": 9606, "source": record.source,
+    })
+    live = missense.effects(extra_orfs=catalog, raise_on_error=False)
+    failure, = live.orf_annotations
+    assert failure.reference is None and failure.unresolved_reason
+    for effects in (live, varcode.EffectCollection.from_json(live.to_json())):
+        report = topiary.VariantReport()
+        fragments = topiary.fragments_from_effects(effects, 11, variant_report=report)
+        assert [f.fragment_id for f in fragments] == [
+            f.fragment_id for f in topiary.fragments_from_effects(missense.effects(), 11)
+        ]
+        row, = report.rows()
+        outcome, = row["orf_outcomes"]
+        assert outcome["orf_id"] == record.orf_id
+        assert outcome["unresolved_reason"] == failure.unresolved_reason
+        assert "variant:ncorf_reference" not in row["fragment_sources"]
+
+
+def test_joint_orf_models_with_the_same_name_are_separate_targets():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    genome, tx, record, missense = _find_stopped_uorf_on_grch38()
+    other = replace(record, source="another_catalog")
+    tumor = varcode.Variant("22", 22548437, "T", "C", genome)
+    calls = varcode.VariantCollection([tumor, missense])
+    live = calls.effects(
+        extra_orfs=[record.bind(tx), other.bind(tx)],
+        phase_resolver=SimpleNamespace(in_cis=lambda *args, **kwargs: True),
+    )
+    assert len(live.orf_annotations) == 6  # Two singles and a joint effect per model.
+    for effects in (live, varcode.EffectCollection.from_json(live.to_json())):
+        report = topiary.VariantReport()
+        fragments = topiary.fragments_from_effects(effects, 11, variant_report=report)
+        ordinary, first, second = topiary.unique_fragments(fragments)
+        assert "orf_id" not in ordinary.annotations
+        assert first.sequence == second.sequence and first.fragment_id != second.fragment_id
+        assert {f.annotations["orf_source"] for f in (first, second)} == {record.source, other.source}
+        for fragment in (first, second):
+            assert fragment.target_intervals == [(1, 2), (4, 5)]
+            assert set(fragment.annotations["phased_variants"]) == {v.short_description for v in calls}
+        rows = list(report.rows())
+        assert len(rows) == 2
+        for row in rows:
+            assert set(row["fragment_ids"]) == {f.fragment_id for f in fragments}
+            assert {r["orf_source"] for r in row["orf_outcomes"]} == {record.source, other.source}
+
+
 def test_catalog_preserves_both_phase_baselines_for_one_protein(tmp_path):
     genome, _, rec, _ = _find_stopped_uorf_on_grch38("PRAME")
     catalog = orfdata.ORFCatalog(records=(rec,), metadata={

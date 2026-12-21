@@ -372,7 +372,9 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
         ``varcode.predict_transcript_model_effect`` or
         ``varcode.annotate_transcript_with_context``), this retains every hypothesis, full baseline/mutant product,
         ordinal preference, phase mass, and probability. The ``effect`` itself
-        is omitted because it can point back to all alternatives.
+        is omitted because it can point back to all alternatives. Extra
+        ORF candidates identify the coding model once in reference_orf.
+        For all paired ORF outcomes use fragments_from_orf_annotations.
 
     Raises
     ------
@@ -442,6 +444,18 @@ def varcode_candidate_provenance(candidate: Any) -> dict[str, Any]:
             change_cdna_offset=outcome.change_cdna_offset,
         ) for outcome in candidate.outcomes],
     )
+    reference = getattr(candidate.effect, "orf", None)
+    if reference is not None:
+        from dataclasses import replace
+
+        # An individual candidate can be a secondary alternative without
+        # the enclosing ORFAnnotation. Keep the bound model once, outside
+        # the realized products, in place of their internal coding view.
+        evidence["reference_orf"] = reference.to_dict()
+        for comparison in evidence["outcomes"]:
+            for key in ("baseline", "mutant"):
+                if comparison[key] is not None:
+                    comparison[key] = replace(comparison[key], transcript=None)
     return dict(
         source="varcode.transcript_model",
         evidence=json.loads(to_json(evidence), object_hook=_plain_record),

@@ -5197,6 +5197,90 @@ def test_normal_products_preserve_assignment_and_coverage(tmp_path, gt, sparse, 
                    for p in result["normals"])
 
 
+def test_mixed_orf_effects_retain_paired_products_through_prediction_and_export(tmp_path):
+    import json
+    import topiary
+    import varcode
+    from tests.test_dna_target_parity import _find_stopped_uorf_on_grch38
+    from topiary.cli.args import arg_parser
+    from topiary.cli.outputs import write_outputs
+
+    genome, tx, record, _ = _find_stopped_uorf_on_grch38()
+    tumor = varcode.Variant("22", 22548437, "T", "C", genome)
+    inherited = varcode.Variant("22", 22548443, "A", "C", genome)
+    context = varcode.GermlineContext.from_variants([inherited])
+    live = tumor.effects(extra_orfs=[record.bind(tx)], germline=context)
+    table = tmp_path / "mixed.csv"
+    live.to_csv(table)
+    archive = live.orf_annotations[0].to_dict()
+    predictor = TopiaryPredictor(models=RandomBindingPredictor(
+        alleles=["HLA-A*02:01"], default_peptide_lengths=[8],
+    ))
+    padding = predictor.padding_around_mutation
+    direct = topiary.fragments_from_orf_annotations(live.orf_annotations, padding)
+    ordinary, = topiary.fragments_from_effects(tumor.effects(germline=context), padding)
+    assert ordinary.effect == "p.E387G"
+    assert len(direct) == 2 and direct[0].sequence == direct[1].sequence
+    expected_ids = [ordinary.fragment_id, *(f.fragment_id for f in direct)]
+    assert len(set(expected_ids)) == 3
+
+    for effects in (live, varcode.EffectCollection.from_json(live.to_json()),
+                    varcode.EffectCollection.from_csv(table)):
+        annotation, = effects.orf_annotations
+        phases = set()
+        for candidate in annotation.effect.realized_candidates:
+            proof = topiary.varcode_candidate_provenance(candidate)["evidence"]
+            assert proof["reference_orf"] == archive["reference"]
+            comparison, = proof["outcomes"]
+            phases.add(comparison["hypothesis"]["phase"][0][1])
+            assert comparison["mutant"]["protein_sequence"] == archive["outcomes"][0]["mutant"]["protein_sequence"]
+        assert phases == {"cis", "trans"}
+        report = topiary.VariantReport()
+        report.start([tumor])
+        fragments = topiary.fragments_from_effects(effects, padding, variant_report=report)
+        assert [f.fragment_id for f in fragments] == expected_ids
+        assert "orf_id" not in fragments[0].annotations
+        row, = report.rows()
+        assert row["fragment_ids"] == expected_ids
+        assert {o["phase"][0][1]: o["initiation_efficiency_delta"]
+                for o in row["orf_outcomes"]} == {"cis": 19, "trans": 17}
+        all_fragments = topiary.fragments_from_effects(
+            effects, padding, all_isoforms=True, transcript_expression={tx.id: 7.5},
+        )
+        assert [f.fragment_id for f in all_fragments] == expected_ids
+        assert all(f.transcript_expression == 7.5 for f in all_fragments[1:])
+
+        saved = tmp_path / "fragments.tsv.gz"
+        topiary.write_fragments(fragments, saved)
+        restored = topiary.read_fragments(saved)
+        for i, fragment in enumerate(restored[1:]):
+            info = fragment.annotations
+            assert info["orf_id"] == record.orf_id and info["orf_outcome_index"] == i
+            assert info["varcode_orf_annotation"] == archive
+            outcome = archive["outcomes"][i]
+            assert outcome["initiation_efficiency_delta"] == info["initiation_efficiency_delta"]
+            assert fragment.reference_sequence == outcome["baseline"]["protein_sequence"][:len(fragment.sequence)]
+
+        frame = predictor.predict_from_mutation_effects(effects)
+        replay = predictor.predict_from_fragments(restored)
+        assert set(frame.fragment_id) == set(expected_ids)
+        assert sorted(zip(frame.fragment_id, frame.peptide)) == sorted(zip(replay.fragment_id, replay.peptide))
+        for df in (frame, replay):
+            assert set(df.initiation_efficiency_delta.dropna()) == {17, 19}
+        assert set(frame.loc[frame.orf_id.notna(), "mutation_start_in_peptide"]) == {0, 1}
+
+    # A variant key alone cannot distinguish coding frames in this export.
+    csv = tmp_path / "peptides.csv"
+    provenance = tmp_path / "provenance.json"
+    write_outputs(frame, arg_parser.parse_args([
+        "--output-csv", str(csv), "--output-provenance", str(provenance),
+    ]))
+    assert "varcode_orf_annotation" not in pd.read_csv(csv)
+    evidence = json.loads(provenance.read_text())
+    for key in expected_ids[1:]:
+        assert evidence[key]["varcode_orf_annotation"] == archive
+
+
 def test_tp53_rna_initiation_agrees_across_live_exchange_and_prediction(tmp_path):
     import json
     import isovar
@@ -5875,7 +5959,10 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
     by_start = {r["variant_start"]: r for r in fallback.rows()}
     assert len(products) == 2
     assert by_start[140]["fragment_count"] == 1
-    assert by_start[140]["rna_status"] == "no_usable_reads"
+    assert by_start[140]["rna_status"] == "no_alt_reads"
+    observed, = by_start[140]["rna_outcomes"]
+    assert observed["num_total_reads"] == observed["num_other_reads"] == 12
+    assert observed["num_alt_reads"] == observed["num_ref_reads"] == 0
     assert by_start[140]["dna_effects"] == {"FrameShift": 1}
     comparison = by_start[140]["transcript_products"]
     assert {r["source"] for r in comparison} == {"isovar_predicted_effect", "reference_fallback"}
@@ -5889,7 +5976,7 @@ def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
         variant_report=separate,
     )
     assert [row["rna_status"] for row in separate.rows()] == [
-        "passing", "no_reconstruction_target", "no_usable_reads",
+        "passing", "no_reconstruction_target", "no_alt_reads",
     ]
 
 

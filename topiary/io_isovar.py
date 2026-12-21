@@ -1661,6 +1661,10 @@ def fragments_from_effects(
         annotation when *transcript_expression* is given. Its highest-priority
         usable concrete candidate becomes the fragment. Alternatives and their
         baseline, phase and RNA evidence remain in the fragment annotations.
+        Extra ORFs supplied to Varcode are additive. Each protein-changing
+        outcome is retained separately, including when two possible phases
+        produce the same protein. ``all_isoforms`` applies to ordinary
+        transcript selection only.
     padding_around_mutation : int
         Residues kept either side of the mutated span.
     gene_expression, transcript_expression : dict, optional
@@ -1707,12 +1711,17 @@ def fragments_from_effects(
     # per-variant ghost effects on transcripts covered by a joint haplotype,
     # including silent, Unresolved, or Failure joint haplotypes.
     effects = effects.collapse_cis_haplotypes()
+    # An ORF has its own coding frame and paired products. Its internal
+    # transcript view cannot stand in for the annotated transcript.
+    orfs = effects.orf_annotations
+    if orfs:
+        if variant_report is not None:
+            variant_report.start_catalog(effects.groupby_variant(include_haplotype_members=True))
+        effects = effects.filter(lambda effect: effect.orf_annotation is None)
     if variant_report is not None:
         variant_report.record_effects(effects)
 
     effects = filter_silent_and_noncoding_effects(effects)
-    if len(effects) == 0:
-        return []
 
     def _select_top_effect(group):
         if transcript_expression:
@@ -1900,6 +1909,11 @@ def fragments_from_effects(
                 if variant_report is not None:
                     variant_report.record_group(group, group_frags)
                 fragments.extend(group_frags)
+    if orfs:
+        fragments.extend(fragments_from_orf_annotations(
+            orfs, padding_around_mutation, gene_expression=gene_expression,
+            transcript_expression=transcript_expression, variant_report=variant_report,
+        ))
     return fragments
 
 
@@ -1968,9 +1982,6 @@ def fragments_from_ncorf_variants(
     from varcode import load_orf_catalog, predict_orf_effects
     from varcode.extra_orfs import ExtraORFInput
 
-    from ._predictor_frames import _effect_protein_interval
-    from .evidence import VARCODE_TRANSLATION
-    from .protein_fragment import make_fragment_id
     from .sequence_helpers import check_padding_around_mutation
 
     if sample_name is not None:
@@ -2005,163 +2016,214 @@ def fragments_from_ncorf_variants(
                              "Omit transcripts and low-level Varcode ORF options.")
         patient_catalog = ExtraORFInput(resolved_catalog)
 
-    fragments: list[ProteinFragment] = []
-    for variant in variants:
-        before = len(fragments)
-        if patient_catalog is None:
-            annotations_list = predict_orf_effects(
-                variant, catalog=resolved_catalog, transcripts=transcripts,
-                phase_resolver=phase_resolver, **varcode_orf_kwargs,
-            )
-        else:
-            annotations_list = tuple(
-                e.orf_annotation for e in patient_catalog.effects(
+    def annotations():
+        for variant in variants:
+            if patient_catalog is None:
+                yield from predict_orf_effects(
+                    variant, catalog=resolved_catalog, transcripts=transcripts,
+                    phase_resolver=phase_resolver, **varcode_orf_kwargs,
+                )
+            else:
+                for effect in patient_catalog.effects(
                     variant, germline=germline, phase_resolver=phase_resolver,
-                )
-            )
-        variant_label = format_variant_label(variant)
-        variant_coords = variant_coordinate_annotations(variant)
-        for ann in annotations_list:
-            record = getattr(ann, "record", None)
-            reference = getattr(ann, "reference", None)
-            orf_id = (
-                getattr(record, "orf_id", None)
-                or getattr(reference, "orf_id", None)
-                or "ncorf"
-            )
-            orf_biotype = (
-                getattr(record, "biotype", None)
-                or getattr(reference, "orf_type", None)
-            )
-            orf_source = (
-                getattr(record, "source", None)
-                or getattr(reference, "source", None)
-            )
-            gene_id = (
-                getattr(record, "gene_id", None)
-                or getattr(reference, "gene_id", None)
-            )
-            gene_name = (
-                getattr(record, "gene_name", None)
-                or getattr(reference, "gene_name", None)
-            )
-            transcript_id = (
-                getattr(record, "transcript_id", None)
-                or getattr(reference, "transcript_id", None)
-            )
-            if variant_report is not None and not ann.outcomes:
-                variant_report.record_orf(variant, dict(
-                    orf_id=orf_id, transcript_id=transcript_id,
-                    unresolved_reason=ann.unresolved_reason or "no_orf_outcome",
+                ):
+                    yield effect.orf_annotation
+
+    fragments = fragments_from_orf_annotations(
+        annotations(), padding, gene_expression=gene_expression,
+        transcript_expression=transcript_expression, variant_report=variant_report,
+    )
+    return _labelled(fragments, sample_name)
+
+
+def fragments_from_orf_annotations(
+    annotations,
+    padding_around_mutation: int,
+    *,
+    gene_expression=None,
+    transcript_expression=None,
+    variant_report=None,
+) -> list[ProteinFragment]:
+    """Translate Varcode ORF annotations without selecting a parent transcript.
+
+    Parameters
+    ----------
+    annotations : iterable of varcode.ORFAnnotation
+        Results from Varcode's catalog annotator or the extra ORFs in a
+        cis-collapsed effect collection. Each annotation carries its own calls.
+    padding_around_mutation : int
+        Number of residues retained on each side of the altered span.
+    gene_expression, transcript_expression : optional
+        Gene expression lookup or dictionary and transcript expression
+        dictionary. Expression annotates each ORF without ranking it.
+    variant_report : VariantReport, optional
+        Record every outcome, including silent and unresolved comparisons.
+
+    Returns
+    -------
+    list of ProteinFragment
+        One fragment per protein-changing outcome, in input order. The
+        outcome index identifies the paired products in the original
+        annotation. An empty input or no altered products gives an empty list.
+    """
+    from varcode.orf import orf_annotation_key
+    from ._predictor_frames import (
+        _effect_protein_interval, _effect_target_intervals, _MUTATION_START_KEY,
+        _MUTATION_END_KEY, _SUBSEQ_OFFSET_KEY,
+    )
+    from .evidence import VARCODE_TRANSLATION
+    from .protein_fragment import make_fragment_id
+
+    padding = padding_around_mutation
+    if variant_report is not None:
+        annotations = variant_report.start_orf_annotations(annotations)
+
+    fragments: list[ProteinFragment] = []
+    for ann in annotations:
+        before = len(fragments)
+        if not ann.variants:
+            raise ValueError("An ORF annotation requires its input variants.")
+        labels = [format_variant_label(v) or str(v) for v in ann.variants]
+        variant_label = ";".join(labels)
+        variant_coords = (variant_coordinate_annotations(ann.variants[0]) if len(labels) == 1
+                          else {"phased_variants": labels})
+        records = []
+        archive = None
+        record = ann.record
+        reference = ann.reference
+        orf_id = ann.orf_id
+        model = reference if reference is not None else record
+        orf_biotype = reference.orf_type if reference is not None else record.biotype
+        orf_source = model.source
+        gene_id = model.gene_id
+        gene_name = model.gene_name
+        transcript_id = model.transcript_id
+        if variant_report is not None and not ann.outcomes:
+            records.append(dict(
+                orf_id=orf_id, orf_source=orf_source, transcript_id=transcript_id,
+                unresolved_reason=ann.unresolved_reason or "no_orf_outcome",
+            ))
+        for index, outcome in enumerate(ann.outcomes):
+            initiation = orf_initiation_annotations(outcome)
+            effect = outcome.effect
+            phase = ([[format_variant_label(v), state] for v, state in outcome.hypothesis.phase]
+                     if outcome.hypothesis is not None else [])
+            if variant_report is not None:
+                records.append(dict(
+                    orf_id=orf_id, orf_source=orf_source, transcript_id=transcript_id, outcome_index=index,
+                    effect_type=type(effect).__name__ if effect is not None else None,
+                    unresolved_reason=outcome.unresolved_reason, phase=phase, **initiation,
                 ))
-            for index, outcome in enumerate(ann.outcomes):
-                initiation = orf_initiation_annotations(outcome)
-                effect = outcome.effect
-                phase = ([[format_variant_label(v), state] for v, state in outcome.hypothesis.phase]
-                         if outcome.hypothesis is not None else [])
-                if variant_report is not None:
-                    variant_report.record_orf(variant, dict(
-                        orf_id=orf_id, transcript_id=transcript_id, outcome_index=index,
-                        effect_type=type(effect).__name__ if effect is not None else None,
-                        unresolved_reason=outcome.unresolved_reason, phase=phase, **initiation,
-                    ))
-                if outcome.unresolved_reason:
-                    continue
-                if effect is None or getattr(effect, "modifies_protein_sequence", None) is not True:
-                    continue
-                mutant_prod = getattr(outcome, "mutant", None)
-                baseline_prod = getattr(outcome, "baseline", None)
-                mut_seq = (
-                    getattr(mutant_prod, "protein_sequence", None)
-                    or getattr(effect, "mutant_protein_sequence", None)
+            if outcome.unresolved_reason:
+                continue
+            if effect is None or getattr(effect, "modifies_protein_sequence", None) is not True:
+                continue
+            mutant_prod = outcome.mutant
+            baseline_prod = outcome.baseline
+            mut_seq = (
+                getattr(mutant_prod, "protein_sequence", None)
+                or getattr(effect, "mutant_protein_sequence", None)
+            )
+            if not isinstance(mut_seq, str) or not mut_seq:
+                continue
+
+            interval = _effect_protein_interval(effect)
+            if interval is None:
+                start_idx, end_idx = 0, len(mut_seq)
+            else:
+                start_idx = max(0, min(int(interval[0]), len(mut_seq)))
+                end_idx = max(start_idx, min(int(interval[1]), len(mut_seq)))
+
+            win_start = max(0, start_idx - padding)
+            win_end = min(len(mut_seq), end_idx + padding)
+            window_seq = mut_seq[win_start:win_end]
+            if not window_seq:
+                continue
+            target_intervals = _effect_target_intervals(effect, win_start, win_end) or [
+                (start_idx - win_start, end_idx - win_start)
+            ]
+
+            base_seq = getattr(baseline_prod, "protein_sequence", None)
+            reference_window = None
+            if (
+                isinstance(base_seq, str)
+                and len(base_seq) == len(mut_seq)
+            ):
+                reference_window = base_seq[win_start:win_end]
+
+            if archive is None:
+                # The public export preserves both products, phase and model
+                # evidence without serializing an internal transcript view.
+                archive = ann.to_dict()
+            frag_annotations: dict = {
+                _SUBSEQ_OFFSET_KEY: win_start,
+                _MUTATION_START_KEY: start_idx,
+                _MUTATION_END_KEY: end_idx,
+                "varcode_orf_annotation": archive,
+                "sequence_source": VARCODE_TRANSLATION,
+                "orf_id": str(orf_id),
+                "orf_outcome_index": index,
+                "orf_phase": phase,
+                **initiation,
+            }
+            frag_annotations.update(variant_coords)
+            for key, val in (
+                ("orf_biotype", orf_biotype),
+                ("orf_source", orf_source),
+                ("orf_start_codon", getattr(model, "start_codon", None)),
+                ("orf_termination", getattr(mutant_prod, "termination", None)),
+                ("orf_start_codon_present", getattr(mutant_prod, "start_codon_present", None)),
+            ):
+                if val is not None:
+                    frag_annotations[key] = normalize_python_types(val)
+
+            tx_expr = (
+                transcript_expression.get(transcript_id)
+                if isinstance(transcript_expression, dict) and transcript_id
+                else None
+            )
+            gene_expr_scalar = (
+                gene_expression.get(gene_id)
+                if isinstance(gene_expression, dict) and gene_id
+                else None
+            )
+
+            prefix_parts = [variant_label] if variant_label else []
+            prefix_parts.append(str(orf_id))
+            if len(ann.outcomes) > 1:
+                # Different baselines can encode the same altered protein.
+                prefix_parts.append(f"outcome{index}")
+            id_prefix = ":".join(prefix_parts)
+            fragments.append(
+                ProteinFragment(
+                    fragment_id=make_fragment_id(
+                        id_prefix, window_seq,
+                        qualifiers=(orf_annotation_key(reference),) if reference is not None else (),
+                    ),
+                    source_type="variant:ncorf_reference",
+                    sequence=window_seq,
+                    reference_sequence=reference_window,
+                    target_intervals=target_intervals,
+                    variant=variant_label,
+                    effect=getattr(effect, "short_description", None),
+                    effect_type=type(effect).__name__,
+                    gene=gene_name,
+                    gene_id=gene_id,
+                    transcript_id=transcript_id,
+                    gene_expression=gene_expr_scalar,
+                    transcript_expression=tx_expr,
+                    annotations=frag_annotations,
                 )
-                if not isinstance(mut_seq, str) or not mut_seq:
-                    continue
-
-                interval = _effect_protein_interval(effect)
-                if interval is None:
-                    start_idx, end_idx = 0, len(mut_seq)
-                else:
-                    start_idx = max(0, min(int(interval[0]), len(mut_seq)))
-                    end_idx = max(start_idx, min(int(interval[1]), len(mut_seq)))
-
-                win_start = max(0, start_idx - padding)
-                win_end = min(len(mut_seq), end_idx + padding)
-                window_seq = mut_seq[win_start:win_end]
-                if not window_seq:
-                    continue
-                target_intervals = [(start_idx - win_start, end_idx - win_start)]
-
-                base_seq = getattr(baseline_prod, "protein_sequence", None)
-                reference_window = None
-                if (
-                    isinstance(base_seq, str)
-                    and len(base_seq) == len(mut_seq)
-                ):
-                    reference_window = base_seq[win_start:win_end]
-
-                frag_annotations: dict = {
-                    "sequence_source": VARCODE_TRANSLATION,
-                    "orf_id": str(orf_id),
-                    "orf_outcome_index": index,
-                    "orf_phase": phase,
-                    **initiation,
-                }
-                frag_annotations.update(variant_coords)
-                for key, val in (
-                    ("orf_biotype", orf_biotype),
-                    ("orf_source", orf_source),
-                    ("orf_start_codon", getattr(record, "start_codon", None)),
-                    ("orf_termination", getattr(mutant_prod, "termination", None)),
-                    ("orf_start_codon_present", getattr(mutant_prod, "start_codon_present", None)),
-                ):
-                    if val is not None:
-                        frag_annotations[key] = normalize_python_types(val)
-
-                tx_expr = (
-                    transcript_expression.get(transcript_id)
-                    if isinstance(transcript_expression, dict) and transcript_id
-                    else None
-                )
-                gene_expr_scalar = (
-                    gene_expression.get(gene_id)
-                    if isinstance(gene_expression, dict) and gene_id
-                    else None
-                )
-
-                prefix_parts = [variant_label] if variant_label else []
-                prefix_parts.append(str(orf_id))
-                if len(ann.outcomes) > 1:
-                    # Different baselines can encode the same altered protein.
-                    prefix_parts.append(f"outcome{index}")
-                id_prefix = ":".join(prefix_parts)
-                fragments.append(
-                    ProteinFragment(
-                        fragment_id=make_fragment_id(id_prefix, window_seq),
-                        source_type="variant:ncorf_reference",
-                        sequence=window_seq,
-                        reference_sequence=reference_window,
-                        target_intervals=target_intervals,
-                        variant=variant_label,
-                        effect=getattr(effect, "short_description", None),
-                        effect_type=type(effect).__name__,
-                        gene=gene_name,
-                        gene_id=gene_id,
-                        transcript_id=transcript_id,
-                        gene_expression=gene_expr_scalar,
-                        transcript_expression=tx_expr,
-                        annotations=frag_annotations,
-                    )
-                )
+            )
         if variant_report is not None:
-            variant_report.record_fragments(variant, fragments[before:])
+            variant_report.record_orf_annotation(ann, records, fragments[before:])
 
     if gene_expression is not None and not isinstance(gene_expression, dict):
         from .rna.proxy_expression import attach_expression_to_fragments
 
         fragments = attach_expression_to_fragments(fragments, gene_expression)
 
-    return _labelled(fragments, sample_name)
+    return fragments
 
 
 def fragments_from_variants(

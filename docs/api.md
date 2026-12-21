@@ -165,11 +165,44 @@ workflow's peptide lengths unless you supply an override. Its patient panel
 defaults to the workflow's `germline` and then to the report's `normal_dna`.
 Supply `patient_germline` explicitly if either input omits calls.
 
+### Import transcript and extra ORF effects
+
+A [Varcode](https://github.com/openvax/varcode) effect collection can
+contain ordinary transcript effects and additional open reading frames
+(ORFs) on the same transcript. Keep both with `fragments_from_effects`.
+The same call works after reloading an effect archive with
+`EffectCollection.from_json` or `EffectCollection.from_csv`.
+
+```python
+from topiary import VariantReport, fragments_from_effects
+
+effects = variant.effects(extra_orfs=[reference_orf])
+report = VariantReport()
+fragments = fragments_from_effects(effects, 11, variant_report=report)
+
+for fragment in fragments:
+    fields = fragment.annotations
+    if "varcode_orf_annotation" in fields:
+        archive = fields["varcode_orf_annotation"]
+        outcome = archive["outcomes"][fields["orf_outcome_index"]]
+        baseline = outcome["baseline"]
+        mutant = outcome["mutant"]
+```
+
+The ordinary transcript follows the usual priority or expression rules.
+`all_isoforms=True` expands that selection. Each extra ORF contributes
+one fragment per protein-changing outcome in either mode. For annotations
+alone, call `fragments_from_orf_annotations(annotations, 11)` with the
+output of `varcode.predict_orf_effects` or
+`effects.collapse_cis_haplotypes().orf_annotations`. A joint consequence
+links back to each contributing call. Silent and unresolved outcomes
+remain in the report even when there is no fragment to score.
+
 ### Inspect predicted initiation
 
 For a DNA catalog run with `fragments_from_variants`, read `orf_outcomes`
-in each report row. The ORF ID, transcript ID and zero-based outcome index
-identify the comparison. A change near a start codon can affect the
+in each report row. Use the ORF source, ORF ID, transcript ID and
+zero-based outcome index to locate the comparison. A change near a start codon can affect the
 estimate even if the protein sequence stays the same. Only protein-changing
 outcomes with a usable sequence produce catalog fragments.
 

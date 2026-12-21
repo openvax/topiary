@@ -133,6 +133,7 @@ class VariantReport:
         self._transcript_products = defaultdict(list)
         self._orf_outcomes = defaultdict(list)
         self._dna_orfs = False
+        self._orf_inputs = defaultdict(set)
         self._product_options = {}
         self._phase_resolver = None
         self._inputs: list[tuple[Any, Any]] | None = None
@@ -288,8 +289,38 @@ class VariantReport:
         """Register a standalone catalog run or extend an existing DNA report."""
         if self._inputs is None:
             variants = self.start(variants, sample_name=sample_name)
-        self._dna_orfs = True
+        if not self._dna_orfs:
+            from varcode import allele_key
+
+            # A restored ORF refers to an archived genome snapshot. Map
+            # its allele back to each matching call on the live reference.
+            for variant, _ in self._inputs or ():
+                if variant is not None:
+                    self._orf_inputs[allele_key(variant)].add(variant)
+            self._dna_orfs = True
         return variants
+
+    def start_orf_annotations(self, annotations):
+        """Register calls from standalone annotations, reusing existing report inputs."""
+        if self._inputs is None:
+            annotations = tuple(annotations)
+            self.start_catalog(dict.fromkeys(v for ann in annotations for v in _members(ann)))
+        elif not self._dna_orfs:
+            self.start_catalog(())
+        return annotations
+
+    def record_orf_annotation(self, annotation, records, fragments):
+        """Attach all outcomes and emitted fragments to each contributing input."""
+        from varcode import allele_key
+
+        for member in _members(annotation):
+            inputs = self._orf_inputs.get(allele_key(member))
+            if not inputs:
+                raise ValueError(f"ORF allele {member} is absent from the report inputs.")
+            for variant in (member,) if member in inputs else inputs:
+                for record in records:
+                    self.record_orf(variant, record)
+                self.record_fragments(variant, fragments)
 
     def record_orf(self, variant, record):
         """Keep a catalog consequence even if it yields no altered protein."""

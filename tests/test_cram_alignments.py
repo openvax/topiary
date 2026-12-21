@@ -386,14 +386,18 @@ def test_cram_reference_validation_fails_loudly(tmp_path):
         )
 
 
-def test_sv_scan_limit_and_completed_empty_scan(tmp_path):
+@pytest.mark.parametrize("start,end,total,status", [
+    (140, 180, 12, "no_alt_reads"),
+    (240, 280, 0, "no_usable_reads"),
+])
+def test_sv_scan_limit_and_completed_scan(tmp_path, start, end, total, status):
     from isovar import run_isovar
     from varcode import StructuralVariant
 
     from topiary import describe_isovar_result, fragments_from_isovar_result
 
     variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
-    deletion = StructuralVariant("1", 140, "DEL", 180, genome=variants[0].genome)
+    deletion = StructuralVariant("1", start, "DEL", end, genome=variants[0].genome)
     outcomes = []
     for cap in (1, 100_000):
         result, = run_isovar(
@@ -408,7 +412,7 @@ def test_sv_scan_limit_and_completed_empty_scan(tmp_path):
     assert stopped["sv_rna_budget"]["scanned_records"] == 1
     assert stopped["sv_path_rows"] == []
     assert "sv_rna_within_budget" in stopped["failed_filters"]
-    assert complete["status"] == "no_usable_reads"
+    assert complete["status"] == status
     assert complete["sv_rna_budget_exceeded"] is None
     assert complete["sv_rna_budget"]["scanned_records"] > 1
     assert complete["sv_path_rows"]
@@ -417,7 +421,9 @@ def test_sv_scan_limit_and_completed_empty_scan(tmp_path):
         for category in ("total", "alt", "ref", "other"):
             key = f"num_{category}_{unit}"
             assert stopped[key] is None
-            assert complete[key] == 0
+            # The reads span 101..220 with another change at position 158.
+            # They support neither the deletion nor its intact reference.
+            assert complete[key] == (total if category in ("total", "other") else 0)
 
 
 def test_sv_evidence_guide_mixed_variants(tmp_path):
@@ -430,7 +436,7 @@ def test_sv_evidence_guide_mixed_variants(tmp_path):
     scope = {"variants": VariantCollection([variants[0], deletion]), "bam": bam}
     for snippet in snippets:
         exec(snippet, scope)
-    assert sorted(row["rna_status"] for row in scope["rows"]) == ["no_usable_reads", "passing"]
+    assert sorted(row["rna_status"] for row in scope["rows"]) == ["no_alt_reads", "passing"]
     assert [f.sequence for f in scope["products"]] == [f.sequence for f in scope["fragments"]]
-    assert sorted(row["status"] for row in scope["outcomes"]) == ["no_usable_reads", "passing"]
+    assert sorted(row["status"] for row in scope["outcomes"]) == ["no_alt_reads", "passing"]
     assert len(scope["fragments"]) == 1

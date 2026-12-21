@@ -624,6 +624,41 @@ VARCODE_FRAGMENT_PATHS = (
 )
 
 
+def test_orf_imports_agree_on_scored_and_silent_outcomes():
+    import orfdata
+    import topiary
+    import varcode
+    from tests.test_dna_target_parity import _find_stopped_uorf_on_grch38
+
+    genome, tx, record, missense = _find_stopped_uorf_on_grch38()
+    catalog = orfdata.ORFCatalog(records=(record,), metadata={
+        "genome_build": genome.reference_name, "species": "human",
+        "taxon_id": 9606, "source": record.source,
+    })
+    ref = record.bind(tx)
+    silent = varcode.Variant("22", 22548443, "A", "C", genome)
+    for variant, expected_delta, count in [(missense, 0, 1), (silent, 32, 0)]:
+        only = variant.effects(extra_orfs=[ref]).filter(lambda e: e.orf_annotation is not None)
+        reports = [topiary.VariantReport() for _ in range(3)]
+        reports[1].start([variant])
+        catalog_fragments = topiary.fragments_from_ncorf_variants(
+            [variant], catalog, padding_around_mutation=11, variant_report=reports[0],
+        )
+        annotations = topiary.fragments_from_orf_annotations(only.orf_annotations, 11, variant_report=reports[1])
+        restored = varcode.EffectCollection.from_json(only.to_json())
+        imported = topiary.fragments_from_effects(restored, 11, variant_report=reports[2])
+        assert len(catalog_fragments) == len(annotations) == len(imported) == count
+        for report, fragments in zip(reports, (catalog_fragments, annotations, imported)):
+            row, = report.rows()
+            outcome, = row["orf_outcomes"]
+            assert outcome["initiation_efficiency_delta"] == expected_delta
+            assert row["fragment_ids"] == [f.fragment_id for f in catalog_fragments]
+            for fragment in fragments:
+                assert fragment.annotations["initiation_efficiency_delta"] == expected_delta
+                assert fragment.fragment_id == catalog_fragments[0].fragment_id
+                assert fragment.reference_sequence == catalog_fragments[0].reference_sequence
+
+
 def test_variant_and_effect_prediction_doors_agree_on_shared_mutation():
     from pyensembl import ensembl_grch37
     from varcode import Variant, VariantCollection
@@ -1214,7 +1249,7 @@ DEPENDENCY_PATHS = (
         ("run_isovar", "ProteinSequenceCreator"),
         _check_isovar,
         "assembling protein fragments from RNA alignments",
-        "<3,>=2.20.1",
+        "<3,>=2.21.0",
     ),
     (
         "pirlygenes",

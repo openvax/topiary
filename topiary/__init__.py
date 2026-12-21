@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.28.1"
+__version__ = "6.28.2"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -285,6 +285,7 @@ if TYPE_CHECKING:
         fragments_from_isovar_results as fragments_from_isovar_results,
         nc_orf_fragments_from_isovar_result as nc_orf_fragments_from_isovar_result,
         fragments_from_ncorf_variants as fragments_from_ncorf_variants,
+        fragments_from_orf_annotations as fragments_from_orf_annotations,
         fragments_from_effects as fragments_from_effects,
         fragments_from_variants as fragments_from_variants,
         reconstruct_isovar_fragments as reconstruct_isovar_fragments,
@@ -668,6 +669,7 @@ LAZY_EXPORTS = {
     'fragments_from_isovar_results': ('.io_isovar', 'fragments_from_isovar_results'),
     'nc_orf_fragments_from_isovar_result': ('.io_isovar', 'nc_orf_fragments_from_isovar_result'),
     'fragments_from_ncorf_variants': ('.io_isovar', 'fragments_from_ncorf_variants'),
+    'fragments_from_orf_annotations': ('.io_isovar', 'fragments_from_orf_annotations'),
     'fragments_from_effects': ('.io_isovar', 'fragments_from_effects'),
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
     'DEFAULT_CLASS1_EPITOPE_LENGTHS': ('.io_isovar', 'DEFAULT_CLASS1_EPITOPE_LENGTHS'),
