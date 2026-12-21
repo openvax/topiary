@@ -8,6 +8,7 @@
 - Report paired initiation predictions for DNA catalog open reading frames and per-occurrence predictions for exploratory RNA starts. `orf_outcomes` retains catalog effects even when no fragment is emitted. These fields leave selection and ranking unchanged.
 - Fix #784. Apply inherited calls to DNA catalog ORFs and keep distinct fragment IDs for alternative outcomes that encode the same protein. Single-outcome IDs are unchanged.
 - Require Varcode 15.8.0 and Isovar 2.19.0. They supply the [ORFdata](https://github.com/openvax/orfdata) initiation model.
+- Check Vaxrank 3.140 admission rules in downstream CI. A generic source label and score cannot establish tumor-specific expression for an ERV locus or splice junction (#786).
 
 ## 6.27.0
 
