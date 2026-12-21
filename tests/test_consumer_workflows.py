@@ -5159,6 +5159,134 @@ def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path
     assert restored.sequence == fragment.sequence
 
 
+@pytest.mark.parametrize("gt, sparse, status, reasons", [
+    ("0|1:8", False, "equivalent", []),
+    ("1|0:8", False, "different", []),
+    ("0|1:9", False, "unresolved", ["uncertain_phase"]),
+    ("1|0:8", True, "unresolved", ["incomplete_germline"]),
+])
+def test_normal_products_preserve_assignment_and_coverage(tmp_path, gt, sparse, status, reasons):
+    from pyensembl import ensembl_grch38 as genome
+    from varcode import Completeness, GermlineContext, Variant, germline_transcript_products, transcript_product
+    from topiary import compare_normal_products
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    tx = genome.transcript_by_id("ENST00000357162")
+    vcf = _write_vcf(tmp_path / "normal.vcf", [
+        "8\t99013811\ta\tC\tG\t.\tPASS\t.\tGT:PS\t0|1:8",
+        f"8\t99013814\tb\tT\tC\t.\tPASS\t.\tGT:PS\t{gt}",
+    ], sample="N")
+    coverage = Completeness.SPARSE if sparse else Completeness.COMPLETE
+    context = GermlineContext.from_germline_vcf(vcf, genome=genome, completeness=coverage)
+    normals = germline_transcript_products(tx, context)
+    candidate = transcript_product(tx, variants=[
+        Variant("8", 99013811, "C", "G", genome), Variant("8", 99013814, "T", "C", genome),
+    ])
+    for copies in (normals, tuple(reversed(normals))):
+        result = compare_normal_products(candidate, normals=copies)
+        for molecule in ("cdna", "protein"):
+            assert result[molecule]["status"] == status
+            assert result[molecule]["ambiguity_reasons"] == reasons
+            if gt == "0|1:9":
+                index, = result[molecule]["normal_indices"]
+                match = result["normals"][index]
+                assert match["phase_uncertain"] and match["phase_assignment_count"] == 2
+                assert {p["phase_assignment"] for p in result["normals"]} == {0, 1}
+                assert {v["start"] for v in match["variants"]} == {99013811, 99013814}
+        assert all(p["sample"] == "N" and p["germline_completeness"] == coverage.value
+                   for p in result["normals"])
+
+
+def test_normal_products_distinguish_junction_windows_and_possible_encodings():
+    from pyensembl import ensembl_grch38
+    from varcode import RealizedTranscriptProduct, transcript_product
+    from topiary import compare_normal_products
+
+    tx = ensembl_grch38.transcript_by_id("ENST00000357162")
+    # The VPS13B 5' UTR length varies by Ensembl release. Skipping exon 3
+    # places the junction immediately after the last base of exon 2.
+    cut = tx.spliced_offset(tx.exons[1].end) + 1
+    reference = transcript_product(tx)
+    skip = transcript_product(tx, skip_exons=[3])
+    result = compare_normal_products(skip, normals=[reference])
+    windows = result["peptides"]
+    assert len(windows) == 8 and all(w["junctions"] == [cut] for w in windows)
+    assert windows[0]["sequence"] == "LKLDVLEQD"
+    assert windows[0]["cdna_interval"] == [cut - 24, cut + 3]
+    assert windows[-1]["status"] == "shared" and windows[-1]["normal_matches"] == [0]
+    assert not any(w["novel_residues"] for w in windows)
+    partial = RealizedTranscriptProduct(
+        tx, "A" + skip.cdna_sequence[cut - 24:cut + 3], None, evidence={"partial_sequence": True},
+    )
+    first = compare_normal_products(skip, normals=[reference, partial])["peptides"][0]
+    assert first["status"] == "ambiguous" and first["normal_matches"] == []
+    assert first["ambiguous_junctions"] == [cut] and first["possible_encodings"] == [[1, 1]]
+    assert first["ambiguity_reasons"] == ["incomplete_normal_protein"]
+    assert compare_normal_products(skip, normals=[reference, skip])["peptides"] == []
+    assert compare_normal_products(skip, normals=[reference], peptide_lengths=())["peptides"] == []
+
+    tx = ensembl_grch38.transcript_by_id("ENST00000269305")
+    shifted = compare_normal_products(transcript_product(tx, skip_exons=[3, 4]),
+                                      normals=[transcript_product(tx)])["peptides"]
+    assert shifted[0]["novel_residues"] == [[8, 9]]
+    assert shifted[-1]["shifted_residues"] == [[0, 9]]
+
+
+def test_transcript_products_cli_keeps_patient_copies_separate(tmp_path):
+    import json
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    record = "7\t117171154\tcall\tT\tA\t.\tPASS\t.\tGT\t0/1"
+    tumor = _write_vcf(tmp_path / "tumor.vcf", [record])
+    normal = _write_vcf(tmp_path / "normal.vcf", [record], sample="N")
+    other = _write_vcf(tmp_path / "other.vcf", [record], sample="N")
+    path = tmp_path / "variants.tsv.gz"
+    args = [
+        "--vcf", str(tumor), "--genome", "GRCh37", "--germline-vcf", str(normal),
+        "--compare-normal-dna", "--germline-overlap", "drop", "--compare-transcript-products",
+        "--output-variants", str(path), "--mhc-peptide-lengths", "8,10",
+    ]
+    for extra, expected in [
+        ([], "unresolved"), (["--germline-window-bp", "all"], "equivalent"),
+        (["--germline-vcf", str(other)], "unassessed"),
+    ]:
+        with pytest.warns(UserWarning, match="Dropping|Limiting"):
+            assert main(args + extra) == 0
+        row, = pd.read_csv(path, sep="\t").to_dict("records")
+        assert row["normal_dna_status"] == "equivalent"
+        product, = [r for r in json.loads(row["transcript_products"])
+                    if r["transcript_id"] == "ENST00000003084"]
+        assert product["cdna"]["status"] == "different"
+        assert {len(w["sequence"]) for w in product["peptides"]} == {8, 10}
+        patient = product["patient"]
+        if expected == "unassessed":
+            assert patient["status"] == expected and "one germline VCF" in patient["reason"]
+        else:
+            assert patient["cdna"]["status"] == expected
+            assert patient["cdna"]["normal_indices"]
+            assert all(p["sample"] == "N" and not p["paired_baseline"] for p in patient["normals"])
+
+
+def test_transcript_products_follow_predictor_lengths_and_patient_context(tmp_path):
+    from varcode import GermlineContext, load_vcf
+    from topiary import VariantReport, fragments_from_variants
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    tumor = _write_vcf(tmp_path / "cftr.vcf", ["7\t117171154\tt\tT\tA\t.\tPASS\t.\tGT\t0/1"])
+    normal = _write_vcf(tmp_path / "normal.vcf", ["7\t117171155\tn\tT\tC\t.\tPASS\t.\tGT\t0/1"])
+    variants = load_vcf(tumor, genome="GRCh37")
+    germline = GermlineContext.from_germline_vcf(normal, genome=variants[0].genome)
+    model = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8])
+    first, second = (VariantReport(compare_transcript_products=True) for _ in range(2))
+    fragments_from_variants(variants, germline=germline, epitope_lengths=(8,), variant_report=first)
+    TopiaryPredictor(models=model).predict_from_variants(variants, germline=germline, variant_report=second)
+    products = next(first.rows())["transcript_products"]
+    assert products == next(second.rows())["transcript_products"]
+    assert {len(w["sequence"]) for p in products for w in p.get("peptides", ())} == {8}
+    assert any(p.get("patient", {}).get("normals") for p in products)
+
+
 def test_transcript_products_preserve_paired_baselines_and_uncertainty():
     from dataclasses import replace
     from pyensembl import EnsemblRelease
@@ -5738,7 +5866,9 @@ def test_variant_report_keeps_exact_and_ambiguous_sv_support(tmp_path, exact, re
     assert exported["num_total_reads"] == exported["num_alt_fragments"] == 0
     rows = exported["sv_path_rows"]
     assert rows == describe_isovar_result(result)["sv_path_rows"]
-    joins = [row for row in rows if row["row_type"] == "junction"]
+    from topiary import sv_junction_evidence
+    joins = sv_junction_evidence(exported)
+    assert joins == sv_junction_evidence(next(report.rows()))
     assert len({row["event_id"] for row in joins}) == 2
     for join in joins:
         assert join["relation"] == "splice_ambiguous_event_junction"

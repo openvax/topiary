@@ -47,7 +47,7 @@ jobs:
       - name: Install the coordinated downstream consumer
         run: |
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.106,<4'
+          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.140,<4'
           python -m pip check
           python scripts/check_cpu_torch.py
       - name: Verify table features through DSL scoring and vaccine construction
@@ -73,7 +73,7 @@ jobs:
           # Test the pandas and Varcode floors with the full reference data.
           - python-version: "3.11"
             pandas: "pandas==3.0.0"
-            varcode: "varcode==15.6.1"
+            varcode: "varcode==15.8.0"
           - python-version: "3.11"
             pandas: "pandas>=3,<4"
           - python-version: "3.12"
@@ -261,8 +261,8 @@ jobs:
       matrix:
         # Check both ends of the supported matched-normal API range.
         include:
-          - isovar: "isovar==2.17.2"
-            varcode: "varcode==15.6.1"
+          - isovar: "isovar==2.19.0"
+            varcode: "varcode==15.8.0"
           - isovar: "isovar<3"
             varcode: "varcode<16"
     steps:

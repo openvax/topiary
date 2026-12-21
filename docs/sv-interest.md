@@ -113,7 +113,7 @@ Isovar. A failed input or missing alignment cannot establish zero support.
 
 ## Interpret RNA paths
 
-In Topiary 6.27.0, `describe_isovar_result` and each structural variant
+`describe_isovar_result` and each structural variant
 entry in `rna_outcomes` include `sv_path_rows`. These are
 [Isovar's path records](https://github.com/openvax/isovar/pull/891).
 Use `event_id` and `path_id` together to link a sequence to its junctions
@@ -128,6 +128,28 @@ case the exact count can be zero. A null count with a reason such as
 Check `anchor_bases` and `support_scope` before comparing counts. Avoid
 adding counts across orientations or paths because the same read can
 contribute to more than one.
+
+Use `sv_junction_evidence(outcome)` on a native Isovar RNA view, a decoded RNA
+outcome or a row from `VariantReport.rows()`. For example, `upstream_overlap_bases` can
+be positive when `upstream_fragments` is zero. Two reads can overlap even
+when neither spans the entire window. Check `upstream_splice_read`,
+`upstream_junction_read` and `upstream_splice_transcripts` for the read
+names and compatible transcripts. The downstream fields work the same way.
+`sv_translation_annotations(summary, translations)` links an assembled
+fragment to junctions on its supporting paths in `sv_junctions`. A path
+can include junctions outside the translated interval.
+
+For replay, retain the native Isovar SV RNA JSON or Topiary fragments.
+The [Isovar 2.19 portable candidate set](https://github.com/openvax/isovar/issues/894)
+omits the overlap records. Their absence leaves support unknown.
+
+When Isovar exports exploratory open reading frames, `sv_orf_evidence(summary)`
+returns the records found in `sv_orfs` on the RNA outcome. Each occurrence
+retains its path ID, interval and [initiation prediction](api.md#inspect-predicted-initiation)
+when available. If contexts disagree, inspect the occurrences individually.
+The candidate has no single score in that case. An assembled fragment
+receives a score only when its supporting translations agree. Portable
+Isovar candidates retain the prediction for their own occurrence.
 
 Update filters that previously used `no_usable_reads` to identify zero
 event reads. Use `num_total_reads == 0` for that test. When an RNA path

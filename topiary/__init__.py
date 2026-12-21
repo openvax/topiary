@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.27.0"
+__version__ = "6.28.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -274,6 +274,9 @@ if TYPE_CHECKING:
         ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
         REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
         describe_isovar_result as describe_isovar_result,
+        sv_junction_evidence as sv_junction_evidence,
+        sv_orf_evidence as sv_orf_evidence,
+        sv_translation_annotations as sv_translation_annotations,
         fragment_from_isovar_result as fragment_from_isovar_result,
         fragments_from_isovar_result as fragments_from_isovar_result,
         fragment_from_rna_candidate as fragment_from_rna_candidate,
@@ -289,6 +292,9 @@ if TYPE_CHECKING:
     from .varcode_evidence import varcode_candidate_provenance as varcode_candidate_provenance
     from .varcode_evidence import compare_effect_products as compare_effect_products
     from .varcode_evidence import compare_normal_products as compare_normal_products
+    from .varcode_evidence import normal_product_record as normal_product_record
+    from .varcode_evidence import initiation_annotations as initiation_annotations
+    from .varcode_evidence import orf_initiation_annotations as orf_initiation_annotations
     from .protein_fragment import (
         APPROXIMATED as APPROXIMATED,
         MEASURED as MEASURED,
@@ -511,6 +517,9 @@ LAZY_EXPORTS = {
     'varcode_candidate_provenance': ('.varcode_evidence', 'varcode_candidate_provenance'),
     'compare_effect_products': ('.varcode_evidence', 'compare_effect_products'),
     'compare_normal_products': ('.varcode_evidence', 'compare_normal_products'),
+    'normal_product_record': ('.varcode_evidence', 'normal_product_record'),
+    'initiation_annotations': ('.varcode_evidence', 'initiation_annotations'),
+    'orf_initiation_annotations': ('.varcode_evidence', 'orf_initiation_annotations'),
     'CachedPredictor': ('.cached', 'CachedPredictor'),
     'CachedPredictorCoverageError': ('.cached', 'CachedPredictorCoverageError'),
     'HistoricalPredictor': ('.historical', 'HistoricalPredictor'),
@@ -651,6 +660,9 @@ LAZY_EXPORTS = {
     'VariantReport': ('.variant_report', 'VariantReport'),
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),
+    'sv_junction_evidence': ('.io_isovar', 'sv_junction_evidence'),
+    'sv_orf_evidence': ('.io_isovar', 'sv_orf_evidence'),
+    'sv_translation_annotations': ('.io_isovar', 'sv_translation_annotations'),
     'fragments_from_isovar_results': ('.io_isovar', 'fragments_from_isovar_results'),
     'nc_orf_fragments_from_isovar_result': ('.io_isovar', 'nc_orf_fragments_from_isovar_result'),
     'fragments_from_ncorf_variants': ('.io_isovar', 'fragments_from_ncorf_variants'),

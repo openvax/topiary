@@ -11,7 +11,93 @@ from serializable.helpers import to_json
 _MISSING = object()
 
 
-def compare_normal_products(product, *, normals=()):
+def initiation_annotations(prediction):
+    """Flatten a start prediction from Isovar or Varcode for a fragment.
+
+    Parameters
+    ----------
+    prediction : dict, varcode.ORFProduct or None
+        Isovar's per-occurrence initiation prediction or a Varcode product.
+
+    Returns
+    -------
+    dict
+        Model, input context, relative reporter efficiency and 95% bounds,
+        with an ``initiation_`` prefix. An absent prediction gives no fields.
+        Values can exceed 100 and do not establish translation in the sample.
+    """
+    from collections.abc import Mapping
+    from dataclasses import asdict
+
+    if prediction is None:
+        return {}
+    if isinstance(prediction, Mapping):
+        values = prediction
+    else:
+        score = prediction.initiation_efficiency
+        if score is None:
+            return {}
+        context = prediction.initiation_context
+        values = dict(asdict(score), context=context.upstream[-6:] + context.start_codon + context.downstream[:2])
+    return {"initiation_" + key: values[key]
+            for key in ("context", "model", "efficiency", "lower_bound", "upper_bound")}
+
+
+def orf_initiation_annotations(outcome):
+    """Report Varcode's paired initiation predictions without imputing a score.
+
+    Parameters
+    ----------
+    outcome : varcode.ORFOutcome
+        One catalog ORF hypothesis, including unresolved or silent outcomes.
+
+    Returns
+    -------
+    dict
+        Mutant fields, baseline fields prefixed with ``baseline_`` and the
+        mutant minus baseline difference. A missing delta is distinct from
+        a predicted difference of zero.
+    """
+    return {
+        **initiation_annotations(outcome.mutant),
+        **{"baseline_" + k: v for k, v in initiation_annotations(outcome.baseline).items()},
+        "initiation_efficiency_delta": outcome.initiation_efficiency_delta,
+    }
+
+
+def normal_product_record(product, *, paired_baseline=False):
+    """Identify a comparator and preserve Varcode's chromosome assignment.
+
+    Parameters
+    ----------
+    product : varcode.RealizedTranscriptProduct
+        One reference isoform, patient copy or modeled baseline.
+    paired_baseline : bool
+        Whether this is the baseline of the classified outcome.
+
+    Returns
+    -------
+    dict
+        Transcript identity and, when supplied, phase, coverage and edits.
+        Assignment numbers are local to a sample, transcript and exon path.
+    """
+    evidence = product.evidence
+    record = dict(transcript_id=getattr(product.transcript, "id", None),
+                  paired_baseline=paired_baseline)
+    if "phase_assignment" in evidence or "germline_completeness" in evidence:
+        for name in ("sample", "source", "phase_uncertain", "phase_assignment",
+                     "phase_assignment_count", "germline_completeness"):
+            if name in evidence:
+                record[name] = str(evidence[name]) if name == "source" else evidence[name]
+        record["skip_exons"] = list(evidence.get("skip_exons", ()))
+        record["variants"] = [
+            dict(contig=v.contig, start=v.start, ref=v.ref, alt=v.alt)
+            for v in evidence.get("variants", ())
+        ]
+    return record
+
+
+def compare_normal_products(product, *, normals=(), peptide_lengths=(9,)):
     """Compare a predicted transcript and its translation with normal products.
 
     Parameters
@@ -22,28 +108,43 @@ def compare_normal_products(product, *, normals=()):
     normals : iterable of varcode.RealizedTranscriptProduct, optional
         Compatible annotated isoforms or explicitly phased normal products at
         this locus. Varcode requires a normal product or a paired outcome.
+    peptide_lengths : iterable of int
+        Lengths for Varcode's changed or uncertain windows. Pass an empty
+        iterable for whole-product and interval comparisons alone.
 
     Returns
     -------
     dict
         Compact JSON evidence. Each molecule has its own whole-sequence
-        status and zero-based indices into ``normals``. An exact complete match
-        suffices. A missing or partial product prevents a definitive negative.
+        status and zero-based indices into ``normals``. Exact matches remain
+        visible when phase or germline coverage makes the answer unresolved.
+        Peptide residue intervals are relative to the individual peptide.
         Varcode's intervals are zero-based and half-open, and its junctions
         are cDNA cut positions. No expression or germline origin is inferred.
     """
     from varcode import compare_transcript_products
-    from varcode.product_comparison import complete_protein, partial_cdna
+    from varcode.product_comparison import NormalPanel, complete_protein, partial_cdna
 
     normals = tuple(normals)
-    comparison = compare_transcript_products([product], normals=normals, peptide_lengths=())
+    comparison = compare_transcript_products([product], normals=normals, peptide_lengths=peptide_lengths)
     path, = comparison.paths
     predicted = path.product
     panel = comparison.normals
     result = dict(
         transcript_id=getattr(predicted.transcript, "id", None),
-        normals=[dict(transcript_id=getattr(p.transcript, "id", None), paired_baseline=i == len(normals))
+        normals=[normal_product_record(p, paired_baseline=i == len(normals))
                  for i, p in enumerate(panel)],
+        peptides=[dict(
+            start=w.start, sequence=w.sequence, status=w.status,
+            cdna_interval=list(w.cdna_interval) if w.cdna_interval is not None else None,
+            junctions=list(w.junctions), ambiguous_junctions=list(w.ambiguous_junctions),
+            normal_matches=list(w.normal_matches),
+            possible_encodings=[list(pair) for pair in w.possible_encodings],
+            ambiguity_reasons=list(w.ambiguity_reasons),
+            novel_residues=[list(run) for run in w.novel_residues],
+            ambiguous_residues=[list(run) for run in w.ambiguous_residues],
+            shifted_residues=[list(run) for run in w.shifted_residues],
+        ) for w in path.peptides],
         novel_junctions=list(path.novel_junctions),
         ambiguous_junctions=list(path.ambiguous_junctions),
         absent_intervals=[None if runs is None else [list(run) for run in runs]
@@ -51,6 +152,10 @@ def compare_normal_products(product, *, normals=()):
     )
     for key in ("novel_bases", "ambiguous_bases", "novel_residues", "ambiguous_residues", "shifted_residues"):
         result[key] = [list(run) for run in getattr(path, key)]
+    # Only a patient panel needs Varcode's assignment and coverage checks.
+    patient = NormalPanel(panel) if any(
+        p.evidence.get("phase_uncertain") or "germline_completeness" in p.evidence for p in panel
+    ) else None
     for molecule in ("cdna", "protein"):
         sequences = []
         for p in (*panel, predicted):
@@ -59,20 +164,30 @@ def compare_normal_products(product, *, normals=()):
                         else sequence and set(sequence) <= set("ACGT"))
             sequences.append(sequence if complete and not partial_cdna(p) else None)
         query = sequences.pop()
-        missing = [i for i, s in enumerate(sequences) if s is None]
+        # Annotated noncoding transcripts can supply cDNA without being
+        # incomplete coding sequences. Keep Varcode's distinction.
+        missing = (list(comparison.incomplete_normal_proteins) if molecule == "protein"
+                   else [i for i, s in enumerate(sequences) if s is None])
         matches = [i for i, s in enumerate(sequences) if query is not None and query == s]
-        if matches:
-            status = "equivalent"
-        elif query is None or missing:
-            status = "unresolved"
-        else:
-            status = "different"
+        reasons = []
+        if query is None:
+            reasons.append("incomplete_prediction")
+        if patient is not None:
+            if patient.sparse:
+                reasons.append("incomplete_germline")
+            if matches and not patient.phase_independent_match(tuple(matches)):
+                reasons.append("uncertain_phase")
+        if not matches and missing:
+            reasons.append("incomplete_normal_" + molecule)
+        status = "unresolved" if reasons else "equivalent" if matches else "different"
         result[molecule] = dict(status=status, normal_indices=matches,
+                                ambiguity_reasons=reasons,
                                 incomplete_normal_indices=missing, complete=query is not None)
     return result
 
 
-def compare_effect_products(effect, *, normals=None, germline=None, phase_resolver=None,
+def compare_effect_products(effect, *, normals=None, germline=None, patient_germline=None,
+                            peptide_lengths=(9,), phase_resolver=None,
                             cryptic_splice_policy=None, annotate_noncanonical_coding=False):
     """Report each Varcode transcript-model hypothesis for a DNA effect.
 
@@ -87,6 +202,12 @@ def compare_effect_products(effect, *, normals=None, germline=None, phase_resolv
         gene. Pass an empty iterable for the paired baseline alone.
     germline : varcode.GermlineContext, optional
         Patient baseline for newly modeled outcomes.
+    patient_germline : varcode.GermlineContext, optional
+        Original normal calls for a separate patient comparison. Only a
+        single genotyped VCF can establish copies. The translation baseline
+        alone does not establish which normal calls were excluded.
+    peptide_lengths : iterable of int
+        Lengths for both comparisons. Empty skips peptide enumeration.
     phase_resolver : optional
         Phase evidence for the patient baseline.
     cryptic_splice_policy : varcode.CrypticSplicePolicy, optional
@@ -102,9 +223,10 @@ def compare_effect_products(effect, *, normals=None, germline=None, phase_resolv
         conditional on its own baseline and phase assignment.
     """
     from varcode import (
-        annotate_transcript_with_context, iter_candidate_paths,
+        annotate_transcript_with_context, germline_transcript_products, iter_candidate_paths,
         predict_transcript_model_effect, transcript_product,
     )
+    from varcode.errors import GenotypeConflictError, ReferenceMismatchError
     from .protein_fragment import format_variant_label
 
     tx = getattr(effect, "transcript", None)
@@ -120,19 +242,40 @@ def compare_effect_products(effect, *, normals=None, germline=None, phase_resolv
             effect = annotate_transcript_with_context(edits, tx, germline, **options)
     if effect is NotImplemented:
         return [dict(transcript_id=tx.id, status="unassessed", reason="unsupported_edit")]
-    if normals is None:
-        normals = map(transcript_product, tx.gene.transcripts)
-    panel = tuple(normals)
+    lengths = tuple(peptide_lengths)
+    copies = None
+    unavailable = None
+    if patient_germline is not None:
+        try:
+            if len(patient_germline.metadata.get("source_paths", ())) > 1:
+                raise ValueError("Supply one germline VCF per comparison")
+            copies = germline_transcript_products(tx, patient_germline)
+        except (GenotypeConflictError, ReferenceMismatchError):
+            raise
+        except ValueError as exc:
+            # A multi-source, ungenotyped or unsupported panel cannot be
+            # reduced to whichever subset happens to be interpretable.
+            unavailable = dict(status="unassessed", reason=str(exc))
+    panel = tuple(map(transcript_product, tx.gene.transcripts) if normals is None else normals)
     records = []
     for index, (_, path) in enumerate(iter_candidate_paths(effect)):
         for outcome in (path[-1].outcomes if path else ()):
             hypothesis = outcome.hypothesis
-            records.append(dict(
-                **compare_normal_products(outcome, normals=panel),
+            record = dict(
+                **compare_normal_products(outcome, normals=panel, peptide_lengths=lengths),
                 candidate_index=index, hypothesis_index=hypothesis.enumeration_index,
                 effect_type=type(outcome.effect).__name__,
                 phase=[[format_variant_label(v), state] for v, state in hypothesis.phase],
-            ))
+            )
+            if copies is not None:
+                # Never add an annotated or hypothetical baseline to the
+                # patient's copies. It could supply an unconditional match.
+                record["patient"] = compare_normal_products(
+                    outcome.mutant, normals=copies, peptide_lengths=lengths,
+                )
+            elif unavailable is not None:
+                record["patient"] = unavailable
+            records.append(record)
     if not records:
         return [dict(transcript_id=tx.id, status="unassessed",
                      reason=getattr(effect, "reason", None) or "no_transcript_product")]

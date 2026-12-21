@@ -34,6 +34,7 @@ from .evidence import (
 from .dependencies import require_dependency
 from .isovar_rna_support import normal_rna_annotations
 from .serialization import normalize_python_types
+from .varcode_evidence import initiation_annotations, orf_initiation_annotations
 
 
 def _check_isovar():
@@ -599,6 +600,10 @@ def _fragment_from_extracted(
         annotations["rna_assembled_sequence"] = rna_assembled_sequence
     annotations.update(variant_coordinate_annotations(variant))
     annotations.update(extracted["normal_rna"])
+    if extracted["sv_translations"]:
+        annotations.update(sv_translation_annotations(
+            extracted["sv_summary"], extracted["sv_translations"],
+        ))
     for key in (
         "protein_completeness",
         "phased_germline_variants",
@@ -921,6 +926,135 @@ def nc_orf_fragments_from_isovar_result(
     return fragments
 
 
+def sv_junction_evidence(outcome):
+    """Select individual RNA junctions from an Isovar outcome or variant row.
+
+    Parameters
+    ----------
+    outcome : dict
+        A native Isovar RNA view, the output of ``describe_isovar_result``
+        or one decoded ``VariantReport`` row.
+
+    Returns
+    -------
+    list of dict
+        One record per oriented event, path and junction in input order.
+        Retains Isovar's direct counts, exact windows and splice overlap
+        witnesses separately. Blank table cells are omitted. A measured
+        zero and an unassessed window with a null count remain distinct.
+        Returns an empty list when no junction was reported.
+    """
+    if outcome.get("schema") == "isovar.sv_rna_candidates.v5":
+        from isovar import sv_path_rows
+
+        outcome = dict(sv_path_rows=sv_path_rows(outcome))
+    return [
+        {k: v for k, v in row.items() if k != "row_type" and v != ""}
+        for result in outcome.get("rna_outcomes", [outcome])
+        for row in result.get("sv_path_rows", ())
+        if row["row_type"] == "junction"
+    ]
+
+
+def sv_orf_evidence(summary):
+    """Retain individual start predictions even when ORF contexts disagree.
+
+    Parameters
+    ----------
+    summary : dict
+        Isovar's ``sv_rna_result`` for one input event.
+
+    Returns
+    -------
+    list of dict
+        One entry per exported exploratory ORF. Occurrences retain their
+        own path, interval and prediction. Only Isovar's consensus is shown
+        on the candidate. An empty search returns an empty list.
+    """
+    return [
+        dict(
+            event_id=export["event_id"], candidate_id=candidate["candidate_id"],
+            amino_acids=candidate["amino_acids"],
+            initiation_observed=candidate["initiation_observed"],
+            translation_observed=candidate["translation_observed"],
+            uncertainty_flags=candidate["uncertainty_flags"],
+            occurrences=[
+                dict(path_id=occ["path_id"], query_interval=occ["query_interval"],
+                     **initiation_annotations(occ["start_evidence"].get("initiation_efficiency")))
+                for occ in candidate["occurrences"]
+            ],
+            **initiation_annotations(candidate.get("initiation_efficiency")),
+        )
+        for export in summary.get("exploratory_orfs") or ()
+        for candidate in export["candidates"]
+    ]
+
+
+def sv_translation_annotations(summary, translations):
+    """Link supporting translations to their own RNA paths.
+
+    Parameters
+    ----------
+    summary : dict
+        Isovar's ``sv_rna_result`` for one input event.
+    translations : iterable of isovar.SVTranslation
+        Translations supporting one protein.
+
+    Returns
+    -------
+    dict
+        Junctions on linked paths and any exploratory ORF candidate IDs.
+        The junctions describe the path, including untranslated regions.
+        Report a scalar prediction only if every translation maps to the
+        same estimate and context. Missing links give no annotations.
+    """
+    from isovar import sv_path_rows
+
+    paths = set()
+    predictions = []
+    candidate_ids = []
+    for tr in translations:
+        key = (tr.event_id, tr.view_id)
+        if tr.path_id:
+            paths.add((*key, tr.path_id))
+        if tr.source_kind != "sv_rna_exploratory_orf":
+            predictions.append(None)
+            continue
+        matches = []
+        for export in summary.get("exploratory_orfs") or ():
+            source = export.get("event_provenance") or {}
+            if (source.get("record_id"), source.get("view_id")) != key:
+                continue
+            for candidate in export["candidates"]:
+                if (candidate["nucleotide_sequence"] == tr.cdna_sequence
+                        and candidate["amino_acids"] == tr.amino_acids
+                        and candidate["ends_with_stop_codon"] == tr.ends_with_stop_codon):
+                    matches.append(candidate)
+        if len(matches) != 1:
+            predictions.append(None)
+            continue
+        candidate, = matches
+        candidate_ids.append(candidate["candidate_id"])
+        predictions.append(candidate.get("initiation_efficiency"))
+        paths.update((*key, occ["path_id"]) for occ in candidate["occurrences"])
+    annotations = {}
+    if candidate_ids:
+        annotations["sv_orf_candidate_ids"] = list(dict.fromkeys(candidate_ids))
+    if predictions and all(p == predictions[0] for p in predictions):
+        annotations.update(initiation_annotations(predictions[0]))
+    junctions = []
+    for view in summary.get("views") or ():
+        source = view.get("event_provenance") or {}
+        path_ids = {path for record, orientation, path in paths
+                    if record == source.get("record_id") and orientation == source.get("view_id")}
+        if path_ids:
+            rows = sv_junction_evidence({"sv_path_rows": sv_path_rows(view)})
+            junctions.extend(row for row in rows if row["path_id"] in path_ids)
+    if junctions:
+        annotations["sv_junctions"] = normalize_python_types(junctions)
+    return annotations
+
+
 def describe_isovar_result(isovar_result):
     """Describe reconstruction and filter outcomes, including empty results.
 
@@ -1049,6 +1183,8 @@ def _describe_result(result, extracted):
             sv_limitations=extracted["sv_limitations"],
             sv_path_rows=[row for view in views for row in sv_path_rows(view)],
         )
+        if isinstance(summary, dict) and summary.get("exploratory_orfs") is not None:
+            described["sv_orfs"] = sv_orf_evidence(summary)
     if extracted.get("library_normalization"):
         described.update(extracted["library_normalization"])
     return normalize_python_types(described)
@@ -1432,6 +1568,8 @@ def _extract_isovar_result(result, *, protein=None):
         nc_orf_status=nc_orf_status,
         nc_orf_candidate_count=nc_orf_candidate_count,
         is_sv_rna=is_sv_rna,
+        sv_summary=sv_summary,
+        sv_translations=sv_translations,
         sv_event_id=sv_event_id,
         sv_type=sv_type,
         sv_source_kind=sv_source_kind,
@@ -1738,6 +1876,8 @@ def fragments_from_ncorf_variants(
     sample_name: Optional[str] = None,
     transcripts=None,
     variant_report=None,
+    germline=None,
+    phase_resolver=None,
     **varcode_orf_kwargs,
 ) -> list[ProteinFragment]:
     """Build DNA-only :class:`~topiary.ProteinFragment` records for ncORF/uORF variants.
@@ -1769,6 +1909,14 @@ def fragments_from_ncorf_variants(
     transcripts : iterable, optional
         Optional explicit transcript collection forwarded to
         :func:`varcode.predict_orf_effects`.
+    variant_report : topiary.VariantReport, optional
+        Keep all catalog outcomes, including unchanged and unresolved ones.
+    germline : varcode.GermlineContext, optional
+        Use Varcode's catalog annotator to apply inherited calls to each
+        transcript. This requires genome-backed transcript lookup and
+        cannot be combined with low-level ORF annotation overrides.
+    phase_resolver : optional
+        Evidence for phase between tumor and inherited calls.
     **varcode_orf_kwargs
         Additional keyword arguments forwarded to :func:`varcode.predict_orf_effects`.
 
@@ -1779,7 +1927,8 @@ def fragments_from_ncorf_variants(
     """
     from pathlib import Path
 
-    from varcode import VariantCollection, load_orf_catalog, predict_orf_effects
+    from varcode import load_orf_catalog, predict_orf_effects
+    from varcode.extra_orfs import ExtraORFInput
 
     from ._predictor_frames import _effect_protein_interval
     from .evidence import VARCODE_TRANSLATION
@@ -1806,23 +1955,32 @@ def fragments_from_ncorf_variants(
     else:
         resolved_catalog = catalog
 
-    if isinstance(variants, str):
+    if variant_report is not None:
+        variants = variant_report.start_catalog(variants, sample_name=sample_name)
+    if isinstance(variants, (str, Path)):
         from varcode import load_vcf
-        variant_list = list(load_vcf(variants))
-    elif isinstance(variants, VariantCollection):
-        variant_list = list(variants)
-    else:
-        variant_list = list(variants)
+        variants = load_vcf(str(variants))
+    patient_catalog = None
+    if germline is not None:
+        if transcripts is not None or varcode_orf_kwargs:
+            raise ValueError("germline uses the genome's transcripts and the context's phase settings. "
+                             "Omit transcripts and low-level Varcode ORF options.")
+        patient_catalog = ExtraORFInput(resolved_catalog)
 
     fragments: list[ProteinFragment] = []
-    for variant in variant_list:
+    for variant in variants:
         before = len(fragments)
-        annotations_list = predict_orf_effects(
-            variant,
-            catalog=resolved_catalog,
-            transcripts=transcripts,
-            **varcode_orf_kwargs,
-        )
+        if patient_catalog is None:
+            annotations_list = predict_orf_effects(
+                variant, catalog=resolved_catalog, transcripts=transcripts,
+                phase_resolver=phase_resolver, **varcode_orf_kwargs,
+            )
+        else:
+            annotations_list = tuple(
+                e.orf_annotation for e in patient_catalog.effects(
+                    variant, germline=germline, phase_resolver=phase_resolver,
+                )
+            )
         variant_label = format_variant_label(variant)
         variant_coords = variant_coordinate_annotations(variant)
         for ann in annotations_list:
@@ -1853,10 +2011,24 @@ def fragments_from_ncorf_variants(
                 getattr(record, "transcript_id", None)
                 or getattr(reference, "transcript_id", None)
             )
-            for outcome in getattr(ann, "outcomes", ()) or ():
-                if getattr(outcome, "unresolved_reason", None):
+            if variant_report is not None and not ann.outcomes:
+                variant_report.record_orf(variant, dict(
+                    orf_id=orf_id, transcript_id=transcript_id,
+                    unresolved_reason=ann.unresolved_reason or "no_orf_outcome",
+                ))
+            for index, outcome in enumerate(ann.outcomes):
+                initiation = orf_initiation_annotations(outcome)
+                effect = outcome.effect
+                phase = ([[format_variant_label(v), state] for v, state in outcome.hypothesis.phase]
+                         if outcome.hypothesis is not None else [])
+                if variant_report is not None:
+                    variant_report.record_orf(variant, dict(
+                        orf_id=orf_id, transcript_id=transcript_id, outcome_index=index,
+                        effect_type=type(effect).__name__ if effect is not None else None,
+                        unresolved_reason=outcome.unresolved_reason, phase=phase, **initiation,
+                    ))
+                if outcome.unresolved_reason:
                     continue
-                effect = getattr(outcome, "effect", None)
                 if effect is None or getattr(effect, "modifies_protein_sequence", None) is not True:
                     continue
                 mutant_prod = getattr(outcome, "mutant", None)
@@ -1893,6 +2065,9 @@ def fragments_from_ncorf_variants(
                 frag_annotations: dict = {
                     "sequence_source": VARCODE_TRANSLATION,
                     "orf_id": str(orf_id),
+                    "orf_outcome_index": index,
+                    "orf_phase": phase,
+                    **initiation,
                 }
                 frag_annotations.update(variant_coords)
                 for key, val in (
@@ -1918,6 +2093,9 @@ def fragments_from_ncorf_variants(
 
                 prefix_parts = [variant_label] if variant_label else []
                 prefix_parts.append(str(orf_id))
+                if len(ann.outcomes) > 1:
+                    # Different baselines can encode the same altered protein.
+                    prefix_parts.append(f"outcome{index}")
                 id_prefix = ":".join(prefix_parts)
                 fragments.append(
                     ProteinFragment(
@@ -2216,6 +2394,7 @@ def fragments_from_variants(
     if variant_report is not None:
         variants = variant_report.start(
             variants, sample_name=sample_name, rna=alignment_file is not None,
+            peptide_lengths=epitope_lengths,
             phase_resolver=phase_resolver, germline=germline,
             cryptic_splice_policy=cryptic_splice_policy,
             annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2277,6 +2456,8 @@ def fragments_from_variants(
                     variants,
                     nc_orf_catalog,
                     variant_report=variant_report,
+                    germline=germline,
+                    phase_resolver=phase_resolver,
                     padding_around_mutation=padding_around_mutation,
                     epitope_lengths=epitope_lengths,
                     gene_expression=gene_expr_dict,
@@ -2836,6 +3017,11 @@ def fragment_from_rna_candidate(
         annotations["coding_support"] = normalize_python_types(coding_support)
     if origin:
         annotations["isovar_origin"] = normalize_python_types(origin)
+        annotations.update(initiation_annotations(origin.get("initiation_efficiency")))
+        if origin.get("sv_mode"):
+            for key in ("event_id", "path_id"):
+                if origin.get(key) is not None:
+                    annotations["sv_" + key] = origin[key]
         raw_variant = origin.get("variant")
         if isinstance(raw_variant, dict):
             for coord_key in ("contig", "start", "ref", "alt", "reference_name"):
@@ -2949,9 +3135,13 @@ def fragments_from_isovar(
                 f"{sorted(ISOVAR_KIND_TO_SOURCE_TYPE)}."
             )
 
+    if isinstance(source, (str, Path)):
+        from isovar.json_files import read_json
+
+        source = read_json(source)
     if isinstance(source, isovar.RNACandidateSet):
         candidate_set = source
-    elif isinstance(source, (str, Path)):
+    elif isinstance(source, Mapping):
         candidate_set = isovar.load_rna_candidates(
             source,
             sample_id=sample_name,
@@ -2964,6 +3154,12 @@ def fragments_from_isovar(
             source=source_label,
         )
 
+    # Isovar 2.19 portable candidates omit path-level splice overlaps
+    # (openvax/isovar#894). Keep them when we have the original RNA view.
+    by_path: dict[tuple, list] = {}
+    if isinstance(source, Mapping) and source.get("schema") == "isovar.sv_rna_candidates.v5":
+        for row in sv_junction_evidence(source):
+            by_path.setdefault((row["event_id"], row["path_id"]), []).append(row)
     effective_sample = (
         require_sample_name(sample_name)
         if sample_name is not None
@@ -3006,6 +3202,10 @@ def fragments_from_isovar(
                 library_counts=set_library_counts,
             )
         )
+        if by_path and candidate.kind == "sv":
+            key = candidate.origin.get("event_id"), candidate.origin.get("path_id")
+            if key in by_path:
+                fragments[-1].annotations["sv_junctions"] = normalize_python_types(by_path[key])
 
     if gene_expression is not None and not isinstance(gene_expression, dict):
         from .rna.proxy_expression import attach_expression_to_fragments

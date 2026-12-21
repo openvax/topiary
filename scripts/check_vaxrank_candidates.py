@@ -1,7 +1,7 @@
 """Run with pytest and Vaxrank installed; verifies the real consumer boundary.
 
 Vaxrank is a downstream integration-test dependency, never a Topiary runtime
-dependency. The CI job installs a pinned released wheel before running this.
+dependency. The CI job installs a released wheel before running this.
 """
 
 import pytest
@@ -220,6 +220,10 @@ def test_candidate_features_reach_vaxrank_scoring_and_vaccine_construction(antig
                         filter_expr=restored_policy.filter_by, min_epitope_score=0.)
     scored = attach_per_allele_scores(epitopes, cfg, topiary_df=frame)
     expected = dict(zip(frame.source_observation_id, evaluate_scores(frame, parse(expression))))
+    assert len(scored) == 2
+    winner = max(scored, key=lambda e: e.per_allele_scores["HLA-A*02:01"])
+    assert winner.sequence == ("SIINFEKL" if policy == "original" else "GILGFVFTL")
+    requires_evidence = antigen_kind in {"splice", "ERV"}
     vaccines = []
     for epitope in scored:
         assert epitope.per_allele_scores["HLA-A*02:01"] == pytest.approx(expected[epitope.prediction_id])
@@ -227,8 +231,8 @@ def test_candidate_features_reach_vaxrank_scoring_and_vaccine_construction(antig
         antigen = VaccineAntigen(
             kind=antigen_kind, amino_acids=sequence,
             targetable_mask=TargetableMask((AminoAcidInterval(0, len(sequence)),)),
-            # This admission belongs to the synthetic test. Importing and
-            # ranking a source table does not produce biological admission.
+            # The fixture has no patient-specific decision about an exact
+            # splice junction or ERV locus. A score cannot supply one.
             tumor_specificity=TumorSpecificityAttestation(
                 status="admitted", evidence_kind="synthetic_fixture",
                 evidence_source="check_vaxrank_candidates", patient_specific=True,
@@ -236,6 +240,12 @@ def test_candidate_features_reach_vaxrank_scoring_and_vaccine_construction(antig
             ),
             source_identifier=epitope.prediction_id,
         )
+        if requires_evidence:
+            assert antigen.tumor_specificity.status == "held_out"
+            assert antigen.tumor_specificity.rationale_code == "missing_tumor_specific_expression"
+            with pytest.raises(ValueError, match="held-out antigen"):
+                VaccinePeptide(antigen=antigen, epitopes=[epitope])
+            continue
         vaccine = VaccinePeptide(
             antigen=antigen, epitopes=[epitope],
             combined_score_expr="target_epitope_score",
@@ -243,9 +253,10 @@ def test_candidate_features_reach_vaxrank_scoring_and_vaccine_construction(antig
         )
         assert vaccine.target_epitope_score == pytest.approx(expected[epitope.prediction_id])
         vaccines.append(vaccine)
-    vaccines.sort(key=lambda v: v.target_epitope_score, reverse=True)
-    assert vaccines[0].antigen.amino_acids == ("SIINFEKL" if policy == "original" else "GILGFVFTL")
-    assert len(vaccines) == 2  # two pipelines did not become four vaccine targets
+    assert len(vaccines) == (0 if requires_evidence else 2)
+    if vaccines:
+        best = max(vaccines, key=lambda v: v.target_epitope_score)
+        assert best.antigen.amino_acids == winner.sequence
 
 
 def test_occurrence_policy_matches_vaxrank_sources_windows_constructs_and_native_reload(tmp_path):

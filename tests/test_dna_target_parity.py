@@ -121,6 +121,85 @@ class _MockSequenceBundle:
         return iter([])
 
 
+def test_paired_orf_initiation_report_includes_silent_and_lost_starts(tmp_path):
+    import csv
+    import json
+    from isovar.orf_start import initiation_prediction
+
+    genome, tx, rec, missense = _find_stopped_uorf_on_grch38("PRAME")
+    assert tx.id == "ENST00000398741" and tx.strand == "-"
+    catalog = orfdata.ORFCatalog(records=(rec,), metadata={
+        "genome_build": genome.reference_name, "species": "human",
+        "taxon_id": 9606, "source": "test_uorf_catalog",
+    })
+    calls = [
+        varcode.Variant("22", 22548443, "A", "C", genome),  # -3, protein unchanged
+        varcode.Variant("22", 22548440, "T", "C", genome),  # start lost
+        varcode.Variant("22", 22548437, "T", "C", genome),  # +4, protein changed
+        missense,  # outside the model window
+    ]
+    report = topiary.VariantReport()
+    fragments = fragments_from_variants(calls, nc_orf_catalog=catalog, variant_report=report)
+    path = tmp_path / "variants.tsv.gz"
+    report.write(path)
+    with gzip.open(path, "rt") as stream:
+        records = [json.loads(row["orf_outcomes"]) for row in csv.DictReader(stream, delimiter="\t")]
+    assert records == [row["orf_outcomes"] for row in report.rows()]
+    (silent,), (lost,), (changed,), (outside,) = records
+    assert silent["initiation_efficiency"] == 75
+    assert silent["baseline_initiation_efficiency"] == 43
+    assert silent["initiation_efficiency_delta"] == 32
+    assert lost["effect_type"] == "StartLoss" and lost["initiation_efficiency_delta"] is None
+    assert "initiation_efficiency" not in lost
+    assert changed["initiation_efficiency_delta"] == 17
+    assert outside["initiation_efficiency_delta"] == 0
+
+    coding = [f for f in fragments if f.source_type == "variant:ncorf_reference"]
+    assert [f.annotations["initiation_efficiency"] for f in coding] == [60, 43]
+    # Both upstream representations must give the same fields for the same context.
+    rna = initiation_prediction("TCTTTGATGAG", 6)
+    assert topiary.initiation_annotations(rna).items() <= coding[1].annotations.items()
+    model = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8])
+    frame = TopiaryPredictor(models=model).predict_from_fragments(coding)
+    assert set(frame.initiation_efficiency_delta) == {0, 17}
+    selected = apply_filter(frame, Column("initiation_efficiency_delta") > 0)
+    assert set(selected.initiation_efficiency) == {60}
+
+
+def test_catalog_preserves_both_phase_baselines_for_one_protein(tmp_path):
+    genome, _, rec, _ = _find_stopped_uorf_on_grch38("PRAME")
+    catalog = orfdata.ORFCatalog(records=(rec,), metadata={
+        "genome_build": genome.reference_name, "species": "human",
+        "taxon_id": 9606, "source": "test_uorf_catalog",
+    })
+    tumor = varcode.Variant("22", 22548437, "T", "C", genome)
+    inherited = varcode.Variant("22", 22548443, "A", "C", genome)
+    context = varcode.GermlineContext.from_variants([inherited])
+    direct_report = topiary.VariantReport()
+    combined_report = topiary.VariantReport()
+    direct = fragments_from_ncorf_variants(
+        [tumor], catalog, germline_variants=[inherited], variant_report=direct_report,
+    )
+    combined = fragments_from_variants(
+        [tumor], nc_orf_catalog=catalog, germline=context, variant_report=combined_report,
+    )
+    coding = [f for f in combined if f.source_type == "variant:ncorf_reference"]
+    assert len(coding) == 2 and coding[0].sequence == coding[1].sequence
+    assert len({f.fragment_id for f in coding}) == 2
+    assert [f.annotations for f in coding] == [f.annotations for f in direct]
+    records = next(combined_report.rows())["orf_outcomes"]
+    assert records == next(direct_report.rows())["orf_outcomes"]
+    assert {r["phase"][0][1]: (r["baseline_initiation_efficiency"], r["initiation_efficiency_delta"])
+            for r in records} == {"cis": (75, 19), "trans": (43, 17)}
+    saved = tmp_path / "phased.tsv.gz"
+    topiary.write_fragments(coding, saved)
+    predictor = TopiaryPredictor(models=RandomBindingPredictor(
+        alleles=["HLA-A*02:01"], default_peptide_lengths=[8],
+    ))
+    frame = predictor.predict_from_fragments(topiary.read_fragments(saved))
+    assert set(frame.initiation_efficiency_delta) == {17, 19}
+
+
 def test_dna_only_ncorf_fragments_from_variants_without_bam():
     _genome, _tx, rec, variant = _find_stopped_uorf_on_grch38("PRAME")
     catalog = orfdata.ORFCatalog(

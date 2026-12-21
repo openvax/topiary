@@ -149,8 +149,9 @@ def add_target_space_args(arg_parser):
     )
     group.add_argument(
         "--compare-transcript-products", action="store_true",
-        help="Compare predicted cDNA and protein sequences with annotated isoforms and each "
-             "paired baseline in --output-variants. Runs an additional Varcode transcript model.",
+        help="Compare cDNA, proteins and peptide windows with annotated isoforms and each paired "
+             "baseline in --output-variants. With --germline-vcf also report patient copies "
+             "separately. Runs an additional Varcode transcript model.",
     )
     group.add_argument(
         "--output-variant-exons",
