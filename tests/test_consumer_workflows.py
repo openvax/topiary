@@ -5898,6 +5898,146 @@ def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_a
             )
 
 
+@pytest.mark.parametrize("compound", [False, True])
+@pytest.mark.parametrize("depth, reverse", [(10, False), (20, False), (20, True)])
+def test_normal_dna_repeated_across_files_retains_both_depths(tmp_path, compound, depth, reverse):
+    import json
+    from varcode import GermlineContext, load_vcf
+    from topiary import compare_normal_dna
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">1\nACGT\n")
+    first = "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS:DP\t0|1:2:"
+    calls = [first + "10"]
+    if compound:
+        calls.append("1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS:DP\t0|1:2:10")
+    alleles = "CG\tTA" if compound else "C\tT"
+    tumor = _write_vcf(tmp_path / "tumor.vcf", [f"1\t2\tt\t{alleles}\t.\tPASS\t.\tGT\t0/1"])
+    paths = [
+        str(_write_vcf(tmp_path / "joint.vcf", calls)),
+        str(_write_vcf(tmp_path / "repeat.vcf", [first + str(depth)])),
+    ]
+    if reverse:
+        paths.reverse()
+    normal = GermlineContext.from_germline_vcf(paths, genome="GRCh37", distinct=False)
+    variant, = load_vcf(tumor, genome="GRCh37")
+    result = compare_normal_dna(
+        variant, normal, sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],
+    )
+    output = tmp_path / "report.tsv.gz"
+    with pytest.warns(UserWarning, match="Limiting the germline"):
+        assert main([
+            "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
+            "--vcf", str(tumor), "--germline-vcf", paths[0], "--germline-vcf", paths[1],
+            "--compare-normal-dna", "--output-variants", str(output),
+        ]) == 0
+    row, = pd.read_csv(output, sep="\t").to_dict("records")
+    assert row["normal_dna_status"] == result["status"] == "equivalent"
+    for evidence in (result, json.loads(row["normal_dna"])):
+        assert {
+            Path(s["source"]).name: s["metadata"]["sample_info"]["TUMOR"]["DP"]
+            for s in evidence["calls"][0]["sources"]
+        } == {"joint.vcf": 10, "repeat.vcf": depth}
+        match, = [c for c in evidence["comparisons"] if c["status"] == "equivalent"]
+        assert match["normal_indices"] == ([0, 1] if compound else [0])
+
+
+@pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existing, capsys):
+    from varcode import GermlineContext, load_vcf
+    from varcode.errors import GenotypeConflictError
+    from topiary import compare_normal_dna
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">1\nACGT\n")
+    tumor = _write_vcf(tmp_path / "tumor.vcf", ["1\t2\tt\tCG\tTA\t.\tPASS\t.\tGT\t0/1"])
+    joint = _write_vcf(tmp_path / "joint.vcf", [
+        "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
+        "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
+    ])
+    ref = _write_vcf(tmp_path / "ref.vcf", ["1\t2\tref\tC\tT\t.\tPASS\t.\tGT:PS\t0/0:2"])
+    normal = GermlineContext.from_germline_vcf([str(joint), str(ref)], genome="GRCh37", distinct=False)
+    variant, = load_vcf(tumor, genome="GRCh37")
+    with pytest.raises(GenotypeConflictError) as error:
+        compare_normal_dna(
+            variant, normal, sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],
+        )
+
+    target = tmp_path / f"calls{suffix}"
+    if existing:
+        pd.DataFrame({"variant": ["previous"]}).to_csv(target, sep="\t", index=False)
+    with pytest.warns(UserWarning, match="Limiting the germline"), pytest.raises(SystemExit) as exit_info:
+        main([
+            "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
+            "--vcf", str(tumor), "--germline-vcf", str(joint), "--germline-vcf", str(ref),
+            "--compare-normal-dna", "--output-variants", str(target),
+        ])
+    assert exit_info.value.code == 1
+    assert str(error.value) in capsys.readouterr().err
+    if existing:
+        assert pd.read_csv(target, sep="\t").variant.tolist() == ["previous"]
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("fail_table", ["variants", "exons"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_variant_report_stages_both_tables_until_all_rows_succeed(tmp_path, fail_table, existing):
+    from varcode import Variant
+    from topiary import VariantReport
+
+    class InterruptedReport(VariantReport):
+        def rows(self):
+            yield from super().rows()
+            if fail_table == "variants":
+                raise RuntimeError("variant comparison failed")
+
+        def exon_rows(self):
+            yield {"input_index": 1, "transcript_id": "previously processed"}
+            if fail_table == "exons":
+                raise RuntimeError("exon lookup failed")
+
+    report = InterruptedReport()
+    report.start([Variant("1", 2, "C", "T", genome=81)])
+    variants, exons = tmp_path / "a" / "variants.tsv.gz", tmp_path / "b" / "exons.tsv"
+    for target in (variants, exons):
+        target.parent.mkdir()
+        if existing:
+            target.write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="variant comparison failed|exon lookup failed"):
+        report.write(variants, exon_path=exons)
+    for target in (variants, exons):
+        assert list(target.parent.iterdir()) == ([target] if existing else [])
+        if existing:
+            assert target.read_bytes() == b"original"
+
+
+def test_variant_report_replaces_empty_tables_through_symlink(tmp_path):
+    from topiary import VariantReport
+
+    target = tmp_path / "previous"
+    target.write_text("previous report")
+    target.chmod(0o600)
+    variants = tmp_path / "calls.tsv.gz"
+    variants.symlink_to(target)
+    exons = tmp_path / "exons.tsv"
+    exons.write_text("previous exons")
+    report = VariantReport()
+    report.start([])
+    with pytest.raises(ValueError, match="different paths"):
+        report.write(variants, exon_path=target)
+    report.write(variants, exon_path=exons)
+    assert variants.is_symlink() and target.stat().st_mode & 0o777 == 0o600
+    for path, columns in [(variants, report.columns), (exons, report.exon_columns)]:
+        table = pd.read_csv(path, sep="\t")
+        assert table.empty and tuple(table.columns) == columns
+
+
 def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypatch):
     import json
     from topiary import read_tsv

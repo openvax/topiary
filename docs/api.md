@@ -54,7 +54,9 @@ Pass a fresh `VariantReport()` as `variant_report=` to
 `fragments_from_variants` or `TopiaryPredictor.predict_from_variants`.
 Iterate `report.rows()` for call-level outcomes and `report.exon_rows()`
 for reference annotation. `report.write(path, exon_path=None)` streams
-either table as TSV, optionally gzip compressed. See the
+the requested tables as TSV, optionally gzip compressed. If comparison,
+exon annotation or writing fails, existing tables remain unchanged.
+Topiary closes all tables before replacing each destination separately. See the
 [variant reporting guide](sv-interest.md). `variant_call_record(variant, collection)`
 returns the original and trimmed coordinates and available source metadata.
 
@@ -87,7 +89,9 @@ assert not comparison["comparisons"][0]["exact_overlap"]
 Use `GermlineContext.from_germline_vcf(..., distinct=False)` to retain
 repeated normal records. In a compound match, `normal_indices` refers to
 all contributing records, including repeats. Topiary applies an identical
-edit once per phased copy. For repeated tumor calls, load the VCF with
+edit once per phased copy. Varcode retains calls with different read
+depths across files and raises `GenotypeConflictError` for conflicting
+genotypes of the same sample and allele. For repeated tumor calls, load the VCF with
 `distinct=False` and build the phase resolver from that same collection
 to preserve each record's genotype.
 

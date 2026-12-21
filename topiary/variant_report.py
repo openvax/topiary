@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import csv
 import gzip
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from .protein_fragment import format_variant_label, variant_coordinate_annotations
@@ -61,7 +63,6 @@ def _members(effect):
 
 
 def _write_table(path, rows, columns):
-    path = Path(path).expanduser()
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "wt", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, delimiter="\t", lineterminator="\n")
@@ -356,6 +357,10 @@ class VariantReport:
     def write(self, path, *, exon_path=None):
         """Stream a tab-separated report with nested values encoded as JSON.
 
+        Both tables finish writing and close before either destination is
+        replaced. A row or compression error leaves existing files intact.
+        Each final replacement is atomic on its own filesystem.
+
         Parameters
         ----------
         path : str or Path
@@ -372,6 +377,24 @@ class VariantReport:
         columns = self.columns
         if self.normal_dna is not None:
             columns += ("normal_dna_status", "normal_dna")
-        _write_table(path, self.rows(), columns)
+        tables = [(path, self.rows(), columns)]
         if exon_path is not None:
-            _write_table(exon_path, self.exon_rows(), self.exon_columns)
+            tables.append((exon_path, self.exon_rows(), self.exon_columns))
+        with ExitStack() as stack:
+            pending = []
+            for name, rows, fields in tables:
+                requested = Path(name).expanduser()
+                destination = requested.resolve()
+                if destination.exists() and not destination.is_file():
+                    raise ValueError(f"Expected a regular output file at {requested}.")
+                # Keep the requested filename for gzip selection and its header.
+                directory = stack.enter_context(TemporaryDirectory(
+                    dir=destination.parent, prefix=".topiary-",
+                ))
+                staged = Path(directory) / requested.name
+                _write_table(staged, rows, fields)
+                if destination.exists():
+                    staged.chmod(destination.stat().st_mode & 0o777)
+                pending.append((staged, destination))
+            for staged, destination in pending:
+                staged.replace(destination)

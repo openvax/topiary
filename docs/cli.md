@@ -411,7 +411,9 @@ topiary --vcf tumor.vcf --germline-vcf normal.vcf \
 
 With `--compare-normal-dna`, the report includes `normal_dna_status` and
 `normal_dna` even if no tumor alleles pass the input filters. In that
-case, the file contains only the header.
+case, the file contains only the header. Check the exit status before
+using a report. If comparison or exon annotation fails, Topiary exits
+with status 1 and leaves any previous variant and exon tables in place.
 
 For eligible tumor alleles, Topiary reads nearby calls from the original normal
 VCF, including structural alleles and calls excluded from the translation
@@ -444,8 +446,12 @@ depends on unknown phase, the report records `unresolved` with reason
 occur on the same copy, following the
 [VCF genotype and phase-set conventions](https://samtools.github.io/hts-specs/VCFv4.5.pdf).
 
-Repeated VCF records keep their caller IDs. For example, a comparison
-can list `normal_indices=[0, 1, 2]` even if it takes only two edits to
+Repeated VCF records keep their caller IDs and read depths. Different
+depths (`DP`) in two normal files leave a shared genotype intact.
+Conflicting genotypes for the same sample and allele across those files
+stop the comparison.
+
+A comparison can list `normal_indices=[0, 1, 2]` even if it takes only two edits to
 produce the sequence. If records 0 and 1 report the same edit on the
 same chromosome copy, Topiary applies that edit once. A record assigned
 to the opposite copy stays out of that comparison. On the tumor side,
