@@ -70,9 +70,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Test the declared pandas floor as well as current 3.x releases.
+          # Test the pandas and Varcode floors with the full reference data.
           - python-version: "3.11"
             pandas: "pandas==3.0.0"
+            varcode: "varcode==15.6.1"
           - python-version: "3.11"
             pandas: "pandas>=3,<4"
           - python-version: "3.12"
@@ -114,10 +115,11 @@ jobs:
       - name: Install dependencies
         env:
           PANDAS_REQUIREMENT: ${{ matrix.pandas }}
+          VARCODE_REQUIREMENT: ${{ matrix.varcode || 'varcode<16' }}
         run: |
           python -m pip install --upgrade pip
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT"
+          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT"
           python -m pip check
           python scripts/check_cpu_torch.py
           python -m pip show pandas pyensembl gtfparse torch
@@ -260,7 +262,7 @@ jobs:
         # Check both ends of the supported matched-normal API range.
         include:
           - isovar: "isovar==2.10.0"
-            varcode: "varcode==15.5.0"
+            varcode: "varcode==15.6.1"
           - isovar: "isovar<3"
             varcode: "varcode<16"
     steps:

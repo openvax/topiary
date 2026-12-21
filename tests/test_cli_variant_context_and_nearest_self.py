@@ -57,6 +57,7 @@ def _write_vcf(path: Path, records: list[str], *, sample: str = "TUMOR") -> Path
         "##fileformat=VCFv4.2",
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
         '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">',
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read depth">',
         f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}",
     ]
     path.write_text("\n".join(header + records) + "\n")

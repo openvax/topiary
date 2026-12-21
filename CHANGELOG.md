@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.26.2
+
+- Preserve existing variant and exon reports when a comparison or table write fails. Failed runs no longer leave a header that looks like a valid empty result (#779).
+- Require Varcode 15.6.1 to keep repeated normal calls in the comparison when only read depth differs across VCFs. Both source depths remain available. Conflicting genotypes raise an error (#776).
+
 ## 6.26.1
 
 - Matched-normal DNA comparisons apply a repeated edit once per phased chromosome copy and retain each supporting VCF record. Tumor report rows use their own genotypes even when calls repeat (#777).
