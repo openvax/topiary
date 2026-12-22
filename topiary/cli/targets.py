@@ -148,6 +148,20 @@ def add_target_space_args(arg_parser):
              "Leaves translation, overlap policy, RNA counts and filtering unchanged.",
     )
     group.add_argument(
+        "--assess-initiation", action="store_true",
+        help="Assess competing starts on DNA transcript products and observed RNA paths. "
+             "Adds evidence without changing protein selection.",
+    )
+    group.add_argument(
+        "--titer", action="store_true",
+        help="Include TITER context scores in --assess-initiation (implied). Requires topiary[titer] "
+             "and local ORFdata weights in its cache or ORFDATA_TITER_WEIGHTS_DIR.",
+    )
+    group.add_argument(
+        "--titer-weights-dir", metavar="DIR", type=Path,
+        help="Look for verified TITER weights in DIR before the ORFdata cache. Implies --titer.",
+    )
+    group.add_argument(
         "--compare-transcript-products", action="store_true",
         help="Compare cDNA, proteins and peptide windows with annotated isoforms and each paired "
              "baseline in --output-variants. With --germline-vcf also report patient copies "
@@ -202,6 +216,11 @@ def mhc_source_optional(args) -> bool:
     return False
 
 
+def initiation_requested(args) -> bool:
+    """Whether any initiation option requests assessment of the variant inputs."""
+    return any(getattr(args, key, None) for key in ("assess_initiation", "titer", "titer_weights_dir"))
+
+
 def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
     if getattr(args, "compare_transcript_products", False) and not getattr(args, "output_variants", None):
@@ -212,9 +231,10 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--compare-normal-dna requires --output-variants and --germline-vcf.")
     if getattr(args, "output_variant_exons", None) and not getattr(args, "output_variants", None):
         raise ValueError("--output-variant-exons requires --output-variants.")
-    if getattr(args, "output_variants", None):
+    if getattr(args, "output_variants", None) or initiation_requested(args):
         if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
-            raise ValueError("--output-variants requires genomic variants.")
+            option = "--output-variants" if getattr(args, "output_variants", None) else "--assess-initiation"
+            raise ValueError(f"{option} requires genomic variants.")
     if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
         raise ValueError("--isovar-kinds requires --input-isovar.")
     if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):

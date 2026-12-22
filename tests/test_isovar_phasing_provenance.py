@@ -144,6 +144,16 @@ def test_cli_germline_scopes_and_exact_overlaps(synthetic_rna_phasing_fixture, t
     with pytest.warns(UserWarning, match="with 0 bp"):
         zero, excluded = scan("--germline-window-bp", "0")
     full, included = scan("--germline-window-bp", "all")
+    assessed, products = scan("--germline-window-bp", "all", "--assess-initiation")
+    assert sorted(full.peptide) == sorted(assessed.peptide)
+    assert [f.fragment_id for f in included] == [f.fragment_id for f in products]
+    assert "initiation_assessments" not in assessed
+    assert set(assessed.initiation_selection_status) == {
+        f.annotations["initiation_selection_status"] for f in products
+    }
+    assert {p["source"] for f in products for p in f.annotations["initiation_assessments"]} == {
+        "rna" if rna else "reference"
+    }
     assert default.wt_peptide.tolist() == full.wt_peptide.tolist() != zero.wt_peptide.tolist()
     assert all(f.germline_sequence is None for f in excluded)
     assert all("V" in f.germline_sequence for f in included)
@@ -686,8 +696,9 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     )
     monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
 
+    report = topiary.VariantReport(assess_initiation=True)
     emitted = fragments_from_variants(
-        [],
+        [], variant_report=report,
         alignment_file=object(),
         sv_variants=[sv],
         sv_source_profile="fusion",
@@ -697,10 +708,16 @@ def test_sv_rna_isovar_result_preserves_provenance_and_predicts(monkeypatch, tmp
     assert len(emitted) == 1
     assert emitted[0].source_type == "variant:sv_rna_assembled"
     assert emitted[0].annotations["isovar_version"] == "1.108.0"
-    assert captured["sv_variants"] == [sv]
+    assert list(captured["sv_variants"]) == [sv]
     assert captured["sv_source_profile"] == "fusion"
     assert captured["sv_genome"] == "GRCh38"
     assert captured["sv_options"] == {"include_exploratory_orfs": True}
+    row, = report.rows()
+    first, second = row["initiation_assessments"]
+    assert first["view_id"] == "fusion_view_0" and second["view_id"] == "fusion_view_1"
+    assert first["support_unavailable"] == "missing_exact_matches"
+    assert first["leading_initiation"]["uncertain_access"]
+    assert emitted[0].annotations["initiation_assessments"] == [first]
 
     tsv_path = tmp_path / "sv_fragments.tsv"
     write_fragments(emitted, tsv_path)

@@ -70,10 +70,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Test the pandas and Varcode floors with the full reference data.
+          # Test the pandas, ORFdata and Varcode floors with the full reference data.
           - python-version: "3.11"
             pandas: "pandas==3.0.0"
-            varcode: "varcode==15.9.0"
+            varcode: "varcode==15.13.0"
+            orfdata: "orfdata==0.76.1"
           - python-version: "3.11"
             pandas: "pandas>=3,<4"
           - python-version: "3.12"
@@ -116,10 +117,11 @@ jobs:
         env:
           PANDAS_REQUIREMENT: ${{ matrix.pandas }}
           VARCODE_REQUIREMENT: ${{ matrix.varcode || 'varcode<16' }}
+          ORFDATA_REQUIREMENT: ${{ matrix.orfdata || 'orfdata<1' }}
         run: |
           python -m pip install --upgrade pip
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT"
+          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
           python -m pip check
           python scripts/check_cpu_torch.py
           python -m pip show pandas pyensembl gtfparse torch
@@ -261,8 +263,8 @@ jobs:
       matrix:
         # Check both ends of the supported matched-normal API range.
         include:
-          - isovar: "isovar==2.21.0"
-            varcode: "varcode==15.9.0"
+          - isovar: "isovar==2.25.2"
+            varcode: "varcode==15.13.0"
           - isovar: "isovar<3"
             varcode: "varcode<16"
     steps:

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from ..prediction_columns import MODEL_IDENTITY_COLUMNS
 from .help import style_table_header
+from .targets import initiation_requested
 
 
 # Six significant digits. A predictor reporting 6.296 was written as
@@ -41,7 +42,7 @@ _PREVIEW_COLUMNS = (
 #: every peptide row (#570). Opt in with ``--include-provenance`` (or name the
 #: column in ``--subset-output-columns``), or write deduplicated
 #: records once with ``--output-provenance PATH``.
-PROVENANCE_COLUMNS = ("varcode_candidate_selection", "varcode_orf_annotation")
+PROVENANCE_COLUMNS = ("varcode_candidate_selection", "varcode_orf_annotation", "initiation_assessments")
 
 _CORE_OUTPUT_COLUMNS = (
     "sample_name",
@@ -267,15 +268,15 @@ def add_output_args(arg_parser):
         "--include-provenance",
         default=False,
         action="store_true",
-        help="Include varcode_candidate_selection and varcode_orf_annotation "
+        help="Include varcode_candidate_selection, varcode_orf_annotation and initiation_assessments "
              "in CSV/HTML output rows",
     )
 
     output_group.add_argument(
         "--output-provenance",
         default=None,
-        help="Write deduplicated JSON provenance by variant. Runs with extra "
-             "ORF annotations use fragment IDs to distinguish coding models.",
+        help="Write deduplicated JSON provenance by variant. Runs with extra ORF "
+             "annotations or initiation assessments use fragment IDs.",
     )
 
     return output_group
@@ -333,6 +334,12 @@ def default_output_columns(args=None, *, include_variant=True, expression_data=N
     columns.extend(_CORE_OUTPUT_COLUMNS)
     if include_variant:
         columns.extend(_VARIANT_OUTPUT_COLUMNS)
+        if initiation_requested(args):
+            columns.extend((
+                "initiation_selection_status", "initiation_leading_start", "initiation_access_uncertain",
+                "initiation_model_conflict", "initiation_frame_start", "initiation_canonical_output",
+                "initiation_leading_noderer", "initiation_leading_titer",
+            ))
     if args is not None and getattr(args, "predict_wt", False):
         columns.extend(_WT_OUTPUT_COLUMNS)
     if args is not None and (
@@ -441,8 +448,9 @@ def print_default_columns(args):
 
 def _provenance_key_column(df):
     # A single call can have both a CDS and several additional coding frames.
-    if ("varcode_orf_annotation" in df and df["varcode_orf_annotation"].notna().any()
-            and "fragment_id" in df):
+    if "fragment_id" in df and any(
+        name in df and df[name].notna().any() for name in ("varcode_orf_annotation", "initiation_assessments")
+    ):
         return "fragment_id"
     for candidate in ("variant", "fragment_id", "source_sequence_name"):
         if candidate in df.columns and df[candidate].notna().any():

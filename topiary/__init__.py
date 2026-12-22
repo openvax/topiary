@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.28.2"
+__version__ = "6.29.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -275,6 +275,7 @@ if TYPE_CHECKING:
         REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
         describe_isovar_result as describe_isovar_result,
         rna_initiation_annotations as rna_initiation_annotations,
+        rna_initiation_assessments as rna_initiation_assessments,
         sv_junction_evidence as sv_junction_evidence,
         sv_orf_evidence as sv_orf_evidence,
         sv_translation_annotations as sv_translation_annotations,
@@ -295,6 +296,10 @@ if TYPE_CHECKING:
     from .varcode_evidence import compare_effect_products as compare_effect_products
     from .varcode_evidence import compare_normal_products as compare_normal_products
     from .varcode_evidence import normal_product_record as normal_product_record
+    from .initiation import dna_initiation_assessments as dna_initiation_assessments
+    from .initiation import initiation_record as initiation_record
+    from .initiation import initiation_summary as initiation_summary
+    from .initiation import rna_initiation_assessment as rna_initiation_assessment
     from .varcode_evidence import initiation_annotations as initiation_annotations
     from .varcode_evidence import orf_initiation_annotations as orf_initiation_annotations
     from .protein_fragment import (
@@ -520,6 +525,10 @@ LAZY_EXPORTS = {
     'compare_effect_products': ('.varcode_evidence', 'compare_effect_products'),
     'compare_normal_products': ('.varcode_evidence', 'compare_normal_products'),
     'normal_product_record': ('.varcode_evidence', 'normal_product_record'),
+    'dna_initiation_assessments': ('.initiation', 'dna_initiation_assessments'),
+    'initiation_record': ('.initiation', 'initiation_record'),
+    'initiation_summary': ('.initiation', 'initiation_summary'),
+    'rna_initiation_assessment': ('.initiation', 'rna_initiation_assessment'),
     'initiation_annotations': ('.varcode_evidence', 'initiation_annotations'),
     'orf_initiation_annotations': ('.varcode_evidence', 'orf_initiation_annotations'),
     'CachedPredictor': ('.cached', 'CachedPredictor'),
@@ -663,6 +672,7 @@ LAZY_EXPORTS = {
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),
     'rna_initiation_annotations': ('.io_isovar', 'rna_initiation_annotations'),
+    'rna_initiation_assessments': ('.io_isovar', 'rna_initiation_assessments'),
     'sv_junction_evidence': ('.io_isovar', 'sv_junction_evidence'),
     'sv_orf_evidence': ('.io_isovar', 'sv_orf_evidence'),
     'sv_translation_annotations': ('.io_isovar', 'sv_translation_annotations'),

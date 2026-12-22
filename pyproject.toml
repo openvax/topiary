@@ -32,10 +32,11 @@ dependencies = [
     "pyarrow>=18",
     "mhctools>=4.30.0",
     "weirdo>=2.4.0,<3",
-    "isovar>=2.21.0,<3",
+    "isovar>=2.25.2,<3",
     "pirlygenes>=6.4.10",
     "oncoref>=1.67.18",
-    "varcode>=15.9.0,<16",
+    "orfdata>=0.76.1,<1",
+    "varcode>=15.13.0,<16",
     "serializable>=1.1.0,<2",
     "gtfparse>=3.4.4,<4.0.0",
     "mhcgnomes>=3.104.1",
@@ -49,6 +50,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+titer = ["orfdata[titer]"]
 dev = [
     # The Panel integration test runs this optional MHCTools backend.
     "pepsickle==0.1.3",
