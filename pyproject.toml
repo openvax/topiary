@@ -46,7 +46,7 @@ dependencies = [
     "packaging>=23.2",
     "argcomplete>=3",
     # Match Isovar's shared-data window; historical bundle identities remain valid.
-    "osteosarc>=0.15.5,<0.16",
+    "osteosarc>=0.15.18,<0.16",
 ]
 
 [project.optional-dependencies]

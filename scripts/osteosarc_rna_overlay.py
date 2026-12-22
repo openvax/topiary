@@ -1,7 +1,7 @@
 """Reproduce the January-2025 RNA sidecar; never overwrite historical pVAC data.
 
-Run with the Isovar extra installed, from a Topiary checkout. Acquisition uses
-public HTTP sources and samtools indexed range requests, not whole BAM downloads.
+Run from a Topiary checkout. Osteosarc reads indexed regions from public HTTP
+sources through the SAMtools library bundled with pysam.
 The two local roots must be separate. See tests/data/osteosarc_audits/osteosarc-rna-overlay.md.
 """
 

@@ -30,7 +30,7 @@ def check_runtime_metadata(metadata):
     assert metadata["Requires-Python"] == ">=3.11"
     requirements = [value.replace(" ", "") for value in metadata.get_all("Requires-Dist", [])]
     assert any(value in ("pandas>=3,<4", "pandas<4,>=3") for value in requirements)
-    assert any(value in ("osteosarc>=0.15.5,<0.16", "osteosarc<0.16,>=0.15.5")
+    assert any(value in ("osteosarc>=0.15.18,<0.16", "osteosarc<0.16,>=0.15.18")
                for value in requirements)
     assert any(value in ("varcode>=15.13.0,<16", "varcode<16,>=15.13.0")
                for value in requirements)

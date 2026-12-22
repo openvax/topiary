@@ -146,10 +146,6 @@ jobs:
       - name: Verify core integrations are installed
         run: |
           python -c "import isovar, pirlygenes, oncoref, weirdo"
-      - name: Install samtools for Osteosarc extraction
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y samtools
       - name: Verify Osteosarc is installed in the base environment
         run: |
           python -c "from importlib.metadata import version; import osteosarc, pysam; print('Osteosarc', version('osteosarc'))"
@@ -275,8 +271,6 @@ jobs:
           python-version: "3.12"
       - name: Install Topiary with Isovar (minimum and latest)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y samtools
           python -m pip install --upgrade pip
           python -m pip install pytest pytest-cov pytest-xdist
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch

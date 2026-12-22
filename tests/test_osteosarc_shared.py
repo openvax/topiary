@@ -127,7 +127,7 @@ def test_missing_offline_objects_do_not_download(tmp_path, monkeypatch):
         osteosarc_fixture_paths(MANIFEST, cache=Cache(tmp_path, offline=True))
 
 
-def test_extracted_ntf3_reads_preserve_every_original_record(tmp_path):
+def test_extracted_ntf3_reads_preserve_every_original_record(tmp_path, monkeypatch):
     import pysam
     from osteosarc import Cache, Region, digest, extract_reads
 
@@ -137,6 +137,8 @@ def test_extracted_ntf3_reads_preserve_every_original_record(tmp_path):
     region = Region(allele["chrom"], allele["pos"] - 101,
                     allele["pos"] + len(allele["ref"]) + 100, allele["assembly"])
     cache = Cache(tmp_path / "cache", offline=True)
+    # Exercise a cold extraction even on developer machines with samtools installed.
+    monkeypatch.setenv("PATH", str(tmp_path))
     subset = extract_reads(bam, [region], cache=cache)
     with pysam.AlignmentFile(bam) as before, subset.open() as after:
         # to_string retains names, flags, all coordinates, CIGAR, sequence,
