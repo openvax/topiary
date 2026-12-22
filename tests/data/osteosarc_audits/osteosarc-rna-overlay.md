@@ -43,7 +43,7 @@ with independent reference checks before counting.
 
 ## Reproduce with local caching
 
-From this checkout, with Topiary and samtools available:
+Run the following from a checkout with Topiary installed.
 
 ```sh
 python -m scripts.osteosarc_rna_overlay acquire --root .cache/osteosarc-rna-overlay-2026-09-17

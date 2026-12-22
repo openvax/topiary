@@ -1,12 +1,12 @@
 # Shared Osteosarc inputs and regional audit continuity
 
-Topiary uses **Osteosarc 0.11** for new audit downloads, indexed regional read
+Topiary uses **Osteosarc 0.15.18 or later** for new audit downloads, indexed regional read
 extraction, access to the shared OpenVax source objects, and the shared
 `openvax-v1` test reads. Osteosarc and its
 read-extraction dependency are installed by `pip install topiary` on Python
 3.11+. From a checkout, use `pip install -e .`, which includes RNA
-reconstruction. Extraction also needs `samtools` on PATH. Importing Topiary
-does not acquire data.
+reconstruction. Osteosarc uses the SAMtools library bundled with pysam.
+Importing Topiary does not acquire data.
 
 ## Original reads, derived proteins, prediction caches
 

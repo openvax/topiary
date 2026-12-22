@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.29.1
+
+- Require Osteosarc 0.15.18 for indexed read extraction with pysam. The Python
+  matrix and Isovar integration tests now run without installing standalone
+  SAMtools.
+
 ## 6.29.0
 
 - Add `VariantReport(assess_initiation=True)` and `--assess-initiation`. Report competing starts on DNA transcript products and observed RNA paths. Keep the leading start, frame-preserving start and predicted direction of canonical protein output separate. Protein selection is unchanged.
