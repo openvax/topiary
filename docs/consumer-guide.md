@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.21.0,<3` and `osteosarc>=0.15.5,<0.16`.
+Topiary requires `isovar>=2.25.2,<3` and `osteosarc>=0.15.5,<0.16`.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)
 and retains [paired initiation predictions](api.md#inspect-predicted-initiation)
 and [matched-normal RNA observations](api.md#matched-normal-rna)
@@ -214,7 +214,14 @@ when it converts results to portable RNA candidates. For example,
 keeps the control counts separate from `fragment.n_rna_alt_reads`.
 Historical shared bundles keep their original producer versions.
 
-Topiary supports `varcode>=15.9.0,<16`. Its default `"dna"` annotator
+Use [competing start assessments](api.md#compare-competing-starts) to
+inspect alternative initiation sites while retaining one protein per
+distinct expressed reading frame. Topiary requires `orfdata>=0.76.1,<1`
+to keep identical TITER windows tied. Keep `initiation_assessments` with
+the fragment for replay. The original `initiation_efficiency` describes
+the local AUG context and can differ from `initiation_leading_noderer`.
+
+Topiary supports `varcode>=15.13.0,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.

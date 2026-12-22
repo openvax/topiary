@@ -466,6 +466,28 @@ missed. No comparison establishes somatic origin, normal expression
 or absence from the normal. Topiary keeps the tumor calls and RNA support
 unchanged.
 
+### Inspect competing translation starts
+
+Add `--assess-initiation` to compare candidate starts on each predicted
+transcript or observed RNA path. The [initiation fields](api.md#compare-competing-starts)
+are available for filtering and ranking. Protein selection stays the same.
+
+```bash
+topiary --vcf tumor.vcf --genome GRCh38 --assess-initiation \
+  --output-variants variants.tsv.gz --output-fragments fragments.tsv.gz
+```
+
+The variant report includes paths without a protein. Fragment tables
+preserve the supporting paths. For peptide output, use `--output-provenance
+paths.json` to save details once per fragment or `--include-provenance`
+to include them on every row.
+
+For an additional [TITER](https://doi.org/10.1093/bioinformatics/btx247)
+context score, install `topiary[titer]`. Use `--titer` with the local
+ORFdata cache or `ORFDATA_TITER_WEIGHTS_DIR`, or specify
+`--titer-weights-dir DIR`. Both options enable initiation assessment.
+Topiary loads the verified weights once per run without downloading them.
+
 ### Compare transcript products
 
 Add `--compare-transcript-products` to compare predicted cDNA and protein

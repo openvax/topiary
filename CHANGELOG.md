@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.29.0
+
+- Add `VariantReport(assess_initiation=True)` and `--assess-initiation`. Report competing starts on DNA transcript products and observed RNA paths. Keep the leading start, frame-preserving start and predicted direction of canonical protein output separate. Protein selection is unchanged.
+- Preserve path-specific reasons and model conflicts in fragment exports. Use shared values in ranking expressions. `--titer` uses verified local weights and requires `topiary[titer]`.
+- Require Varcode 15.13.0 and Isovar 2.25.2 for paired initiation comparisons and RNA path assessment. Require ORFdata 0.76.1 to keep TITER scores for identical windows tied across batches.
+
 ## 6.28.2
 
 - Require Isovar 2.21.0. A completed deletion scan can now report non-supporting local reads even when no junction is reconstructed. Distinguish zero alternate reads from zero total reads (#792).

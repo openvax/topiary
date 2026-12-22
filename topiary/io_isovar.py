@@ -32,6 +32,7 @@ from .evidence import (
     RNA_ALIGNMENT,
 )
 from .dependencies import require_dependency
+from .initiation import dna_initiation_assessments, initiation_summary, rna_initiation_assessment
 from .isovar_rna_support import normal_rna_annotations
 from .serialization import normalize_python_types
 from .varcode_evidence import initiation_annotations, orf_initiation_annotations
@@ -508,6 +509,8 @@ def _fragment_from_extracted(
     reference_fallback: str = "never",
     min_rna_alt_reads: int = 1,
     fallback_padding_around_mutation: Optional[int] = None,
+    assessments=(),
+    protein_index=0,
 ):
     """The fragment for one result, from its already extracted values."""
     amino_acids = extracted["protein_sequence"]
@@ -604,6 +607,11 @@ def _fragment_from_extracted(
     if extracted["sv_translations"]:
         annotations.update(sv_translation_annotations(
             extracted["sv_summary"], extracted["sv_translations"],
+            assessments=assessments,
+        ))
+    elif assessments:
+        annotations.update(initiation_summary(
+            r for r in assessments if r.get("protein_index") == protein_index
         ))
     for key in (
         "protein_completeness",
@@ -726,9 +734,16 @@ def fragments_from_isovar_result(
         )
         return [fragment] if fragment is not None else []
 
+    return _fragments_for_reading_frames(
+        isovar_result, proteins, gene_expression, transcript_expression, min_flank_aa,
+    )
+
+
+def _fragments_for_reading_frames(isovar_result, proteins, gene_expression, transcript_expression,
+                                  min_flank_aa, assessments=()):
     fragments: list[ProteinFragment] = []
     seen: set[tuple[str, str]] = set()
-    for protein in proteins:
+    for index, protein in enumerate(proteins):
         extracted = _extract_isovar_result(isovar_result, protein=protein)
         fragment = _fragment_from_extracted(
             isovar_result,
@@ -736,9 +751,7 @@ def fragments_from_isovar_result(
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
             min_flank_aa=min_flank_aa,
-            reference_fallback="never",
-            min_rna_alt_reads=min_rna_alt_reads,
-            fallback_padding_around_mutation=fallback_padding_around_mutation,
+            assessments=assessments, protein_index=index,
         )
         if fragment is None:
             continue
@@ -1021,7 +1034,60 @@ def sv_orf_evidence(summary):
     ]
 
 
-def sv_translation_annotations(summary, translations):
+def rna_initiation_assessments(result, *, extra_scorers=()):
+    """Assess available RNA paths without extending them with reference sequence.
+
+    Parameters
+    ----------
+    result : isovar.IsovarResult
+        A live assembly, including untranslated structural paths when available.
+    extra_scorers : sequence of orfdata.models.SiteScorer, optional
+        Reusable models for Isovar's path assessment.
+
+    Returns
+    -------
+    list of dict
+        One assessment per oriented structural path or contributing local
+        translation. Protein indices follow Isovar's distinct expressed
+        reading frames. No assembly gives an empty list.
+    """
+    from isovar.translation_helpers import starts_at_annotated_start_codon
+
+    records = []
+    summary = getattr(result, "sv_rna_result", None)
+    if summary is not None:
+        if summary.get("status") == "unassessed":
+            return []
+        for view in summary.get("views") or ():
+            source = view.get("event_provenance") or {}
+            for path in view.get("paths") or ():
+                observed = dict(path, coding=path.get("coding") or path.get("translations"))
+                records.append(dict(
+                    rna_initiation_assessment(observed, extra_scorers=extra_scorers),
+                    source="sv_rna", event_id=source.get("record_id"), view_id=source.get("view_id"),
+                ))
+        return records
+    for index, protein in enumerate(_distinct_isovar_proteins(result)):
+        for i, tr in enumerate(getattr(protein, "translations", ()) or ()):
+            context = getattr(tr, "reference_context", None)
+            orf = getattr(tr, "variant_orf", None)
+            record: dict = dict(source="rna", protein_index=index, translation_index=i)
+            if orf is None or not orf.cdna_sequence or context is None:
+                record.update(status="unavailable", reason="missing_translation_context")
+            else:
+                record["transcript_ids"] = sorted(tx.id for tx in context.transcripts)
+                path = dict(
+                    path_id=f"protein_{index}_translation_{i}", sequence=orf.cdna_sequence,
+                    coding=[dict(translation_table=context.translation_table,
+                                 translation_start=orf.offset_to_first_complete_codon,
+                                 complete_5prime=starts_at_annotated_start_codon(tr))],
+                )
+                record.update(rna_initiation_assessment(path, extra_scorers=extra_scorers))
+            records.append(record)
+    return records
+
+
+def sv_translation_annotations(summary, translations, *, assessments=()):
     """Link supporting translations to their own RNA paths.
 
     Parameters
@@ -1030,6 +1096,8 @@ def sv_translation_annotations(summary, translations):
         Isovar's ``sv_rna_result`` for one input event.
     translations : iterable of isovar.SVTranslation
         Translations supporting one protein.
+    assessments : iterable of dict, optional
+        Initiation assessments for this result, keyed by event, view and path.
 
     Returns
     -------
@@ -1083,6 +1151,10 @@ def sv_translation_annotations(summary, translations):
             junctions.extend(row for row in rows if row["path_id"] in path_ids)
     if junctions:
         annotations["sv_junctions"] = normalize_python_types(junctions)
+    if assessments:
+        linked = [r for r in assessments if (r["event_id"], r["view_id"], r["path_id"]) in paths]
+        if len(linked) == len(paths):
+            annotations.update(initiation_summary(linked))
     return annotations
 
 
@@ -1718,8 +1790,7 @@ def fragments_from_effects(
         if variant_report is not None:
             variant_report.start_catalog(effects.groupby_variant(include_haplotype_members=True))
         effects = effects.filter(lambda effect: effect.orf_annotation is None)
-    if variant_report is not None:
-        variant_report.record_effects(effects)
+    assessments = variant_report.record_effects(effects) if variant_report is not None else {}
 
     effects = filter_silent_and_noncoding_effects(effects)
 
@@ -1772,9 +1843,9 @@ def fragments_from_effects(
         paths = list(iter_candidate_paths(annotated_effect))
         # A selected Intronic/Silent comparison can retain a protein-changing
         # alternative. Rank the concrete comparison, not its siblings' severity.
-        for effect, selected_path in sorted(
-                paths, key=lambda item: -classification_priority(item[0])
-                if item[0] is not None else float("inf")):
+        for index, (effect, _) in sorted(
+                enumerate(paths), key=lambda item: -classification_priority(item[1][0])
+                if item[1][0] is not None else float("inf")):
             if effect is None:
                 continue
             changed = (structural_sequence_changes(effect)[1]
@@ -1795,12 +1866,14 @@ def fragments_from_effects(
             )
             if fragment is None:
                 continue
+            if assessments:
+                fragment.annotations.update(initiation_summary(
+                    r for r in assessments[id(annotated_effect)] if r["candidate_index"] == index
+                ))
             if any(path for _candidate, path in paths):
                 fragment.annotations["varcode_candidate_selection"] = dict(
                     rule="highest consequence priority among usable comparisons in the selected transcript",
-                    selected_alternative_index=next(
-                        index for index, (candidate, path) in enumerate(paths)
-                        if candidate is effect and path == selected_path),
+                    selected_alternative_index=index,
                     alternatives=[dict(
                         effect_type=type(candidate).__name__ if candidate is not None else None,
                         description=candidate.short_description if candidate is not None else None,
@@ -1838,6 +1911,10 @@ def fragments_from_effects(
             existing = by_window.get(wkey)
             if existing is not None:
                 _rep, supporting = existing
+                if assessments:
+                    _rep.annotations.update(initiation_summary([
+                        *_rep.annotations["initiation_assessments"], *frag.annotations["initiation_assessments"],
+                    ]))
                 if tx_id and tx_id not in supporting:
                     supporting.append(tx_id)
             else:
@@ -2098,6 +2175,14 @@ def fragments_from_orf_annotations(
         gene_id = model.gene_id
         gene_name = model.gene_name
         transcript_id = model.transcript_id
+        assessments = []
+        if variant_report is not None and variant_report.assess_initiation and ann.effect is not None:
+            assessments = [
+                dict(r, source="dna_orf", orf_id=orf_id, transcript_id=transcript_id)
+                for r in dna_initiation_assessments(ann.effect, extra_scorers=variant_report.initiation_scorers)
+            ]
+            if len(assessments) != len(ann.outcomes):
+                raise ValueError(f"Transcript comparisons do not match the outcomes of {orf_id}.")
         if variant_report is not None and not ann.outcomes:
             records.append(dict(
                 orf_id=orf_id, orf_source=orf_source, transcript_id=transcript_id,
@@ -2108,6 +2193,8 @@ def fragments_from_orf_annotations(
             effect = outcome.effect
             phase = ([[format_variant_label(v), state] for v, state in outcome.hypothesis.phase]
                      if outcome.hypothesis is not None else [])
+            if assessments and assessments[index]["phase"] != phase:
+                raise ValueError(f"Transcript comparison has a different phase from {orf_id} outcome {index}.")
             if variant_report is not None:
                 records.append(dict(
                     orf_id=orf_id, orf_source=orf_source, transcript_id=transcript_id, outcome_index=index,
@@ -2167,6 +2254,8 @@ def fragments_from_orf_annotations(
                 **initiation,
             }
             frag_annotations.update(variant_coords)
+            if assessments:
+                frag_annotations.update(initiation_summary([assessments[index]]))
             for key, val in (
                 ("orf_biotype", orf_biotype),
                 ("orf_source", orf_source),
@@ -2216,7 +2305,7 @@ def fragments_from_orf_annotations(
                 )
             )
         if variant_report is not None:
-            variant_report.record_orf_annotation(ann, records, fragments[before:])
+            variant_report.record_orf_annotation(ann, records, fragments[before:], assessments=assessments)
 
     if gene_expression is not None and not isinstance(gene_expression, dict):
         from .rna.proxy_expression import attach_expression_to_fragments
@@ -2685,8 +2774,9 @@ def fragments_from_variants(
     for result in results:
         extracted = _extract_isovar_result(result)
         before = len(fragments)
+        assessments = ()
         if variant_report is not None:
-            variant_report.record_rna(result, _describe_result(result, extracted))
+            assessments = variant_report.record_rna(result, _describe_result(result, extracted))
         gene_expr = (
             gene_expr_dict.get(extracted["gene_id"])
             if gene_expr_dict else None
@@ -2721,18 +2811,13 @@ def fragments_from_variants(
                     reference_fallback="rna_alt" if rna_alt_enabled else "never",
                     min_rna_alt_reads=min_rna_alt_reads,
                     fallback_padding_around_mutation=fallback_pad,
+                    assessments=assessments,
                 )
                 if fragment is not None:
                     result_fragments.append(fragment)
             else:
-                result_fragments = fragments_from_isovar_result(
-                    result,
-                    gene_expression=gene_expr,
-                    transcript_expression=None,
-                    min_flank_aa=min_flank_aa,
-                    reference_fallback="never",
-                    min_rna_alt_reads=min_rna_alt_reads,
-                    fallback_padding_around_mutation=fallback_pad,
+                result_fragments = _fragments_for_reading_frames(
+                    result, distinct_proteins, gene_expr, None, min_flank_aa, assessments,
                 )
             for fragment in result_fragments:
                 fragment.annotations.update(reconstruction_annotations)

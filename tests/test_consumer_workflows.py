@@ -5281,7 +5281,131 @@ def test_mixed_orf_effects_retain_paired_products_through_prediction_and_export(
         assert evidence[key]["varcode_orf_annotation"] == archive
 
 
-def test_tp53_rna_initiation_agrees_across_live_exchange_and_prediction(tmp_path):
+def test_initiation_model_conflict_on_mlh1_without_creating_a_protein(tmp_path, monkeypatch):
+    import json
+    from orfdata import models
+    from pyensembl import ensembl_grch38
+    from varcode import Variant, initiation_sites
+    from topiary import initiation_summary
+    from topiary.cli.script import main
+
+    tx = ensembl_grch38.transcript_by_id("ENST00000231790")
+    variant = Variant("3", 36993548, "A", "G", ensembl_grch38)
+    start = tx.spliced_offset(variant.start)
+    short, long = start + 88, start + 102
+    # Replay the two MLH1 c.1A>G TITER scores without distributing weights.
+    def score(sequence, offset, codon, translation_table):
+        values = {short: 0.595583 if sequence[start] == "G" else 0.455943, long: 0.271155}
+        if offset in values and codon == "ATG":
+            return models.SiteScore("titer_context", values[offset], "titer_context_score")
+
+    loads = []
+
+    def load_model(*, weights_dir):
+        loads.append(weights_dir)
+        return score
+
+    monkeypatch.setattr(models, "titer_site_scorer", load_model)
+    table = tmp_path / "report.tsv.gz"
+    args = ["--variant", "3", "36993548", "A", "G", "--genome", "GRCh38", "--output-variants", str(table)]
+    assert main(args) == 0
+    default = pd.read_csv(table, sep="\t")
+    assert "initiation_assessments" not in default
+    for options, scorers in ((["--assess-initiation"], ()), (["--titer-weights-dir", str(tmp_path)], (score,))):
+        assert main(args + options) == 0
+        assessed = pd.read_csv(table, sep="\t")
+        pd.testing.assert_frame_equal(default, assessed.drop(columns="initiation_assessments"))
+        path, = [p for p in json.loads(assessed.initiation_assessments.item()) if p["transcript_id"] == tx.id]
+        fields = initiation_summary([path])
+        direct = next(s for s in initiation_sites(variant.effect_on_transcript(tx), extra_scorers=scorers)
+                      if s.alt_start == long)
+        assert fields["initiation_frame_start"] == direct.frame_start == long
+        assert fields["initiation_leading_start"] == direct.leading_start == (None if scorers else long)
+        assert fields["initiation_model_conflict"] == bool(direct.model_conflicts) == bool(scorers)
+        assert fields["initiation_leading_noderer"] == (None if scorers else 92)
+        assert fields["initiation_leading_titer"] is None
+    assert loads == [tmp_path]
+    assert path["leading_initiation"]["alternative_offsets"] == [short, long]
+    site, = [s for s in path["paired_sites"] if s["alt_offset"] == short]
+    delta, = [s for s in site["score_deltas"] if s["model"] == "titer_context"]
+    assert delta["delta"] == pytest.approx(0.139640)
+
+
+def test_initiation_preserves_phase_and_shared_windows_through_ranking(tmp_path):
+    import json
+    import topiary
+    import varcode
+    from .test_dna_target_parity import _find_stopped_uorf_on_grch38
+    from topiary.cli.args import arg_parser
+    from topiary.cli.outputs import write_outputs
+
+    genome, tx, record, _ = _find_stopped_uorf_on_grch38()
+    tumor = varcode.Variant("22", 22548437, "T", "C", genome)
+    inherited = varcode.Variant("22", 22548443, "A", "C", genome)
+    effects = tumor.effects(extra_orfs=[record.bind(tx)], germline=varcode.GermlineContext.from_variants([inherited]))
+    before = topiary.fragments_from_effects(effects, 14, all_isoforms=True)
+    report = topiary.VariantReport(assess_initiation=True)
+    report.start([tumor])
+    after = topiary.fragments_from_effects(effects, 14, all_isoforms=True, variant_report=report)
+    assert [f.fragment_id for f in after] == [f.fragment_id for f in before]
+    assert all("initiation_assessments" not in f.annotations for f in before)
+    row, = report.rows()
+    paths = row["initiation_assessments"]
+    assert any(p.get("reason") == "missing_product_pair" for p in paths)
+    ordinary, first, second = after
+    shared = ordinary.annotations["initiation_assessments"]
+    assert {p["transcript_id"] for p in shared} == set(ordinary.annotations["supporting_reference_transcripts"])
+    assert len({p["frame_preserving"]["best_offset"] for p in shared}) > 1
+    assert ordinary.annotations["initiation_frame_start"] is None
+    assert first.sequence == second.sequence
+    for f in (first, second):
+        path, = f.annotations["initiation_assessments"]
+        assert path in paths and path["phase"] == f.annotations["orf_phase"]
+        anchor, = [site for site in path["paired_sites"] if site["alt_offset"] == path["annotation_anchor"]]
+        assert anchor["score_deltas"][0]["delta"] == f.annotations["initiation_efficiency_delta"]
+        assert f.annotations["initiation_leading_start"] is None
+    assert {f.annotations["initiation_efficiency_delta"] for f in (first, second)} == {17, 19}
+    saved = tmp_path / "fragments.tsv.gz"
+    write_fragments(after, saved)
+    predictor = TopiaryPredictor(models=RandomBindingPredictor(
+        alleles=["HLA-A*02:01"], default_peptide_lengths=[8],
+    ))
+    frame = predictor.predict_from_fragments(read_fragments(saved))
+    selected = apply_filter(frame, topiary.Column("initiation_frame_start") > 1000)
+    assert set(selected.fragment_id) == {first.fragment_id, second.fragment_id} < set(frame.fragment_id)
+    sidecar = tmp_path / "paths.json"
+    output = tmp_path / "predictions.csv"
+    args = arg_parser.parse_args(["--output-csv", str(output), "--output-provenance", str(sidecar)])
+    write_outputs(frame, args)
+    assert "initiation_assessments" not in pd.read_csv(output).columns
+    assert json.loads(sidecar.read_text())[first.fragment_id]["initiation_assessments"] == first.annotations[
+        "initiation_assessments"]
+
+
+def test_rna_initiation_retains_unknown_and_measured_support():
+    from topiary import initiation_summary, rna_initiation_assessment
+
+    path = dict(path_id="p", sequence="CCCCCCATGGACTAA")
+    short = dict(fragment_id=["sample", "a"], mate=1, path_interval=[6, 9])
+    full = dict(fragment_id=["sample", "b"], mate=1, path_interval=[0, 15])
+    assessed = dict(path, exact_matches=[short, full, dict(full, mate=2)])
+    record = rna_initiation_assessment(assessed)
+    site, = record["sites"]
+    assert site["rna_support"] == dict(codon_fragments=2, context_11nt_fragments=1,
+                                       context_203nt_fragments=None, through_stop_fragments=1)
+    assert initiation_summary([record])["initiation_leading_start"] == 6
+    for key in ("path_match_timeout", "path_match_limit_reached"):
+        limited = rna_initiation_assessment(dict(assessed, **{key: True}))
+        assert limited["support_unavailable"] == key
+        assert "rna_support" not in limited["sites"][0]
+    empty = rna_initiation_assessment(dict(path, exact_matches=[]))
+    assert empty["sites"][0]["rna_support"]["codon_fragments"] == 0
+    missing = rna_initiation_assessment(dict(path, sequence="C" * 15))
+    assert missing["leading_initiation"]["status"] == "no_candidate"
+    assert initiation_summary([missing, record])["initiation_leading_start"] is None
+
+
+def test_tp53_rna_initiation_agrees_across_live_exchange_and_prediction(tmp_path, monkeypatch):
     import json
     import isovar
     from isovar.dna import reverse_complement_dna
@@ -5353,6 +5477,22 @@ def test_tp53_rna_initiation_agrees_across_live_exchange_and_prediction(tmp_path
     ambiguous = result.clone_with_updates(sorted_protein_sequences=[mixed])
     assert not expected.keys() & describe_isovar_result(ambiguous).keys()
     assert not expected.keys() & fragment_from_isovar_result(ambiguous).annotations.keys()
+
+    # Assess the observed molecules before any optional reference extension.
+    second = isovar.protein_initiation(other)["initiation_efficiency"]["efficiency"]
+    for actual, scores in ((result, {74}), (ambiguous, {74, second})):
+        monkeypatch.setattr(isovar, "run_isovar", lambda actual=actual, **kwargs: [actual])
+        report = VariantReport(assess_initiation=True)
+        assessed, = fragments_from_variants([variant], alignment_file=object(), variant_report=report,
+                                            require_passing_filters=False)
+        assert assessed.fragment_id == live.fragment_id
+        row, = report.rows()
+        records = row["initiation_assessments"]
+        assert assessed.annotations["initiation_assessments"] == records
+        assert all(r["status"] == "path_only" and r["sequence_length"] == 58 for r in records)
+        assert len(records) == len(actual.top_protein_sequence.translations)
+        assert {s["scores"][0]["value"] for r in records for s in r["sites"]
+                if s["start_offset"] == 18} == scores
 
 
 def test_normal_products_distinguish_junction_windows_and_possible_encodings():

@@ -95,6 +95,11 @@ class VariantReport:
         Include a separate Varcode transcript-model comparison against
         annotated gene isoforms and each hypothesis's paired baseline.
         This extra analysis leaves fragment selection unchanged.
+    assess_initiation : bool, default False
+        Assess competing starts on paired DNA products and observed RNA.
+        Report each path and attach shared conclusions to its fragments.
+    initiation_scorers : iterable of orfdata.models.SiteScorer, optional
+        Reuse additional models across the run. Implies assess_initiation.
     patient_germline : varcode.GermlineContext, optional
         Original normal calls for the patient transcript copies, independent
         of overlap exclusions in the translation baseline. Defaults to the
@@ -119,13 +124,17 @@ class VariantReport:
     )
 
     def __init__(self, sample_name=None, *, normal_dna=None, sequence_provider=None,
-                 compare_transcript_products=False, patient_germline=None, peptide_lengths=None):
+                 compare_transcript_products=False, patient_germline=None, peptide_lengths=None,
+                 assess_initiation=False, initiation_scorers=()):
         if sequence_provider is not None and normal_dna is None:
             raise ValueError("sequence_provider requires normal_dna.")
         self.sample_name = sample_name
         self.normal_dna = normal_dna
         self.sequence_provider = sequence_provider
         self.compare_transcript_products = compare_transcript_products
+        self.initiation_scorers = tuple(initiation_scorers)
+        self.assess_initiation = assess_initiation or bool(self.initiation_scorers)
+        self._initiation = defaultdict(list)
         if patient_germline is not None and not compare_transcript_products:
             raise ValueError("patient_germline requires compare_transcript_products.")
         self.patient_germline = patient_germline
@@ -268,22 +277,32 @@ class VariantReport:
         return inputs
 
     def record_effects(self, effects):
-        """Count DNA annotations before silent and noncoding effects are excluded."""
+        """Count all DNA annotations and return optional assessments by effect identity."""
+        from .initiation import dna_initiation_assessments
         from .varcode_evidence import compare_effect_products
 
+        assessed = {}
+        source = "reference_fallback" if self._rna_requested else "reference"
         for effect in effects:
             products = []
             if self.compare_transcript_products:
-                source = "reference_fallback" if self._rna_requested else "reference"
                 products = [dict(record, source=source)
                             for record in compare_effect_products(effect, **self._product_options)]
+            if self.assess_initiation:
+                assessed[id(effect)] = [
+                    dict(record, source=source)
+                    for record in dna_initiation_assessments(effect, extra_scorers=self.initiation_scorers)
+                ]
             for variant in _members(effect):
+                if self.assess_initiation:
+                    self._initiation[variant].extend(assessed[id(effect)])
                 if products:
                     self._transcript_products[variant].extend(products)
                 self._effects[variant][type(effect).__name__] += 1
                 reason = getattr(effect, "reason", None) or getattr(effect, "error", None)
                 if reason:
                     self._reasons[variant].add(str(reason))
+        return assessed
 
     def start_catalog(self, variants, *, sample_name=None):
         """Register a standalone catalog run or extend an existing DNA report."""
@@ -309,7 +328,7 @@ class VariantReport:
             self.start_catalog(())
         return annotations
 
-    def record_orf_annotation(self, annotation, records, fragments):
+    def record_orf_annotation(self, annotation, records, fragments, *, assessments=()):
         """Attach all outcomes and emitted fragments to each contributing input."""
         from varcode import allele_key
 
@@ -318,6 +337,8 @@ class VariantReport:
             if not inputs:
                 raise ValueError(f"ORF allele {member} is absent from the report inputs.")
             for variant in (member,) if member in inputs else inputs:
+                if assessments:
+                    self._initiation[variant].extend(assessments)
                 for record in records:
                     self.record_orf(variant, record)
                 self.record_fragments(variant, fragments)
@@ -337,20 +358,30 @@ class VariantReport:
             self.record_fragments(variant, fragments)
 
     def record_rna(self, result, outcome):
-        """Keep the complete Isovar outcome, including failed filters and controls."""
+        """Keep the complete Isovar outcome and return optional RNA assessments."""
         # Keep the RNA prediction distinct from full reference fallback.
         reason = getattr(result.predicted_effect, "reason", None)
         if reason:
             outcome = dict(outcome, predicted_effect_reason=str(reason))
+        index = len(self._rna[result.variant])
+        assessments = []
+        if self.assess_initiation:
+            from .io_isovar import rna_initiation_assessments
+
+            assessments = [
+                dict(r, rna_outcome_index=index)
+                for r in rna_initiation_assessments(result, extra_scorers=self.initiation_scorers)
+            ]
+            self._initiation[result.variant].extend(assessments)
         if self.compare_transcript_products and result.predicted_effect is not None:
             from .varcode_evidence import compare_effect_products
 
-            index = len(self._rna[result.variant])
             self._transcript_products[result.variant].extend(
                 dict(record, source="isovar_predicted_effect", rna_outcome_index=index)
                 for record in compare_effect_products(result.predicted_effect, **self._product_options)
             )
         self._rna[result.variant].append(outcome)
+        return assessments
 
     def rows(self):
         """Yield input outcomes in order, including calls with no fragment.
@@ -382,6 +413,8 @@ class VariantReport:
                 call["sources"].append(collection.to_dict())
             if self.compare_transcript_products:
                 call["transcript_products"] = self._transcript_products.get(variant, [])
+            if self.assess_initiation:
+                call["initiation_assessments"] = self._initiation.get(variant, [])
             if self._dna_orfs:
                 call["orf_outcomes"] = self._orf_outcomes.get(variant, [])
             if self.normal_dna is not None:
@@ -475,6 +508,8 @@ class VariantReport:
             columns += ("normal_dna_status", "normal_dna")
         if self.compare_transcript_products:
             columns += ("transcript_products",)
+        if self.assess_initiation:
+            columns += ("initiation_assessments",)
         if self._dna_orfs:
             columns += ("orf_outcomes",)
         tables = [(path, self.rows(), columns)]

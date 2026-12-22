@@ -242,6 +242,63 @@ reporter activity. It does not establish that translation occurred in the
 sample. Missing context or a lost start can leave the score absent.
 See [RNA paths](sv-interest.md#interpret-rna-paths) for exploratory starts.
 
+### Compare competing starts
+
+Pass a fresh `VariantReport` to assess initiation while keeping the same
+protein fragments. This adds work for each transcript or observed RNA
+path, including paths that yield no peptide.
+
+```python
+from topiary import VariantReport, fragments_from_variants
+
+report = VariantReport(assess_initiation=True)
+fragments = fragments_from_variants(variants, variant_report=report)
+report.write("variants.tsv.gz")
+```
+
+Each `initiation_assessments` entry retains its source, the reasons for
+each conclusion and model scores in their original units. DNA records
+include the candidate index, phase and comparisons with the paired baseline.
+The `sites` list describes the selected starts, alternatives and annotated
+anchor. `paired_sites` also covers a lost annotated start. For every site
+in a DNA prediction, use [Varcode](https://github.com/openvax/varcode)'s
+`initiation_sites(effect)`.
+
+| Fragment and prediction column | Interpretation |
+|---|---|
+| `initiation_selection_status` | Whether the model identified a leading site or left alternatives unresolved. |
+| `initiation_leading_start` | Leading site, if resolved. |
+| `initiation_frame_start` | Best candidate retaining the reference frame. |
+| `initiation_canonical_output` | Predicted direction of canonical protein output. |
+| `initiation_access_uncertain` | Uncertainty about whether the ribosome reaches the site. |
+| `initiation_model_conflict` | Disagreement between models about site order. |
+| `initiation_leading_noderer` | Relative reporter estimate at the leading site. |
+| `initiation_leading_titer` | Optional [TITER](https://doi.org/10.1093/bioinformatics/btx247) context score at that site. |
+
+Offsets count from zero on the oriented cDNA of each path. They can
+change across transcript releases. An unresolved leader has no leading
+score, even if the model identifies a frame-preserving start. Use
+`Column("initiation_model_conflict").eq(True)` to review disagreements.
+`initiation_summary(assessments)` keeps a scalar only when the contributing
+paths agree. The full records survive fragment export and replay.
+
+Use `dna_initiation_assessments(effect)` or `rna_initiation_assessments(result)`
+for a Varcode effect or a live Isovar result. The RNA analysis uses the
+assembled sequence before reference extension. A clipped coding region
+does not establish a complete transcript leader. For a single path,
+`rna_initiation_assessment(path, transcript=tx, reference=normal)` delegates
+to [Isovar](https://github.com/openvax/isovar). Only a complete, unambiguously
+mapped path can support a paired conclusion. Exact RNA support counts
+distinct fragments covering the start, an 11- or 203-base window, or the
+sequence through the stop. Missing matches and incomplete windows leave
+support unknown. Read coverage alone cannot establish initiation.
+
+`initiation_record(selection)` accepts an [ORFdata](https://github.com/openvax/orfdata)
+assessment or paired comparison. To add a model across a run, pass
+`initiation_scorers=(titer_site_scorer(),)` to `VariantReport`. Import
+`titer_site_scorer` from `orfdata.models` and install `topiary[titer]`.
+The standalone assessment functions accept the same tuple as `extra_scorers`.
+
 ### Matched-normal RNA
 
 `fragments_from_variants(variants, alignment_file=tumor, normal_bam=control)`

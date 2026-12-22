@@ -1103,7 +1103,7 @@ def predict_epitopes_from_args(args):
 
     def finish(df):
         df = _apply_exclusion(df, args, reference_options=reference_options)
-        if variant_report is not None:
+        if variant_report is not None and getattr(args, "output_variants", None):
             variant_report.retain_source_records(
                 vcf=args.vcf, maf=args.maf,
                 genome=variants[0].genome if variants else args.genome,
@@ -1124,12 +1124,20 @@ def predict_epitopes_from_args(args):
     validate_cta_options(args)
     validate_target_space_args(args)
     unified_mode = uses_unified_target_pipeline(args)
-    if getattr(args, "output_variants", None):
+    scorers = ()
+    weights_dir = getattr(args, "titer_weights_dir", None)
+    if getattr(args, "titer", False) or weights_dir is not None:
+        from orfdata.models import titer_site_scorer
+
+        scorers = (titer_site_scorer(weights_dir=weights_dir),)
+    assess_initiation = getattr(args, "assess_initiation", False)
+    if getattr(args, "output_variants", None) or assess_initiation or scorers:
         from ..variant_report import VariantReport
 
         variant_report = VariantReport(
             sample_name=getattr(args, "sample_name", None),
             compare_transcript_products=getattr(args, "compare_transcript_products", False),
+            assess_initiation=assess_initiation, initiation_scorers=scorers,
         )
         # Observe the original prediction path, including expression-based
         # transcript selection. Only a standalone export needs a new route.
