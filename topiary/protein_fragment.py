@@ -18,8 +18,10 @@ import inspect
 import json
 import re
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Any, Iterable, Optional
 
+from .sequence_helpers import contains_mutant_residues
 from .serialization import normalize_python_types
 
 
@@ -127,6 +129,89 @@ def _current_fragment_field(name: str) -> str:
     known = {field.name for field in dataclasses.fields(ProteinFragment)}
     renamed = _fragment_field_renames(known).get(name, name)
     return renamed if renamed in known else name
+
+
+def junction_interval(
+    position: int, sequence_length: int, *, split_codon: bool = False, novel_downstream: bool = False,
+) -> tuple[int, int]:
+    """Locate the change introduced by a junction on a translated protein.
+
+    Parameters
+    ----------
+    position : int
+        Zero-based cut between intact codons, or index of the first affected residue.
+    sequence_length : int
+        Number of translated amino acids.
+    split_codon : bool
+        A codon spans the junction.
+    novel_downstream : bool
+        The change extends through the remaining translation.
+
+    Returns
+    -------
+    tuple of int
+        Half-open residue span. A clean join is a point strictly inside the
+        protein, so only a peptide containing both sides can overlap it.
+
+    Raises
+    ------
+    ValueError
+        The junction has no possible target in this sequence.
+    """
+    if any(isinstance(x, bool) or not isinstance(x, Integral) for x in (position, sequence_length)):
+        raise ValueError("Junction position and sequence length must be integers")
+    if not isinstance(split_codon, bool) or not isinstance(novel_downstream, bool):
+        raise ValueError("split_codon and novel_downstream must be booleans")
+    if not 0 <= position < sequence_length or (position == 0 and not (split_codon or novel_downstream)):
+        raise ValueError(f"Invalid junction position {position} for protein of length {sequence_length}")
+    return int(position), int(sequence_length) if novel_downstream else int(position) + int(split_codon)
+
+
+def _check_bounds(sequence_length, intervals):
+    for start, end in intervals:
+        if (any(isinstance(x, bool) or not isinstance(x, Integral) for x in (start, end))
+                or not 0 <= start <= end <= sequence_length):
+            raise ValueError(f"Invalid target interval {(start, end)} for length {sequence_length}")
+
+
+def target_window(
+    sequence_length: int, target_intervals: Iterable[tuple[int, int]], padding: int,
+) -> tuple[int, int, list[tuple[int, int]]]:
+    """Locate the smallest padded window containing all targets.
+
+    Parameters
+    ----------
+    sequence_length : int
+        Length of the source protein in residues.
+    target_intervals : iterable of pairs of int
+        Zero-based half-open residue spans or zero-width junctions.
+    padding : int
+        Number of flanking residues on either side, clipped at the termini.
+
+    Returns
+    -------
+    tuple
+        Start and exclusive end on the source and all intervals relative to
+        that start. Gaps between targets remain untargeted. A lone clean
+        junction with zero padding gives an empty window.
+
+    Raises
+    ------
+    ValueError
+        No targets were supplied, a target is out of bounds, or padding is invalid.
+    """
+    if isinstance(sequence_length, bool) or not isinstance(sequence_length, Integral) or sequence_length < 0:
+        raise ValueError("Sequence length must be a nonnegative integer")
+    if isinstance(padding, bool) or not isinstance(padding, Integral) or padding < 0:
+        raise ValueError("Padding must be an integer and cannot be negative")
+    intervals = list(target_intervals)
+    if not intervals:
+        raise ValueError("Cannot locate a window without target intervals")
+    _check_bounds(sequence_length, intervals)
+    intervals = [(int(s), int(e)) for s, e in intervals]
+    left = max(0, min(s for s, _ in intervals) - int(padding))
+    right = min(int(sequence_length), max(e for _, e in intervals) + int(padding))
+    return left, right, [(s - left, e - left) for s, e in intervals]
 
 
 @dataclass(frozen=True, eq=False)
@@ -390,6 +475,8 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         """
         from .ranking import is_stated
 
+        if self.target_intervals:
+            _check_bounds(len(self.sequence), self.target_intervals)
         if self.sample_name is not None:
             if not isinstance(self.sample_name, str):
                 raise TypeError(
@@ -654,11 +741,55 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         """
         if not self.target_intervals:
             return False
-        p_end = peptide_start + peptide_length
-        for t_start, t_end in self.target_intervals:
-            if peptide_start < t_end and t_start < p_end:
-                return True
-        return False
+        return any(contains_mutant_residues(peptide_start, peptide_length, start, end)
+                   for start, end in self.target_intervals)
+
+    def window_around_targets(self, padding: int) -> "ProteinFragment | None":
+        """Crop the protein and its aligned comparators to the same target window.
+
+        Parameters
+        ----------
+        padding : int
+            Maximum residues retained before the first and after the last target.
+
+        Returns
+        -------
+        ProteinFragment or None
+            The original fragment if nothing is removed, or a new one with
+            local target coordinates and the original source offset, length
+            and ID in annotations. An empty window gives None. Missing targets
+            and unaligned comparators cannot be cropped and raise ValueError.
+        """
+        length = len(self.sequence)
+        start, end, intervals = target_window(length, self.target_intervals or (), padding)
+        if start == end:
+            return None
+        if start == 0 and end == length:
+            return self
+
+        def aligned(sequence):
+            if sequence is None:
+                return None
+            if len(sequence) != length:
+                raise ValueError(f"Cannot crop unaligned comparator for {self.fragment_id}")
+            return sequence[start:end]
+
+        annotations = dict(self.annotations)
+        origin = annotations.setdefault("source_fragment_id", self.fragment_id)
+        annotations.setdefault("source_sequence_length", length)
+        offset = annotations.get("source_sequence_offset", 0) + start
+        annotations["source_sequence_offset"] = offset
+        if "fusion_junction_position" in annotations:
+            annotations["fusion_junction_position"] -= start
+        if "_subsequence_offset" in annotations:
+            annotations["_subsequence_offset"] += start
+        sequence = self.sequence[start:end]
+        return dataclasses.replace(
+            self, sequence=sequence, target_intervals=intervals, annotations=annotations,
+            fragment_id=make_fragment_id(origin, sequence, qualifiers=(origin, str(offset))),
+            germline_sequence=aligned(self.germline_sequence),
+            reference_sequence=aligned(self.reference_sequence),
+        )
 
     # ------------------------------------------------------------------
     # Serialization
@@ -819,6 +950,7 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         sequence: str,
         junction_position: int,
         novel_downstream: bool,
+        split_codon: bool = False,
         reference_sequence: Optional[str] = None,
         germline_sequence: Optional[str] = None,
         source_type: Optional[str] = None,
@@ -834,24 +966,25 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         readthrough case.
 
         ``novel_downstream=False`` (in-frame coding-coding fusion, splice
-        junction of known exons): targets the junction residue pair only.
+        junction of known exons) requires strict crossing. For a split
+        codon, supply the affected residue index and ``split_codon=True``.
 
         ``novel_downstream=True`` (splice into novel exon, coding→noncoding
         readthrough, frameshift from junction): targets the junction
         through the end of ``sequence``.
         """
-        if novel_downstream:
-            intervals = [(junction_position, len(sequence))]
-        else:
-            lo = max(0, junction_position - 1)
-            hi = min(len(sequence), junction_position + 1)
-            intervals = [(lo, hi)]
+        intervals = [junction_interval(
+            junction_position, len(sequence), split_codon=split_codon, novel_downstream=novel_downstream,
+        )]
         if source_type is None:
             source_type = "sv:fusion"
         prefix = extra_kwargs.pop("fragment_prefix", None)
         if prefix is None:
             prefix = _default_prefix(gene, effect, variant) or source_type
-        fragment_id = make_fragment_id(prefix, sequence, variant=variant)
+        fragment_id = make_fragment_id(
+            prefix, sequence, variant=variant,
+            qualifiers=(source_type, gene_id, transcript_id, str(intervals[0])),
+        )
         return cls(
             fragment_id=fragment_id,
             source_type=source_type,

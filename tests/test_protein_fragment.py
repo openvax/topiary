@@ -379,7 +379,8 @@ class TestClassmethods:
             gene="EWSR1", variant="EWSR1-FLI1",
         )
         assert f.source_type == "sv:fusion"
-        assert f.target_intervals == [(5, 7)]  # junction ± 1
+        assert f.target_intervals == [(6, 6)]
+        assert [f.peptide_overlaps_target(i, 6) for i in (0, 3, 6)] == [False, True, False]
 
     def test_from_junction_novel_downstream(self):
         f = ProteinFragment.from_junction(

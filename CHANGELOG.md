@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.29.3
+
+- Require strict crossing for clean junctions in `ProteinFragment.from_junction` (#804). Use `junction_interval`, `target_window` and `ProteinFragment.window_around_targets` for protein coordinates and aligned crops (#808).
+- Validate fusion tables across files, DataFrames and mappings. Reject missing translation columns, unlocalized translations and corrupt coordinates. Preserve unknown residue positions (#800–#803).
+- Apply support thresholds and padding to Isovar fusions. Preserve zero counts and distinguish reads from fragments (#797, #799).
+- Keep distinct fusion origins and Isovar candidate identities through prediction and replay (#798, #805). Regenerate fragment IDs for junctions, fusion tables and Isovar candidate records before joining new predictions to old exports.
+
 ## 6.29.1
 
 - Require Osteosarc 0.15.18 for indexed read extraction with pysam. The Python

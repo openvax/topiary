@@ -6656,3 +6656,59 @@ def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypa
         normal_call = comparison["calls"][match["normal_indices"][0]]
         assert normal_call["sources"][0]["metadata"]["id"] == "n_" + name
         assert json.loads(rows.at[i, "sources"])[0]["metadata"]["id"] == "t_" + name
+
+
+def test_phased_fusion_targets_stay_disjoint_through_cropping_and_prediction(tmp_path):
+    # The TXA/TXB phased product from Varcode #953. The inherited V at
+    # offset 2 is also present in the patient's baseline.
+    from types import SimpleNamespace
+
+    sequence = "MAV" + "A" * 7 + "G" * 20 + "K" * 5 + "R" + "K" * 13
+    effect = SimpleNamespace(
+        variant=None, gene_name="GENEA", gene_id="GA", transcript_id="TXA", transcript_name=None,
+        mutant_protein_sequence=sequence, original_protein_sequence=None,
+        altered_protein_interval=(10, 36), altered_protein_intervals=((10, 10), (35, 36)),
+        short_description="sv-gene-fusion",
+    )
+    full = fragment_from_effect(effect, padding_around_mutation=50)
+    cropped = full.window_around_targets(7)
+    direct = fragment_from_effect(effect, padding_around_mutation=7)
+    assert full.target_intervals == [(10, 10), (35, 36)]
+    assert cropped.target_intervals == direct.target_intervals == [(7, 7), (32, 33)]
+    assert cropped.sequence == direct.sequence == sequence[3:43]
+    path = tmp_path / "phased.tsv"
+    write_fragments([cropped], path)
+    replay, = read_fragments(path)
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8]),
+        only_novel_epitopes=True,
+    )
+    for fragment, offset in ((full, 0), (direct, 3), (replay, replay.annotations["source_sequence_offset"])):
+        frame = predictor.predict_from_fragments([fragment])
+        assert set(frame.peptide_offset + offset) == set(range(3, 10)) | set(range(28, 36))
+
+
+def test_identical_nc_orf_translations_preserve_candidate_evidence_in_replay(tmp_path):
+    from types import SimpleNamespace
+    from topiary import nc_orf_fragments_from_isovar_result
+
+    candidates = [
+        dict(candidate_id=name, orf_id="same-orf", protein_sequence="MKLVAQRTPW",
+             mutation_interval=[3, 4], coding_support={"reads": reads})
+        for name, reads in (("orf/1", 3), ("orf_1", 4))
+    ]
+    result = SimpleNamespace(variant="chr1 g.110C>T", top_protein_sequence=None,
+                             predicted_effect=None, nc_orf_protein_candidates=candidates)
+    fragments = nc_orf_fragments_from_isovar_result(result)
+    path = tmp_path / "candidates.tsv"
+    write_fragments(fragments, path)
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8]),
+        only_novel_epitopes=True,
+    )
+    frame = predictor.predict_from_fragments(list(reversed(read_fragments(path))))
+    assert frame.fragment_id.nunique() == 2
+    assert set(zip(frame.orf_candidate_id, frame.n_rna_alt_reads_supporting_protein_sequence)) == {
+        ("orf/1", 3), ("orf_1", 4),
+    }
+    assert frame.groupby("peptide_offset").fragment_id.nunique().to_dict() == {0: 2, 1: 2, 2: 2}

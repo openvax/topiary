@@ -1161,7 +1161,10 @@ filters and rankings can keep observed patient RNA distinct from cohort proxy pr
 | Function / Class | Returns |
 |------------------|---------|
 | `fragments_from_isovar(source, *, kinds=None, allow_partial=True, allow_ambiguous=True, sample_name=None, source_label=None, gene_expression=None, transcript_expression=None)` | `list[ProteinFragment]` from an `isovar.RNACandidateSet`, serialized `RNACandidateSet` JSON/JSON.gz, or live Isovar result across all 6 families (`variant`, `ncorf`, `sv`, `fusion`, `viral`, `antigen_isoform`) |
-| `fragments_from_fusions(source, *, format=None, sample_name=None, min_supporting_reads=None, padding_around_junction=None, include_frameshifts=True, min_confidence=None, gene_expression=None)` | `list[ProteinFragment]` from Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE fusion tables, or Isovar fusion JSON with junction-spanning `target_intervals` |
+| `fragments_from_fusions(source, *, format=None, sample_name=None, min_supporting_reads=None, padding_around_junction=None, include_frameshifts=True, include_out_of_frame=True, min_confidence=None, gene_expression=None)` | `list[ProteinFragment]` from Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE fusion tables, or Isovar fusion JSON with junction-spanning `target_intervals` |
+| `junction_interval(position, sequence_length, *, split_codon=False, novel_downstream=False)` | Zero-based pair for a clean boundary, split codon or altered tail |
+| `target_window(sequence_length, target_intervals, padding)` | Source start, exclusive end and rebased intervals |
+| `ProteinFragment.window_around_targets(padding)` | [Cropped fragment](fragments.md#read-and-crop-fusion-translations) with aligned comparators, or `None` for an empty window |
 | `detect_fusion_format(source)` | `"arriba"`, `"star_fusion"`, `"generic"`, or `"isovar"` |
 | `parse_junction_protein(raw_sequence, *, junction_index=None, split_codon=False, is_frameshift=False)` | `(sequence, target_intervals, junction_pos)` handling `|` delimiters, mixed-case split codons, and stop-codon clipping |
 | `reconstruct_isovar_fragments(*, sample_name, source="isovar", ...)` | Runs `isovar.reconstruct_candidates(...)` and returns unified `ProteinFragment`s across any combination of RNA target families |

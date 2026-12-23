@@ -1,0 +1,251 @@
+"""Conformance of public fragment producers on the same protein coordinates."""
+
+from types import SimpleNamespace
+
+import isovar
+import pandas as pd
+import pytest
+
+from topiary import (
+    ProteinFragment,
+    detect_fusion_format,
+    fragment_from_effect,
+    fragments_from_fusions,
+    fragments_from_isovar,
+    parse_junction_protein,
+    read_fragments,
+    write_fragments,
+)
+
+# EIF3K--CYP39A1 protein context from the HCC1395 recall fixture.
+SEQUENCE = "KLAEMLGDLSAGLKTRVFL"
+ROW = dict(gene1="EIF3K", gene2="CYP39A1", peptide_sequence="KLAEMLGDLS|AGLKTRVFL")
+STAR = dict(
+    FusionName="EIF3K--CYP39A1", LeftGene="EIF3K", RightGene="CYP39A1",
+    FUSION_TRANSL=SEQUENCE, CDS_LEFT_RANGE="1-30", JunctionReadCount=8, SpanningFragCount=4,
+)
+
+
+def fusion_set(intervals):
+    candidate = isovar.RNACandidate(
+        candidate_id="fusion1", kind="fusion", amino_acids=SEQUENCE,
+        nucleotide_sequence="AAACTGGCCGAAATGCTGGGCGATCTGAGCGCCGGCCTGAAAACCCGCGTGTTTCTGTAA",
+        target_intervals=intervals, ends_with_stop_codon=True,
+        starts_at_reference_start=False, completeness="partial", partial=True, ambiguous=False,
+        rna_support=isovar.RNASupport(reads=2, fragments=1),
+        gene_names=("EIF3K", "CYP39A1"), origin={"fusion_id": "EIF3K--CYP39A1"},
+        reference_protein=SEQUENCE, counterfactual_protein=SEQUENCE,
+    )
+    return isovar.RNACandidateSet(sample_id="HCC1395", source="isovar", candidates=(candidate,))
+
+
+def effect_fragment(interval):
+    a, b = interval
+    return fragment_from_effect(SimpleNamespace(
+        mutant_protein_sequence=SEQUENCE, original_protein_sequence=SEQUENCE,
+        aa_mutation_start_offset=a, aa_mutation_end_offset=b,
+        gene_name="EIF3K", gene_id=None, transcript_id=None, transcript_name=None,
+        short_description="fusion", variant=None,
+    ), padding_around_mutation=20)
+
+
+TWINS = (
+    effect_fragment,
+    lambda iv: ProteinFragment.from_junction(
+        sequence=SEQUENCE, junction_position=iv[0], split_codon=iv == (10, 11),
+        novel_downstream=iv[1] == len(SEQUENCE),
+    ),
+    lambda iv: fragments_from_isovar(fusion_set((iv,)))[0],
+    lambda iv: fragments_from_fusions(dict(
+        STAR, CDS_LEFT_RANGE="1-32" if iv == (10, 11) else "1-30",
+        PROT_FUSION_TYPE="FRAMESHIFT" if iv[1] == len(SEQUENCE) else "INFRAME",
+    ))[0],
+    lambda iv: fragments_from_fusions(dict(
+        ROW, split_codon=iv == (10, 11), reading_frame="out-of-frame" if iv[1] == len(SEQUENCE) else "in-frame",
+    ), format="generic")[0],
+)
+
+
+@pytest.mark.parametrize("interval,expected", [
+    ((10, 10), range(3, 10)),
+    ((10, 11), range(3, 11)),
+    ((10, 19), range(3, 12)),
+])
+def test_identical_target_windows_across_producers(interval, expected):
+    for produce in TWINS:
+        f = produce(interval)
+        assert f.sequence == SEQUENCE
+        assert f.target_intervals == [interval]
+        assert [i for i in range(12) if f.peptide_overlaps_target(i, 8)] == list(expected)
+
+
+def representations(row, tmp_path):
+    df = pd.DataFrame([row])
+    table = tmp_path / "fusions.tsv.gz"
+    df.to_csv(table, sep="\t", index=False)
+    return table, df, row, [row], iter([row])
+
+
+@pytest.mark.parametrize("row,fmt", [
+    (STAR, "star_fusion"),
+    (dict(ROW, supporting_reads=2, breakpoint1="chr1:2"), "generic"),
+    (dict(ROW, split_reads1=6, split_reads2=2, discordant_mates=4), "arriba"),
+])
+def test_table_representation_keeps_identity_geometry_and_support(row, fmt, tmp_path):
+    for override in (None, fmt):
+        for source in representations(row, tmp_path):
+            f, = fragments_from_fusions(source, format=override)
+            assert f.target_intervals == [(10, 10)]
+            assert f.n_rna_alt_reads == (2 if fmt == "generic" else 8)
+            assert f.n_rna_alt_fragments == (None if fmt == "generic" else 12)
+            assert f.to_dict() == fragments_from_fusions(row, format=fmt)[0].to_dict()
+    for source in representations(row, tmp_path):
+        assert detect_fusion_format(source) == fmt
+
+
+def test_missing_translation_column_is_distinct_from_no_calls(tmp_path, caplog):
+    untranslated = {k: v for k, v in STAR.items() if k != "FUSION_TRANSL"}
+    for fmt in (None, "star_fusion"):
+        for source in representations(untranslated, tmp_path):
+            with pytest.raises(ValueError, match="FUSION_TRANSL.*coding-effect"):
+                fragments_from_fusions(source, format=fmt, min_supporting_reads=100)
+    empty = pd.DataFrame(columns=list(STAR))
+    path = tmp_path / "header.tsv"
+    empty.to_csv(path, sep="\t", index=False)
+    assert fragments_from_fusions(path) == fragments_from_fusions(empty) == []
+    assert len(fragments_from_fusions([STAR, dict(STAR, FUSION_TRANSL=".")])) == 1
+    assert "1 untranslated" in caplog.text
+
+
+@pytest.mark.parametrize("value", [0, "0", 0.0])
+def test_measured_zero_is_never_replaced_by_reads(value, tmp_path):
+    row = dict(ROW, supporting_reads=2, spanning_fragments=value)
+    for source in representations(row, tmp_path):
+        f, = fragments_from_fusions(source)
+        assert (f.n_rna_alt_reads, f.n_rna_alt_fragments) == (2, 0)
+        assert f.provenance_of("n_rna_alt_fragments") == "measured"
+    for source in representations(row, tmp_path):
+        assert fragments_from_fusions(source, min_supporting_reads=1) == []
+    f, = fragments_from_fusions(dict(row, spanning_fragments=pd.NA), min_supporting_reads=2)
+    assert f.rna_evidence_subject() == "reads"
+    assert f.n_rna_alt_fragments is None
+    assert "n_rna_alt_fragments" not in f.field_provenance
+
+
+@pytest.mark.parametrize("invalid", [-1, "-1", 0.5, "2.1", "inf", True, "many"])
+def test_invalid_support_names_its_row(invalid):
+    with pytest.raises(ValueError, match="generic row 2.*supporting_reads"):
+        fragments_from_fusions([ROW, dict(ROW, supporting_reads=invalid)])
+
+
+@pytest.mark.parametrize("row", [
+    dict(ROW, peptide_sequence=SEQUENCE), dict(STAR, CDS_LEFT_RANGE=None),
+    dict(STAR, CDS_LEFT_RANGE="three"), dict(STAR, CDS_LEFT_RANGE="1-900"),
+    dict(ROW, peptide_sequence="KL!AEMLGDLS|AGLKTRVFL"), dict(ROW, peptide_sequence="KL|A!"),
+    dict(ROW, peptide_sequence="K||L"), dict(ROW, junction_position=9),
+])
+def test_unlocalized_or_corrupt_fusion_cannot_become_a_target(row):
+    with pytest.raises(ValueError, match="row 1"):
+        fragments_from_fusions(row)
+
+
+def test_supported_caller_formatting_preserves_residue_positions():
+    assert parse_junction_protein("K?A|GL*") == ("KXAGL", [(3, 3)], 3)
+    assert parse_junction_protein("KLa|GL") == parse_junction_protein("KL|aGL")
+    assert parse_junction_protein("KL*A|GL") is None
+    assert parse_junction_protein("KLA|*") is None
+    with pytest.raises(ValueError, match="junction position"):
+        parse_junction_protein("KLAGL*", junction_index=42)
+    f, = fragments_from_fusions(dict(STAR, FUSION_TRANSL=ROW["peptide_sequence"].replace("|", "^")))
+    assert f.target_intervals == [(10, 10)]
+
+
+def test_unlocalized_isovar_fusion_fails_at_both_entry_points():
+    source = fusion_set(())
+    for load in (fragments_from_fusions, fragments_from_isovar):
+        with pytest.raises(ValueError, match="junction target.*fusion1"):
+            load(source)
+
+
+def test_isovar_support_and_padding_survive_all_routes(tmp_path):
+    source = fusion_set(((10, 11),))
+    path = tmp_path / "candidate.json.gz"
+    isovar.write_rna_candidates(source, path, write_tsv=False)
+    for data in (source, source.to_dict(), path):
+        assert detect_fusion_format(data) == "isovar"
+        assert fragments_from_fusions(data, min_supporting_reads=2, padding_around_junction=2) == []
+        full, = fragments_from_fusions(data)
+        f, = fragments_from_fusions(data, min_supporting_reads=1, padding_around_junction=2)
+        assert f.sequence == f.germline_sequence == f.reference_sequence == SEQUENCE[8:13]
+        assert f.target_intervals == [(2, 3)]
+        assert f.sample_name == "HCC1395"
+        assert f.annotations["source_sequence_offset"] == 8
+        assert f.annotations["source_sequence_length"] == len(SEQUENCE)
+        assert f.annotations["source_fragment_id"] == full.fragment_id
+        assert f.annotations["isovar_partial"]
+        assert f.annotations["isovar_origin"] == full.annotations["isovar_origin"]
+        assert f.field_provenance == full.field_provenance
+        for options in (dict(min_confidence="high"), dict(include_frameshifts=False)):
+            with pytest.raises(ValueError, match="Isovar"):
+                fragments_from_fusions(data, **options)
+
+
+def test_same_sequence_keeps_each_origin_and_rejects_conflicting_counts(tmp_path):
+    a = dict(ROW, transcript_id1="T1", transcript_id2="T2", breakpoint1="chr1:2", supporting_reads=2)
+    rows = [a, dict(a, breakpoint1="chr1:30", supporting_reads=30),
+            dict(a, transcript_id2="T3"), dict(a, caller="other")]
+    expected = fragments_from_fusions(rows)
+    assert len(expected) == len({f.fragment_id for f in expected}) == 4
+    assert [f.n_rna_alt_reads for f in expected] == [2, 30, 2, 2]
+    path = tmp_path / "frags.tsv"
+    write_fragments(fragments_from_fusions([*reversed(rows), a]), path)
+    assert [f.to_dict() for f in read_fragments(path)] == [f.to_dict() for f in reversed(expected)]
+    with pytest.raises(ValueError, match="Conflicting records"):
+        fragments_from_fusions([a, dict(a, supporting_reads=4)], min_supporting_reads=3)
+
+
+def test_frame_and_confidence_filters_require_a_classification():
+    for options in (dict(include_frameshifts=False), dict(include_out_of_frame=False)):
+        for frame in (None, "unknown"):
+            with pytest.raises(ValueError, match="reading frame"):
+                fragments_from_fusions(dict(ROW, reading_frame=frame), **options)
+        assert fragments_from_fusions(dict(ROW, reading_frame="out-of-frame"), **options) == []
+        assert len(fragments_from_fusions(dict(ROW, reading_frame="in-frame"), **options)) == 1
+    with pytest.raises(ValueError, match="confidence tier"):
+        fragments_from_fusions(ROW, min_confidence="high")
+
+
+def test_padding_is_relative_to_the_original_translation():
+    full, = fragments_from_fusions(ROW)
+    smaller = full.window_around_targets(5).window_around_targets(2)
+    direct, = fragments_from_fusions(ROW, padding_around_junction=2)
+    assert direct.to_dict() == smaller.to_dict()
+    assert direct.annotations["fusion_junction_position"] == 2
+    assert direct.annotations["source_sequence_offset"] == 8
+    assert direct.sequence == SEQUENCE[8:12]
+    assert direct.target_intervals == [(2, 2)]
+    assert fragments_from_fusions(ROW, padding_around_junction=0) == []
+    assert not full.window_around_targets(0)
+
+
+def test_fusion_support_stays_with_each_sample_and_breakpoint(tmp_path):
+    from mhctools import RandomBindingPredictor
+    from topiary import TopiaryPredictor
+
+    row = dict(ROW, sample_name="A", breakpoint1="chr1:2", supporting_reads=2)
+    rows = [row, dict(row, sample_name="B", supporting_reads=7),
+            dict(row, breakpoint1="chr1:3", supporting_reads=4)]
+    fragments = fragments_from_fusions(rows, padding_around_junction=7)
+    path = tmp_path / "origins.tsv"
+    write_fragments(fragments, path)
+    predictor = TopiaryPredictor(
+        models=RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8]),
+        only_novel_epitopes=True,
+    )
+    predictions = predictor.predict_from_fragments(read_fragments(path))
+    assert len(predictions) == 21
+    assert set(predictions.peptide_offset) == set(range(7))
+    assert set(zip(predictions.sample_name, predictions.fragment_id, predictions.n_rna_alt_reads)) == {
+        ("A", fragments[0].fragment_id, 2), ("B", fragments[0].fragment_id, 7),
+        ("A", fragments[2].fragment_id, 4),
+    }
