@@ -2,6 +2,7 @@
 
 ## 6.29.3
 
+- Require Varcode 15.14.3 for carrier selection, with ORFdata 0.77.0 and PyEnsembl 2.47.0. Audit original matched-normal VCF calls with `load_normal_dna_calls`. Keep the annotation baseline separate when comparing patient transcript products (#809, openvax/varcode#950).
 - Require strict crossing for clean junctions in `ProteinFragment.from_junction` (#804). Use `junction_interval`, `target_window` and `ProteinFragment.window_around_targets` for protein coordinates and aligned crops (#808).
 - Validate fusion tables across files, DataFrames and mappings. Reject missing translation columns, unlocalized translations and corrupt coordinates. Preserve unknown residue positions (#800–#803).
 - Apply support thresholds and padding to Isovar fusions. Preserve zero counts and distinguish reads from fragments (#797, #799).

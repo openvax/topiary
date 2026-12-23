@@ -5567,6 +5567,43 @@ def test_transcript_products_cli_keeps_patient_copies_separate(tmp_path):
             assert all(p["sample"] == "N" and not p["paired_baseline"] for p in patient["normals"])
 
 
+def test_normal_dna_audit_does_not_change_patient_products(tmp_path):
+    import json
+    from topiary.cli.script import main
+    from .test_cli_variant_context_and_nearest_self import _write_vcf
+
+    tumor = _write_vcf(tmp_path / "tumor.vcf", [
+        "7\t117171154\ttumor\tT\tA\t.\tPASS\t.\tGT\t0/1",
+    ])
+    normal = _write_vcf(tmp_path / "normal.vcf", [
+        "7\t117171154\tref\tT\tA\t.\tPASS\t.\tGT\t0/0",
+        "7\t117171154\tmissing\tT\tC\t.\tPASS\t.\tGT\t./.",
+    ], sample="N")
+    output = tmp_path / "variants.tsv"
+    args = [
+        "--vcf", str(tumor), "--genome", "GRCh37", "--germline-vcf", str(normal),
+        "--germline-overlap", "drop", "--output-variants", str(output),
+    ]
+
+    def run(*options):
+        with pytest.warns(UserWarning, match="Limiting") as warnings:
+            assert main(args + list(options)) == 0
+        assert all("Dropping" not in str(w.message) for w in warnings)
+        row, = pd.read_csv(output, sep="\t").to_dict("records")
+        return row
+
+    products = run("--compare-transcript-products")
+    audited = run("--compare-transcript-products", "--compare-normal-dna")
+    dna_only = run("--compare-normal-dna")
+    assert audited["fragment_ids"] == products["fragment_ids"] == dna_only["fragment_ids"]
+    assert json.loads(audited["transcript_products"]) == json.loads(products["transcript_products"])
+    comparison = json.loads(audited["normal_dna"])
+    assert comparison == json.loads(dna_only["normal_dna"])
+    assert comparison["sample"] == "N"
+    assert comparison["reason"] == "no_called_alternate"
+    assert [c["sources"][0]["metadata"]["id"] for c in comparison["calls"]] == ["ref", "missing"]
+
+
 def test_transcript_products_follow_predictor_lengths_and_patient_context(tmp_path):
     from varcode import GermlineContext, load_vcf
     from topiary import VariantReport, fragments_from_variants
@@ -6419,8 +6456,8 @@ def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
 ])
 def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_alt, second_gt, expected):
     import json
-    from varcode import GermlineContext, VCFPhaseResolver, load_vcf
-    from topiary import VariantReport
+    from varcode import VCFPhaseResolver, load_vcf
+    from topiary import VariantReport, load_normal_dna_calls
     from topiary.cli.script import main
     from .test_cli_variant_context_and_nearest_self import _write_vcf
 
@@ -6439,7 +6476,7 @@ def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_a
     for tumor, normal in [(mnv, edits), (edits, mnv)]:
         calls = load_vcf(tumor, genome="GRCh37", distinct=False)
         report = VariantReport(
-            normal_dna=GermlineContext.from_germline_vcf(normal, genome="GRCh37", distinct=False),
+            normal_dna=load_normal_dna_calls(normal, near_variants=calls),
             sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],
         )
         report.start(calls, phase_resolver=VCFPhaseResolver(calls, "TUMOR"))
@@ -6476,8 +6513,8 @@ def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_a
 @pytest.mark.parametrize("depth, reverse", [(10, False), (20, False), (20, True)])
 def test_normal_dna_repeated_across_files_retains_both_depths(tmp_path, compound, depth, reverse):
     import json
-    from varcode import GermlineContext, load_vcf
-    from topiary import compare_normal_dna
+    from varcode import load_vcf
+    from topiary import compare_normal_dna, load_normal_dna_calls
     from topiary.cli.script import main
     from .test_cli_variant_context_and_nearest_self import _write_vcf
 
@@ -6495,8 +6532,8 @@ def test_normal_dna_repeated_across_files_retains_both_depths(tmp_path, compound
     ]
     if reverse:
         paths.reverse()
-    normal = GermlineContext.from_germline_vcf(paths, genome="GRCh37", distinct=False)
     variant, = load_vcf(tumor, genome="GRCh37")
+    normal = load_normal_dna_calls(paths, near_variants=[variant])
     result = compare_normal_dna(
         variant, normal, sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],
     )
@@ -6521,9 +6558,9 @@ def test_normal_dna_repeated_across_files_retains_both_depths(tmp_path, compound
 @pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz"])
 @pytest.mark.parametrize("existing", [False, True])
 def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existing, capsys):
-    from varcode import GermlineContext, load_vcf
+    from varcode import load_vcf
     from varcode.errors import GenotypeConflictError
-    from topiary import compare_normal_dna
+    from topiary import compare_normal_dna, load_normal_dna_calls
     from topiary.cli.script import main
     from .test_cli_variant_context_and_nearest_self import _write_vcf
 
@@ -6535,8 +6572,8 @@ def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existin
         "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
     ])
     ref = _write_vcf(tmp_path / "ref.vcf", ["1\t2\tref\tC\tT\t.\tPASS\t.\tGT:PS\t0/0:2"])
-    normal = GermlineContext.from_germline_vcf([str(joint), str(ref)], genome="GRCh37", distinct=False)
     variant, = load_vcf(tumor, genome="GRCh37")
+    normal = load_normal_dna_calls([str(joint), str(ref)], near_variants=[variant])
     with pytest.raises(GenotypeConflictError) as error:
         compare_normal_dna(
             variant, normal, sequence_provider=lambda contig, start, end: "ACGT"[start - 1:end],

@@ -86,8 +86,12 @@ assert comparison["status"] == "equivalent"
 assert not comparison["comparisons"][0]["exact_overlap"]
 ```
 
-Use `GermlineContext.from_germline_vcf(..., distinct=False)` to retain
-repeated normal records. In a compound match, `normal_indices` refers to
+Use `load_normal_dna_calls(paths, near_variants=tumor_variants, sample=None,
+window_bp=100, only_passing=True)` to index original normal VCF records for
+`compare_normal_dna`. Each input retains repeated observations, reference calls
+and no-calls. Select a sample by name for a multi-sample input. Use Varcode's
+`GermlineContext.from_germline_vcf` separately for the annotation baseline.
+In a compound match, `normal_indices` refers to
 all contributing records, including repeats. Topiary applies an identical
 edit once per phased copy. Varcode retains calls with different read
 depths across files and raises `GenotypeConflictError` for conflicting

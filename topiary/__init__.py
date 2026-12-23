@@ -263,7 +263,10 @@ if TYPE_CHECKING:
         validate_protein_predictions as validate_protein_predictions,
         annotate_protein_prediction_context as annotate_protein_prediction_context,
     )
-    from .normal_dna import compare_normal_dna as compare_normal_dna
+    from .normal_dna import (
+        compare_normal_dna as compare_normal_dna,
+        load_normal_dna_calls as load_normal_dna_calls,
+    )
     from .variant_report import (
         VariantReport as VariantReport,
         variant_call_record as variant_call_record,
@@ -672,6 +675,7 @@ LAZY_EXPORTS = {
     'reconstruct_isovar_fragments': ('.io_isovar', 'reconstruct_isovar_fragments'),
     'ISOVAR_KIND_TO_SOURCE_TYPE': ('.io_isovar', 'ISOVAR_KIND_TO_SOURCE_TYPE'),
     'compare_normal_dna': ('.normal_dna', 'compare_normal_dna'),
+    'load_normal_dna_calls': ('.normal_dna', 'load_normal_dna_calls'),
     'VariantReport': ('.variant_report', 'VariantReport'),
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),

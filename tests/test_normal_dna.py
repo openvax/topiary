@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from varcode import GermlineContext, Variant, parse_symbolic_alt
 
-from topiary import compare_normal_dna
+from topiary import compare_normal_dna, load_normal_dna_calls
 from .test_cli_variant_context_and_nearest_self import _write_vcf
 
 
@@ -49,8 +49,9 @@ def test_only_established_cis_edits_compose(tmp_path: Path, genotype, status):
         "1\t2\ta\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
         f"1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t{genotype}",
     ], sample="N")
-    normal = GermlineContext.from_germline_vcf(path, genome=81, distinct=False)
-    result = compare_normal_dna(allele(2, "CG", "TA"), normal, sequence_provider=reference("ACGT"))
+    tumor = allele(2, "CG", "TA")
+    normal = load_normal_dna_calls(path, near_variants=[tumor])
+    result = compare_normal_dna(tumor, normal, sequence_provider=reference("ACGT"))
     assert result["status"] == status
     matches = [r["normal_indices"] for r in result["comparisons"] if r["status"] == "equivalent"]
     assert matches == ([[0, 1]] if status == "equivalent" else [])
@@ -63,12 +64,27 @@ def test_no_call_does_not_confirm_shared_sequence(tmp_path):
         "1\t2\tref\tC\tT\t.\tPASS\t.\tGT\t0/0",
         "1\t3\tmissing\tG\tA\t.\tPASS\t.\tGT\t./.",
     ], sample="N")
-    normal = GermlineContext.from_germline_vcf(path, genome=81)
-    result = compare_normal_dna(allele(2, "C", "T"), normal, sequence_provider=reference("ACGT"))
+    tumor = allele(2, "C", "T")
+    normal = load_normal_dna_calls(path, near_variants=[tumor])
+    result = compare_normal_dna(tumor, normal, sequence_provider=reference("ACGT"))
     assert result["status"] == "unassessed"
     assert result["reason"] == "no_called_alternate"
     assert not result["comparisons"]
     assert [call["sources"][0]["metadata"]["id"] for call in result["calls"]] == ["ref", "missing"]
+
+
+def test_normal_dna_audit_keeps_its_loading_window_and_sample(tmp_path):
+    path = _write_vcf(tmp_path / "normal.vcf", [
+        "1\t2\tlocal\tC\tT\t.\tPASS\t.\tGT\t0/0",
+        "1\t4\tdistant\tT\tA\t.\tPASS\t.\tGT\t0/1",
+    ], sample="N")
+    tumor = allele(2, "C", "T")
+    context = load_normal_dna_calls(path, near_variants=[tumor], window_bp=1)
+    assert [v.start for v in context] == [2]
+    result = compare_normal_dna(tumor, context, sequence_provider=reference("ACGT"))
+    assert (result["sample"], result["flank"], result["reason"]) == ("N", 1, "no_called_alternate")
+    with pytest.raises(ValueError, match="Unknown normal sample"):
+        load_normal_dna_calls(path, near_variants=[tumor], sample="missing")
 
 
 def test_repeated_normal_edit_only_uses_records_on_the_supported_copy(tmp_path):
@@ -78,8 +94,9 @@ def test_repeated_normal_edit_only_uses_records_on_the_supported_copy(tmp_path):
         "1\t2\ta2\tC\tT\t.\tPASS\t.\tGT:PS\t0|1:2",
         "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
     ], sample="N")
-    normal = GermlineContext.from_germline_vcf(path, genome=81, distinct=False)
-    result = compare_normal_dna(allele(2, "CG", "TA"), normal, sequence_provider=reference("ACGT"))
+    tumor = allele(2, "CG", "TA")
+    normal = load_normal_dna_calls(path, near_variants=[tumor])
+    result = compare_normal_dna(tumor, normal, sequence_provider=reference("ACGT"))
     assert result["status"] == "equivalent"
     assert [call["sources"][0]["metadata"]["id"] for call in result["calls"]] == ["ref", "a", "a2", "b"]
     assert [c["normal_indices"] for c in result["comparisons"] if c["status"] == "equivalent"] == [[1, 2, 3]]
@@ -91,8 +108,9 @@ def test_repeated_normalized_edit_still_checks_each_original_reference(tmp_path)
         "1\t2\tbad\tCA\tTA\t.\tPASS\t.\tGT:PS\t0|1:2",
         "1\t3\tb\tG\tA\t.\tPASS\t.\tGT:PS\t0|1:2",
     ], sample="N")
-    normal = GermlineContext.from_germline_vcf(path, genome=81, distinct=False)
-    result = compare_normal_dna(allele(2, "CG", "TA"), normal, sequence_provider=reference("ACGT"))
+    tumor = allele(2, "CG", "TA")
+    normal = load_normal_dna_calls(path, near_variants=[tumor])
+    result = compare_normal_dna(tumor, normal, sequence_provider=reference("ACGT"))
     assert result["status"] == "unresolved"
     assert "REF mismatch" in result["reason"]
 
@@ -162,9 +180,7 @@ def test_normal_dna_requires_named_control_for_multiple_samples(tmp_path):
     reference_dna = reference("ACGT")
     variant = allele(2, "C", "T")
     for sample, expected in [(None, "unassessed"), ("A", "equivalent"), ("B", "different")]:
-        normal = GermlineContext.from_germline_vcf(
-            path, genome=81, metadata={"sample": sample},
-        )
+        normal = load_normal_dna_calls(path, near_variants=[variant], sample=sample)
         result = compare_normal_dna(variant, normal, sequence_provider=reference_dna)
         assert result["status"] == expected
         if sample is None:
