@@ -2307,7 +2307,8 @@ def test_mhcflurry_batches_variants_and_restores_each_occurrence():
 
     def affinity(peptides, alleles, **kwargs):
         affinity_calls.append(list(zip(peptides, alleles)))
-        return pd.DataFrame(dict(peptide=peptides, prediction=100.0, prediction_percentile=1.0))
+        return pd.DataFrame(dict(
+            peptide=peptides, allele=alleles, prediction=100.0, prediction_percentile=1.0))
 
     def presentation(peptides, n_flanks, c_flanks, **kwargs):
         presentation_calls.append(list(zip(peptides, n_flanks, c_flanks)))
