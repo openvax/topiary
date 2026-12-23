@@ -102,7 +102,7 @@ def add_target_space_args(arg_parser):
         "--min-fusion-reads",
         default=None,
         type=int,
-        help="Minimum supporting junction/spanning read count required to retain a fusion from --fusions.",
+        help="Minimum support for --fusions, using fragments when available and otherwise reads.",
     )
     group.add_argument(
         "--fusion-padding",

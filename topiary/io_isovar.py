@@ -32,7 +32,9 @@ from .protein_fragment import (
     ProteinFragment,
     format_variant_label,
     fragments_for_sample,
+    make_fragment_id,
     require_sample_name,
+    target_window,
     variant_coordinate_annotations,
 )
 from .evidence import (
@@ -647,7 +649,7 @@ def _fragment_from_extracted(
     )
 
     return ProteinFragment(
-        fragment_id=_fragment_id(variant_label, amino_acids),
+        fragment_id=make_fragment_id(variant_label or "isovar", amino_acids),
         source_type=source_type,
         sequence=amino_acids,
         germline_sequence=germline_sequence,
@@ -857,9 +859,7 @@ def nc_orf_fragments_from_isovar_result(
             and interval[0] is not None
             and interval[1] is not None
         ):
-            start = max(0, min(int(interval[0]), len(amino_acids)))
-            end = max(start, min(int(interval[1]), len(amino_acids)))
-            target_intervals = [(start, end)]
+            target_intervals = [tuple(interval)]
 
         support = cand.get("coding_support") or cand.get("rna_support") or {}
         counts = dict(allele_counts)
@@ -923,14 +923,18 @@ def nc_orf_fragments_from_isovar_result(
             if ann_val is not None:
                 annotations[ann_key] = normalize_python_types(ann_val)
 
-        prefix_parts = [variant_label] if variant_label is not None else []
-        if orf_id:
-            prefix_parts.append(str(orf_id))
-        id_prefix = ":".join(prefix_parts) if prefix_parts else "isovar-ncorf"
+        candidate_id = cand.get("candidate_id")
+        if candidate_id:
+            fragment_id = _candidate_fragment_id("ncorf", candidate_id, amino_acids)
+        else:
+            fragment_id = make_fragment_id(
+                "isovar-ncorf", amino_acids, variant=variant_label,
+                qualifiers=(orf_id, cand.get("model_id"), cand.get("transcript_id"), str(target_intervals)),
+            )
 
         fragments.append(
             ProteinFragment(
-                fragment_id=_fragment_id(id_prefix, amino_acids),
+                fragment_id=fragment_id,
                 source_type="variant:ncorf_rna_assembled",
                 sequence=amino_acids,
                 germline_sequence=germline_sequence,
@@ -2142,11 +2146,10 @@ def fragments_from_orf_annotations(
     """
     from varcode.orf import orf_annotation_key
     from ._predictor_frames import (
-        _effect_protein_interval, _effect_target_intervals, _MUTATION_START_KEY,
+        _effect_protein_interval, _MUTATION_START_KEY,
         _MUTATION_END_KEY, _SUBSEQ_OFFSET_KEY,
     )
     from .evidence import VARCODE_TRANSLATION
-    from .protein_fragment import make_fragment_id
 
     padding = padding_around_mutation
     if variant_report is not None:
@@ -2218,14 +2221,11 @@ def fragments_from_orf_annotations(
                 start_idx = max(0, min(int(interval[0]), len(mut_seq)))
                 end_idx = max(start_idx, min(int(interval[1]), len(mut_seq)))
 
-            win_start = max(0, start_idx - padding)
-            win_end = min(len(mut_seq), end_idx + padding)
+            spans = getattr(effect, "altered_protein_intervals", None) or [(start_idx, end_idx)]
+            win_start, win_end, target_intervals = target_window(len(mut_seq), spans, padding)
             window_seq = mut_seq[win_start:win_end]
             if not window_seq:
                 continue
-            target_intervals = _effect_target_intervals(effect, win_start, win_end) or [
-                (start_idx - win_start, end_idx - win_start)
-            ]
 
             base_seq = getattr(baseline_prod, "protein_sequence", None)
             reference_window = None
@@ -3019,10 +3019,10 @@ def _as_count(value):
     return count if count >= 0 else None
 
 
-def _fragment_id(variant, amino_acids):
-    from .protein_fragment import make_fragment_id
-    prefix = str(variant) if variant is not None else "isovar"
-    return make_fragment_id(prefix=prefix, sequence=amino_acids)
+def _candidate_fragment_id(kind, candidate_id, sequence):
+    # Keep the raw ID in the hash, as sanitizing the readable prefix can
+    # otherwise merge distinct candidate IDs containing punctuation.
+    return make_fragment_id(f"isovar:{kind}:{candidate_id}", sequence, qualifiers=(candidate_id,))
 
 
 ISOVAR_KIND_TO_SOURCE_TYPE: dict[str, str] = {
@@ -3094,7 +3094,7 @@ def fragment_from_rna_candidate(
     -------
     ProteinFragment
     """
-    from .protein_fragment import MEASURED, make_fragment_id
+    from .protein_fragment import MEASURED
 
     kind = str(getattr(candidate, "kind", ""))
     if kind not in ISOVAR_KIND_TO_SOURCE_TYPE:
@@ -3107,10 +3107,13 @@ def fragment_from_rna_candidate(
         raise ValueError("RNACandidate.amino_acids must be a non-empty string.")
 
     target_intervals = (
-        [tuple(int(x) for x in pair) for pair in candidate.target_intervals]
+        [tuple(pair) for pair in candidate.target_intervals]
         if candidate.target_intervals
         else None
     )
+
+    if kind == "fusion" and not target_intervals:
+        raise ValueError(f"Missing junction target for Isovar fusion {candidate.candidate_id}")
 
     support = getattr(candidate, "rna_support", None)
     support_reads = _as_count(getattr(support, "reads", None)) if support is not None else None
@@ -3215,9 +3218,7 @@ def fragment_from_rna_candidate(
                     )
 
     return ProteinFragment(
-        fragment_id=make_fragment_id(
-            f"isovar:{kind}:{candidate.candidate_id}", amino_acids
-        ),
+        fragment_id=_candidate_fragment_id(kind, candidate.candidate_id, amino_acids),
         source_type=ISOVAR_KIND_TO_SOURCE_TYPE[kind],
         sequence=amino_acids,
         reference_sequence=getattr(candidate, "reference_protein", None),

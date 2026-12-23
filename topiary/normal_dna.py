@@ -3,12 +3,63 @@
 from __future__ import annotations
 
 from numbers import Integral
+from os import PathLike
 
 from .variant_report import variant_call_record
 
 DEFAULT_COMPARISON_FLANK = 100
 DEFAULT_MAX_CANDIDATES = 64
 DEFAULT_MAX_BASES = 10_000
+
+
+def load_normal_dna_calls(
+    paths, *, near_variants, sample=None, window_bp=DEFAULT_COMPARISON_FLANK, only_passing=True,
+):
+    """Index original matched-normal VCF calls for a local DNA comparison.
+
+    Parameters
+    ----------
+    paths : path or iterable of paths
+        Normal VCF inputs. Repeated records, structural alleles and calls
+        without a carried alternate remain available for review.
+    near_variants : iterable of varcode.Variant
+        Tumor loci defining the query regions and genome. Empty input
+        returns an empty context without opening a VCF.
+    sample : str, optional
+        Name of the normal sample. A sole sample is inferred. Multiple
+        samples without a selection leave the comparison unassessed.
+    window_bp : int, default 100
+        Bases to include on either side of each locus.
+    only_passing : bool, default True
+        Restrict the audit to records passing VCF filters.
+
+    Returns
+    -------
+    varcode.GermlineContext
+        A sparse index for ``compare_normal_dna``. For annotation, build a
+        separate baseline with Varcode's ``from_germline_vcf``, which
+        selects carried alleles before applying the overlap policy.
+    """
+    from varcode import Completeness, GermlineContext, load_vcf
+
+    variants = tuple(near_variants)
+    if not variants:
+        return GermlineContext.empty()
+    paths = [paths] if isinstance(paths, (str, PathLike)) else list(paths)
+    if not paths:
+        raise ValueError("Expected at least one matched-normal VCF path")
+    collections = [
+        load_vcf(path, genome=variants[0].genome, near_variants=variants, window_bp=window_bp,
+                 only_passing=only_passing, parse_structural_variants=True, distinct=False)
+        for path in paths
+    ]
+    calls = collections[0] if len(collections) == 1 else collections[0].union(*collections[1:])
+    if sample is not None and calls.samples and sample not in calls.samples:
+        raise ValueError(f"Unknown normal sample {sample!r}. Available samples {calls.samples}")
+    return GermlineContext.from_variants(
+        calls, completeness=Completeness.SPARSE,
+        metadata={"sample": sample, "window_bp": window_bp, "source_paths": tuple(map(str, paths))},
+    )
 
 
 def compare_normal_dna(
@@ -23,9 +74,10 @@ def compare_normal_dna(
     variant : varcode.Variant
         One tumor allele, including a structural allele.
     germline : varcode.GermlineContext
-        Indexed normal calls on the same assembly. Prefer the original calls
-        before any overlap exclusion. A sites-only file describes alleles,
-        without establishing their presence in any individual.
+        Indexed normal calls on the same assembly. Use ``load_normal_dna_calls``
+        to retain calls before genotype selection and overlap exclusion.
+        A sites-only file describes alleles without establishing their
+        presence in any individual.
     sequence_provider : callable, optional
         Forward reference DNA for (contig, start, end), one-based inclusive.
         Defaults to Varcode's reference lookup on the supplied genomes.

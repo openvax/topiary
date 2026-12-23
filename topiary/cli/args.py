@@ -1254,28 +1254,19 @@ def predict_epitopes_from_args(args):
                 distinct=False, metadata=baseline.metadata,
             )
         if getattr(args, "compare_normal_dna", False) and variants is not None:
-            from varcode import GermlineContext
-            from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES
+            from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES, load_normal_dna_calls
 
-            # The baseline can exclude exact overlaps and structural calls.
-            # Read an independent, bounded set of original alleles for review.
+            # Neither the annotation baseline nor the patient transcript
+            # comparison retains reference calls and uncalled alleles.
             scope = getattr(args, "germline_window_bp", None)
-            eligible = [v for v in variants if v.end - v.start + 1 <= DEFAULT_MAX_BASES]
-            if eligible and variant_report.patient_germline is not None:
-                # compare_normal_dna applies its own narrower bound to the
-                # indexed calls. Avoid a third pass over the same VCF.
-                variant_report.normal_dna = variant_report.patient_germline
-            elif eligible:
-                variant_report.normal_dna = GermlineContext.from_germline_vcf(
-                    args.germline_vcf, genome=variants[0].genome, somatic_variants=eligible,
-                    window_bp=(DEFAULT_COMPARISON_FLANK if scope in (None, "all")
-                               else min(int(scope), DEFAULT_COMPARISON_FLANK)),
-                    only_passing=not args.include_filtered, parse_structural_variants=True,
-                    distinct=False,
-                )
-            else:
-                # Keep the requested columns even when no tumor alleles passed.
-                variant_report.normal_dna = GermlineContext.empty()
+            variant_report.normal_dna = load_normal_dna_calls(
+                args.germline_vcf,
+                near_variants=[v for v in variants if v.end - v.start + 1 <= DEFAULT_MAX_BASES],
+                window_bp=(DEFAULT_COMPARISON_FLANK if scope in (None, "all")
+                           else min(int(scope), DEFAULT_COMPARISON_FLANK)),
+                sample=baseline.sample if baseline is not None else None,
+                only_passing=not args.include_filtered,
+            )
         variant_ctx["variant_report"] = variant_report
     if unified_mode:
         df = run_unified_target_pipeline(
