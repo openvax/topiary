@@ -10,6 +10,7 @@ Real RNA assembly is exercised in test_consumer_workflows.py.
 """
 
 import pytest
+from isovar import ProteinSequenceCreator
 from varcode import NonsilentCodingMutation
 
 from topiary import (
@@ -44,29 +45,11 @@ class _Result:
         self.num_ref_reads = 60
 
 
-class _FakeCreator:
-    def __init__(self, protein_sequence_length=None,
-                 variant_sequence_assembly=False,
-                 protein_context_peptide_length=25,
-                 protein_sequence_preference="balanced",
-                 min_protein_sequence_support_fraction=0.85,
-                 min_variant_sequence_coverage=2):
-        self.protein_sequence_length = (
-            2 * protein_context_peptide_length - 1
-            if protein_sequence_length is None else protein_sequence_length
-        )
-        self.variant_sequence_assembly = variant_sequence_assembly
-        self.protein_context_peptide_length = protein_context_peptide_length
-        self.protein_sequence_preference = protein_sequence_preference
-        self.min_protein_sequence_support_fraction = min_protein_sequence_support_fraction
-        self.min_variant_sequence_coverage = min_variant_sequence_coverage
-
-
 class _FakeIsovar:
     """Stands in for the isovar module, recording how it was called."""
 
     __version__ = "test-version"
-    ProteinSequenceCreator = _FakeCreator
+    ProteinSequenceCreator = ProteinSequenceCreator
 
     def __init__(self, results):
         self._results = results
@@ -105,12 +88,11 @@ def test_assembly_is_turned_on(isovar):
     assert isovar.calls[0]["protein_sequence_creator"].variant_sequence_assembly is True
 
 
-def test_default_ligand_objective_covers_class1_up_to_12mers(isovar):
+def test_default_rna_objective_is_independent_of_dna_padding(isovar):
     fragments_from_variants(["v"], alignment_file=object())
     creator = isovar.calls[0]["protein_sequence_creator"]
     assert DEFAULT_PROTEIN_SEQUENCE_LENGTH == 23
-    assert creator.protein_sequence_length == 23
-    assert creator.protein_context_peptide_length == 12
+    assert creator.settings() == ProteinSequenceCreator().settings()
 
 
 @pytest.mark.parametrize("lengths", [(9,), (9, 15)])
@@ -128,8 +110,10 @@ def test_cli_reconstructs_requested_length_and_observed_context(isovar, tmp_path
         filter_by=None, sort_by=None, sort_direction="auto",
     )
     creator = isovar.calls[0]["protein_sequence_creator"]
-    assert creator.protein_context_peptide_length == max(lengths)
-    assert creator.protein_sequence_length == 2 * (max(lengths) - 1 + model.flank_length) + 1
+    assert creator.protein_context_peptide_length == ProteinSequenceCreator().protein_context_peptide_length
+    assert creator.protein_sequence_length == max(
+        ProteinSequenceCreator().protein_sequence_length, 2 * (max(lengths) - 1 + model.flank_length) + 1,
+    )
     fragment, = read_fragments(path)
     assert fragment.sequence == _ProteinSequence.amino_acids
     assert fragment.annotations["sequence_source"] == "isovar_assembly"
@@ -157,8 +141,7 @@ def test_whole_protein_panel_scores_only_observed_rna(isovar, tmp_path):
         filter_by=None, sort_by=None, sort_direction="auto",
     )
     creator = isovar.calls[0]["protein_sequence_creator"]
-    assert creator.protein_context_peptide_length == 9
-    assert creator.protein_sequence_length == 17
+    assert creator.settings() == ProteinSequenceCreator().settings()
     fragment, = read_fragments(path)
     assert fragment.sequence == _ProteinSequence.amino_acids
     assert set(rows.peptide_offset) == set(range(2, 12))
@@ -188,14 +171,14 @@ def test_peptide_size_drives_creator_not_run_isovar(isovar, peptide):
     assert fragment.annotations["isovar_version"] == "test-version"
 
 
-def test_ligand_lengths_drive_only_the_implicit_peptide_objective(isovar):
+def test_ligand_lengths_do_not_change_the_rna_objective(isovar):
     fragments_from_variants(["v"], alignment_file=object(), epitope_lengths=(15,))
     fragments_from_variants(
         ["v"], alignment_file=object(), epitope_lengths=(15,),
         protein_context_peptide_length=25, protein_sequence_length=35,
     )
     implicit, explicit = (call["protein_sequence_creator"] for call in isovar.calls)
-    assert (implicit.protein_context_peptide_length, implicit.protein_sequence_length) == (15, 29)
+    assert implicit.settings() == ProteinSequenceCreator().settings()
     assert (explicit.protein_context_peptide_length, explicit.protein_sequence_length) == (25, 35)
 
 
@@ -398,13 +381,13 @@ def test_a_creator_and_explicit_options_together_are_refused(isovar, option):
     with pytest.raises(ValueError, match="pass one"):
         fragments_from_variants(
             ["v"], alignment_file=object(),
-            protein_sequence_creator=_FakeCreator(protein_sequence_length=15),
+            protein_sequence_creator=ProteinSequenceCreator(protein_sequence_length=15),
             **option,
         )
 
 
 def test_a_caller_supplied_creator_is_used(isovar):
-    mine = _FakeCreator(protein_sequence_length=31)
+    mine = ProteinSequenceCreator(protein_sequence_length=31)
 
     fragments_from_variants(
         ["v"], alignment_file=object(), protein_sequence_creator=mine,
@@ -451,7 +434,7 @@ def test_rna_objective_does_not_change_reference_fallback_padding(monkeypatch):
 
     monkeypatch.setattr("topiary.io_isovar.fragments_from_effects", reference)
     for options in ({}, {"protein_context_peptide_length": 30},
-                    {"protein_sequence_creator": _FakeCreator(protein_sequence_length=59)},
+                    {"protein_sequence_creator": ProteinSequenceCreator(protein_sequence_length=59)},
                     {"protein_sequence_length": 49},
                     {"protein_context_peptide_length": 30, "padding_around_mutation": 14}):
         fragments_from_variants(
@@ -594,3 +577,48 @@ def test_rna_arm_forwards_predicted_effect_metadata_and_gene_expression(monkeypa
     assert fragment.effect_type == "FrameShift"
     assert fragment.gene_id == "ENSG00000157764"
     assert fragment.gene_expression == 42.5
+
+
+def test_cli_reuses_isovar_options_with_explicit_zero_and_false(isovar):
+    from isovar.cli import make_isovar_arg_parser, protein_sequence_creator_from_args
+    from topiary.cli.args import create_arg_parser
+    from topiary.cli.targets import run_unified_target_pipeline, validate_target_space_args
+
+    flags = [
+        "--protein-context-peptide-length", "12", "--min-variant-sequence-coverage", "0",
+        "--max-protein-sequences-per-variant", "0", "--disable-variant-sequence-assembly",
+    ]
+    parser = create_arg_parser()
+    with pytest.raises(ValueError, match="require --bam"):
+        validate_target_space_args(parser.parse_args(flags))
+    flags += ["--bam", "test.bam", "--nc-orf-catalog", "none"]
+    standalone = make_isovar_arg_parser().parse_args(flags)
+    run_unified_target_pipeline(
+        parser.parse_args(flags), predictor=None, variants=["v"],
+        filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    call, = isovar.calls
+    assert call["protein_sequence_creator"].settings() == protein_sequence_creator_from_args(standalone).settings()
+    assert call["nc_orf_catalog"] is False
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_fragment_export_preserves_varcode_error_policy(monkeypatch, tmp_path, skip):
+    import varcode
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+
+    calls = []
+
+    def record(variants, **kwargs):
+        calls.append(kwargs.get("raise_on_error", varcode.DEFAULT_RAISE_ON_ERROR))
+        return []
+
+    monkeypatch.setattr("topiary.io_isovar._effects_for", record)
+    variants = varcode.VariantCollection([varcode.Variant("1", 10, "A", "G", normalize_contig_names=False)])
+    monkeypatch.setattr("topiary.cli.args.variant_collection_from_args", lambda *a, **kw: variants)
+    args = create_arg_parser().parse_args([
+        "--vcf", "unused.vcf", "--output-fragments", str(tmp_path / "fragments.tsv"),
+        *(["--skip-errors"] if skip else []),
+    ])
+    predict_epitopes_from_args(args)
+    assert calls == [False if skip else varcode.DEFAULT_RAISE_ON_ERROR]

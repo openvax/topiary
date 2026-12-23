@@ -3534,10 +3534,10 @@ def test_osteosarc_h1_read_identity_preserves_default_floor_and_diagnostic(
 
 @pytest.mark.isovar
 def test_osteosarc_context_settings_survive_io_predictions_and_dsl(osteosarc_rna, tmp_path):
-    short, = osteosarc_fragments(osteosarc_rna, "bulk_star_t0", "DYNC1H1")
-    long, = osteosarc_fragments(
-        osteosarc_rna, "bulk_star_t0", "DYNC1H1", protein_context_peptide_length=25,
+    short, = osteosarc_fragments(
+        osteosarc_rna, "bulk_star_t0", "DYNC1H1", protein_context_peptide_length=12,
     )
+    long, = osteosarc_fragments(osteosarc_rna, "bulk_star_t0", "DYNC1H1")
     assert (len(short.sequence), len(long.sequence)) == (23, 49)
     assert short.annotations["isovar_protein_context_peptide_length"] == 12
     path = tmp_path / "rna-fragments.tsv"

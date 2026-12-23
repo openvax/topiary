@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.30.0
+
+- Inherit Isovar’s default RNA reconstruction context independently of MHC peptide lengths. Expose shared DNA fallback settings for downstream callers.
+
 ## 6.29.1
 
 - Require Osteosarc 0.15.18 for indexed read extraction with pysam. The Python

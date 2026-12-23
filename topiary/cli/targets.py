@@ -6,6 +6,11 @@ from argparse import Action
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from isovar.cli import add_reconstruction_args, reconstruction_kwargs_from_args
+
+from ..defaults import DEFAULT_MIN_RNA_ALT_READS, DEFAULT_REFERENCE_FALLBACK
+from . import add_reference_fallback_args
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -63,7 +68,8 @@ def add_target_space_args(arg_parser):
     group.add_argument(
         "--nc-orf-catalog",
         default=None,
-        help="ORFdata ncORF/uORF catalog path for RNA-backed (with --bam) or DNA-only (without --bam) ncORF translation.",
+        help="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
+             "Isovar annotation, pass bundled to emit candidates or none to disable.",
     )
     group.add_argument(
         "--sample-name",
@@ -105,22 +111,8 @@ def add_target_space_args(arg_parser):
         type=int,
         help="Optional amino-acid flank padding around the fusion junction for --fusions.",
     )
-    group.add_argument(
-        "--reference-fallback",
-        default=None,
-        choices=("never", "rna_alt", "always"),
-        help=(
-            "Policy when Isovar RNA assembly fails (requires --bam): 'never' (default), "
-            "'rna_alt' (fall back to predicted_effect only with measured alt RNA reads >= --min-rna-alt-reads), "
-            "or 'always' (always fall back to predicted_effect, keeping measured alt counts when present)."
-        ),
-    )
-    group.add_argument(
-        "--min-rna-alt-reads",
-        default=None,
-        type=int,
-        help="Minimum measured alt RNA reads/fragments required for --reference-fallback rna_alt/always (default: 1).",
-    )
+    add_reference_fallback_args(group)
+    add_reconstruction_args(arg_parser)
     group.add_argument(
         "--min-flank-aa",
         default=None,
@@ -243,6 +235,8 @@ def validate_target_space_args(args) -> None:
         raise ValueError("--min-fusion-reads requires --fusions.")
     if getattr(args, "fusion_padding", None) is not None and not getattr(args, "fusions", None):
         raise ValueError("--fusion-padding requires --fusions.")
+    if not getattr(args, "bam", None) and reconstruction_kwargs_from_args(args):
+        raise ValueError("RNA reconstruction options require --bam.")
     if getattr(args, "cram_reference", None) and not getattr(args, "bam", None):
         raise ValueError("--cram-reference requires --bam.")
     if getattr(args, "normal_cram_reference", None) and not getattr(args, "normal_bam", None):
@@ -263,7 +257,7 @@ def validate_target_space_args(args) -> None:
     if (
         getattr(args, "all_isoforms", False)
         and getattr(args, "bam", None)
-        and (getattr(args, "reference_fallback", None) or "never") == "never"
+        and (getattr(args, "reference_fallback", None) or DEFAULT_REFERENCE_FALLBACK) == "never"
     ):
         raise ValueError(
             "--all-isoforms with --bam requires --reference-fallback rna_alt or always."
@@ -506,11 +500,22 @@ def run_unified_target_pipeline(
             for name in ("normal_bam", "normal_cram_reference"):
                 if getattr(args, name, None) is not None:
                     ctx[name] = getattr(args, name)
-            assembly_length = getattr(predictor, "rna_protein_sequence_length", None)
-            if bam_path and assembly_length is not None:
-                # Request more observed sequence without changing Isovar's
-                # peptide-length objective or enabling reference extension.
-                ctx.setdefault("protein_sequence_length", assembly_length)
+            if bam_path:
+                from isovar import PROTEIN_SEQUENCE_LENGTH, ProteinSequenceCreator
+                from isovar.cli import nc_orf_catalog_from_args
+
+                options = reconstruction_kwargs_from_args(args)
+                assembly_length = getattr(predictor, "rna_protein_sequence_length", None)
+                # Models that need extra flanks may expand the implicit target.
+                # Explicit RNA lengths and peptide objectives always win.
+                if (assembly_length is not None and assembly_length > PROTEIN_SEQUENCE_LENGTH
+                        and "protein_context_peptide_length" not in options):
+                    options.setdefault("protein_sequence_length", assembly_length)
+                if options:
+                    ctx["protein_sequence_creator"] = ProteinSequenceCreator(**options)
+                if nc_catalog is not None and nc_orf_catalog_from_args(args) is None:
+                    # None means inherit in fragments_from_variants, False disables.
+                    nc_catalog = False
             fragments.extend(
                 fragments_from_variants(
                     variants,
@@ -521,11 +526,11 @@ def run_unified_target_pipeline(
                     sample_name=sample_name,
                     nc_orf_catalog=nc_catalog,
                     include_nc_orf_candidates=bool(nc_catalog),
-                    reference_fallback=getattr(args, "reference_fallback", None) or "never",
+                    reference_fallback=getattr(args, "reference_fallback", None) or DEFAULT_REFERENCE_FALLBACK,
                     min_rna_alt_reads=(
                         int(args.min_rna_alt_reads)
                         if getattr(args, "min_rna_alt_reads", None) is not None
-                        else 1
+                        else DEFAULT_MIN_RNA_ALT_READS
                     ),
                     min_flank_aa=getattr(args, "min_flank_aa", None),
                     all_isoforms=bool(getattr(args, "all_isoforms", False)),

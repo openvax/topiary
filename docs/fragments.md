@@ -118,16 +118,16 @@ support, and comes with counted read support; a translated one carries the
 reference everywhere except the variant itself, and no read counts at all.
 `annotations["sequence_source"]` says which.
 
-`protein_context_peptide_length` sets the RNA reconstruction objective; it
-defaults to the longest requested `epitope_lengths` (12 aa, targeting 23 aa of
-context). Long vaccine workflows can request a separate peptide size.
-`protein_sequence_length` overrides the context target directly, while
-`padding_around_mutation` controls reference translation independently.
-When scoring variants, the CLI passes the model's peptide lengths through
-to reconstruction. For a model needing five residues on either side of a
-12-mer, automatic padding keeps 16 residues on each side of the change.
-The outer five supply processing context. RNA reconstruction requests
-enough observed sequence for those flanks. A short assembly stays short
+Topiary inherits Isovar's RNA reconstruction settings. The default 25-residue
+peptide objective requests 49 residues of observed RNA context, independently
+of MHC ligand lengths. For the previous ligand-sized objective, set
+`protein_context_peptide_length=max(epitope_lengths)` in Python or use
+`--protein-context-peptide-length 12` for the default class I panel.
+`protein_sequence_length` overrides the target directly. Reference padding
+continues to use `padding_around_mutation`.
+
+Models requiring additional processing flanks can raise the CLI's implicit
+RNA target. Explicit RNA length options take precedence. A short assembly stays short
 unless you explicitly enable extension. Compare the actual `n_flank` and
 `c_flank` lengths with `prediction_n_flank_limit` and
 `prediction_c_flank_limit` to identify shortened context. On

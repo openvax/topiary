@@ -21,7 +21,10 @@ import re
 from typing import Any
 
 from mhctools.cli import add_mhc_args, predictors_from_args
-from varcode.cli import add_variant_args, variant_collection_from_args
+from varcode import DEFAULT_GERMLINE_OVERLAP
+from varcode.cli import add_variant_args, collection_raise_on_error_from_args, variant_collection_from_args
+
+from ..defaults import DEFAULT_CLASS1_EPITOPE_LENGTHS
 
 from .. import __version__
 from .cached_predictor import (
@@ -817,7 +820,7 @@ def _validate_variant_context_args(args):
     if not getattr(args, "germline_vcf", None):
         if getattr(args, "germline_window_bp", None) is not None:
             raise CommandLineError("--germline-window-bp requires --germline-vcf.")
-        if getattr(args, "germline_overlap", "keep") != "keep":
+        if getattr(args, "germline_overlap", DEFAULT_GERMLINE_OVERLAP) != DEFAULT_GERMLINE_OVERLAP:
             raise CommandLineError("--germline-overlap requires --germline-vcf.")
     phase_sample = getattr(args, "phase_sample", None)
     phase_vcf = getattr(args, "phase_vcf", None)
@@ -860,7 +863,7 @@ def _peptide_lengths_for_models(models):
         vals = getattr(model, "default_peptide_lengths", None)
         if vals:
             lengths.update(int(x) for x in vals)
-    return tuple(sorted(lengths)) if lengths else (8, 9, 10, 11, 12)
+    return tuple(sorted(lengths)) if lengths else DEFAULT_CLASS1_EPITOPE_LENGTHS
 
 
 def _build_self_proteome(args, models, genomes):
@@ -1212,6 +1215,7 @@ def predict_epitopes_from_args(args):
 
     has_mhc_source = cached_predictor_in_use(args) or bool(getattr(args, "mhc_predictor", None))
     predictor = None
+    raise_on_error = False if args.skip_variant_errors else collection_raise_on_error_from_args(args)
     if has_mhc_source:
         if cached_predictor_in_use(args):
             models = cached_predictor_from_args(args)
@@ -1219,9 +1223,6 @@ def predict_epitopes_from_args(args):
             _validate_predictor_alleles(args)
             models = predictors_from_args(args)
 
-        skip_errors = bool(
-            args.skip_variant_errors or getattr(args, "skip_errors", False)
-        )
         self_proteome = _build_self_proteome(args, models, genomes)
         predictor = resolve_runtime_symbol("TopiaryPredictor")(
             models=models,
@@ -1230,7 +1231,7 @@ def predict_epitopes_from_args(args):
             sort_by=sort_by,
             sort_direction=sort_direction,
             only_novel_epitopes=args.only_novel_epitopes,
-            raise_on_error=not skip_errors,
+            raise_on_error=raise_on_error,
             protein_x_policy=getattr(args, "protein_x_policy", "skip"),
             self_proteome=self_proteome,
             predict_self_nearest=getattr(args, "predict_self_nearest", False),
@@ -1285,7 +1286,7 @@ def predict_epitopes_from_args(args):
             sort_direction=sort_direction,
             variants=variants,
             protein_change_effects=protein_change_effects,
-            variant_ctx=variant_ctx,
+            variant_ctx={**variant_ctx, "raise_on_error": raise_on_error},
             direct_input=direct_input,
             is_peptides=is_peptides,
         )

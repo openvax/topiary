@@ -59,6 +59,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, 
 import numpy as np
 import pandas as pd
 
+from .defaults import DEFAULT_CLASS1_EPITOPE_LENGTHS
 from .inputs import iter_fasta_records
 
 from .amino_acids import (
@@ -528,7 +529,7 @@ class SelfProteome:
         cls,
         peptides_by_source: Dict[str, str],
         *,
-        peptide_lengths: Iterable[int] = (8, 9, 10, 11, 12),
+        peptide_lengths: Iterable[int] = DEFAULT_CLASS1_EPITOPE_LENGTHS,
         species: str = "synthetic",
         release: Optional[str] = None,
         include_label: str = "all",
@@ -564,7 +565,7 @@ class SelfProteome:
         cls,
         path,
         *,
-        peptide_lengths: Iterable[int] = (8, 9, 10, 11, 12),
+        peptide_lengths: Iterable[int] = DEFAULT_CLASS1_EPITOPE_LENGTHS,
         species: str = "fasta",
         release: Optional[str] = None,
         include: Union[str, Callable] = "all",
@@ -605,7 +606,7 @@ class SelfProteome:
         species: str = "human",
         release: Optional[int] = None,
         *,
-        peptide_lengths: Iterable[int] = (8, 9, 10, 11, 12),
+        peptide_lengths: Iterable[int] = DEFAULT_CLASS1_EPITOPE_LENGTHS,
         include: Union[str, Callable] = "non_cta",
         cta_source=None,
         cta_group: str = "CTA",
@@ -697,7 +698,7 @@ class SelfProteome:
         cls,
         bundle=None,
         *,
-        peptide_lengths: Iterable[int] = (8, 9, 10, 11, 12),
+        peptide_lengths: Iterable[int] = DEFAULT_CLASS1_EPITOPE_LENGTHS,
         include: str = "all",
         expected_id: Optional[str] = None,
         require_current: bool = True,

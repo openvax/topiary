@@ -12,6 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from varcode import DEFAULT_ONLY_PASSING
+
 from .protein_fragment import format_variant_label, variant_coordinate_annotations
 from .serialization import normalize_python_types
 
@@ -188,7 +190,7 @@ class VariantReport:
             self.retain_source_records(vcf=[vcf_path])
         return variants
 
-    def retain_source_records(self, *, vcf=(), maf=(), genome=None, only_passing=True, phase_sample=None):
+    def retain_source_records(self, *, vcf=(), maf=(), genome=None, only_passing=DEFAULT_ONLY_PASSING, phase_sample=None):
         """Expand the CLI's union back to the contributing source records.
 
         Parameters
