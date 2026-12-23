@@ -6,7 +6,7 @@ from argparse import Action
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from isovar.cli import add_reconstruction_args, reconstruction_kwargs_from_args
+from isovar.cli import add_nc_orf_catalog_arg, add_reconstruction_args, reconstruction_kwargs_from_args
 
 from ..defaults import DEFAULT_MIN_RNA_ALT_READS, DEFAULT_REFERENCE_FALLBACK
 from . import add_reference_fallback_args
@@ -65,11 +65,10 @@ def add_target_space_args(arg_parser):
         choices=("variant", "ncorf", "sv", "fusion", "viral", "antigen_isoform"),
         help="Subset of Isovar candidate kinds to retain from --input-isovar.",
     )
-    group.add_argument(
-        "--nc-orf-catalog",
-        default=None,
-        help="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
-             "Isovar annotation, pass bundled to emit candidates or none to disable.",
+    add_nc_orf_catalog_arg(
+        group, default=None,
+        help_text="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
+                  "Isovar annotation, pass bundled to emit candidates or none to disable.",
     )
     group.add_argument(
         "--sample-name",
