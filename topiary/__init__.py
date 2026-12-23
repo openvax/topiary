@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.29.2"
+__version__ = "6.29.3"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -263,7 +263,10 @@ if TYPE_CHECKING:
         validate_protein_predictions as validate_protein_predictions,
         annotate_protein_prediction_context as annotate_protein_prediction_context,
     )
-    from .normal_dna import compare_normal_dna as compare_normal_dna
+    from .normal_dna import (
+        compare_normal_dna as compare_normal_dna,
+        load_normal_dna_calls as load_normal_dna_calls,
+    )
     from .variant_report import (
         VariantReport as VariantReport,
         variant_call_record as variant_call_record,
@@ -313,6 +316,8 @@ if TYPE_CHECKING:
         format_variant_label as format_variant_label,
         fragments_for_sample as fragments_for_sample,
         fragments_from_dataframe as fragments_from_dataframe,
+        junction_interval as junction_interval,
+        target_window as target_window,
         make_fragment_id as make_fragment_id,
         require_sample_name as require_sample_name,
         unique_fragments as unique_fragments,
@@ -653,6 +658,8 @@ LAZY_EXPORTS = {
     'protein_subsequences_around_mutations': ('.sequence_helpers', 'protein_subsequences_around_mutations'),
     'ProteinFragment': ('.protein_fragment', 'ProteinFragment'),
     'format_variant_label': ('.protein_fragment', 'format_variant_label'),
+    'junction_interval': ('.protein_fragment', 'junction_interval'),
+    'target_window': ('.protein_fragment', 'target_window'),
     'make_fragment_id': ('.protein_fragment', 'make_fragment_id'),
     'variant_coordinate_annotations': ('.protein_fragment', 'variant_coordinate_annotations'),
     'unique_fragments': ('.protein_fragment', 'unique_fragments'),
@@ -668,6 +675,7 @@ LAZY_EXPORTS = {
     'reconstruct_isovar_fragments': ('.io_isovar', 'reconstruct_isovar_fragments'),
     'ISOVAR_KIND_TO_SOURCE_TYPE': ('.io_isovar', 'ISOVAR_KIND_TO_SOURCE_TYPE'),
     'compare_normal_dna': ('.normal_dna', 'compare_normal_dna'),
+    'load_normal_dna_calls': ('.normal_dna', 'load_normal_dna_calls'),
     'VariantReport': ('.variant_report', 'VariantReport'),
     'variant_call_record': ('.variant_report', 'variant_call_record'),
     'describe_isovar_result': ('.io_isovar', 'describe_isovar_result'),

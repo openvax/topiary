@@ -330,7 +330,18 @@ Reader frames preserve recoverable target geometry through
   kept as `reported_wt_peptide`), and explicit `reference_sequence` /
   `germline_sequence` columns are preserved.
 
-The producer computes `target_intervals`; Topiary never interprets. Meaning varies by source type:
+[Varcode](https://github.com/openvax/varcode) predicts protein consequences
+for a transcript path. [Isovar](https://github.com/openvax/isovar) reports which
+parts of a path have RNA support. Topiary uses the supplied locations to test
+peptide overlap. [Vaxrank](https://github.com/openvax/vaxrank) applies the
+evidence requirements for antigen selection. Overlap alone cannot establish
+tumor specificity.
+
+For a clean boundary at `k`, a peptide must satisfy `start < k < end` in
+zero-based coordinates. The same rule applies to a deletion, skipped exon or
+fusion joining intact codons. A split codon occupies one residue. Keep
+separated changes as separate intervals so the intervening residues remain
+outside the target.
 
 | source_type | `target_intervals` |
 |---|---|
@@ -338,7 +349,7 @@ The producer computes `target_intervals`; Topiary never interprets. Meaning vari
 | `variant:indel` (in-frame insertion) at k, length L | `[(k, k+L)]` |
 | `variant:indel` (in-frame deletion) at k | `[(k, k)]` — the junction where formerly-distant residues now sit together |
 | `variant:frameshift` at k | `[(k, len(sequence))]` — everything downstream is novel (sequence should be truncated at the new stop) |
-| `sv:fusion` (in-frame, coding-coding) with junction at k | `[(k-1, k+1)]` — junction residues only; internal partner residues are self |
+| `sv:fusion` (in-frame, coding-coding) with junction at k | `[(k, k)]` for a clean join, `[(k, k+1)]` for a split codon |
 | `sv:fusion` onto non-coding partner with junction at k | `[(k, len(sequence))]` — readthrough translation is all novel |
 | `sv:tandem_duplication` with breakpoints at k1, k2 | `[(k1, k1+1), (k2, k2+1)]` — breakpoints only; duplicated bulk is self |
 | `sv:inversion` within coding region [a, b] | `[(a, b)]` — reversed translation is entirely novel |
@@ -348,6 +359,48 @@ The producer computes `target_intervals`; Topiary never interprets. Meaning vari
 | `viral`, `allergen` | Immunodominant / IgE-reactive hotspots if known; `None` otherwise |
 
 `None` means unspecified — downstream tools decide whether to treat as "whole sequence." Empty list `[]` explicitly means "nothing targetable."
+
+### Read and crop fusion translations
+
+`fragments_from_fusions` accepts a caller file, DataFrame, single mapping,
+iterable of mappings or Isovar candidate set. For
+[STAR-Fusion](https://github.com/STAR-Fusion/STAR-Fusion/wiki), use the
+coding-effect table with `FUSION_TRANSL` and a valid `CDS_LEFT_RANGE` or
+junction marker. For [Arriba](https://github.com/suhrig/arriba/wiki/05-Output-files),
+a single pipe marks the join. Each `?` occupies one amino-acid position
+and becomes `X`. Multiple delimiters and unsupported characters raise an
+error. A translation without a location cannot establish a junction.
+A valid header with no calls returns an empty list. The reader logs the
+number of untranslated rows skipped.
+
+```python
+from topiary import fragments_from_fusions
+
+fragment, = fragments_from_fusions(
+    dict(gene1="EIF3K", gene2="CYP39A1", peptide_sequence="KLAEMLGDLS|aGLKTRVFL"),
+    padding_around_junction=2,
+)
+assert fragment.sequence == "LSAGL"
+assert fragment.target_intervals == [(2, 3)]
+assert fragment.annotations["source_sequence_offset"] == 8
+```
+
+`ProteinFragment.window_around_targets(padding)` shifts the intervals and
+slices aligned comparators with the sequence. When it crops, the annotations
+retain the source fragment ID, source sequence length and zero-based offset.
+The input itself can be partial. With zero padding a clean join alone has
+no residues, so the reader omits the empty window.
+
+`min_supporting_reads` and `--min-fusion-reads` use the reported fragment
+count when available, including zero. Otherwise they use reads. Missing
+support fails a requested threshold. Table counts measure support for the
+fusion call (`rna_support_scope="fusion_call"`). Using those counts for a
+particular translation is an approximation, marked in `field_provenance`.
+Isovar supplies its own evidence scope. Caller confidence and frame filters
+require the corresponding classifications. The table reader keeps a row's
+`sample_name` or `sample_id`. Distinct callers, breakpoints
+and transcript pairs retain separate IDs. Identical observations coalesce
+and conflicting measurements for the same observation raise an error.
 
 ## Reference vs germline
 

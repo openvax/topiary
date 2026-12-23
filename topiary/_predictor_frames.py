@@ -23,6 +23,7 @@ from .evidence import VARCODE_TRANSLATION
 from .protein_fragment import (
     ProteinFragment,
     format_variant_label,
+    target_window,
     variant_coordinate_annotations,
 )
 from .ranking import ALLELE_SET_COLUMN, format_allele_set, is_stated, kind_value
@@ -99,40 +100,6 @@ def _clip_aligned_window(
         return subseq[:stop] or None
     return subseq
 
-
-def _effect_target_intervals(
-    effect,
-    seq_start: int,
-    seq_end: int,
-) -> list[tuple[int, int]] | None:
-    """Rebase varcode's disjoint ``altered_protein_intervals`` into ``[seq_start, seq_end]``.
-
-    Returns ``None`` when the effect reports at most one altered span (or does
-    not implement ``altered_protein_intervals``), letting
-    :meth:`ProteinFragment.from_variant` use the standard single-span interval.
-    """
-    raw = getattr(effect, "altered_protein_intervals", None)
-    if not isinstance(raw, (tuple, list)) or len(raw) < 2:
-        return None
-    rebased: list[tuple[int, int]] = []
-    for item in raw:
-        if (
-            not isinstance(item, tuple)
-            or len(item) != 2
-            or item[0] is None
-            or item[1] is None
-        ):
-            return None
-        start, end = int(item[0]), int(item[1])
-        if start == end:
-            if seq_start <= start <= seq_end:
-                rebased.append((start - seq_start, start - seq_start))
-        else:
-            clipped_start = max(seq_start, start)
-            clipped_end = min(seq_end, end)
-            if clipped_start < clipped_end:
-                rebased.append((clipped_start - seq_start, clipped_end - seq_start))
-    return rebased or None
 
 #: mhctools' own row vocabulary, so an empty result still has the
 #: right shape without topiary restating the columns.
@@ -380,9 +347,10 @@ def fragment_from_effect(
     # peptide offsets to absolute protein coordinates with them.
     window_start = min(mut_start, first_stop)
     window_end = min(mut_end, first_stop)
-    seq_start = max(0, window_start - padding_around_mutation)
-    seq_end = max(
-        seq_start, min(first_stop, window_end + padding_around_mutation)
+    spans = getattr(effect, "altered_protein_intervals", None) or [interval]
+    seq_start, seq_end, target_intervals = target_window(
+        first_stop, [(min(a, first_stop), min(b, first_stop)) for a, b in spans],
+        padding_around_mutation,
     )
     subsequence = protein_seq[seq_start:seq_end]
     if not subsequence:
@@ -417,7 +385,6 @@ def fragment_from_effect(
         else ()
     )
     is_joint_haplotype = bool(phased_variants)
-    target_intervals = _effect_target_intervals(effect, seq_start, seq_end)
 
     variant_label: str | None
     if is_joint_haplotype:
