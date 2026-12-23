@@ -393,7 +393,10 @@ no residues, so the reader omits the empty window.
 
 `min_supporting_reads` and `--min-fusion-reads` use the reported fragment
 count when available, including zero. Otherwise they use reads. Missing
-support fails a requested threshold. Caller confidence and frame filters
+support fails a requested threshold. Table counts measure support for the
+fusion call (`rna_support_scope="fusion_call"`). Using those counts for a
+particular translation is an approximation, marked in `field_provenance`.
+Isovar supplies its own evidence scope. Caller confidence and frame filters
 require the corresponding classifications. The table reader keeps a row's
 `sample_name` or `sample_id`. Distinct callers, breakpoints
 and transcript pairs retain separate IDs. Identical observations coalesce

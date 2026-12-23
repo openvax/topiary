@@ -16,7 +16,7 @@ import pandas as pd
 from .amino_acids import ENCODED_AMINO_ACIDS
 from .evidence import FUSION_CALLER, RNA_ALIGNMENT
 from .protein_fragment import (
-    MEASURED, ProteinFragment, fragments_for_sample, junction_interval, make_fragment_id,
+    APPROXIMATED, MEASURED, ProteinFragment, fragments_for_sample, junction_interval, make_fragment_id,
     require_sample_name, unique_fragments,
 )
 
@@ -328,10 +328,16 @@ def _row_to_fusion_fragment(row: Mapping, fmt: str) -> ProteinFragment | None:
     effect_label = f"{fusion_name} ({reading_frame})" if reading_frame else fusion_name
 
     counts: dict[str, Any] = {}
+    provenance = {}
     for unit, value in (("reads", junction_reads), ("fragments", total)):
         if value is not None:
-            counts[f"n_rna_alt_{unit}"] = value
-            counts[f"n_rna_alt_{unit}_supporting_protein_sequence"] = value
+            # A caller counts support for the fusion. Its use as support
+            # for a particular translation is an approximation.
+            observed = f"n_rna_alt_{unit}"
+            projected = f"{observed}_supporting_protein_sequence"
+            counts[observed] = counts[projected] = value
+            provenance[observed] = MEASURED
+            provenance[projected] = APPROXIMATED
 
     annotations = {
         "sequence_source": FUSION_CALLER,
@@ -351,6 +357,11 @@ def _row_to_fusion_fragment(row: Mapping, fmt: str) -> ProteinFragment | None:
     }
     if counts:
         annotations["rna_evidence_method"] = RNA_ALIGNMENT
+        annotations["rna_support_scope"] = "fusion_call"
+    if fmt == "star_fusion":
+        annotations["fusion_spanning_fragments"] = additional
+    elif fmt == "arriba":
+        annotations["fusion_discordant_mates"] = additional
 
     return ProteinFragment(
         fragment_id=make_fragment_id(
@@ -367,7 +378,7 @@ def _row_to_fusion_fragment(row: Mapping, fmt: str) -> ProteinFragment | None:
         gene=fusion_name,
         gene_id=gene_id1 or gene_id2,
         transcript_id=tx1 or tx2,
-        field_provenance={key: MEASURED for key in counts},
+        field_provenance=provenance,
         annotations={k: v for k, v in annotations.items() if v is not None},
         **counts,
     )
@@ -484,7 +495,7 @@ def fragments_from_fusions(
                 raise ValueError(f"Excluding frameshifts requires a reading frame for {fragment.fragment_id}")
             if fragment.effect_type == "FrameshiftFusion":
                 continue
-        support = fragment.n_rna_supporting_protein_sequence
+        support = fragment.n_rna_supporting_protein_sequence if fmt == "isovar" else fragment.n_rna_alt
         if min_supporting_reads is not None and (support is None or support < min_supporting_reads):
             continue
         if padding_around_junction is not None:

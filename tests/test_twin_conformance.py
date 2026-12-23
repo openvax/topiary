@@ -32,7 +32,7 @@ def fusion_set(intervals):
         nucleotide_sequence="AAACTGGCCGAAATGCTGGGCGATCTGAGCGCCGGCCTGAAAACCCGCGTGTTTCTGTAA",
         target_intervals=intervals, ends_with_stop_codon=True,
         starts_at_reference_start=False, completeness="partial", partial=True, ambiguous=False,
-        rna_support=isovar.RNASupport(reads=2, fragments=1),
+        rna_support=isovar.RNASupport(reads=2, fragments=1, scope="junction"),
         gene_names=("EIF3K", "CYP39A1"), origin={"fusion_id": "EIF3K--CYP39A1"},
         reference_protein=SEQUENCE, counterfactual_protein=SEQUENCE,
     )
@@ -97,6 +97,12 @@ def test_table_representation_keeps_identity_geometry_and_support(row, fmt, tmp_
             f, = fragments_from_fusions(source, format=override)
             assert f.target_intervals == [(10, 10)]
             assert f.n_rna_alt_reads == (2 if fmt == "generic" else 8)
+            assert f.annotations["rna_support_scope"] == "fusion_call"
+            assert f.provenance_of("n_rna_alt_reads_supporting_protein_sequence") == "approximated"
+            if fmt == "star_fusion":
+                assert f.annotations["fusion_spanning_fragments"] == 4
+            if fmt == "arriba":
+                assert f.annotations["fusion_discordant_mates"] == 4
             assert f.n_rna_alt_fragments == (None if fmt == "generic" else 12)
             assert f.to_dict() == fragments_from_fusions(row, format=fmt)[0].to_dict()
     for source in representations(row, tmp_path):
@@ -183,6 +189,8 @@ def test_isovar_support_and_padding_survive_all_routes(tmp_path):
         assert f.annotations["source_sequence_length"] == len(SEQUENCE)
         assert f.annotations["source_fragment_id"] == full.fragment_id
         assert f.annotations["isovar_partial"]
+        assert f.annotations["rna_support_scope"] == "junction"
+        assert f.provenance_of("n_rna_alt_reads_supporting_protein_sequence") == "measured"
         assert f.annotations["isovar_origin"] == full.annotations["isovar_origin"]
         assert f.field_provenance == full.field_provenance
         for options in (dict(min_confidence="high"), dict(include_frameshifts=False)):
