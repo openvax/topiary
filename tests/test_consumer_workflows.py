@@ -5061,6 +5061,49 @@ def test_self_reference_keeps_sequences_with_repeated_fasta_ids(tmp_path):
     assert result.self_nearest_gene_id.eq("shared").all()
 
 
+@pytest.mark.parametrize("policy", [[], ["--skip-errors"], ["--skip-variant-errors"]])
+@pytest.mark.parametrize("variant,reason", [
+    (["7", "140453136", "C", "T"], "Reference allele mismatch"),
+    (["99", "100", "A", "G"], "Invalid contig"),
+])
+def test_dna_exports_preserve_annotation_failures(tmp_path, policy, variant, reason):
+    """Changing output files must never change which annotation errors propagate (#807)."""
+    import json
+    from varcode import ReferenceMismatchError
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+
+    parser = create_arg_parser()
+    base = ["--genome", "GRCh37:75", "--variant", *variant, *policy]
+    predictor = ["--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-peptide-lengths", "8"]
+    reports = []
+    for mode in ("prediction", "report", "fragments", "both", "fragments-only"):
+        options = [] if mode == "fragments-only" else predictor.copy()
+        report = tmp_path / f"{mode}.variants.tsv"
+        if mode in ("report", "both"):
+            options.extend(["--output-variants", str(report)])
+        if mode in ("fragments", "both", "fragments-only"):
+            options.extend(["--output-fragments", str(tmp_path / f"{mode}.fragments.tsv")])
+        args = parser.parse_args(base + options)
+        if reason == "Reference allele mismatch" and not policy:
+            with pytest.raises(ReferenceMismatchError, match=reason):
+                predict_epitopes_from_args(args)
+            continue
+        if reason == "Invalid contig":
+            with pytest.warns(UserWarning, match="contigs absent from the annotation"):
+                result = predict_epitopes_from_args(args)
+        else:
+            result = predict_epitopes_from_args(args)
+        assert len(result) == 0
+        if mode in ("report", "both"):
+            row, = pd.read_csv(report, sep="\t").to_dict("records")
+            reports.append((json.loads(row["dna_effects"]), json.loads(row["dna_reasons"])))
+    if reports:
+        assert reports[0] == reports[1]
+        counts, reasons = reports[0]
+        assert counts["Failure"] >= 1
+        assert any(reason in message for message in reasons)
+
+
 @pytest.mark.parametrize("position,ref,alt,preferred", [
     (117171168, "G", "T", "Substitution"),
     (117171171, "A", "C", "Intronic"),

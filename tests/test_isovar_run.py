@@ -602,23 +602,12 @@ def test_cli_reuses_isovar_options_with_explicit_zero_and_false(isovar):
     assert call["nc_orf_catalog"] is False
 
 
-@pytest.mark.parametrize("skip", [False, True])
-def test_fragment_export_preserves_varcode_error_policy(monkeypatch, tmp_path, skip):
-    import varcode
-    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+def test_reference_fallback_applies_the_same_error_policy_as_dna(monkeypatch):
+    from varcode import ReferenceMismatchError, Variant
 
-    calls = []
-
-    def record(variants, **kwargs):
-        calls.append(kwargs.get("raise_on_error", varcode.DEFAULT_RAISE_ON_ERROR))
-        return []
-
-    monkeypatch.setattr("topiary.io_isovar._effects_for", record)
-    variants = varcode.VariantCollection([varcode.Variant("1", 10, "A", "G", normalize_contig_names=False)])
-    monkeypatch.setattr("topiary.cli.args.variant_collection_from_args", lambda *a, **kw: variants)
-    args = create_arg_parser().parse_args([
-        "--vcf", "unused.vcf", "--output-fragments", str(tmp_path / "fragments.tsv"),
-        *(["--skip-errors"] if skip else []),
-    ])
-    predict_epitopes_from_args(args)
-    assert calls == [False if skip else varcode.DEFAULT_RAISE_ON_ERROR]
+    bad = Variant("7", 140453136, "C", "T", genome=75)
+    _fake(monkeypatch, [_Result(variant=bad, supported=False)])
+    for options in ({}, {"alignment_file": object(), "reference_fallback": "always"}):
+        with pytest.raises(ReferenceMismatchError, match="Reference allele mismatch"):
+            fragments_from_variants([bad], **options)
+        assert fragments_from_variants([bad], raise_on_error=False, **options) == []
