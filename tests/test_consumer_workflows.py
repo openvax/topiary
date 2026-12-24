@@ -3707,7 +3707,7 @@ def test_same_peptide_different_rna_observations_survive_prediction_and_filterin
 
 def test_a_cache_never_lends_its_sample_to_an_unlabelled_fragment():
     """A cache built from labelled output carries that run's sample_name."""
-    from mhctools import RandomBindingPredictor
+    from mhctools import RandomBindingPredictor, __version__ as mhctools_version
     from topiary import CachedPredictor, ProteinFragment, TopiaryPredictor, fragments_for_sample
 
     fragment = ProteinFragment(fragment_id="candidate", sequence="SIINFEKLL")
@@ -3715,7 +3715,7 @@ def test_a_cache_never_lends_its_sample_to_an_unlabelled_fragment():
         alleles=["HLA-A*01:01"], default_peptide_lengths=[9]), only_novel_epitopes=False
     ).predict_from_fragments(fragments_for_sample([fragment], "T1"))
     cached = TopiaryPredictor(models=CachedPredictor.from_dataframe(
-        labelled, predictor_version="random"), only_novel_epitopes=False)
+        labelled, predictor_version=mhctools_version), only_novel_epitopes=False)
 
     assert set(cached.predict_from_fragments([fragment])["sample_name"]) == {""}
     assert set(cached.predict_from_fragments(fragments_for_sample([fragment], "T2"))["sample_name"]) == {"T2"}
