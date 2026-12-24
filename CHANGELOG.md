@@ -3,6 +3,7 @@
 ## 6.30.0
 
 - Inherit Isovar’s default RNA reconstruction context independently of MHC peptide lengths. Expose shared DNA fallback settings for downstream callers.
+- Honor the same Varcode error policy with or without fragment and variant exports, including RNA fallback to reference isoforms (#807).
 
 ## 6.29.3
 

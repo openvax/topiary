@@ -13,7 +13,6 @@
 """Command-line interface package for Topiary."""
 
 
-
 def add_reference_fallback_args(group, *, allow_dna_only=False):
     """Share RNA fallback options while keeping omission distinct for validation."""
     from ..defaults import DEFAULT_MIN_RNA_ALT_READS, DEFAULT_REFERENCE_FALLBACK, REFERENCE_FALLBACK_MODES

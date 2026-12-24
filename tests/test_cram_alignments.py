@@ -315,7 +315,9 @@ def test_cli_normal_cram_uses_its_own_reference_and_preserves_tumor(tmp_path, mo
     ]) == 0
     fragment, = read_fragments(fragments)
     frame = read_tsv(table).df
-    assert len(frame) == 9
+    # The observed sequence spans 39 residues. Nine of its 31 windows cover E20K.
+    assert sorted(frame.peptide_offset) == list(range(31))
+    assert sorted(frame.loc[frame.contains_mutant_residues, "peptide_offset"]) == list(range(11, 20))
     assert frame.n_rna_alt_reads.eq(12).all()
     for name, value in dict(normal_rna_source=control.name, normal_rna_status="alt_observed",
                             num_normal_alt_reads=12, num_normal_ref_reads=0, num_normal_other_reads=0).items():

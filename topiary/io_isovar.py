@@ -5,8 +5,8 @@ translating one from the reference, and counts the reads that support it.
 That makes it the only source topiary reads that can populate the read
 counts natively — everything else derives or approximates them.
 
-Isovar is installed with Topiary. It is imported only when assembling RNA
-fragments, keeping report reading and other inputs quick to start.
+Isovar supplies the reconstruction defaults and CLI options. Its RNA
+engine loads when a run needs it.
 """
 
 from __future__ import annotations

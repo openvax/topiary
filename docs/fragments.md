@@ -158,7 +158,7 @@ multi-reading-frame output on RNA-backed runs and avoids missing alternate
 splice isoforms or dual-frame proteins (such as *ADAR* or *CDKN2A*) when RNA
 reads are unavailable.
 
-isovar is needed **only** when `alignment_file` is given. When `library_counts`
+When `library_counts`
 (such as `isovar.LibraryCounts.from_flagstat(...)`, Isovar >= 2.7) is passed to
 `fragments_from_variants()` or `reconstruct_isovar_fragments()`, or carried in an
 `RNACandidateSet`, emitted RNA fragments also carry whole-library RPM/FPM rates
@@ -167,9 +167,8 @@ isovar is needed **only** when `alignment_file` is given. When `library_counts`
 `N_aligned`) alongside `rna_library_*` denominator provenance annotations.
 `fragments_from_effects`
 is the reference arm on its own, public because a caller with variants and no
-alignment file wants exactly that. Reference-only and configuration tests run
-without Isovar; marked integration tests exercise real RNA reconstruction with
-both the minimum supported and latest Isovar releases.
+alignment file wants exactly that. Integration tests exercise RNA reconstruction with the minimum supported
+and latest Isovar releases.
 
 ## Every source reaches a fragment
 
@@ -203,12 +202,11 @@ or not it can populate them.
 
 ### RNA assembly with Isovar
 
-Isovar is installed with Topiary and imported when `fragments_from_variants`
-receives an `alignment_file`. `fragment_from_isovar_result` reads an
-already-built result by attribute. Lazy imports keep other input paths quick
-to start; they do not require a separate installation choice.
+Topiary uses Isovar’s argument definitions to build its CLI. The RNA engine
+loads when reconstruction starts. `fragment_from_isovar_result` reads a result
+that Isovar has already produced.
 
-isovar is also the only source that *counts* the reads supporting an assembled
+Isovar is the only source that *counts* the reads supporting an assembled
 sequence. Everything else derives them or counts something adjacent, which is
 what the derivation names record.
 
