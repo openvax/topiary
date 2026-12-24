@@ -1,0 +1,408 @@
+# Copyright (c) 2016. Mount Sinai School of Medicine
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Class I processing recipes adapted from MHCTools 4.41.0."""
+
+from collections.abc import Mapping
+from dataclasses import replace
+from importlib.resources import files
+import json
+import math
+from numbers import Real
+from typing import Any
+
+from mhctools import DeepTAP, ERAMER, Kind, MHCflurry_Processing, PeptideResult, Prediction, expand_tap_precursors
+from mhctools.base_predictor import BasePredictor
+from mhctools.pred import aligned_peptide_results
+
+from .defaults import DEFAULT_CLASS1_EPITOPE_LENGTHS
+from .protein_inputs import predict_precursor_evidence
+
+
+CALIBRATION_RESOURCE_FILENAME = "class1_processing_calibration.json"
+
+CLASS1_PROCESSING_MODES = ("default", "mechanistic")
+
+DEFAULT_CLASS1_PROCESSING_WEIGHTS: dict[str, float] = {
+    "mhcflurry_processing": 0.6,
+    "deeptap": 0.4,
+}
+
+MECHANISTIC_CLASS1_PROCESSING_WEIGHTS: dict[str, float] = {
+    "pepsickle": 0.5,
+    "deeptap": 0.5,
+}
+
+_SUPPORTED_WEIGHT_COMPONENTS = frozenset((
+    "mhcflurry_processing",
+    "deeptap",
+    "pepsickle",
+))
+
+
+def load_processing_calibration() -> dict[str, Any]:
+    """Read the fixed human-proteome calibration used by Class1Processing.
+
+    Returns
+    -------
+    dict
+        Reference provenance, component means, SDs and empirical quantiles.
+    """
+    return json.loads(files("topiary").joinpath(CALIBRATION_RESOURCE_FILENAME).read_text(encoding="utf-8"))
+
+
+def standardize_processing_score(
+        score: float,
+        reference_key: str,
+        calibration: Mapping[str, Any] | None = None) -> float:
+    """Convert a raw component score into a fixed human-proteome z-score.
+
+    Parameters
+    ----------
+    score : float
+        Raw finite prediction score from one processing component.
+    reference_key : str
+        Component key in ``class1_processing_calibration.json`` (for example
+        ``"mhcflurry_processing_with_flanks"``, ``"deeptap_cla_max_k0_4"``, or
+        ``"pepsickle_human_cterm"``).
+    calibration : mapping, optional
+        Calibration dictionary; defaults to :func:`load_processing_calibration`.
+
+    Returns
+    -------
+    float
+        Standardized score ``(score - mean_ref) / std_ref``.
+    """
+    cal = load_processing_calibration() if calibration is None else calibration
+    components = cal["components"]
+    if reference_key not in components:
+        raise KeyError(
+            "Unknown processing calibration component %r; choose from %s"
+            % (reference_key, sorted(components)))
+    stats = components[reference_key]
+    mean = float(stats["mean"])
+    std = float(stats["std"])
+    if not math.isfinite(float(score)) or not math.isfinite(mean):
+        raise ValueError("Processing score and reference mean must be finite")
+    if not math.isfinite(std) or std <= 0.0:
+        raise ValueError(
+            "Invalid non-positive reference std for %r: %r"
+            % (reference_key, std))
+    return (float(score) - mean) / std
+
+
+def processing_score_from_z(z_score: float) -> float:
+    """Map a standardized processing score to the unit interval.
+
+    Parameters
+    ----------
+    z_score : float
+        Weighted sum of standardized processing features.
+
+    Returns
+    -------
+    float
+        Sigmoid score for ranking.
+    """
+    clamped = max(-30.0, min(30.0, float(z_score)))
+    return 1.0 / (1.0 + math.exp(-clamped))
+
+
+def processing_percentile_rank(
+        score: float,
+        reference_key: str,
+        calibration: Mapping[str, Any] | None = None) -> float:
+    """Estimate a component's empirical human-proteome percentile rank.
+
+    Parameters
+    ----------
+    score : float
+        Raw component score.
+    reference_key : str
+        Name of the component reference distribution.
+    calibration : mapping, optional
+        Defaults to the fixed processing calibration.
+
+    Returns
+    -------
+    float
+        Rank from zero to 100. Lower is better.
+    """
+    cal = load_processing_calibration() if calibration is None else calibration
+    components = cal["components"]
+    if reference_key not in components:
+        raise KeyError(
+            "Unknown processing calibration component %r; choose from %s"
+            % (reference_key, sorted(components)))
+    quantiles = components[reference_key].get("quantiles_0_to_100")
+    if not quantiles or len(quantiles) != 101:
+        z = standardize_processing_score(score, reference_key, cal)
+        return 100.0 * 0.5 * math.erfc(z / math.sqrt(2.0))
+
+    val = float(score)
+    if val <= quantiles[0]:
+        return 100.0
+    if val >= quantiles[-1]:
+        return 0.0
+    # Find upper/lower bracket in monotonic 101-point CDF (indices 0..100).
+    lo, hi = 0, 100
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if quantiles[mid] <= val:
+            lo = mid
+        else:
+            hi = mid
+    q_lo, q_hi = float(quantiles[lo]), float(quantiles[hi])
+    if q_hi <= q_lo:
+        cdf_pct = float(hi)
+    else:
+        frac = (val - q_lo) / (q_hi - q_lo)
+        cdf_pct = lo + frac
+    return max(0.0, min(100.0, 100.0 - cdf_pct))
+
+
+def combine_processing_scores(
+        component_scores: Mapping[str, float],
+        weights: Mapping[str, float],
+        reference_keys: Mapping[str, str],
+        calibration: Mapping[str, Any] | None = None) -> tuple[float, float, float]:
+    """Combine raw component scores via fixed human-proteome z-score weighting.
+
+    Parameters
+    ----------
+    component_scores : mapping of str -> float
+        Observed component scores for one trimmed peptide.
+    weights : mapping of str -> float
+        Non-negative component weights.
+    reference_keys : mapping of str -> str
+        Mapping from component name to its calibration key.
+    calibration : mapping, optional
+        Calibration dictionary; defaults to :func:`load_processing_calibration`.
+
+    Returns
+    -------
+    tuple of (score, z_score, percentile_rank)
+        ``score`` in ``(0, 1)`` (higher = better processing), combined
+        standardized ``z_score``, and estimated ``percentile_rank`` in
+        ``[0, 100]`` (lower = better).
+    """
+    cal = load_processing_calibration() if calibration is None else calibration
+    weights = processing_weights("default", weights)
+    weighted_sum = 0.0
+    weight_total = 0.0
+    for name, weight in weights.items():
+        raw = component_scores.get(name)
+        if raw is None:
+            continue
+        z = standardize_processing_score(float(raw), reference_keys[name], cal)
+        weighted_sum += weight * z
+        weight_total += weight
+    if weight_total <= 0.0:
+        raise ValueError("No finite weighted component scores available to combine")
+    z_combined = weighted_sum / weight_total
+    score = processing_score_from_z(z_combined)
+    pct_rank = 100.0 * 0.5 * math.erfc(z_combined / math.sqrt(2.0))
+    return score, z_combined, max(0.0, min(100.0, pct_rank))
+
+
+def processing_weights(
+        mode: str,
+        weights: Mapping[str, float] | None) -> dict[str, float]:
+    """Normalize nonnegative processing weights, omitting zero weights.
+
+    Parameters
+    ----------
+    mode : {"default", "mechanistic"}
+        Recipe to use when weights are absent.
+    weights : mapping or None
+        Component overrides. At least one weight must be positive.
+
+    Returns
+    -------
+    dict
+        Component weights summing to one.
+    """
+    if mode not in CLASS1_PROCESSING_MODES:
+        raise ValueError(
+            "mode must be one of %s, got %r" % (CLASS1_PROCESSING_MODES, mode))
+    if weights is None:
+        base = (
+            DEFAULT_CLASS1_PROCESSING_WEIGHTS
+            if mode == "default"
+            else MECHANISTIC_CLASS1_PROCESSING_WEIGHTS
+        )
+        return dict(base)
+    if not isinstance(weights, Mapping) or not weights:
+        raise ValueError("weights must be a non-empty mapping of component -> float")
+    unknown = set(weights) - _SUPPORTED_WEIGHT_COMPONENTS
+    if unknown:
+        raise ValueError(
+            "Unsupported component(s) in weights: %s (choose from %s)"
+            % (sorted(unknown), sorted(_SUPPORTED_WEIGHT_COMPONENTS)))
+    cleaned: dict[str, float] = {}
+    for key, val in weights.items():
+        if isinstance(val, bool) or not isinstance(val, Real):
+            raise ValueError(
+                "Weight for %r must be a finite non-negative number, got %r"
+                % (key, val))
+        num = float(val)
+        if not math.isfinite(num) or num < 0.0:
+            raise ValueError(
+                "Weight for %r must be a finite non-negative number, got %r"
+                % (key, val))
+        if num > 0.0:
+            cleaned[key] = num
+    total = sum(cleaned.values())
+    if total <= 0.0:
+        raise ValueError("At least one component weight must be strictly positive")
+    return {k: v / total for k, v in cleaned.items()}
+
+
+class Class1Processing(BasePredictor):
+    """Combine allele-independent class I processing predictions.
+
+    Parameters
+    ----------
+    mode : {"default", "mechanistic"}
+        Use MHCflurry processing and DeepTAP (60/40), or human pepsickle
+        C-terminal cleavage and DeepTAP (50/50).
+    weights : mapping, optional
+        Override the weights with named components. ERAMER is evidence
+        only and is never silently added to the weighted sum.
+    mhcflurry_predictor, deeptap_predictor, pepsickle_predictor, eramer_predictor : optional
+        Configured component instances. Each supplied component is reported,
+        even if it carries no weight. The default TAP classifier uses the
+        maximum over extensions of zero to four residues.
+    include_eramer, include_pepsickle : bool
+        Report additional evidence using the default component models.
+    default_peptide_lengths : sequence of int
+        Protein scan lengths, default 8 through 12.
+    calibration : mapping, optional
+        Fixed component distributions. The input batch never sets the scale.
+    """
+
+    uses_flanking_sequences = True
+    prediction_method_name = "class1_processing"
+
+    def __init__(
+        self, mode="default", weights=None, *, mhcflurry_predictor=None,
+        deeptap_predictor=None, pepsickle_predictor=None, eramer_predictor=None,
+        include_eramer=False, include_pepsickle=False,
+        default_peptide_lengths=DEFAULT_CLASS1_EPITOPE_LENGTHS, calibration=None,
+    ):
+        super().__init__(default_peptide_lengths=default_peptide_lengths)
+        self.mode = mode
+        self.weights = processing_weights(mode, weights)
+        self.calibration = load_processing_calibration() if calibration is None else calibration
+        self.components = {}
+        if "mhcflurry_processing" in self.weights or mhcflurry_predictor is not None:
+            self.components["mhcflurry_processing"] = (Kind.antigen_processing, mhcflurry_predictor)
+        if "deeptap" in self.weights or deeptap_predictor is not None:
+            tap = DeepTAP() if deeptap_predictor is None else deeptap_predictor
+            if isinstance(tap, DeepTAP) and (tap.task_type != "cla" or
+                    (tap.aggregation, tuple(tap.precursor_overhangs)) not in {
+                        ("max", (0, 1, 2, 3, 4)), ("mean", (3, 4)), ("max", (0,)),
+                    }):
+                raise ValueError("Expected a calibrated DeepTAP classifier configuration")
+            self.components["deeptap"] = (Kind.tap_transport, tap)
+        if "pepsickle" in self.weights or include_pepsickle or pepsickle_predictor is not None:
+            if pepsickle_predictor is None:
+                from mhctools import Pepsickle
+                pepsickle_predictor = Pepsickle(model_type="epitope", human_only=True, scoring="cterm")
+            self.components["pepsickle"] = (Kind.proteasome_cleavage, pepsickle_predictor)
+        if include_eramer or eramer_predictor is not None:
+            self.components["eramer"] = (Kind.erap_trimming, ERAMER() if eramer_predictor is None else eramer_predictor)
+
+    def kind_support(self):
+        kinds = dict.fromkeys([Kind.antigen_processing, *(kind for kind, _ in self.components.values())])
+        return {kind: {"mhc_dependence": "none", "mhc_class": "I"} for kind in kinds}
+
+    def protein_flank_lengths(self):
+        from .protein_inputs import protein_scan_flank_lengths
+        # The human pepsickle and MHCflurry processing references use 15 residues on each side.
+        lengths = [protein_scan_flank_lengths(model) or (15, 15) for _, model in self.components.values()]
+        return max(n for n, _ in lengths), max(c for _, c in lengths)
+
+    def protein_input_flank_lengths(self):
+        return self.protein_flank_lengths()
+
+    def predict(self, peptides, n_flanks=None, c_flanks=None):
+        """Score mature epitopes and their processing components.
+
+        Parameters
+        ----------
+        peptides : sequence of str
+            Mature class I epitopes in occurrence order.
+        n_flanks, c_flanks : sequence of str, optional
+            Aligned upstream and downstream context. Omit for unflanked
+            inference. An explicit empty string denotes a known terminus.
+
+        Returns
+        -------
+        list of mhctools.PeptideResult
+            Composite first, followed by the aligned component evidence.
+            Components without a possible precursor have missing scores.
+        """
+        peptides, nf, cf = self._check_flank_inputs(peptides, n_flanks, c_flanks)
+        if not peptides:
+            return []
+        upstream, downstream = nf or [""] * len(peptides), cf or [""] * len(peptides)
+        by_component = {}
+        for name, (kind, model) in self.components.items():
+            if model is None:
+                if name != "mhcflurry_processing":
+                    raise ValueError(f"Missing component predictor for {name}")
+                model = MHCflurry_Processing()
+                self.components[name] = (kind, model)
+            if isinstance(model, (DeepTAP, ERAMER)) and (nf is not None or isinstance(model, ERAMER)):
+                rows = predict_precursor_evidence(model, peptides, upstream, downstream)
+            else:
+                rows = model.predict(peptides, n_flanks=nf, c_flanks=cf)
+            aligned = aligned_peptide_results(peptides, rows, n_flanks=nf, c_flanks=cf)
+            predictions = []
+            for peptide, result in zip(peptides, aligned, strict=True):
+                matches = [p for p in result.preds if p.kind == kind]
+                if len(matches) != 1:
+                    raise ValueError(f"Expected one {name} prediction for {peptide}")
+                predictions.append(matches[0])
+            by_component[name] = predictions
+
+        mf = self.components.get("mhcflurry_processing", (None, None))[1]
+        tap = self.components.get("deeptap", (None, None))[1]
+        pep = self.components.get("pepsickle", (None, None))[1]
+        flanked = (nf is not None or cf is not None) and getattr(mf, "use_flanks", True)
+        references = {
+            "mhcflurry_processing": ("mhcflurry_processing_with_flanks" if flanked
+                                     else "mhcflurry_processing_without_flanks"),
+            "pepsickle": ("pepsickle_human_nterm_cterm" if
+                          getattr(getattr(pep, "scoring", None), "__name__", None) == "score_nterm_cterm"
+                          else "pepsickle_human_cterm"),
+        }
+        extensions = tuple(k for k in getattr(tap, "precursor_overhangs", (0, 1, 2, 3, 4)) if k)
+        results = []
+        for i, (peptide, n, c) in enumerate(zip(peptides, upstream, downstream, strict=True)):
+            references["deeptap"] = "deeptap_cla_k0"
+            if n and extensions and expand_tap_precursors(peptide, n, extensions):
+                references["deeptap"] = ("deeptap_cla_mean_k3_4" if getattr(tap, "aggregation", None) == "mean"
+                                         else "deeptap_cla_max_k0_4")
+            scores = {name: rows[i].score for name, rows in by_component.items() if rows[i].score is not None}
+            score, _, rank = combine_processing_scores(scores, self.weights, references, self.calibration)
+            combined = Prediction(kind=Kind.antigen_processing, score=score, percentile_rank=rank,
+                                  peptide=peptide, n_flank=n, c_flank=c, predictor_name=self.prediction_method_name)
+            evidence = [replace(rows[i], n_flank=n, c_flank=c) for rows in by_component.values()]
+            results.append(PeptideResult(preds=(combined, *evidence)))
+        return results
+
+    def predict_with_flanks(self, peptides, n_flanks, c_flanks):
+        return self.predict(peptides, n_flanks, c_flanks)

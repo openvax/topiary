@@ -255,6 +255,16 @@ class DSLNode:
         from .ops import UnaryOp
         return UnaryOp(self, math.sqrt)
 
+    def zscore(self, by=None):
+        """Standardize finite values, optionally within a best allele or column."""
+        from .population import ZScore
+        return ZScore(self, by)
+
+    def population_quantile(self, q, where=None):
+        """Broadcast a quantile of finite values, optionally over a subset."""
+        from .population import PopulationQuantile
+        return PopulationQuantile(self, q, where)
+
     def population_max(self):
         """Maximum finite value across this report's evaluated occurrences."""
         from .population import PopulationMaximum

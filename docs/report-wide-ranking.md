@@ -34,3 +34,30 @@ Ambiguous models, conflicting values and nonfinite domain errors stay visible.
 These are generic ranking primitives, not fitted scientific models. Consumers
 must still pin published definitions, evidence units, source parameters and
 normalization populations. See openvax/topiary#462 and openvax/vaxrank#497.
+
+## Standardize within an allele
+
+[ERAMER](https://pubmed.ncbi.nlm.nih.gov/38925438/) produces an
+allele-independent trimming score. To account for differences between
+peptide motifs, group its scores by the best presenting allele.
+
+```python
+from topiary import Column, ErapTrimming, Presentation, peptide_view
+
+trimming = peptide_view(ErapTrimming["eramer"].score)
+within_allele = trimming.zscore(Presentation["mhcflurry"].best_rank_allele)
+from_annotation = trimming.zscore(Column("best_allele"))
+```
+
+The equivalent text expression is
+`peptide_view(erap_trimming['eramer'].score).zscore(presentation['mhcflurry'].best_rank_allele)`.
+Keep `allele` in the group keys to compute the best allele. With an
+annotated column, conflicting labels for the same group raise.
+
+`zscore()` subtracts the mean and divides by the population standard
+deviation of finite values. A constant group contributes zero. Missing
+measurements and unknown group labels remain missing.
+`population_quantile(0.25)` broadcasts the linearly interpolated first
+quartile. A second argument such as `column(alt_tpm) >= 0.25` restricts
+the reference population. An empty population yields a missing cutoff.
+See [class I policies](class1.md#choose-a-policy-for-an-existing-report).

@@ -7009,3 +7009,132 @@ def test_identical_nc_orf_translations_preserve_candidate_evidence_in_replay(tmp
         ("orf/1", 3), ("orf_1", 4),
     }
     assert frame.groupby("peptide_offset").fragment_id.nunique().to_dict() == {0: 2, 1: 2, 2: 2}
+
+
+def test_class1_presets_replay_and_use_the_eligible_population():
+    from topiary import (
+        class1_dna_only, class1_rna_high_sensitivity, class1_rna_precision,
+        evaluate_selection_policy, replay_selection_policy,
+    )
+
+    # PRAME and overlapping windows of the HCC1395 junction in test_twin_conformance.
+    peptides = ["SLLQHLIGL", "EMLGDLSAG", "MLGDLSAGL", "LGDLSAGLK", "GDLSAGLKT"]
+    tpm = np.array([0, 0.25, 1, 2, 8])
+    ranks = np.array([0, 0.1, 2, 3, 1])
+    tap = np.array([0.01, 0.2, 0.5, 0.6, 1])
+    half_life = np.array([4, 1, 8, 3, 0])
+    evidence = TopiaryResult(pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="source", peptide_offset=0, peptide=peptides,
+            allele=allele, kind=kind, prediction_method_name=method, alt_tpm=tpm,
+            score=score, value=value, percentile_rank=rank,
+        ))
+        for allele, kind, method, score, value, rank in [
+            ("HLA-A*02:01", "pMHC_presentation", "mhcflurry", 0.4, None, ranks),
+            ("HLA-A*02:01", "pMHC_stability", "netmhcstabpan", 0.4, half_life, None),
+            ("", "tap_transport", "deeptap_cla", tap, None, None),
+            ("", "antigen_processing", "class1_processing", tap[::-1], None, None),
+            ("", "antigen_processing", "mhcflurry_processing", tap, None, None),
+            ("HLA-A*02:01", "pMHC_affinity", "mhcflurry", 0.1, 10, ranks),
+            ("HLA-A*02:01", "pMHC_presentation", "netmhcpan42", 0.2, None, ranks),
+        ]
+    ], ignore_index=True))
+
+    def run(policy):
+        evaluated = evaluate_selection_policy(evidence, policy)
+        replay = replay_selection_policy(evaluated.evidence)
+        pd.testing.assert_frame_equal(evaluated.selected, replay.selected)
+        return evaluated.selected.groupby("peptide", sort=False).score.first()
+
+    def z(x):
+        return (x - x.mean()) / x.std()
+
+    presentation = -np.log10(ranks.clip(1e-6))
+    stability = np.log1p(half_life)
+    expression = np.log2(1 + tpm)
+    precision = run(class1_rna_precision())
+    assert precision.index.tolist() == peptides[1:]
+    np.testing.assert_allclose(precision, .55*z(presentation[1:]) + .35*z(expression[1:])
+                               + .05*z(tap[1:]) + .05*z(stability[1:]))
+    sensitive = run(class1_rna_high_sensitivity())
+    np.testing.assert_allclose(sensitive, .65*z(presentation[1:]) + .35*z(expression[1:]))
+    gated = run(class1_rna_high_sensitivity(tap_gate=True))
+    assert gated.index.tolist() == peptides[2:]
+    np.testing.assert_allclose(gated, .65*z(presentation[2:]) + .35*z(expression[2:]))
+    evidence = TopiaryResult(evidence.df.drop(columns="alt_tpm"))
+    np.testing.assert_allclose(run(class1_dna_only()), .8*z(presentation) + .1*z(tap) + .1*z(stability))
+    for anchor in ("netmhcpan_el", "mhcflurry_ba"):
+        np.testing.assert_allclose(run(class1_dna_only(anchor=anchor)), .8*z(presentation) + .2*z(tap[::-1]))
+
+
+def test_class1_presentation_separates_rna_and_competing_alleles():
+    from types import SimpleNamespace
+    from mhctools import Kind, PeptideResult, Prediction
+    from topiary import Class1Presentation, predict_peptide_occurrences, presentation_contributions
+
+    a, b = "HLA-A*02:01", "HLA-B*07:02"
+    peptide = "SLLQHLIGL"
+
+    def affinity(peptides, alleles, **kwargs):
+        return pd.DataFrame(dict(peptide=peptides, allele=alleles, prediction=100.0, prediction_percentile=1.0))
+
+    def presentation(peptides, **kwargs):
+        return pd.DataFrame(dict(
+            peptide=peptides, peptide_num=range(len(peptides)), best_allele=a,
+            presentation_score=.75, presentation_percentile=2.0, processing_score=.4,
+        ))
+
+    def net(peptides):
+        return [PeptideResult(preds=tuple(
+            Prediction(kind=kind, score=.2, percentile_rank=rank, peptide=p, allele=allele)
+            for allele, ba, el in [(b, 7, .4), (a, .1, 5)]
+            for kind, rank in [(Kind.pMHC_affinity, ba), (Kind.pMHC_presentation, el)]
+        )) for p in peptides]
+
+    def tap(peptides, n_flanks, c_flanks):
+        return [PeptideResult(preds=(Prediction(kind=Kind.tap_transport, score=.6753, peptide=p,
+                                               predictor_name="deeptap_cla"),)) for p in peptides]
+
+    model = Class1Presentation(
+        [a, b], predictor=SimpleNamespace(
+            supported_alleles=[a, b], predict=presentation,
+            affinity_predictor=SimpleNamespace(predict_to_dataframe=affinity)),
+        netmhcpan_predictor=SimpleNamespace(predict=net), deeptap_predictor=SimpleNamespace(predict=tap))
+    rows = [dict(prediction_id=str(i), peptide=peptide, n_flank="LQCL", c_flank="L", alt_tpm=tpm)
+            for i, tpm in enumerate([None, 0, 3])]
+    frame = predict_peptide_occurrences(rows, model)
+    observed = frame.loc[frame.kind == Kind.pMHC_presentation]
+    assert observed.score.nunique() == 3
+    assert set(observed.allele) == {""}
+    for row, score in zip(rows, observed.score, strict=True):
+        terms = presentation_contributions(.75, .1, .4, with_flanks=True, deeptap_score=.6753,
+                                           alt_tpm=row["alt_tpm"])
+        assert score == pytest.approx(1 / (1 + np.exp(-sum(terms.values()))))
+    [(result, [report])] = model.predict_with_contributions([peptide], ["LQCL"], ["L"], alt_tpm=3)
+    assert (report["ba_allele"], report["el_allele"]) == (a, b)
+    assert result.presentation.score == pytest.approx(observed.score.iloc[-1])
+    assert report["precursors"] == ["QCL" + peptide, "LQCL" + peptide]
+    start = predict_peptide_occurrences([dict(rows[0], n_flank="")], model)
+    assert start.loc[start.kind == Kind.tap_transport, "score"].isna().all()
+    assert start.loc[start.kind == Kind.pMHC_presentation, "score"].iloc[0] != observed.score.iloc[0]
+
+
+def test_class1_processing_cli_scans_only_requested_lengths(monkeypatch):
+    from topiary import Class1Processing
+    from topiary.cli.args import create_arg_parser, predictors_from_args
+    from topiary import class1_processing
+    from .test_twin_conformance import processing_models
+
+    tap, _, mf, _ = processing_models()
+    monkeypatch.setattr(class1_processing, "MHCflurry_Processing", lambda: mf)
+    monkeypatch.setattr(class1_processing, "DeepTAP", type(tap))
+    args = create_arg_parser().parse_args([
+        "--predictor", "random,class1-processing", "--mhc-peptide-lengths", "9",
+        "--mhc-alleles", "A0201",
+    ])
+    random, model = predictors_from_args(args)
+    assert isinstance(model, Class1Processing)
+    inputs = {"PRAME": "LQCLSLLQHLIGLL"}
+    output = TopiaryPredictor(models=[random, model]).predict_from_named_sequences(inputs)
+    assert set(output.peptide_length) == {9}
+    assert len(output[output.prediction_method_name == "class1_processing"]) == 6

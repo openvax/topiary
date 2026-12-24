@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.32.0
+
+- Add class I processing and presentation predictors to Topiary, with fixed reference scales and optional RNA evidence.
+- Forward protein context to MHCTools 4.41 processing models. Retain missing precursor measurements at termini across occurrence, panel and protein scans (#820, #821).
+- Add three class I selection policies, grouped z-scores and population quantiles for report-wide ranking (#820).
+- Use scoped RNA evidence in the six-family replay tests with Isovar 2.32 (#822).
+
 ## 6.31.1
 
 - Pass the sample name to Isovar before reconstructing RNA and verify nested evidence when saving candidate files (#818).

@@ -35,7 +35,7 @@ def check_runtime_metadata(metadata):
     assert any(value in ("varcode>=15.16.0,<16", "varcode<16,>=15.16.0")
                for value in requirements)
     assert "pyarrow>=18" in requirements
-    assert "mhctools>=4.38.8" in requirements
+    assert "mhctools>=4.41.0" in requirements
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo", "serializable"):
         assert any(value.startswith(name + ">=") or value.startswith(name + "<")
                    for value in requirements if ";" not in value), name
@@ -51,7 +51,7 @@ def check_distributions(dist_dir, source_root):
     runtime_files = {
         path.relative_to(source_root).as_posix()
         for path in (source_root / "topiary").rglob("*.py")
-    } | {"topiary/py.typed"}
+    } | {"topiary/py.typed", "topiary/class1_processing_calibration.json"}
     license_text = (source_root / "LICENSE").read_bytes()
 
     with zipfile.ZipFile(wheels[0]) as wheel:

@@ -62,7 +62,11 @@ def _validate_occurrence_model(model: Any) -> _OccurrenceModelSpec:
     })
     if any(spec["mhc_dependence"] != "none" for spec in support.values()) and not alleles:
         raise ValueError("Allele-dependent models require configured alleles")
+    from .protein_inputs import protein_scan_flank_lengths
+
     flank_model = bool(getattr(model, "uses_flanking_sequences", False))
+    if callable(getattr(model, "protein_input_flank_lengths", None)):
+        flank_model = any(protein_scan_flank_lengths(model) or ())
     contextual_predict = getattr(model, "predict_contextual_peptides_dataframe", None)
     if not callable(contextual_predict):
         contextual_predict = None
@@ -135,8 +139,11 @@ def _prepare_wt_comparators(frame, *, use_flanks, flank_dependent):
     return frame
 
 
-def _partition_occurrence_indices(frame, *, use_flanks, has_flanks, genotypes, has_peptide_input):
+def _partition_occurrence_indices(frame, *, use_flanks, has_flanks, genotypes, has_peptide_input, model):
     """Group occurrence row indices by sample, flank, genotype, and chemical identity."""
+    from .class1_presentation import Class1Presentation
+
+    expression = isinstance(model, Class1Presentation) and "alt_tpm" in frame
     partitions: dict[tuple[Any, ...], list[int]] = {}
     for index, row in frame.iterrows():
         flanks = (row.n_flank, row.c_flank) if use_flanks and has_flanks.iloc[index] else (None, None)
@@ -145,7 +152,8 @@ def _partition_occurrence_indices(frame, *, use_flanks, has_flanks, genotypes, h
             for column in ("sample_name", "candidate_sample")
         )
         inference_id = row["peptide_inference_identity"] if has_peptide_input else ""
-        partitions.setdefault((*samples, *flanks, genotypes.iloc[index], inference_id), []).append(index)
+        tpm = row.alt_tpm if expression and pd.notna(row.alt_tpm) else None
+        partitions.setdefault((*samples, tpm, *flanks, genotypes.iloc[index], inference_id), []).append(index)
     return partitions
 
 
@@ -176,7 +184,11 @@ def _validate_partition_predictions(
                 raise ValueError(f"Allele-free {kind} output must not name an allele")
             if dependence == "haplotype" and not actual <= set(alleles) | {""}:
                 raise ValueError("Haplotype output names an allele outside the configured genotype")
-            if rows.duplicated(["allele"]).any() or (dependence != "single_allele" and len(rows) != 1):
+            # Composite and component processing share a kind, never a method.
+            identity = ["allele"]
+            if kind == "antigen_processing" and "prediction_method_name" in rows:
+                identity.append("prediction_method_name")
+            if rows.duplicated(identity).any() or (dependence == "haplotype" and len(rows) != 1):
                 raise ValueError(f"Conflicting or ambiguous {kind} predictions for {peptide}")
     for column, context in (("n_flank", n_flank), ("c_flank", c_flank)):
         if column not in predicted:
@@ -207,6 +219,10 @@ def _predict_occurrence_partition(
     frame_columns,
 ):
     """Deduplicate peptides in one partition, invoke the model, validate, and expand back."""
+    from mhctools import DeepTAP, ERAMER, peptide_results_dataframe
+    from .protein_inputs import predict_precursor_evidence
+    from .class1_presentation import Class1Presentation
+
     unique_rows = inputs.drop_duplicates(subset=["peptide"])
     peptides = unique_rows.peptide.tolist()
     partition_peptide_inputs = [parsed_peptide_inputs[i] for i in unique_rows.index]
@@ -215,6 +231,8 @@ def _predict_occurrence_partition(
         if n_flank is None
         else dict(n_flanks=[n_flank] * len(peptides), c_flanks=[c_flank] * len(peptides))
     )
+    if isinstance(model_spec.model, Class1Presentation) and "alt_tpm" in inputs:
+        kwargs["alt_tpm"] = [None if pd.isna(x) else x for x in unique_rows.alt_tpm]
     predict = model_spec.contextual_predict or model_spec.model.predict_dataframe
     if any(item is not None for item in partition_peptide_inputs):
         if model_spec.contextual_predict is not None:
@@ -226,6 +244,9 @@ def _predict_occurrence_partition(
                 for seq, item in zip(peptides, partition_peptide_inputs)
             ]
             predicted = from_predictions(predict(query_items, **kwargs))
+    elif kwargs and isinstance(model_spec.model, (DeepTAP, ERAMER)):
+        predicted = from_predictions(peptide_results_dataframe(
+            predict_precursor_evidence(model_spec.model, peptides, **kwargs)))
     else:
         predicted = from_predictions(predict(peptides, **kwargs))
 
@@ -239,7 +260,7 @@ def _predict_occurrence_partition(
     predicted["prediction_mhc_dependence"] = predicted.kind.map(
         lambda kind: model_spec.support[kind]["mhc_dependence"]
     )
-    predicted["prediction_flanks_supplied"] = bool(kwargs)
+    predicted["prediction_flanks_supplied"] = n_flank is not None
     if "allele_set" in predicted:
         reported = predicted.loc[predicted.prediction_mhc_dependence.eq("haplotype"), "allele_set"]
         if any(
@@ -302,6 +323,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         offset must contain the exact peptide and derives either missing flank.
         Explicit ``n_flank`` and ``c_flank`` strings remain unchanged but must
         agree with that source window; an empty string states a known terminus.
+        Class1Presentation uses optional numeric ``alt_tpm`` per occurrence.
         Other non-prediction columns (source IDs, genes, RNA evidence, etc.)
         survive unchanged.
         Prediction columns and allele-specific ``candidate_id`` /
@@ -424,6 +446,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         has_flanks=has_flanks,
         genotypes=genotypes,
         has_peptide_input=has_peptide_input,
+        model=model,
     )
     expanded = [
         _predict_occurrence_partition(
@@ -461,7 +484,7 @@ def _attach_comparators(output, occurrences, positions, model, use_flanks):
     # its original row position for this private pass, retaining public IDs.
     comparators["prediction_id"] = comparators.index.astype(str)
     comparators["peptide"] = comparators.wt_peptide
-    comparators = comparators.drop(columns=["peptide_length"], errors="ignore")
+    comparators = comparators.drop(columns=["peptide_length", "alt_tpm"], errors="ignore")
     for column in ("n_flank", "c_flank", "peptide_offset"):
         comparators[column] = comparators.get("wt_" + column)
     if "wt_source_sequence" in comparators:
@@ -473,7 +496,7 @@ def _attach_comparators(output, occurrences, positions, model, use_flanks):
     # A haplotype's deconvolved presenter may change for the comparator. Its
     # score still describes the same configured genotype, not that one allele.
     def key(identity, row):
-        return (identity, row.kind, prediction_mhc_scope(
+        return (identity, row.kind, getattr(row, "prediction_method_name", ""), prediction_mhc_scope(
             row.allele, dependence=row.prediction_mhc_dependence, allele_set=row.allele_set))
     by_scope = {key(row.prediction_id, row): row for row in scores.itertuples(index=False)}
     matches = [by_scope.get(key(str(position), row))

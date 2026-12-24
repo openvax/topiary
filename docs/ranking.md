@@ -25,7 +25,9 @@ df = apply_sort(df, [Presentation.score, Affinity.score])
 For reusable named configurations and exact save/replay, see
 [selection policies](combined-sources.md#named-selection-policies). A policy
 stores explicit expressions and settings without changing the DSL or enabling
-new predictors.
+new predictors. See [class I processing and presentation](class1.md) for
+RNA and DNA policies and [report-wide transforms](report-wide-ranking.md)
+for within-allele standardization.
 
 ## Parsing strings
 

@@ -48,6 +48,7 @@ nav:
   - Command-line interface: cli.md
   - Guides:
       - Ranking DSL: ranking.md
+      - Class I processing and presentation: class1.md
       - Report-wide ranking terms: report-wide-ranking.md
       - Protein Fragments: fragments.md
       - RNA Expression: expression.md

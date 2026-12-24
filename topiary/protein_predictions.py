@@ -21,7 +21,7 @@ def annotate_protein_prediction_context(predictions, model):
         Fresh output from this model's protein scanner. Existing explicit
         inference flags are retained. The input frame is not modified.
     model : predictor
-        A producer exposing ``protein_flank_lengths()`` and
+        A producer exposing ``protein_input_flank_lengths()`` or ``protein_flank_lengths()`` and
         ``uses_flanking_sequences``. Legacy producers without that public
         declaration retain unknown limits; cached producers preserve their
         original row metadata instead of relabelling it.
@@ -37,17 +37,26 @@ def annotate_protein_prediction_context(predictions, model):
     from .cached import _flank_flag, prediction_flank_limits
 
     frame = predictions.copy()
-    resolver = getattr(model, "protein_flank_lengths", None)
+    from .protein_inputs import protein_scan_flank_lengths
+
+    flank_api = callable(getattr(model, "protein_input_flank_lengths", None))
     supplied = getattr(model, "uses_flanking_sequences", None)
-    if not callable(resolver) or supplied is None:
+    if not flank_api and (not callable(getattr(model, "protein_flank_lengths", None)) or supplied is None):
         return frame
-    declared = tuple(resolver())
-    columns = ("prediction_n_flank_limit", "prediction_c_flank_limit")
-    if len(declared) != 2:
-        raise ValueError("protein_flank_lengths must return two nonnegative integers")
-    limits = prediction_flank_limits(dict(zip(columns, declared)))
-    if any(limit is None for limit in limits):
+    limits = protein_scan_flank_lengths(model)
+    if limits is None:
         raise ValueError("protein_flank_lengths must declare both window limits")
+    columns = ("prediction_n_flank_limit", "prediction_c_flank_limit")
+    if flank_api:
+        supplied = any(limits)
+        # Some scanners record extra residues on the unused side. Cache
+        # identity describes exactly the input window consumed by the model.
+        for side, limit in zip(("n_flank", "c_flank"), limits):
+            if supplied and side in frame:
+                frame[side] = frame[side].map(
+                    lambda value: (value[-limit:] if side == "n_flank" and limit else value[:limit])
+                    if isinstance(value, str) else value
+                )
     flags = frame.get("prediction_flanks_supplied", pd.Series(None, index=frame.index, dtype=object)).map(_flank_flag)
     flags = flags.where(flags.notna(), bool(supplied))
     frame["prediction_flanks_supplied"] = pd.array(flags, dtype="boolean")
@@ -120,7 +129,7 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
     pandas.DataFrame
         Topiary long-form rows for the requested lengths. Every requested
         occurrence must have each declared kind and configured MHC scope exactly
-        once. Repeated peptide sequences keep their own coordinates. Malformed,
+        once per method. Repeated peptide sequences keep their own coordinates. Malformed,
         out-of-scope, duplicate or incomplete responses raise ValueError.
         Numerical/model-version cache consistency is checked by CachedPredictor
         before insertion; this function validates the producer's geometry and
@@ -180,6 +189,7 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
     frame = annotate_protein_prediction_context(from_predictions(raw), model)
     frame["allele"] = frame.allele.map(lambda value: canonical_allele_name(value) if is_stated(value) else "")
     actual, records = set(), []
+    measurements = set()
     for row in frame.to_dict("records"):
         kind = row["kind"]
         if kind not in support:
@@ -225,8 +235,11 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
             continue
         scope = prediction_mhc_scope(row["allele"], dependence=mode, allele_set=row.get("allele_set"))
         key = (row["source_sequence_name"], offset, len(row["peptide"]), kind, scope)
-        if key in actual:
+        method = row.get("prediction_method_name") if kind == "antigen_processing" else None
+        measurement = (key, method if is_stated(method) else None)
+        if measurement in measurements:
             raise ValueError("Protein fallback returned duplicate occurrence predictions")
+        measurements.add(measurement)
         actual.add(key)
         records.append(row)
     if actual != expected:
