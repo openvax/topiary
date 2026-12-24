@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.31.1"
+__version__ = "6.32.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -54,7 +54,23 @@ if TYPE_CHECKING:
         summarize_policy_coverage as summarize_policy_coverage,
         compare_policy_evaluations as compare_policy_evaluations,
     )
+    from .class1_processing import (
+        Class1Processing as Class1Processing,
+        load_processing_calibration as load_processing_calibration,
+        standardize_processing_score as standardize_processing_score,
+        processing_percentile_rank as processing_percentile_rank,
+        processing_score_from_z as processing_score_from_z,
+        combine_processing_scores as combine_processing_scores,
+        processing_weights as processing_weights,
+    )
+    from .class1_presentation import (
+        Class1Presentation as Class1Presentation,
+        presentation_contributions as presentation_contributions,
+    )
     from .selection_policy import (
+        class1_rna_precision as class1_rna_precision,
+        class1_dna_only as class1_dna_only,
+        class1_rna_high_sensitivity as class1_rna_high_sensitivity,
         SelectionPolicy as SelectionPolicy,
         resolve_selection_policy as resolve_selection_policy,
         read_selection_policy as read_selection_policy,
@@ -78,6 +94,7 @@ if TYPE_CHECKING:
         ProteinInputWarning as ProteinInputWarning,
         protein_scan_flank_lengths as protein_scan_flank_lengths,
         x_free_protein_windows as x_free_protein_windows,
+        predict_precursor_evidence as predict_precursor_evidence,
         predict_protein_windows as predict_protein_windows,
     )
     from .peptide_occurrences import predict_peptide_occurrences as predict_peptide_occurrences
@@ -108,6 +125,8 @@ if TYPE_CHECKING:
         Count as Count,
         DSLNode as DSLNode,
         PopulationMaximum as PopulationMaximum,
+        ZScore as ZScore,
+        PopulationQuantile as PopulationQuantile,
         DenseRank as DenseRank,
         FillMissing as FillMissing,
         OrdinalRank as OrdinalRank,
@@ -490,6 +509,8 @@ LAZY_EXPORTS = {
     'PolicyEvaluation': ('.policy_evaluation', 'PolicyEvaluation'),
     'evaluate_selection_policy': ('.policy_evaluation', 'evaluate_selection_policy'),
     'PopulationMaximum': ('.ranking', 'PopulationMaximum'),
+    'ZScore': ('.ranking', 'ZScore'),
+    'PopulationQuantile': ('.ranking', 'PopulationQuantile'),
     'DenseRank': ('.ranking', 'DenseRank'),
     'FillMissing': ('.ranking', 'FillMissing'),
     'OrdinalRank': ('.ranking', 'OrdinalRank'),
@@ -498,6 +519,18 @@ LAZY_EXPORTS = {
     'select_policy_representatives': ('.policy_evaluation', 'select_policy_representatives'),
     'describe_evaluation_context': ('.policy_evaluation', 'describe_evaluation_context'),
     'evaluate_filter': ('.ranking', 'evaluate_filter'),
+    'class1_rna_precision': ('.selection_policy', 'class1_rna_precision'),
+    'class1_dna_only': ('.selection_policy', 'class1_dna_only'),
+    'class1_rna_high_sensitivity': ('.selection_policy', 'class1_rna_high_sensitivity'),
+    'Class1Processing': ('.class1_processing', 'Class1Processing'),
+    'load_processing_calibration': ('.class1_processing', 'load_processing_calibration'),
+    'standardize_processing_score': ('.class1_processing', 'standardize_processing_score'),
+    'processing_percentile_rank': ('.class1_processing', 'processing_percentile_rank'),
+    'processing_score_from_z': ('.class1_processing', 'processing_score_from_z'),
+    'combine_processing_scores': ('.class1_processing', 'combine_processing_scores'),
+    'processing_weights': ('.class1_processing', 'processing_weights'),
+    'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
+    'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),
     'resolve_selection_policy': ('.selection_policy', 'resolve_selection_policy'),
     'read_selection_policy': ('.selection_policy', 'read_selection_policy'),
@@ -517,6 +550,7 @@ LAZY_EXPORTS = {
     'predict_x_free_proteins': ('.protein_inputs', 'predict_x_free_proteins'),
     'protein_scan_flank_lengths': ('.protein_inputs', 'protein_scan_flank_lengths'),
     'x_free_protein_windows': ('.protein_inputs', 'x_free_protein_windows'),
+    'predict_precursor_evidence': ('.protein_inputs', 'predict_precursor_evidence'),
     'predict_protein_windows': ('.protein_inputs', 'predict_protein_windows'),
     'ProteinInputWarning': ('.protein_inputs', 'ProteinInputWarning'),
     'PartialPredictionWarning': ('.prediction_batch', 'PartialPredictionWarning'),

@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._predictor_specs import model_scan_peptide_lengths
+
 
 class ProteinInputWarning(UserWarning):
     """Protein scan inputs containing X were excluded by the input policy."""
@@ -64,7 +66,7 @@ def protein_scan_flank_lengths(model):
     model : predictor
         A live producer or CachedPredictor. Peptide-only producers may declare
         ``uses_flanking_sequences=False``; others declare
-        ``protein_flank_lengths()``. Caches combine stored and fallback limits.
+        ``protein_input_flank_lengths()`` or ``protein_flank_lengths()``. Caches combine stored and fallback limits.
         Panels report the maximum input requirement across their steps.
 
     Returns
@@ -80,7 +82,9 @@ def protein_scan_flank_lengths(model):
         return model.protein_input_flank_lengths()
     if isinstance(model, CachedPredictor):
         return model.protein_window_flank_limits()
-    resolver = getattr(model, "protein_flank_lengths", None)
+    resolver = getattr(model, "protein_input_flank_lengths", None)
+    if not callable(resolver):
+        resolver = getattr(model, "protein_flank_lengths", None)
     limits = (
         resolver()
         if callable(resolver)
@@ -152,6 +156,56 @@ def _peptide_only_step(model):
     )
 
 
+def predict_precursor_evidence(model, peptides, n_flanks, c_flanks):
+    """Keep mature peptide occurrences when no precursor fits at a terminus.
+
+    Parameters
+    ----------
+    model : mhctools.DeepTAP or mhctools.ERAMER
+        Configured transport or trimming model.
+    peptides, n_flanks, c_flanks : sequences of str
+        Aligned mature peptides and their observed flanks. Empty strings
+        denote known boundaries.
+
+    Returns
+    -------
+    list of mhctools.PeptideResult
+        One aligned result per input, with a missing measurement when no
+        requested precursor exists. Missing predictions for feasible
+        precursors raise. Empty input returns an empty list.
+    """
+    from mhctools import DeepTAP, ERAMER, Kind, PeptideResult, Prediction
+    from mhctools import expand_eramer_precursors, expand_tap_precursors
+    from mhctools.pred import aligned_peptide_results
+
+    if isinstance(model, DeepTAP):
+        kind, name = Kind.tap_transport, f"deeptap_{model.task_type}"
+    elif isinstance(model, ERAMER):
+        kind, name = Kind.erap_trimming, "eramer"
+    else:
+        raise TypeError("Expected DeepTAP or ERAMER")
+    if len(peptides) != len(n_flanks) or len(peptides) != len(c_flanks):
+        raise ValueError("Expected one pair of flanks per peptide")
+    if not peptides:
+        return []
+    raw = model.predict(peptides, n_flanks=n_flanks, c_flanks=c_flanks)
+    checked = aligned_peptide_results(peptides, raw, n_flanks=n_flanks, c_flanks=c_flanks)
+    results = []
+    for peptide, n, c, result in zip(peptides, n_flanks, c_flanks, checked, strict=True):
+        if not result.preds:
+            if isinstance(model, DeepTAP):
+                precursors = expand_tap_precursors(peptide, n, model.precursor_overhangs, model.max_peptide_length)
+            else:
+                precursors = expand_eramer_precursors(peptide, n, model.precursor_overhangs)
+            if precursors:
+                raise ValueError(f"Missing {name} prediction for {peptide} with valid precursor")
+            result = PeptideResult(preds=(Prediction(
+                kind=kind, score=None, peptide=peptide, n_flank=n, c_flank=c, predictor_name=name,
+            ),))
+        results.append(result)
+    return results
+
+
 def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=None):
     """Score selected original occurrences without introducing new termini.
 
@@ -164,8 +218,8 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
         predicted in one aligned batch, then expanded to original occurrences.
     named_sequences : mapping of str to str
         Original complete scan inputs.
-    windows : iterable of tuple
-        ``(source_name, offset, length)`` triples at configured peptide lengths.
+    windows : iterable of tuple or None
+        ``(source_name, offset, length)`` triples or None for every window.
         Empty selections return an empty prediction table without inference.
     peptide_lengths : iterable of int, optional
         Scan lengths for this call. A panel supplies its shared lengths to
@@ -178,7 +232,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
         context. Missing/malformed live predictions and cache misses remain
         errors. Cache-only scans retain their native sparse-kind semantics.
     """
-    from mhctools import Panel
+    from mhctools import DeepTAP, ERAMER, Panel
     from mhctools.base_predictor import BasePredictor
     from .cached import CachedPredictor
     from .peptide_occurrences import predict_peptide_occurrences
@@ -188,7 +242,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
     if isinstance(model, Panel):
         return predict_panel_proteins(model, named_sequences, windows=windows,
                                       peptide_lengths=peptide_lengths)
-    lengths = list(model.default_peptide_lengths if peptide_lengths is None else peptide_lengths)
+    lengths = list(model_scan_peptide_lengths(model) if peptide_lengths is None else peptide_lengths)
     windows = _protein_windows(named_sequences, lengths, windows)
     if not windows:
         return from_predictions([])
@@ -210,10 +264,16 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
             sequence[offset + length : offset + length + c_limit],
         )
         contexts.setdefault(key, []).append((name, offset))
-    if isinstance(model, BasePredictor) or peptide_only:
+    flank_api = callable(getattr(model, "protein_input_flank_lengths", None))
+    if isinstance(model, BasePredictor) or peptide_only or flank_api:
         inputs = list(contexts)
-        if not peptide_only and model.uses_flanking_sequences:
-            results = model.predict_with_flanks(
+        if isinstance(model, (DeepTAP, ERAMER)):
+            results = predict_precursor_evidence(
+                model, [p for p, _, _ in inputs], [n for _, n, _ in inputs], [c for _, _, c in inputs],
+            )
+        elif not peptide_only and (any(limits) if flank_api else model.uses_flanking_sequences):
+            predict = model.predict if flank_api else model.predict_with_flanks
+            results = predict(
                 [p for p, _, _ in inputs],
                 n_flanks=[n for _, n, _ in inputs],
                 c_flanks=[c for _, _, c in inputs],
@@ -294,7 +354,7 @@ def predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_leng
         selections return an empty table. Inference limits belong to each
         producer, including at termini where the observed flanks are shorter.
     """
-    from mhctools import Panel
+    from mhctools import DeepTAP, ERAMER, Panel
     from mhctools.base_predictor import BasePredictor
     from ._predictor_frames import _normalize_prediction_frame
     from .predictor import TopiaryPredictor, from_predictions
@@ -322,13 +382,14 @@ def predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_leng
         scanner = getattr(step, "predict_proteins", None)
         native = getattr(scanner, "__func__", None) is BasePredictor.predict_proteins
         peptide_only = _peptide_only_step(step)
-        limits = protein_scan_flank_lengths(step) if native else None
+        flank_api = callable(getattr(step, "protein_input_flank_lengths", None))
+        limits = protein_scan_flank_lengths(step) if native or flank_api else None
         if peptide_only:
             limits = (0, 0)
         selected = windows
         if unknown and limits is not None:
             selected = x_free_protein_windows(named_sequences, lengths, flank_lengths=limits, windows=windows)
-        if selected is not None and limits is not None:
+        if limits is not None and (selected is not None or isinstance(step, (DeepTAP, ERAMER))):
             frame = predict_protein_windows(step, named_sequences, selected, peptide_lengths=lengths)
         else:
             inputs = _intact_proteins(step, named_sequences, unknown) if unknown else named_sequences
@@ -377,6 +438,10 @@ def predict_protein_batch(model, named_sequences):
         with no windows returns an empty table with the MHCTools columns.
         Custom DataFrame producers, including caches, keep their own schema.
     """
+    from mhctools import DeepTAP, ERAMER
+
+    if isinstance(model, (DeepTAP, ERAMER)):
+        return predict_protein_windows(model, named_sequences, None)
     return model.predict_proteins_dataframe(named_sequences)
 
 
@@ -435,7 +500,7 @@ def predict_x_free_proteins(model, named_sequences, *, windows=None):
             predict_protein_batch(model, clean) if clean else from_predictions([])
         )
     selected = x_free_protein_windows(
-        named_sequences, model.default_peptide_lengths, flank_lengths=limits, windows=windows
+        named_sequences, model_scan_peptide_lengths(model), flank_lengths=limits, windows=windows
     )
     # If only intact proteins survived, the ordinary batch already covers
     # exactly the requested occurrences. Keep custom protein scanners intact.

@@ -366,3 +366,87 @@ def write_selection_policy(policy, path):
     text = json.dumps(policy.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
     with Path(path).open("x", encoding="utf-8") as stream:
         stream.write(text)
+
+
+# These are expressions so serialized policies include the actual recipes.
+# Rounded zero percentile ranks need a finite lower bound before log10.
+_PRESENTATION = "(-Presentation['mhcflurry'].best_rank.clip(0.000001).log10()).zscore()"
+_EXPRESSION = "(1 + column(alt_tpm)).log2().zscore()"
+_RNA_GATE = "column(alt_tpm) >= 0.25"
+_TAP = "peptide_view(tap_transport['deeptap_cla'].score)"
+_STABILITY = "Stability['netmhcstabpan'].best_value.log1p().zscore()"
+
+
+def class1_rna_precision():
+    """Rank class I candidates with measured alternate RNA abundance.
+
+    Returns
+    -------
+    SelectionPolicy
+        Require at least 0.25 alternate TPM. Combine MHCflurry presentation,
+        alternate RNA, DeepTAP and complex half-life after standardization.
+        Use flanked presentation and maximum DeepTAP over extensions 0–4.
+        No additional processing or cleavage term is applied.
+    """
+    return SelectionPolicy(
+        name="class1_rna_precision",
+        filter_by=_RNA_GATE,
+        score_by=f"0.55 * {_PRESENTATION} + 0.35 * {_EXPRESSION} + "
+                 f"0.05 * {_TAP}.zscore() + 0.05 * {_STABILITY}",
+    )
+
+
+def class1_rna_high_sensitivity(*, tap_gate=False):
+    """Screen class I candidates by flanked presentation and alternate RNA.
+
+    Parameters
+    ----------
+    tap_gate : bool
+        Exclude values below the first quartile of mean DeepTAP scores
+        for 3- and 4-residue extensions after the RNA gate. Ties pass.
+        The default requires no TAP measurements.
+
+    Returns
+    -------
+    SelectionPolicy
+        Require at least 0.25 alternate TPM, then rank by standardized
+        MHCflurry presentation and log-transformed alternate TPM.
+    """
+    if not isinstance(tap_gate, bool):
+        raise TypeError("tap_gate must be a boolean")
+    gate = _RNA_GATE
+    if tap_gate:
+        gate = f"({_RNA_GATE}) & ({_TAP} >= {_TAP}.population_quantile(0.25, {_RNA_GATE}))"
+    return SelectionPolicy(
+        name="class1_rna_high_sensitivity",
+        filter_by=gate,
+        score_by=f"0.65 * {_PRESENTATION} + 0.35 * {_EXPRESSION}",
+    )
+
+
+def class1_dna_only(*, anchor="mhcflurry_presentation"):
+    """Rank class I candidates without RNA measurements.
+
+    Parameters
+    ----------
+    anchor : {"mhcflurry_presentation", "netmhcpan_el", "mhcflurry_ba"}
+        Use flanked MHCflurry presentation with DeepTAP maximum over
+        extensions 0–4 and NetMHCstabpan half-life. For unflanked eluted
+        ligand or binding affinity ranks, use the combined processing
+        score instead.
+
+    Returns
+    -------
+    SelectionPolicy
+        Weight standardized negative log rank by 0.8 and reserve the
+        remaining 0.2 for processing or the two complementary features.
+    """
+    if anchor == "mhcflurry_presentation":
+        score = f"0.80 * {_PRESENTATION} + 0.10 * {_TAP}.zscore() + 0.10 * {_STABILITY}"
+    else:
+        anchors = {"netmhcpan_el": "Presentation['netmhcpan']", "mhcflurry_ba": "Affinity['mhcflurry']"}
+        if anchor not in anchors:
+            raise ValueError("Expected mhcflurry_presentation, netmhcpan_el or mhcflurry_ba")
+        score = (f"0.80 * (-{anchors[anchor]}.best_rank.clip(0.000001).log10()).zscore()"
+                 " + 0.20 * peptide_view(Processing['class1_processing'].score).zscore()")
+    return SelectionPolicy(name="class1_dna_only", score_by=score)

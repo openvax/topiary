@@ -15,6 +15,111 @@ def _one_sample(ctx):
                 raise ValueError('Population transforms require one sample per evaluation partition')
 
 
+class ZScore(DSLNode):
+    """Standardize evaluated occurrence values in one sample.
+
+    Parameters
+    ----------
+    inner : DSLNode
+        Numeric expression. Nonfinite observations remain missing.
+    by : BestAlleleField or Column, optional
+        Group by a best-allele label or categorical column. Unknown labels
+        remain unscored. Omit to use the entire evaluation partition.
+
+    Returns
+    -------
+    ZScore
+        Expression using population SD. Constant groups (including a
+        singleton) contribute zero for their finite values.
+    """
+
+    def __init__(self, inner, by=None):
+        from .fields import BestAlleleField
+
+        if by is not None and not isinstance(by, Column) and not (
+            isinstance(by, BestAlleleField) and by.return_allele
+        ):
+            raise ValueError("zscore grouping requires a column or best allele label")
+        self.inner, self.by = _as_node(inner), by
+
+    def eval(self, ctx):
+        _one_sample(ctx)
+        values = self.inner.eval(ctx).astype(float)
+        values = values.where(np.isfinite(values))
+        if self.by is None:
+            sd = values.std(ddof=0)
+            return values * 0.0 if values.nunique() == 1 else (values - values.mean()) / sd
+        if isinstance(self.by, Column):
+            labels = ctx.df[self.by.col_name]
+            groups = labels.where(labels.map(is_stated)).groupby(ctx.row_group_codes())
+            if (groups.nunique() > 1).any():
+                raise ValueError(f"Conflicting zscore group labels for {self.by.col_name}")
+            keys = groups.first().reindex(range(len(values))).set_axis(values.index)
+        else:
+            keys = self.by.eval(ctx)
+        grouped = values.groupby(keys)
+        sd = grouped.transform("std", ddof=0)
+        return ((values - grouped.transform("mean")) / sd).mask(sd.eq(0) & values.notna(), 0.0)
+
+    def child_nodes(self):
+        return [self.inner] if self.by is None else [self.inner, self.by]
+
+    def __repr__(self):
+        arg = "" if self.by is None else repr(self.by)
+        return f"({self.inner!r}).zscore({arg})"
+
+    def to_ast_string(self):
+        return "ZScore(" + ", ".join(n.to_ast_string() for n in self.child_nodes()) + ")"
+
+
+class PopulationQuantile(DSLNode):
+    """Broadcast a linearly interpolated quantile within one sample.
+
+    Parameters
+    ----------
+    inner : DSLNode
+        Numeric expression evaluated once per occurrence group.
+    q : float
+        Quantile between 0 and 1, inclusive.
+    where : DSLNode, optional
+        Include only groups satisfying this boolean expression.
+
+    Returns
+    -------
+    PopulationQuantile
+        Expression returning the same cutoff for all groups. An empty
+        subset or absence of finite observations gives missing values.
+    """
+
+    def __init__(self, inner, q, where=None):
+        if isinstance(q, bool) or not isinstance(q, (int, float)) or not 0 <= q <= 1:
+            raise ValueError("q must be a number between 0 and 1")
+        if where is not None and not isinstance(where, DSLNode):
+            raise ValueError("where must be a boolean expression")
+        self.inner, self.q, self.where = _as_node(inner), float(q), where
+
+    def eval(self, ctx):
+        _one_sample(ctx)
+        values = self.inner.eval(ctx).astype(float)
+        if self.where is not None:
+            mask = self.where.eval(ctx)
+            if not pd.api.types.is_bool_dtype(mask):
+                raise ValueError("where must be a boolean expression")
+            values = values.where(mask)
+        return pd.Series(values[np.isfinite(values)].quantile(self.q), index=ctx.group_index)
+
+    def child_nodes(self):
+        return [self.inner] if self.where is None else [self.inner, self.where]
+
+    def __repr__(self):
+        subset = "" if self.where is None else f", {self.where!r}"
+        return f"({self.inner!r}).population_quantile({self.q!r}{subset})"
+
+    def to_ast_string(self):
+        subset = "" if self.where is None else ", " + self.where.to_ast_string()
+        return f"PopulationQuantile({self.inner.to_ast_string()}, {self.q!r}{subset})"
+
+
 class PopulationMaximum(DSLNode):
     """Broadcast the maximum finite occurrence value within one partition.
 

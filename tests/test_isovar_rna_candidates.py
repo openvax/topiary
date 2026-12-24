@@ -1,8 +1,11 @@
 """Tests bridging Isovar 1.119+ unified RNACandidateSet into Topiary ProteinFragment (#704)."""
 
+from dataclasses import replace
+
 import isovar
 from isovar import RNACandidate, RNACandidateSet, RNASupport, write_rna_candidates
 from isovar.genetic_code import translate_cdna
+from isovar.rna_evidence import evidence_set
 import pytest
 from mhctools import RandomBindingPredictor
 
@@ -46,7 +49,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "complete",
             False,
             False,
-            RNASupport(reads=18, fragments=14, umis=10, cells=4, evidence_set_id="ev_var"),
+            RNASupport(reads=18, fragments=14, umis=10, cells=4),
             ("ENSG00000157764",),
             ("BRAF",),
             ("ENST00000288602",),
@@ -66,7 +69,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "complete",
             False,
             False,
-            RNASupport(reads=9, fragments=7, evidence_set_id="ev_ncorf"),
+            RNASupport(reads=9, fragments=7),
             ("ENSG00000185686",),
             ("PRAME",),
             ("ENST00000398741",),
@@ -86,7 +89,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "partial",
             True,
             False,
-            RNASupport(reads=12, fragments=11, evidence_set_id="ev_sv"),
+            RNASupport(reads=12, fragments=11),
             ("ENSG00000100001", "ENSG00000100002"),
             ("GENE_A", "GENE_B"),
             ("ENST00000100001",),
@@ -106,7 +109,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "complete",
             False,
             True,
-            RNASupport(reads=20, fragments=15, evidence_set_id="ev_fus"),
+            RNASupport(reads=20, fragments=15),
             ("ENSG00000186716", "ENSG00000097007"),
             ("BCR", "ABL1"),
             ("ENST00000305877", "ENST00000318560"),
@@ -126,7 +129,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "complete",
             False,
             False,
-            RNASupport(reads=44, fragments=31, evidence_set_id="ev_vir"),
+            RNASupport(reads=44, fragments=31),
             (),
             ("E7",),
             (),
@@ -146,7 +149,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
             "complete",
             False,
             False,
-            RNASupport(reads=30, fragments=24, evidence_set_id="ev_cta"),
+            RNASupport(reads=30, fragments=24),
             ("ENSG00000185686",),
             ("PRAME",),
             ("ENST00000398741",),
@@ -159,6 +162,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
     ]
 
     candidates = []
+    evidence = {}
     for (
         cid, kind, aa, intervals, stop, start, comp, partial, ambig,
         sup, gids, gnames, tids, orf_id, sp, cf, ref_p, origin,
@@ -166,6 +170,13 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
         dna = _dna_for_peptide(aa, with_stop=stop)
         translated, observed_stop = translate_cdna(dna)
         assert translated == aa and observed_stop == stop
+        # Paired mates share a fragment name. Use the same evidence scope
+        # as the exported candidate set so its IDs survive Isovar validation.
+        identities = [(cid, f"read{i % sup.fragments}", 64 if i < sup.fragments else 128)
+                      for i in range(sup.reads)]
+        record = evidence_set(["PAT_01", "isovar_rna"], identities)
+        eid = record["evidence_set_id"]
+        evidence[eid] = record
         candidates.append(
             RNACandidate(
                 candidate_id=cid,
@@ -178,7 +189,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
                 completeness=comp,
                 partial=partial,
                 ambiguous=ambig,
-                rna_support=sup,
+                rna_support=replace(sup, evidence_set_id=eid),
                 gene_ids=gids,
                 gene_names=gnames,
                 transcript_ids=tids,
@@ -192,6 +203,7 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
 
     return RNACandidateSet(
         candidates=tuple(candidates),
+        evidence_sets=evidence,
         sample_id="PAT_01",
         source="isovar_rna",
         reference_name="GRCh38",
@@ -200,8 +212,6 @@ def _build_all_six_family_candidate_set() -> RNACandidateSet:
 
 
 def test_normal_rna_in_candidate_origin_survives_portable_json(tmp_path):
-    from dataclasses import replace
-
     candidates = _build_all_six_family_candidate_set()
     variant, other = candidates.candidates[:2]
     control = isovar.NormalRNAEvidence("control.bam", "alt_observed", 3, 7, 1).to_record()
@@ -217,7 +227,6 @@ def test_normal_rna_in_candidate_origin_survives_portable_json(tmp_path):
 
 
 def test_exploratory_initiation_survives_candidate_and_fragment_replay(tmp_path):
-    from dataclasses import replace
     from isovar.orf_start import initiation_prediction
 
     candidates = _build_all_six_family_candidate_set()
@@ -309,6 +318,8 @@ def test_fragments_from_isovar_covers_all_six_families_and_roundtrips_json_and_t
     tsv_path = tmp_path / "isovar_fragments.tsv"
     write_fragments(fragments, tsv_path)
     reloaded = read_fragments(tsv_path)
+    for rows in (fragments, from_file, reloaded):
+        assert {f.annotations["rna_support_evidence_set_id"] for f in rows} == set(candidate_set.evidence_sets)
     assert len(reloaded) == 6
     assert {f.source_type for f in reloaded} == set(ISOVAR_KIND_TO_SOURCE_TYPE.values())
 

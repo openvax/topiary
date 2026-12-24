@@ -68,7 +68,7 @@ _AGGREGATION_FUNCS = {
 _TRANSFORM_NAMES = {
     "ascending_cdf", "descending_cdf", "norm", "logistic", "logistic_normalized",
     "clip", "hinge", "log", "log2", "log10", "log1p", "exp", "sqrt",
-    "population_max", "dense_rank", "fillna",
+    "population_max", "zscore", "population_quantile", "dense_rank", "fillna",
 }
 
 # Derived from KIND_ALIASES so every mhctools.Kind (including future additions)
@@ -795,7 +795,18 @@ class _Parser:
         return getattr(node, name)(value)
 
     def _transform_args(self, name):
-        """Decode scalar parameters, never pass expression nodes to transforms."""
+        """Allow expression arguments only for grouping and subset selection."""
+        if name.lower() == "zscore":
+            return self._call_args()
+        if name.lower() == "population_quantile":
+            self.tokenizer.expect("LPAREN")
+            q = float(self.tokenizer.expect("NUMBER")[1])
+            where = None
+            if self.tokenizer.peek()[0] == "COMMA":
+                self.tokenizer.advance()
+                where = self._or()
+            self.tokenizer.expect("RPAREN")
+            return [q, where]
         self.tokenizer.expect("LPAREN")
         args: list[float | bool | None] = []
         while self.tokenizer.peek()[0] != "RPAREN":

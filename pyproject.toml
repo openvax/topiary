@@ -30,7 +30,7 @@ dependencies = [
     # Parquet I/O. The only pandas engine that keeps DataFrame.attrs, which
     # historical Parquet tables use; floor matches gtfparse's.
     "pyarrow>=18",
-    "mhctools>=4.38.8",
+    "mhctools>=4.41.0",
     "weirdo>=2.4.0,<3",
     "isovar>=2.29.0,<3",
     "pirlygenes>=6.4.10",
@@ -73,7 +73,7 @@ include = ["topiary", "topiary.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-topiary = ["py.typed"]
+topiary = ["py.typed", "class1_processing_calibration.json"]
 
 [project.urls]
 "Homepage" = "https://github.com/openvax/topiary"

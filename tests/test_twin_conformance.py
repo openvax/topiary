@@ -282,3 +282,155 @@ def test_live_and_saved_rna_alternatives_preserve_order_identity_and_support(tmp
     assert len(results[0].distinct_reading_frame_protein_sequences) == 1
     for replayed in saved:
         assert [f.to_dict() for f in replayed] == [f.to_dict() for f in live]
+
+
+# Same PRAME epitope at a known boundary and in the native upstream context.
+PRAME = "SLLQHLIGL"
+PROTEINS = {"start": PRAME + "L", "internal": "LQCL" + PRAME + "L"}
+WINDOWS = [("start", 0, 9), ("internal", 4, 9)]
+
+
+def processing_models(tmp_path):
+    from mhctools import DeepTAP, ERAMER, MHCflurry_Processing
+    from topiary import Class1Processing
+
+    # The real constructors validate local asset paths before the numerical
+    # backends below take over. CI should need no installed model snapshots.
+    (tmp_path / "deeptap.py").touch()
+    (tmp_path / "model").mkdir()
+    (tmp_path / "data").mkdir()
+    pwm = tmp_path / "PWM.xlsx"
+    pwm.touch()
+
+    class Tap(DeepTAP):
+        def __init__(self):
+            super().__init__(deeptap_home=tmp_path)
+
+        def _run_deeptap_batch(self, peptides):
+            from mhctools import Kind, Prediction
+            return {p: [Prediction(kind=Kind.tap_transport, score=len(p)/20, peptide=p,
+                                   predictor_name="deeptap_cla")] for p in peptides}
+
+    class Trimming(ERAMER):
+        def _ensure_loaded(self):
+            return {n: {aa: [n/20] * n for aa in "ACDEFGHIKLMNPQRSTVWY"} for n in range(9, 17)}
+
+    def processing(peptides, n_flanks, c_flanks):
+        return [(len(n) + len(c)) / 40 for n, c in zip(n_flanks, c_flanks)]
+
+    mf = MHCflurry_Processing(predictor=SimpleNamespace(predict=processing))
+    tap = Tap()
+    return (tap, Trimming(pwm_path=pwm), mf, Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap))
+
+
+def processing_occurrences(model):
+    from topiary import predict_peptide_occurrences
+
+    return predict_peptide_occurrences([
+        dict(prediction_id=name, source_sequence_name=name, source_sequence=PROTEINS[name],
+             peptide_offset=start, peptide=PRAME)
+        for name, start, _ in WINDOWS
+    ], model)
+
+
+def processing_windows(model):
+    from topiary import predict_protein_windows
+    return predict_protein_windows(model, PROTEINS, WINDOWS)
+
+
+def processing_scan(model):
+    from topiary import TopiaryPredictor
+    return TopiaryPredictor(models=[model]).predict_from_named_sequences(PROTEINS)
+
+
+def processing_panel(model):
+    from mhctools import Panel
+    return processing_scan(Panel([model], default_peptide_lengths=[9]))
+
+
+PROCESSING_TWINS = (processing_occurrences, processing_windows, processing_scan, processing_panel)
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_processing_paths_retain_boundaries_and_method_identity(index, tmp_path):
+    from mhctools import Panel
+    from topiary import protein_scan_flank_lengths
+
+    model = processing_models(tmp_path)[index]
+    expected = (4, 0) if index < 2 else (15, 15)
+    assert protein_scan_flank_lengths(model) == protein_scan_flank_lengths(Panel([model])) == expected
+    scores = []
+    for predict in PROCESSING_TWINS:
+        frame = predict(model)
+        hits = frame[frame.peptide == PRAME]
+        if predict is not processing_occurrences:
+            assert set(hits.prediction_n_flank_limit) == {expected[0]}
+            assert set(hits.prediction_c_flank_limit) == {expected[1]}
+        assert set(hits.peptide_offset) == {0, 4}
+        scores.append(hits.pivot(index="peptide_offset", columns="prediction_method_name", values="score"))
+    for other in scores[1:]:
+        pd.testing.assert_frame_equal(scores[0], other, check_dtype=False)
+    assert scores[0].loc[4].notna().all()
+    if index == 1:
+        assert scores[0].loc[0].isna().all()
+    else:
+        assert (scores[0].loc[4] > scores[0].loc[0]).all()
+    if index == 3:
+        assert set(scores[0]) == {"mhcflurry_processing", "deeptap_cla", "class1_processing"}
+
+
+def test_missing_feasible_precursor_remains_an_error(tmp_path):
+    from mhctools import ERAMER, PeptideResult
+
+    class Broken(ERAMER):
+        def predict(self, peptides, **kwargs):
+            return [PeptideResult(preds=()) for _ in peptides]
+
+    pwm = tmp_path / "PWM.xlsx"
+    pwm.touch()
+    for predict in PROCESSING_TWINS:
+        with pytest.raises(ValueError, match="valid precursor"):
+            predict(Broken(pwm_path=pwm))
+
+
+def test_processing_is_independent_of_batch_and_panel_order(tmp_path):
+    from math import exp
+    from mhctools import Panel
+    from topiary import standardize_processing_score
+
+    model = processing_models(tmp_path)[-1]
+    expected = []
+    for peptide, n in [(PRAME, "LQCL"), (PRAME, "")]:
+        mf = (len(n) + 1) / 40
+        tap = (9 + len(n)) / 20
+        z = .6 * standardize_processing_score(mf, "mhcflurry_processing_with_flanks")
+        z += .4 * standardize_processing_score(tap, "deeptap_cla_max_k0_4" if n else "deeptap_cla_k0")
+        expected.append(1 / (1 + exp(-z)))
+    for predictor in (model, Panel([model])):
+        for order in ([0], [1], [0, 1], [1, 0, 1]):
+            results = predictor.predict(
+                [PRAME] * len(order), n_flanks=["" if i else "LQCL" for i in order], c_flanks=["L"] * len(order))
+            scores = [next(p.score for p in row.preds if p.predictor_name == "class1_processing")
+                      for row in results]
+            assert scores == pytest.approx([expected[i] for i in order])
+
+
+def test_mechanistic_processing_uses_c_terminal_cleavage_and_reports_eramer(tmp_path):
+    from mhctools import Kind, PeptideResult, Prediction
+    from topiary import Class1Processing
+
+    def cleavage(peptides, n_flanks, c_flanks):
+        return [PeptideResult(preds=(Prediction(peptide=pep, kind=Kind.proteasome_cleavage,
+                                               score=.9 if c else .1, predictor_name="pepsickle"),))
+                for pep, c in zip(peptides, c_flanks)]
+
+    tap, eramer, _, _ = processing_models(tmp_path)
+    model = Class1Processing(mode="mechanistic", pepsickle_predictor=SimpleNamespace(predict=cleavage),
+                             deeptap_predictor=tap, eramer_predictor=eramer)
+    frame = model.predict_dataframe([PRAME, PRAME, PRAME], n_flanks=["LQCL", "LQCL", ""],
+                                    c_flanks=["L", "", ""])
+    assert set(frame.predictor_name) == {"class1_processing", "deeptap_cla", "pepsickle", "eramer"}
+    assert frame.loc[frame.predictor_name.eq("eramer"), "score"].isna().tolist() == [False, False, True]
+    scores = frame.loc[frame.predictor_name.eq("class1_processing"), "score"]
+    assert scores.iloc[0] > scores.iloc[1]
+    assert pd.notna(scores.iloc[2])

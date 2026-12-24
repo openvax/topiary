@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from mhctools.cli import add_mhc_args, predictors_from_args
+from mhctools.cli import add_mhc_args, mhc_alleles_from_args, predictors_from_args as mhctools_predictors_from_args
 from varcode import DEFAULT_GERMLINE_OVERLAP
 from varcode.cli import add_variant_args, collection_raise_on_error_from_args, variant_collection_from_args
 
@@ -1021,7 +1021,7 @@ def _validate_required_prediction_args(args):
         raise CommandLineError(missing[0])
 
 
-_CLASS1_ONLY_MHCFLURRY_PREDICTORS = frozenset({"mhcflurry", "mhcflurry-affinity"})
+_CLASS1_ONLY_MHCFLURRY_PREDICTORS = frozenset({"mhcflurry", "mhcflurry-affinity", "class1-presentation"})
 
 
 def _iter_cli_strings(value):
@@ -1061,6 +1061,56 @@ def _cli_predictor_names(args):
             if part:
                 names.append(part)
     return names
+
+
+def predictors_from_args(args):
+    """Resolve Topiary composites in request order alongside MHCTools predictors.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed prediction options, including alleles and scan lengths.
+
+    Returns
+    -------
+    list
+        Configured predictor instances. Standalone models use MHCTools'
+        own option and component validation.
+    """
+    from copy import copy
+
+    names = _cli_predictor_names(args)
+    recipes = {"class1-presentation", "class1-processing"}
+    if not recipes.intersection(names):
+        return mhctools_predictors_from_args(args)
+    from ..class1_processing import Class1Processing
+    from ..class1_presentation import Class1Presentation
+
+    options = copy(args)
+    options.mhc_predictor = [[name] for name in names if name not in recipes]
+    models_path = getattr(args, "mhc_predictor_models_path", None)
+    if "class1-presentation" in names and models_path == "":
+        raise ValueError("--predictor-models-path requires a nonempty path")
+    if "class1-presentation" in names and not set(names).intersection({"mhcflurry", "mhcflurry-affinity", "weirdo", "netcleave-i", "netcleave-ii"}):
+        options.mhc_predictor_models_path = None
+    if options.mhc_predictor:
+        others = iter(mhctools_predictors_from_args(options))
+    else:
+        if any(getattr(options, key, None) is not None for key in
+               ("mhc_predictor_path", "mhc_predictor_models_path", "mixmhcpred_python")):
+            raise ValueError("Selected class I predictors do not accept the supplied model or executable path")
+        others = iter(())
+    lengths = args.mhc_peptide_lengths or args.mhc_epitope_lengths or DEFAULT_CLASS1_EPITOPE_LENGTHS
+    models = []
+    for name in names:
+        if name == "class1-processing":
+            models.append(Class1Processing(default_peptide_lengths=lengths))
+        elif name == "class1-presentation":
+            models.append(Class1Presentation(mhc_alleles_from_args(args), default_peptide_lengths=lengths,
+                                             models_path=models_path))
+        else:
+            models.append(next(others))
+    return models
 
 
 def _validate_predictor_alleles(args):

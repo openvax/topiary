@@ -665,7 +665,9 @@ class TopiaryPredictor:
             is BasePredictor.predict_proteins_dataframe
             and getattr(model.predict_proteins, "__func__", None) is BasePredictor.predict_proteins
         )
-        selected = native or isinstance(model, (CachedPredictor, Panel))
+        selected = native or isinstance(model, (CachedPredictor, Panel)) or callable(
+            getattr(model, "protein_input_flank_lengths", None)
+        )
 
         def predict_batch(inputs):
             batch = None

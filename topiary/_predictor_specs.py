@@ -105,6 +105,10 @@ def _resolve_model_name(name):
     model_lookup = _build_model_lookup()
 
     key = name.lower().replace("-", "").replace("_", "").replace(" ", "")
+    if key in {"class1processing", "class1presentation"}:
+        from .class1_processing import Class1Processing
+        from .class1_presentation import Class1Presentation
+        return Class1Processing if key == "class1processing" else Class1Presentation
     factory = model_lookup.get(key)
     if factory is None:
         factory = model_lookup.get(name.lower())
@@ -232,8 +236,8 @@ def _describe_model_record(model_key, model):
     else:
         alleles = [str(allele) for allele in declared_alleles]
 
-    declared_lengths = getattr(model, "default_peptide_lengths", missing)
-    if declared_lengths is missing or declared_lengths is None:
+    declared_lengths = _scanner_lengths(model)
+    if declared_lengths is None:
         default_lengths = None
     elif isinstance(declared_lengths, (str, bytes)):
         raise ValueError("default_peptide_lengths must be an iterable of integers")
@@ -251,7 +255,9 @@ def _describe_model_record(model_key, model):
     else:
         raise ValueError("uses_flanking_sequences must be a boolean or None")
 
-    flank_resolver = getattr(model, "protein_flank_lengths", None)
+    flank_resolver = getattr(model, "protein_input_flank_lengths", None)
+    if isinstance(model, Panel) or not callable(flank_resolver):
+        flank_resolver = getattr(model, "protein_flank_lengths", None)
     if callable(flank_resolver):
         declared_flanks = tuple(flank_resolver())
         if len(declared_flanks) != 2:
@@ -260,6 +266,8 @@ def _describe_model_record(model_key, model):
             side: _model_integer(value, f"protein_flank_lengths.{side}")
             for side, value in zip(("n", "c"), declared_flanks)
         }
+        if uses_flanks is None and callable(getattr(model, "protein_input_flank_lengths", None)):
+            uses_flanks = any(flank_lengths.values())
         if any(value is None for value in flank_lengths.values()):
             raise ValueError("protein_flank_lengths must declare both limits")
     else:
@@ -395,11 +403,25 @@ def model_accepts_peptide_length(model, length: int) -> bool:
     return True
 
 
+def _scanner_lengths(model):
+    if hasattr(model, "default_peptide_lengths"):
+        return model.default_peptide_lengths
+    if not callable(getattr(model, "protein_input_flank_lengths", None)):
+        return None
+    from mhctools import DeepTAP, ERAMER, MHCflurry_Processing
+    from mhctools.base_predictor import DEFAULT_CLASS_I_PEPTIDE_LENGTHS
+
+    # These scanners apply the shared class I default inside predict_proteins.
+    return DEFAULT_CLASS_I_PEPTIDE_LENGTHS if isinstance(
+        model, (DeepTAP, ERAMER, MHCflurry_Processing)
+    ) else None
+
+
 def model_scan_peptide_lengths(model) -> list[int]:
     """Return peptide lengths *model* can scan on its own (or empty if unspecified)."""
     default_lengths = (
         model.resolve_peptide_lengths() if isinstance(model, Panel)
-        else getattr(model, "default_peptide_lengths", None)
+        else _scanner_lengths(model)
     )
     if default_lengths is not None:
         lengths = sorted({int(x) for x in default_lengths})

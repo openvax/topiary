@@ -80,3 +80,42 @@ def test_optional_column_still_validates_other_references(run):
     assert ranked.peptide.iloc[0] == 'GILGFVFTL'
     with pytest.raises(ValueError, match='required'):
         apply_sort(frame, Column('optional').fillna(1) + Column('required'))
+
+
+@pytest.mark.parametrize("run", POPULATION_PATHS)
+def test_eramer_normalization_by_best_allele_preserves_missing_and_constant_groups(run):
+    from topiary.ranking import ErapTrimming, Presentation, peptide_view
+
+    a, b = "HLA-A*02:01", "HLA-B*07:02"
+    frame = pd.DataFrame([
+        dict(peptide=peptide, allele=allele, kind=kind, score=score, best_allele=best,
+             prediction_method_name=method, percentile_rank=rank)
+        for peptide, best, score in [
+            ("SLLQHLIGL", a, .2), ("EMLGDLSAG", a, .4), ("MLGDLSAGL", b, .8),
+            ("LGDLSAGLK", b, None), ("GDLSAGLKT", None, .3),
+        ]
+        for allele, kind, method, rank in [
+            (a, "pMHC_presentation", "mhcflurry", (1 if best == a else 2) if best else None),
+            (b, "pMHC_presentation", "mhcflurry", (1 if best == b else 2) if best else None),
+            ("", "erap_trimming", "eramer", None),
+        ]
+    ])
+    ctx = EvalContext(pd.concat([frame, frame.iloc[[2]]], ignore_index=True), group_keys=['peptide', 'allele'])
+    eramer = peptide_view(ErapTrimming["eramer"].score)
+    for group in (Presentation["mhcflurry"].best_rank_allele, Column("best_allele")):
+        result = run(eramer.zscore(group), ctx)
+        expected = dict(zip(frame.peptide.unique(), [-1., 1., 0., np.nan, np.nan]))
+        np.testing.assert_allclose(result, [expected[p] for p in result.index.get_level_values("peptide")])
+    assert run(eramer.zscore(), ctx).max() > 1
+
+
+@pytest.mark.parametrize("run", POPULATION_PATHS)
+def test_zscore_and_quantile_reject_mixed_samples_and_ignore_missing(run):
+    x = Column("n_rna_alt")
+    for expr in (x.zscore(), x.population_quantile(.25)):
+        with pytest.raises(ValueError, match="one sample"):
+            run(expr, EvalContext(source(sample_name=["A", "B"]).df))
+        assert run(expr, EvalContext(source(n_rna_alt=[None, None]).df)).isna().all()
+    ctx = EvalContext(source(n_rna_alt=[5, None]).df)
+    assert run(x.zscore(), ctx).iloc[0] == 0
+    assert run(x.population_quantile(.25, x > 6), ctx).isna().all()
