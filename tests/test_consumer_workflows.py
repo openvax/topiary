@@ -1806,7 +1806,7 @@ def cached_length_request(tmp_path, request):
     (["--mhc-peptide-lengths", "8"], {"SIINFEKL", "IINFEKLA"}),
     (["--mhc-peptide-lengths", "9"], {"SIINFEKLA"}),
     (["--mhc-epitope-lengths", "9"], {"SIINFEKLA"}),
-    (["--mhc-peptide-lengths", "9", "--mhc-epitope-lengths", "8"], {"SIINFEKLA"}),
+    (["--mhc-peptide-lengths", "9,8"], {"SIINFEKLA", "SIINFEKL", "IINFEKLA"}),
 ])
 def test_cached_scan_selects_lengths_without_changing_stored_values(
     cached_length_request, length_args, peptides, tmp_path, capsys,
@@ -1826,6 +1826,24 @@ def test_cached_scan_selects_lengths_without_changing_stored_values(
         expected[columns].sort_values(["peptide", "kind"]).reset_index(drop=True),
     )
     assert all(path.read_bytes() == contents for path, contents in files_before.items())
+
+
+@pytest.mark.parametrize("first,second", [
+    ("--mhc-peptide-lengths", "--mhc-epitope-lengths"),
+    ("--mhc-epitope-lengths", "--mhc-peptide-lengths"),
+])
+def test_cached_scan_rejects_conflicting_length_flags(cached_length_request, first, second, tmp_path, capsys):
+    from topiary.cli.script import main
+
+    args, _ = cached_length_request
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*.csv")}
+    with pytest.raises(SystemExit) as error:
+        main(args + [first, "9", second, "8", "--mhc-alleles", "HLA-A*02:01", "--output-csv", "-"])
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert first in captured.err and second in captured.err
+    assert not captured.out
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*.csv")} == before
 
 
 def test_cached_scan_does_not_look_up_unrequested_windows(tmp_path):
@@ -3535,10 +3553,10 @@ def test_osteosarc_h1_read_identity_preserves_default_floor_and_diagnostic(
 
 @pytest.mark.isovar
 def test_osteosarc_context_settings_survive_io_predictions_and_dsl(osteosarc_rna, tmp_path):
-    short, = osteosarc_fragments(osteosarc_rna, "bulk_star_t0", "DYNC1H1")
-    long, = osteosarc_fragments(
-        osteosarc_rna, "bulk_star_t0", "DYNC1H1", protein_context_peptide_length=25,
+    short, = osteosarc_fragments(
+        osteosarc_rna, "bulk_star_t0", "DYNC1H1", protein_context_peptide_length=12,
     )
+    long, = osteosarc_fragments(osteosarc_rna, "bulk_star_t0", "DYNC1H1")
     assert (len(short.sequence), len(long.sequence)) == (23, 49)
     assert short.annotations["isovar_protein_context_peptide_length"] == 12
     path = tmp_path / "rna-fragments.tsv"
@@ -5059,6 +5077,49 @@ def test_self_reference_keeps_sequences_with_repeated_fasta_ids(tmp_path):
     assert result.self_nearest_peptide.tolist() == ["ACDE", "GGHH"]
     assert result.self_nearest_edit_distance.eq(0).all()
     assert result.self_nearest_gene_id.eq("shared").all()
+
+
+@pytest.mark.parametrize("policy", [[], ["--skip-errors"], ["--skip-variant-errors"]])
+@pytest.mark.parametrize("variant,reason", [
+    (["7", "140453136", "C", "T"], "Reference allele mismatch"),
+    (["99", "100", "A", "G"], "Invalid contig"),
+])
+def test_dna_exports_preserve_annotation_failures(tmp_path, policy, variant, reason):
+    """Changing output files must never change which annotation errors propagate (#807)."""
+    import json
+    from varcode import ReferenceMismatchError
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+
+    parser = create_arg_parser()
+    base = ["--genome", "GRCh37:75", "--variant", *variant, *policy]
+    predictor = ["--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-peptide-lengths", "8"]
+    reports = []
+    for mode in ("prediction", "report", "fragments", "both", "fragments-only"):
+        options = [] if mode == "fragments-only" else predictor.copy()
+        report = tmp_path / f"{mode}.variants.tsv"
+        if mode in ("report", "both"):
+            options.extend(["--output-variants", str(report)])
+        if mode in ("fragments", "both", "fragments-only"):
+            options.extend(["--output-fragments", str(tmp_path / f"{mode}.fragments.tsv")])
+        args = parser.parse_args(base + options)
+        if reason == "Reference allele mismatch" and not policy:
+            with pytest.raises(ReferenceMismatchError, match=reason):
+                predict_epitopes_from_args(args)
+            continue
+        if reason == "Invalid contig":
+            with pytest.warns(UserWarning, match="contigs absent from the annotation"):
+                result = predict_epitopes_from_args(args)
+        else:
+            result = predict_epitopes_from_args(args)
+        assert len(result) == 0
+        if mode in ("report", "both"):
+            row, = pd.read_csv(report, sep="\t").to_dict("records")
+            reports.append((json.loads(row["dna_effects"]), json.loads(row["dna_reasons"])))
+    if reports:
+        assert reports[0] == reports[1]
+        counts, reasons = reports[0]
+        assert counts["Failure"] >= 1
+        assert any(reason in message for message in reasons)
 
 
 @pytest.mark.parametrize("position,ref,alt,preferred", [

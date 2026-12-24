@@ -5,8 +5,8 @@ translating one from the reference, and counts the reads that support it.
 That makes it the only source topiary reads that can populate the read
 counts natively — everything else derives or approximates them.
 
-Isovar is installed with Topiary. It is imported only when assembling RNA
-fragments, keeping report reading and other inputs quick to start.
+Isovar supplies the reconstruction defaults and CLI options. Its RNA
+engine loads when a run needs it.
 """
 
 from __future__ import annotations
@@ -18,6 +18,16 @@ from numbers import Integral
 import os
 from typing import Optional
 
+from isovar import DEFAULT_SV_SOURCE_PROFILE
+from varcode import DEFAULT_RAISE_ON_ERROR
+
+from .defaults import (
+    DEFAULT_CLASS1_EPITOPE_LENGTHS,
+    DEFAULT_MIN_RNA_ALT_READS,
+    DEFAULT_PROTEIN_SEQUENCE_LENGTH,
+    DEFAULT_REFERENCE_FALLBACK,
+    REFERENCE_FALLBACK_MODES,
+)
 from .protein_fragment import (
     ProteinFragment,
     format_variant_label,
@@ -55,9 +65,6 @@ def _check_isovar():
 
 
 #: Valid policies for ``reference_fallback`` when Isovar RNA assembly fails.
-REFERENCE_FALLBACK_MODES = ("never", "rna_alt", "always")
-
-
 def _validate_reference_fallback(reference_fallback: str) -> str:
     if not isinstance(reference_fallback, str) or reference_fallback not in REFERENCE_FALLBACK_MODES:
         raise ValueError(
@@ -277,6 +284,7 @@ def _build_fallback_base_fragments(
     transcript_expression,
     padding_around_mutation: int,
     all_isoforms: bool = False,
+    raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,
@@ -287,6 +295,7 @@ def _build_fallback_base_fragments(
     if all_isoforms and variant is not None and callable(getattr(variant, "effects", None)):
         effects = _resolve_effects(
             [variant],
+            raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
             annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -360,6 +369,7 @@ def _rna_alt_fallback_fragments(
     min_rna_alt_reads: int,
     padding_around_mutation: int,
     all_isoforms: bool = False,
+    raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,
@@ -386,6 +396,7 @@ def _rna_alt_fallback_fragments(
         transcript_expression=transcript_expression,
         padding_around_mutation=padding_around_mutation,
         all_isoforms=all_isoforms,
+        raise_on_error=raise_on_error,
         germline=germline,
         phase_resolver=phase_resolver,
         annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -422,8 +433,8 @@ def fragment_from_isovar_result(
     gene_expression=None,
     transcript_expression=None,
     min_flank_aa: Optional[int] = None,
-    reference_fallback: str = "never",
-    min_rna_alt_reads: int = 1,
+    reference_fallback: str = DEFAULT_REFERENCE_FALLBACK,
+    min_rna_alt_reads: int = DEFAULT_MIN_RNA_ALT_READS,
     fallback_padding_around_mutation: Optional[int] = None,
 ) -> Optional[ProteinFragment]:
     """Build a :class:`ProteinFragment` from one ``isovar.IsovarResult``.
@@ -508,8 +519,8 @@ def _fragment_from_extracted(
     gene_expression,
     transcript_expression,
     min_flank_aa: Optional[int] = None,
-    reference_fallback: str = "never",
-    min_rna_alt_reads: int = 1,
+    reference_fallback: str = DEFAULT_REFERENCE_FALLBACK,
+    min_rna_alt_reads: int = DEFAULT_MIN_RNA_ALT_READS,
     fallback_padding_around_mutation: Optional[int] = None,
     assessments=(),
     protein_index=0,
@@ -670,8 +681,8 @@ def fragments_from_isovar_result(
     gene_expression=None,
     transcript_expression=None,
     min_flank_aa: Optional[int] = None,
-    reference_fallback: str = "never",
-    min_rna_alt_reads: int = 1,
+    reference_fallback: str = DEFAULT_REFERENCE_FALLBACK,
+    min_rna_alt_reads: int = DEFAULT_MIN_RNA_ALT_READS,
     fallback_padding_around_mutation: Optional[int] = None,
     all_isoforms: bool = False,
 ) -> list[ProteinFragment]:
@@ -768,8 +779,8 @@ def fragments_from_isovar_results(
     isovar_results,
     *,
     min_flank_aa: Optional[int] = None,
-    reference_fallback: str = "never",
-    min_rna_alt_reads: int = 1,
+    reference_fallback: str = DEFAULT_REFERENCE_FALLBACK,
+    min_rna_alt_reads: int = DEFAULT_MIN_RNA_ALT_READS,
     fallback_padding_around_mutation: Optional[int] = None,
     all_isoforms: bool = False,
 ):
@@ -1697,16 +1708,6 @@ def _extract_isovar_result(result, *, protein=None):
     )
 
 
-#: Default Class I HLA epitope lengths (8–12mers, capturing 12-mer neoantigens
-#: such as COLO829 CDKN2A and EPHB4 alongside 8–11mers; #719).
-DEFAULT_CLASS1_EPITOPE_LENGTHS = (8, 9, 10, 11, 12)
-
-#: Default context length for reference padding and explicit callers: 23 aa
-#: (11 aa on each side of a 1-aa SNV), sufficient for every 8–12mer placement.
-#: Available RNA, mutation position and stop codons can limit the returned context.
-DEFAULT_PROTEIN_SEQUENCE_LENGTH = 23
-
-
 def fragments_from_effects(
     effects,
     padding_around_mutation: int,
@@ -2328,10 +2329,11 @@ def fragments_from_variants(
     min_protein_sequence_support_fraction: Optional[float] = None,
     min_variant_sequence_coverage: Optional[int] = None,
     protein_sequence_creator=None,
+    raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     padding_around_mutation: Optional[int] = None,
     epitope_lengths=DEFAULT_CLASS1_EPITOPE_LENGTHS,
-    reference_fallback: str = "never",
-    min_rna_alt_reads: int = 1,
+    reference_fallback: str = DEFAULT_REFERENCE_FALLBACK,
+    min_rna_alt_reads: int = DEFAULT_MIN_RNA_ALT_READS,
     min_flank_aa: Optional[int] = None,
     all_isoforms: bool = False,
     require_passing_filters: bool = True,
@@ -2347,7 +2349,7 @@ def fragments_from_variants(
     nc_orf_catalog=None,
     include_nc_orf_candidates: bool = False,
     sv_variants=None,
-    sv_source_profile: str = "standard",
+    sv_source_profile: str = DEFAULT_SV_SOURCE_PROFILE,
     sv_genome=None,
     sv_options=None,
     library_counts=None,
@@ -2398,9 +2400,8 @@ def fragments_from_variants(
         A target is not a promise that enough RNA context exists.
     protein_context_peptide_length : int, optional
         Peptide size used to evaluate mutation-overlapping RNA context.
-        Defaults to ``max(epitope_lengths)`` for ligand workflows (11 aa
-        with the default lengths). Set this to the vaccine peptide size
-        for vaccine workflows; it does not change MHC prediction lengths.
+        Inherits Isovar's default independently of MHC ligand lengths.
+        To request the former ligand-sized context, pass max(epitope_lengths).
     protein_sequence_preference : str, optional
         Isovar's ``balanced`` default favors useful context within the
         relative support budget. ``support`` prioritizes support and
@@ -2414,6 +2415,9 @@ def fragments_from_variants(
     min_variant_sequence_coverage : int, optional
         Independent absolute floor of RNA read objects covering each retained
         base (Isovar default 2). It is never relaxed to meet a length target.
+    raise_on_error : bool or None, optional
+        Varcode collection policy for DNA annotation and reference fallback.
+        None keeps missing contigs as failures and propagates other errors.
     protein_sequence_creator : isovar.ProteinSequenceCreator, optional
         Use this configured creator unchanged. Cannot be combined with any
         explicit creator option above, even one equal to its default. Unknown
@@ -2603,13 +2607,13 @@ def fragments_from_variants(
                     (include_nc_orf_candidates or None) if nc_orf_catalog is None else None,
                 ),
                 ("sv_variants", sv_variants),
-                ("sv_source_profile", sv_source_profile if sv_source_profile != "standard" else None),
+                ("sv_source_profile", sv_source_profile if sv_source_profile != DEFAULT_SV_SOURCE_PROFILE else None),
                 ("sv_genome", sv_genome),
                 ("sv_options", sv_options),
                 ("library_counts", library_counts),
                 ("min_flank_aa", min_flank_aa),
                 ("reference_fallback", reference_fallback if reference_fallback != "never" else None),
-                ("min_rna_alt_reads", min_rna_alt_reads if min_rna_alt_reads != 1 else None),
+                ("min_rna_alt_reads", min_rna_alt_reads if min_rna_alt_reads != DEFAULT_MIN_RNA_ALT_READS else None),
             ) if v is not None}
         )
         if rejected:
@@ -2625,6 +2629,7 @@ def fragments_from_variants(
             )
         effects = _resolve_effects(
             variants,
+            raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
             annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2671,13 +2676,7 @@ def fragments_from_variants(
             "configure RNA reconstruction; pass one configuration source."
         )
     if creator is None:
-        creator_options.setdefault("protein_context_peptide_length", max(epitope_lengths))
-        creator = isovar.ProteinSequenceCreator(
-            # Preserve Topiary's overlap-assembly policy; Isovar still
-            # enforces the support floor on the retained RNA context.
-            variant_sequence_assembly=True,
-            **creator_options,
-        )
+        creator = isovar.ProteinSequenceCreator(**creator_options)
 
     reconstruction_annotations = {
         "isovar_version": getattr(isovar, "__version__", None),
@@ -2737,7 +2736,7 @@ def fragments_from_variants(
         dangling_sv = sorted(
             name
             for name, val in (
-                ("sv_source_profile", sv_source_profile if sv_source_profile != "standard" else None),
+                ("sv_source_profile", sv_source_profile if sv_source_profile != DEFAULT_SV_SOURCE_PROFILE else None),
                 ("sv_genome", sv_genome),
                 ("sv_options", sv_options),
             )
@@ -2796,6 +2795,7 @@ def fragments_from_variants(
                     min_rna_alt_reads=min_rna_alt_reads,
                     padding_around_mutation=fallback_pad,
                     all_isoforms=True,
+                    raise_on_error=raise_on_error,
                     germline=germline,
                     phase_resolver=phase_resolver,
                     annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2834,6 +2834,7 @@ def fragments_from_variants(
                 min_rna_alt_reads=min_rna_alt_reads,
                 padding_around_mutation=fallback_pad,
                 all_isoforms=all_isoforms,
+                raise_on_error=raise_on_error,
                 germline=germline,
                 phase_resolver=phase_resolver,
                 annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2864,6 +2865,7 @@ def fragments_from_variants(
         fallback_variants = [v for v in unsupported if v is not None]
         fallback_effects = _resolve_effects(
             fallback_variants,
+            raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
             annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2896,6 +2898,7 @@ def fragments_from_variants(
 def _resolve_effects(
     variants,
     *,
+    raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,
@@ -2903,13 +2906,15 @@ def _resolve_effects(
 ):
     """Call ``_effects_for`` without extra kwargs when no advanced options are set."""
     if (
-        germline is not None
+        raise_on_error is not DEFAULT_RAISE_ON_ERROR
+        or germline is not None
         or phase_resolver is not None
         or annotate_noncanonical_coding
         or cryptic_splice_policy is not None
     ):
         return _effects_for(
             variants,
+            raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
             annotate_noncanonical_coding=annotate_noncanonical_coding,
@@ -2935,7 +2940,7 @@ def _labelled(fragments, sample_name):
 def _effects_for(
     variants,
     *,
-    raise_on_error: Optional[bool] = None,
+    raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,

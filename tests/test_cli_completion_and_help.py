@@ -42,7 +42,11 @@ HEAVY_MODULES = (
     "pysam",
     "scipy",
     "mhcgnomes",
-    "isovar",
+    # CLI construction uses Isovar’s argument definitions, never its RNA engine.
+    "isovar.main",
+    "isovar.protein_sequence_creator",
+    "isovar.read_collector",
+    "isovar.isovar_result",
     "pirlygenes",
     "weirdo",
     "gtfparse",
@@ -244,7 +248,7 @@ def test_subprocess_import_topiary_is_lazy():
         else:
             raise SystemExit("Expected AttributeError for unknown attribute")
 
-        heavy = {HEAVY_MODULES!r} + ("varcode", "mhctools")
+        heavy = {HEAVY_MODULES!r} + ("varcode", "mhctools", "isovar")
         loaded = [
             name for name in heavy
             if name in sys.modules or any(k.startswith(name + ".") for k in sys.modules)

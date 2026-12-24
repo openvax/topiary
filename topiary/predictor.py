@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from varcode import DEFAULT_RAISE_ON_ERROR
 
 from .protein_inputs import (
     filter_protein_sequences, predict_panel_proteins, predict_protein_batch, predict_protein_windows,
@@ -128,7 +129,7 @@ class TopiaryPredictor:
         default_methods=None,
         padding_around_mutation=None,
         only_novel_epitopes=False,
-        raise_on_error=True,
+        raise_on_error=DEFAULT_RAISE_ON_ERROR,
         mhc_model=None,
         mhc_models=None,
         self_proteome=None,
@@ -232,8 +233,9 @@ class TopiaryPredictor:
             with unknown overlap are excluded. This flag does not establish somatic
             origin or absence from the reference proteome.
 
-        raise_on_error : bool
-            Raise on variant-effect errors vs. skip.
+        raise_on_error : bool or None
+            Inherit Varcode collection handling by default. True raises all
+            variant annotation errors and False records them as failures.
 
         mhc_model, mhc_models : legacy aliases for ``models``.
 

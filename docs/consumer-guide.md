@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.25.2,<3` and `osteosarc>=0.15.18,<0.16`.
+Topiary requires `isovar>=2.29.0,<3` and `osteosarc>=0.15.18,<0.16`.
 Osteosarc uses the SAMtools library bundled with pysam for indexed BAM and
 CRAM extraction. No separate SAMtools installation is required.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)
@@ -223,7 +223,7 @@ to keep identical TITER windows tied. Keep `initiation_assessments` with
 the fragment for replay. The original `initiation_efficiency` describes
 the local AUG context and can differ from `initiation_leading_noderer`.
 
-Topiary supports `varcode>=15.14.3,<16`. Its default `"dna"` annotator
+Topiary supports `varcode>=15.15.0,<16`. Its default `"dna"` annotator
 retains alternative comparisons on ordinary effects as flat `EffectCandidate`
 records backed by `MutantTranscript` junction/template metadata: a preferred
 intronic result can still have a protein-changing exon-skip alternative.
@@ -275,10 +275,14 @@ for the full contract.
 
 ### RNA context for ligands versus vaccine peptides
 
-Tell Topiary how long the peptide of interest is. For ligand-only workflows,
-the default objective is the longest `epitope_lengths` entry: 11 aa with the
-default 8–11mer lengths, retaining a 21-aa RNA context target. For long vaccine
-peptides, set the vaccine size separately from MHC prediction lengths:
+Topiary uses Isovar's RNA context by default. Changing the prediction panel
+leaves this objective unchanged. To control the RNA peptide size separately,
+pass `protein_context_peptide_length` to `fragments_from_variants`.
+
+`topiary.DEFAULT_REFERENCE_FALLBACK`, `topiary.DEFAULT_MIN_RNA_ALT_READS`
+and `topiary.DEFAULT_CLASS1_EPITOPE_LENGTHS` expose the downstream defaults.
+Use `topiary.cli.add_reference_fallback_args` when composing a CLI.
+The parser keeps omitted options unset until the input mode is known.
 
 ```python
 fragments = fragments_from_variants(

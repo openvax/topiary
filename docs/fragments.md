@@ -118,16 +118,16 @@ support, and comes with counted read support; a translated one carries the
 reference everywhere except the variant itself, and no read counts at all.
 `annotations["sequence_source"]` says which.
 
-`protein_context_peptide_length` sets the RNA reconstruction objective; it
-defaults to the longest requested `epitope_lengths` (12 aa, targeting 23 aa of
-context). Long vaccine workflows can request a separate peptide size.
-`protein_sequence_length` overrides the context target directly, while
-`padding_around_mutation` controls reference translation independently.
-When scoring variants, the CLI passes the model's peptide lengths through
-to reconstruction. For a model needing five residues on either side of a
-12-mer, automatic padding keeps 16 residues on each side of the change.
-The outer five supply processing context. RNA reconstruction requests
-enough observed sequence for those flanks. A short assembly stays short
+Topiary inherits Isovar's RNA reconstruction settings. The default 25-residue
+peptide objective requests 49 residues of observed RNA context, independently
+of MHC ligand lengths. For the previous ligand-sized objective, set
+`protein_context_peptide_length=max(epitope_lengths)` in Python or use
+`--protein-context-peptide-length 12` for the default class I panel.
+`protein_sequence_length` overrides the target directly. Reference padding
+continues to use `padding_around_mutation`.
+
+Models requiring additional processing flanks can raise the CLI's implicit
+RNA target. Explicit RNA length options take precedence. A short assembly stays short
 unless you explicitly enable extension. Compare the actual `n_flank` and
 `c_flank` lengths with `prediction_n_flank_limit` and
 `prediction_c_flank_limit` to identify shortened context. On
@@ -158,7 +158,7 @@ multi-reading-frame output on RNA-backed runs and avoids missing alternate
 splice isoforms or dual-frame proteins (such as *ADAR* or *CDKN2A*) when RNA
 reads are unavailable.
 
-isovar is needed **only** when `alignment_file` is given. When `library_counts`
+When `library_counts`
 (such as `isovar.LibraryCounts.from_flagstat(...)`, Isovar >= 2.7) is passed to
 `fragments_from_variants()` or `reconstruct_isovar_fragments()`, or carried in an
 `RNACandidateSet`, emitted RNA fragments also carry whole-library RPM/FPM rates
@@ -167,9 +167,8 @@ isovar is needed **only** when `alignment_file` is given. When `library_counts`
 `N_aligned`) alongside `rna_library_*` denominator provenance annotations.
 `fragments_from_effects`
 is the reference arm on its own, public because a caller with variants and no
-alignment file wants exactly that. Reference-only and configuration tests run
-without Isovar; marked integration tests exercise real RNA reconstruction with
-both the minimum supported and latest Isovar releases.
+alignment file wants exactly that. Integration tests exercise RNA reconstruction with the minimum supported
+and latest Isovar releases.
 
 ## Every source reaches a fragment
 
@@ -203,12 +202,11 @@ or not it can populate them.
 
 ### RNA assembly with Isovar
 
-Isovar is installed with Topiary and imported when `fragments_from_variants`
-receives an `alignment_file`. `fragment_from_isovar_result` reads an
-already-built result by attribute. Lazy imports keep other input paths quick
-to start; they do not require a separate installation choice.
+Topiary uses Isovar’s argument definitions to build its CLI. The RNA engine
+loads when reconstruction starts. `fragment_from_isovar_result` reads a result
+that Isovar has already produced.
 
-isovar is also the only source that *counts* the reads supporting an assembled
+Isovar is the only source that *counts* the reads supporting an assembled
 sequence. Everything else derives them or counts something adjacent, which is
 what the derivation names record.
 

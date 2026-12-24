@@ -170,7 +170,14 @@ def test_cli_germline_scopes_and_exact_overlaps(synthetic_rna_phasing_fixture, t
     kept, _ = scan(*options, "keep")
     with pytest.warns(UserWarning, match="Dropping 1 exact"):
         dropped, _ = scan(*options, "drop")
-    assert len(kept) == (13 if rna else 6)
+    if rna:
+        # Both phased calls share 15 residues. Only the first window for
+        # the second call ends before its changed residue.
+        assert len(kept) == 14
+        flank, = kept.loc[~kept.contains_mutant_residues].itertuples()
+        assert (flank.variant_start, flank.peptide_offset) == (140, 0)
+    else:
+        assert len(kept) == 6
     assert dropped.wt_peptide.tolist() == full.wt_peptide.tolist() != kept.wt_peptide.tolist()
     with pytest.raises(ValueError, match="1 exact somatic/germline overlap"):
         cli.predict_epitopes_from_args(cli.arg_parser.parse_args(base + options + ["error"]))

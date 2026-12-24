@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.29.3"
+__version__ = "6.30.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -271,11 +271,15 @@ if TYPE_CHECKING:
         VariantReport as VariantReport,
         variant_call_record as variant_call_record,
     )
-    from .io_isovar import (
+    from .defaults import (
+        DEFAULT_REFERENCE_FALLBACK as DEFAULT_REFERENCE_FALLBACK,
+        DEFAULT_MIN_RNA_ALT_READS as DEFAULT_MIN_RNA_ALT_READS,
         DEFAULT_CLASS1_EPITOPE_LENGTHS as DEFAULT_CLASS1_EPITOPE_LENGTHS,
         DEFAULT_PROTEIN_SEQUENCE_LENGTH as DEFAULT_PROTEIN_SEQUENCE_LENGTH,
-        ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
         REFERENCE_FALLBACK_MODES as REFERENCE_FALLBACK_MODES,
+    )
+    from .io_isovar import (
+        ISOVAR_KIND_TO_SOURCE_TYPE as ISOVAR_KIND_TO_SOURCE_TYPE,
         describe_isovar_result as describe_isovar_result,
         rna_initiation_annotations as rna_initiation_annotations,
         rna_initiation_assessments as rna_initiation_assessments,
@@ -443,6 +447,11 @@ if TYPE_CHECKING:
     )
 
 LAZY_EXPORTS = {
+    'DEFAULT_REFERENCE_FALLBACK': ('.defaults', 'DEFAULT_REFERENCE_FALLBACK'),
+    'DEFAULT_MIN_RNA_ALT_READS': ('.defaults', 'DEFAULT_MIN_RNA_ALT_READS'),
+    'DEFAULT_CLASS1_EPITOPE_LENGTHS': ('.defaults', 'DEFAULT_CLASS1_EPITOPE_LENGTHS'),
+    'DEFAULT_PROTEIN_SEQUENCE_LENGTH': ('.defaults', 'DEFAULT_PROTEIN_SEQUENCE_LENGTH'),
+    'REFERENCE_FALLBACK_MODES': ('.defaults', 'REFERENCE_FALLBACK_MODES'),
     'representative_transcript': ('.sources', 'representative_transcript'),
     'ensembl_genome': ('.sources', 'ensembl_genome'),
     'PROTEIN_SCAN_METADATA_COLUMNS': ('.wide', 'PROTEIN_SCAN_METADATA_COLUMNS'),
@@ -690,9 +699,6 @@ LAZY_EXPORTS = {
     'fragments_from_orf_annotations': ('.io_isovar', 'fragments_from_orf_annotations'),
     'fragments_from_effects': ('.io_isovar', 'fragments_from_effects'),
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
-    'DEFAULT_CLASS1_EPITOPE_LENGTHS': ('.io_isovar', 'DEFAULT_CLASS1_EPITOPE_LENGTHS'),
-    'DEFAULT_PROTEIN_SEQUENCE_LENGTH': ('.io_isovar', 'DEFAULT_PROTEIN_SEQUENCE_LENGTH'),
-    'REFERENCE_FALLBACK_MODES': ('.io_isovar', 'REFERENCE_FALLBACK_MODES'),
     'FUSION_FORMATS': ('.io_fusion', 'FUSION_FORMATS'),
     'detect_fusion_format': ('.io_fusion', 'detect_fusion_format'),
     'fragments_from_fusions': ('.io_fusion', 'fragments_from_fusions'),

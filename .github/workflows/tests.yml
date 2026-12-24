@@ -73,7 +73,7 @@ jobs:
           # Test the pandas, ORFdata and Varcode floors with the full reference data.
           - python-version: "3.11"
             pandas: "pandas==3.0.0"
-            varcode: "varcode==15.14.3"
+            varcode: "varcode==15.15.0"
             orfdata: "orfdata==0.77.0"
           - python-version: "3.11"
             pandas: "pandas>=3,<4"
@@ -259,8 +259,8 @@ jobs:
       matrix:
         # Check both ends of the supported matched-normal API range.
         include:
-          - isovar: "isovar==2.25.2"
-            varcode: "varcode==15.14.3"
+          - isovar: "isovar==2.29.0"
+            varcode: "varcode==15.15.0"
           - isovar: "isovar<3"
             varcode: "varcode<16"
     steps:

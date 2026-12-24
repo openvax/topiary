@@ -97,17 +97,12 @@ named `variants` and a matching indexed BAM path `bam`, run
 returned result, including those without a protein.
 
 ```python
-from isovar import ProteinSequenceCreator, run_isovar
+from isovar import run_isovar
 from topiary import describe_isovar_result, fragments_from_isovar_result
 
 outcomes = []
 fragments = []
-creator = ProteinSequenceCreator(
-    variant_sequence_assembly=True, protein_context_peptide_length=12,
-)
-for result in run_isovar(
-    variants=variants, alignment_file=str(bam), protein_sequence_creator=creator,
-):
+for result in run_isovar(variants=variants, alignment_file=str(bam)):
     outcome = describe_isovar_result(result)
     outcomes.append(outcome)
     if outcome["status"] == "passing":

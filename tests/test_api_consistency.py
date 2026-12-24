@@ -1249,7 +1249,7 @@ DEPENDENCY_PATHS = (
         ("run_isovar", "ProteinSequenceCreator"),
         _check_isovar,
         "assembling protein fragments from RNA alignments",
-        "<3,>=2.25.2",
+        "<3,>=2.29.0",
     ),
     (
         "pirlygenes",
