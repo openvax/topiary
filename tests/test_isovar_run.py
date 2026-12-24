@@ -602,12 +602,17 @@ def test_cli_reuses_isovar_options_with_explicit_zero_and_false(isovar):
     assert call["nc_orf_catalog"] is False
 
 
-def test_reference_fallback_applies_the_same_error_policy_as_dna(monkeypatch):
+@pytest.mark.parametrize("passes", [True, False])
+def test_reference_fallback_applies_the_same_error_policy_as_dna(monkeypatch, passes):
     from varcode import ReferenceMismatchError, Variant
 
     bad = Variant("7", 140453136, "C", "T", genome=75)
-    _fake(monkeypatch, [_Result(variant=bad, supported=False)])
-    for options in ({}, {"alignment_file": object(), "reference_fallback": "always"}):
+    _fake(monkeypatch, [_Result(variant=bad, supported=False, passes=passes)])
+    for options in (
+        {},
+        {"alignment_file": object(), "reference_fallback": "always"},
+        {"alignment_file": object(), "reference_fallback": "rna_alt", "all_isoforms": True},
+    ):
         with pytest.raises(ReferenceMismatchError, match="Reference allele mismatch"):
             fragments_from_variants([bad], **options)
         assert fragments_from_variants([bad], raise_on_error=False, **options) == []
