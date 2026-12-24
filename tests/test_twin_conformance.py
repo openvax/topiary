@@ -290,11 +290,22 @@ PROTEINS = {"start": PRAME + "L", "internal": "LQCL" + PRAME + "L"}
 WINDOWS = [("start", 0, 9), ("internal", 4, 9)]
 
 
-def processing_models():
+def processing_models(tmp_path):
     from mhctools import DeepTAP, ERAMER, MHCflurry_Processing
     from topiary import Class1Processing
 
+    # The real constructors validate local asset paths before the numerical
+    # backends below take over. CI should need no installed model snapshots.
+    (tmp_path / "deeptap.py").touch()
+    (tmp_path / "model").mkdir()
+    (tmp_path / "data").mkdir()
+    pwm = tmp_path / "PWM.xlsx"
+    pwm.touch()
+
     class Tap(DeepTAP):
+        def __init__(self):
+            super().__init__(deeptap_home=tmp_path)
+
         def _run_deeptap_batch(self, peptides):
             from mhctools import Kind, Prediction
             return {p: [Prediction(kind=Kind.tap_transport, score=len(p)/20, peptide=p,
@@ -309,7 +320,7 @@ def processing_models():
 
     mf = MHCflurry_Processing(predictor=SimpleNamespace(predict=processing))
     tap = Tap()
-    return (tap, Trimming(), mf, Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap))
+    return (tap, Trimming(pwm_path=pwm), mf, Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap))
 
 
 def processing_occurrences(model):
@@ -341,11 +352,11 @@ PROCESSING_TWINS = (processing_occurrences, processing_windows, processing_scan,
 
 
 @pytest.mark.parametrize("index", range(4))
-def test_processing_paths_retain_boundaries_and_method_identity(index):
+def test_processing_paths_retain_boundaries_and_method_identity(index, tmp_path):
     from mhctools import Panel
     from topiary import protein_scan_flank_lengths
 
-    model = processing_models()[index]
+    model = processing_models(tmp_path)[index]
     expected = (4, 0) if index < 2 else (15, 15)
     assert protein_scan_flank_lengths(model) == protein_scan_flank_lengths(Panel([model])) == expected
     scores = []
@@ -368,24 +379,26 @@ def test_processing_paths_retain_boundaries_and_method_identity(index):
         assert set(scores[0]) == {"mhcflurry_processing", "deeptap_cla", "class1_processing"}
 
 
-def test_missing_feasible_precursor_remains_an_error():
+def test_missing_feasible_precursor_remains_an_error(tmp_path):
     from mhctools import ERAMER, PeptideResult
 
     class Broken(ERAMER):
         def predict(self, peptides, **kwargs):
             return [PeptideResult(preds=()) for _ in peptides]
 
+    pwm = tmp_path / "PWM.xlsx"
+    pwm.touch()
     for predict in PROCESSING_TWINS:
         with pytest.raises(ValueError, match="valid precursor"):
-            predict(Broken())
+            predict(Broken(pwm_path=pwm))
 
 
-def test_processing_is_independent_of_batch_and_panel_order():
+def test_processing_is_independent_of_batch_and_panel_order(tmp_path):
     from math import exp
     from mhctools import Panel
     from topiary import standardize_processing_score
 
-    model = processing_models()[-1]
+    model = processing_models(tmp_path)[-1]
     expected = []
     for peptide, n in [(PRAME, "LQCL"), (PRAME, "")]:
         mf = (len(n) + 1) / 40
@@ -402,7 +415,7 @@ def test_processing_is_independent_of_batch_and_panel_order():
             assert scores == pytest.approx([expected[i] for i in order])
 
 
-def test_mechanistic_processing_uses_c_terminal_cleavage_and_reports_eramer():
+def test_mechanistic_processing_uses_c_terminal_cleavage_and_reports_eramer(tmp_path):
     from mhctools import Kind, PeptideResult, Prediction
     from topiary import Class1Processing
 
@@ -411,7 +424,7 @@ def test_mechanistic_processing_uses_c_terminal_cleavage_and_reports_eramer():
                                                score=.9 if c else .1, predictor_name="pepsickle"),))
                 for pep, c in zip(peptides, c_flanks)]
 
-    tap, eramer, _, _ = processing_models()
+    tap, eramer, _, _ = processing_models(tmp_path)
     model = Class1Processing(mode="mechanistic", pepsickle_predictor=SimpleNamespace(predict=cleavage),
                              deeptap_predictor=tap, eramer_predictor=eramer)
     frame = model.predict_dataframe([PRAME, PRAME, PRAME], n_flanks=["LQCL", "LQCL", ""],

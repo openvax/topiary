@@ -7119,13 +7119,13 @@ def test_class1_presentation_separates_rna_and_competing_alleles():
     assert start.loc[start.kind == Kind.pMHC_presentation, "score"].iloc[0] != observed.score.iloc[0]
 
 
-def test_class1_processing_cli_scans_only_requested_lengths(monkeypatch):
+def test_class1_processing_cli_scans_only_requested_lengths(monkeypatch, tmp_path):
     from topiary import Class1Processing
     from topiary.cli.args import create_arg_parser, predictors_from_args
     from topiary import class1_processing
     from .test_twin_conformance import processing_models
 
-    tap, _, mf, _ = processing_models()
+    tap, _, mf, _ = processing_models(tmp_path)
     monkeypatch.setattr(class1_processing, "MHCflurry_Processing", lambda: mf)
     monkeypatch.setattr(class1_processing, "DeepTAP", type(tap))
     args = create_arg_parser().parse_args([
