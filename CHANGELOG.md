@@ -4,6 +4,7 @@
 
 - Inherit Isovar’s default RNA reconstruction context independently of MHC peptide lengths. Expose shared DNA fallback settings for downstream callers.
 - Honor the same Varcode error policy with or without fragment and variant exports, including RNA fallback to reference isoforms (#807).
+- Require mhctools 4.38.8 so the CLI consistently rejects combining the current and deprecated peptide length options (#815).
 
 ## 6.29.3
 

@@ -107,9 +107,11 @@ df = predictor.predict_from_named_sequences({"protein": "SIINFEKLA"})
 cache.default_peptide_lengths = None   # restore all available lengths
 ```
 
-Requesting an unavailable length raises; individual misses still raise or hit
-the configured fallback. From the CLI (`--mhc-peptide-lengths` takes precedence
-over legacy `--mhc-epitope-lengths`; omit for all available lengths):
+Requesting an unavailable length raises an error. Individual misses still
+raise or use the configured fallback. Omit the length option to scan all
+available lengths. Use `--mhc-peptide-lengths` once for a single length or a
+comma-separated list. The CLI rejects combining it with the deprecated
+`--mhc-epitope-lengths` spelling.
 
 ```bash
 topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \

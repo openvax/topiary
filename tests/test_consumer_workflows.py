@@ -1806,7 +1806,7 @@ def cached_length_request(tmp_path, request):
     (["--mhc-peptide-lengths", "8"], {"SIINFEKL", "IINFEKLA"}),
     (["--mhc-peptide-lengths", "9"], {"SIINFEKLA"}),
     (["--mhc-epitope-lengths", "9"], {"SIINFEKLA"}),
-    (["--mhc-peptide-lengths", "9", "--mhc-epitope-lengths", "8"], {"SIINFEKLA"}),
+    (["--mhc-peptide-lengths", "9,8"], {"SIINFEKLA", "SIINFEKL", "IINFEKLA"}),
 ])
 def test_cached_scan_selects_lengths_without_changing_stored_values(
     cached_length_request, length_args, peptides, tmp_path, capsys,
@@ -1826,6 +1826,24 @@ def test_cached_scan_selects_lengths_without_changing_stored_values(
         expected[columns].sort_values(["peptide", "kind"]).reset_index(drop=True),
     )
     assert all(path.read_bytes() == contents for path, contents in files_before.items())
+
+
+@pytest.mark.parametrize("first,second", [
+    ("--mhc-peptide-lengths", "--mhc-epitope-lengths"),
+    ("--mhc-epitope-lengths", "--mhc-peptide-lengths"),
+])
+def test_cached_scan_rejects_conflicting_length_flags(cached_length_request, first, second, tmp_path, capsys):
+    from topiary.cli.script import main
+
+    args, _ = cached_length_request
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*.csv")}
+    with pytest.raises(SystemExit) as error:
+        main(args + [first, "9", second, "8", "--mhc-alleles", "HLA-A*02:01", "--output-csv", "-"])
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert first in captured.err and second in captured.err
+    assert not captured.out
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*.csv")} == before
 
 
 def test_cached_scan_does_not_look_up_unrequested_windows(tmp_path):

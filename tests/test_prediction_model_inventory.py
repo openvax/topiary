@@ -43,7 +43,7 @@ def test_real_duplicate_models_have_distinct_keys_and_json_facts():
         "model_key": "RandomBindingPredictor__1",
         "model_class": "RandomBindingPredictor",
         "prediction_method_name": None,
-        "predictor_version": None,
+        "predictor_version": getattr(predictor.models[0], "predictor_version", None),
         "alleles": ["HLA-A*02:01"],
         "default_peptide_lengths": [9],
         "min_peptide_length": 8,
@@ -56,6 +56,7 @@ def test_real_duplicate_models_have_distinct_keys_and_json_facts():
             "mhc_class": "I",
         }],
     }
+    assert inventory[1]["predictor_version"] == getattr(predictor.models[1], "predictor_version", None)
     assert inventory[1]["alleles"] == ["HLA-B*07:02"]
     assert inventory[1]["default_peptide_lengths"] == [10]
     assert json.loads(json.dumps(inventory)) == inventory

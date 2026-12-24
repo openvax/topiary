@@ -62,7 +62,7 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 - **External report cohabitation:** `load_external_source()` and `evaluate_external_source()` auto-detect LENS, pVACseq, Exacto, and Topiary TSV reports into aligned `ProteinFragment`s plus normalized long-form carried predictions, evaluating exact reported occurrences under `"keep"`, `"augment"`, or `"rescore"` policies without re-slicing extra windows.
 - **Multi-species OncoRef antigens, AA21 bundles, and fail-closed I/O:** Antigen/CTA membership and role-based filtering query `oncoref.antigens` (`oncoref>=1.67.18`) across human, mouse, and dog with AA21 sequence-bundle support and GENCODE `_PAR_Y` preservation. Fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting provenance or metadata rows.
 
-**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.30.0 targets `varcode>=15.15.0,<16`, `isovar>=2.29.0,<3`, `mhctools>=4.30.0`, `oncoref>=1.67.18`).**
+**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.30.0 targets `varcode>=15.15.0,<16`, `isovar>=2.29.0,<3`, `mhctools>=4.38.8`, `oncoref>=1.67.18`).**
 
 | Package | Version | Role |
 |---|---|---|
