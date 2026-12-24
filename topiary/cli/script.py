@@ -207,7 +207,7 @@ def main(args_list=None):
     cache_misses = []
     try:
         report_path = _report_path(args, "cache_miss_report")
-        for name in ("output_variants", "output_variant_exons"):
+        for name in ("output_variants", "output_variant_exons", "output_isovar_dir"):
             _report_path(args, name)
         _check_paths_before_predicting(args)
         # Predictor and input-reader progress belongs with diagnostics; stdout
@@ -241,7 +241,7 @@ def main(args_list=None):
         _exit_with_error(format_actionable_error(e))
 
     fragments_only = (
-        bool(getattr(args, "output_fragments", None) or getattr(args, "output_variants", None))
+        any(getattr(args, name, None) for name in ("output_fragments", "output_variants", "output_isovar_dir"))
         and not cached_predictor_in_use(args)
         and not getattr(args, "mhc_predictor", None)
         and not getattr(args, "input_external", None)

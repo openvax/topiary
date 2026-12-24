@@ -149,6 +149,7 @@ class VariantReport:
         self._phase_resolver = None
         self._inputs: list[tuple[Any, Any]] | None = None
         self._rna_requested = False
+        self.rna_context_source = None
         self._effects = defaultdict(Counter)
         self._reasons = defaultdict(set)
         self._rna = defaultdict(list)
@@ -361,10 +362,12 @@ class VariantReport:
 
     def record_rna(self, result, outcome):
         """Keep the complete Isovar outcome and return optional RNA assessments."""
+        if self.rna_context_source is not None:
+            outcome["rna_context_source"] = self.rna_context_source
         # Keep the RNA prediction distinct from full reference fallback.
         reason = getattr(result.predicted_effect, "reason", None)
         if reason:
-            outcome = dict(outcome, predicted_effect_reason=str(reason))
+            outcome["predicted_effect_reason"] = str(reason)
         index = len(self._rna[result.variant])
         assessments = []
         if self.assess_initiation:

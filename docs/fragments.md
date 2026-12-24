@@ -210,6 +210,53 @@ Isovar is the only source that *counts* the reads supporting an assembled
 sequence. Everything else derives them or counts something adjacent, which is
 what the derivation names record.
 
+### Save a live RNA run
+
+Use a new directory to keep the [Isovar](https://github.com/openvax/isovar)
+outputs from the same reconstruction that supplied Topiary’s fragments.
+
+```bash
+topiary --vcf tumor.vcf --bam tumor.bam --sample-name T \
+  --max-protein-sequences-per-variant 0 --output-isovar-dir rna \
+  --output-variants variants.tsv --output-fragments selected.tsv
+```
+
+The command runs without an MHC predictor. Add the same output option to
+a prediction run to inspect its inputs. In Python, pass
+`output_isovar_dir="rna"` to `fragments_from_variants`, or call
+`write_isovar_results(results, "rna", sample_id="T", source="tumor.bam")`
+on live results. Exporting buffers the results in memory. The destination
+must be new and its parent must exist.
+
+| File | What it records |
+|---|---|
+| `rna/results.tsv` | Isovar’s per-result table, including failed filters and results without a protein |
+| `rna/hypotheses.json`, `rna/hypotheses.tsv` | Events and retained protein hypotheses, with the table for inspection |
+| `rna/candidates.json` | Isovar’s candidate set, including supported additional RNA candidate types |
+| `variants.tsv` | Topiary’s assessment for each input, including `rna_outcomes` and final fragment IDs |
+| `selected.tsv` | Fragments selected for prediction |
+
+Zero removes Isovar’s retention limit. A file can only contain hypotheses
+the run kept. To review the retained alternatives, run
+`topiary --input-isovar rna/hypotheses.json --output-fragments alternatives.tsv`.
+A live run normally selects one representative per expressed reading frame
+from passing results. Reading a candidate or hypothesis file can return
+many more windows.
+
+In each `rna_outcomes` entry, compare `retained_protein_count` and
+`representative_protein_count` with `passes_all_filters` and
+`selected_fragment_ids`. The latter records selection during RNA processing.
+The row’s final `fragment_ids` also includes later DNA fallback products.
+`reconstruction` records the effective Isovar settings. For CLI runs,
+`rna_context_source` distinguishes the Isovar default, an explicit length
+and extra sequence requested for model flanks.
+
+With `--bam`, omitting `--nc-orf-catalog` uses Isovar’s default screen.
+Compare `nc_orf_candidate_count` with `nc_orf_emission_requested` and
+`nc_orf_fragments` to see how many assessed candidates were emitted.
+Use `--nc-orf-catalog bundled` to include candidates or
+`--nc-orf-catalog none` to disable the screen.
+
 ## One vocabulary across readers
 
 Both readers describe expression the same way, so a filter does not have to

@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.30.0"
+__version__ = "6.31.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -296,6 +296,7 @@ if TYPE_CHECKING:
         fragments_from_orf_annotations as fragments_from_orf_annotations,
         fragments_from_effects as fragments_from_effects,
         fragments_from_variants as fragments_from_variants,
+        write_isovar_results as write_isovar_results,
         reconstruct_isovar_fragments as reconstruct_isovar_fragments,
     )
     from .io_osteosarc import osteosarc_fixture_paths as osteosarc_fixture_paths
@@ -699,6 +700,7 @@ LAZY_EXPORTS = {
     'fragments_from_orf_annotations': ('.io_isovar', 'fragments_from_orf_annotations'),
     'fragments_from_effects': ('.io_isovar', 'fragments_from_effects'),
     'fragments_from_variants': ('.io_isovar', 'fragments_from_variants'),
+    'write_isovar_results': ('.io_isovar', 'write_isovar_results'),
     'FUSION_FORMATS': ('.io_fusion', 'FUSION_FORMATS'),
     'detect_fusion_format': ('.io_fusion', 'detect_fusion_format'),
     'fragments_from_fusions': ('.io_fusion', 'fragments_from_fusions'),

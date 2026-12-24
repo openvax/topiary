@@ -53,6 +53,12 @@ def add_target_space_args(arg_parser):
         help="Reference genome FASTA for decoding CRAM alignments passed to --bam (when REF_PATH / @SQ UR headers do not resolve locally).",
     )
     group.add_argument(
+        "--output-isovar-dir",
+        metavar="DIR",
+        help="Save native Isovar results, protein hypotheses and candidate files in a new directory "
+             "before fragment filtering. Requires --bam and genomic variants.",
+    )
+    group.add_argument(
         "--input-isovar",
         action="append",
         default=[],
@@ -202,7 +208,7 @@ def mhc_source_optional(args) -> bool:
         if policy in ("augment", "rescore"):
             return False
         return True
-    if getattr(args, "output_fragments", None) or getattr(args, "output_variants", None):
+    if any(getattr(args, name, None) for name in ("output_fragments", "output_variants", "output_isovar_dir")):
         return True
     return False
 
@@ -226,6 +232,14 @@ def validate_target_space_args(args) -> None:
         if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
             option = "--output-variants" if getattr(args, "output_variants", None) else "--assess-initiation"
             raise ValueError(f"{option} requires genomic variants.")
+    if getattr(args, "output_isovar_dir", None) is not None:
+        if not getattr(args, "bam", None) or not any(
+            getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")
+        ):
+            raise ValueError("--output-isovar-dir requires --bam and genomic variants.")
+        destination = Path(args.output_isovar_dir).expanduser()
+        if destination.exists() or not destination.parent.is_dir() or args.output_isovar_dir == "-":
+            raise ValueError("--output-isovar-dir requires a new directory in an existing parent.")
     if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
         raise ValueError("--isovar-kinds requires --input-isovar.")
     if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):
@@ -503,13 +517,20 @@ def run_unified_target_pipeline(
                 from isovar import PROTEIN_SEQUENCE_LENGTH, ProteinSequenceCreator
                 from isovar.cli import nc_orf_catalog_from_args
 
+                if getattr(args, "output_isovar_dir", None):
+                    ctx["output_isovar_dir"] = args.output_isovar_dir
                 options = reconstruction_kwargs_from_args(args)
                 assembly_length = getattr(predictor, "rna_protein_sequence_length", None)
                 # Models that need extra flanks may expand the implicit target.
                 # Explicit RNA lengths and peptide objectives always win.
-                if (assembly_length is not None and assembly_length > PROTEIN_SEQUENCE_LENGTH
-                        and "protein_context_peptide_length" not in options):
-                    options.setdefault("protein_sequence_length", assembly_length)
+                context_source = "isovar_default"
+                if "protein_context_peptide_length" in options or "protein_sequence_length" in options:
+                    context_source = "explicit"
+                elif assembly_length is not None and assembly_length > PROTEIN_SEQUENCE_LENGTH:
+                    options["protein_sequence_length"] = assembly_length
+                    context_source = "model_flanks"
+                if ctx.get("variant_report") is not None:
+                    ctx["variant_report"].rna_context_source = context_source
                 if options:
                     ctx["protein_sequence_creator"] = ProteinSequenceCreator(**options)
                 if nc_catalog is not None and nc_orf_catalog_from_args(args) is None:

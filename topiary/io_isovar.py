@@ -16,6 +16,7 @@ from dataclasses import replace as _replace_dataclass
 import math
 from numbers import Integral
 import os
+from pathlib import Path
 from typing import Optional
 
 from isovar import DEFAULT_SV_SOURCE_PROFILE
@@ -2316,6 +2317,64 @@ def fragments_from_orf_annotations(
     return fragments
 
 
+def write_isovar_results(results, directory: str | os.PathLike[str], *,
+                         sample_id: str, source: str, filter_thresholds=None) -> Path:
+    """Save native Isovar tables and replay inputs from one reconstruction.
+
+    Parameters
+    ----------
+    results : iterable of IsovarResult
+        The live results before Topiary selects reading frames or filters.
+        Only proteins retained by the original run can be exported.
+    directory : path
+        New directory in an existing parent. Existing files are never replaced.
+    sample_id : str
+        Sample label used to scope evidence identities.
+    source : str
+        Alignment path or read-set identifier for this sample.
+    filter_thresholds : mapping, optional
+        Thresholds used for the live Isovar run.
+
+    Returns
+    -------
+    pathlib.Path
+        Directory with results.tsv, hypotheses.json, hypotheses.tsv and
+        candidates.json. The result table includes failed and empty outcomes.
+        Use the candidate or hypothesis file with --input-isovar to inspect
+        alternatives independently of the live fragment selection.
+
+    Raises
+    ------
+    ValueError
+        The destination exists or the results belong to another sample.
+    """
+    from tempfile import TemporaryDirectory
+
+    import isovar
+
+    directory = Path(directory).expanduser()
+    if directory.exists():
+        raise ValueError(f"Isovar output directory already exists: {directory}")
+    rows = results if isinstance(results, list) else list(results)
+    if any(getattr(row, "sample_id", None) not in (None, sample_id) for row in rows):
+        raise ValueError("Isovar results and export must identify the same sample")
+    with TemporaryDirectory(dir=directory.parent) as temporary:
+        staged = Path(temporary) / "results"
+        staged.mkdir()
+        table = isovar.isovar_results_to_dataframe(rows)
+        table.to_csv(staged / "results.tsv", sep="\t", index=False)
+        hypotheses = isovar.export_protein_hypotheses(
+            rows, sample_id=sample_id, source=source, filter_thresholds=filter_thresholds,
+        )
+        isovar.write_protein_hypotheses(hypotheses, staged / "hypotheses.json")
+        candidates = isovar.candidates_from_result(
+            rows, sample_id=sample_id, source=source, filter_thresholds=filter_thresholds,
+        )
+        isovar.write_rna_candidates(candidates, staged / "candidates.json", write_tsv=False)
+        staged.rename(directory)
+    return directory
+
+
 def fragments_from_variants(
     variants,
     alignment_file=None,
@@ -2354,6 +2413,7 @@ def fragments_from_variants(
     sv_options=None,
     library_counts=None,
     variant_report=None,
+    output_isovar_dir: str | os.PathLike[str] | None = None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -2517,6 +2577,9 @@ def fragments_from_variants(
     variant_report : topiary.VariantReport, optional
         Fresh report to receive each input, including cases without a
         translated product. Observes the same selection and fallback run.
+    output_isovar_dir : path, optional
+        Save native RNA results before fragment selection with
+        write_isovar_results. Requires a named alignment and a new directory.
     **isovar_kwargs
         Passed to ``run_isovar``, for example ``read_collector`` and
         ``filter_flags``. Creator options above are not passed here. Rejected when no
@@ -2582,6 +2645,13 @@ def fragments_from_variants(
             padding_around_mutation, epitope_lengths
         )
 
+    if output_isovar_dir is not None:
+        filename = getattr(alignment_file, "filename", alignment_file)
+        if not isinstance(filename, (str, bytes, os.PathLike)):
+            raise ValueError("output_isovar_dir requires a named alignment_file")
+        destination = Path(output_isovar_dir).expanduser()
+        if destination.exists() or not destination.parent.is_dir():
+            raise ValueError(f"Isovar output requires a new directory in an existing parent: {destination}")
     if normal_cram_reference is not None and normal_bam is None:
         raise ValueError("normal_cram_reference requires normal_bam.")
     if variant_report is not None:
@@ -2682,15 +2752,8 @@ def fragments_from_variants(
         "isovar_version": getattr(isovar, "__version__", None),
         "isovar_creator": f"{type(creator).__module__}.{type(creator).__qualname__}",
     }
-    for name in (
-        "protein_sequence_length", "protein_context_peptide_length",
-        "protein_sequence_preference", "min_protein_sequence_support_fraction",
-        "min_variant_sequence_coverage", "variant_sequence_assembly",
-        "min_transcript_prefix_length", "max_transcript_mismatches",
-        "count_mismatches_after_variant", "min_assembly_overlap_size",
-        "max_protein_sequences_per_variant",
-    ):
-        value = getattr(creator, name, None)
+    settings = creator.settings() if callable(getattr(creator, "settings", None)) else {}
+    for name, value in settings.items():
         if value is not None:
             reconstruction_annotations[f"isovar_{name}"] = normalize_python_types(value)
 
@@ -2766,6 +2829,13 @@ def fragments_from_variants(
         **run_kwargs,
     )
 
+    if output_isovar_dir is not None:
+        results = list(results)
+        write_isovar_results(
+            results, output_isovar_dir, sample_id=sample_name or run_kwargs.get("sample_id") or "sample",
+            source=os.fsdecode(filename), filter_thresholds=filter_thresholds,
+        )
+
     gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
     fragments = []
     unsupported = []
@@ -2775,7 +2845,16 @@ def fragments_from_variants(
         before = len(fragments)
         assessments = ()
         if variant_report is not None:
-            assessments = variant_report.record_rna(result, _describe_result(result, extracted))
+            outcome = _describe_result(result, extracted)
+            outcome.update(
+                reconstruction=normalize_python_types(settings),
+                representative_protein_count=len(_distinct_isovar_proteins(result)),
+                require_passing_filters=require_passing_filters,
+                nc_orf_emission_requested=include_nc_orf_candidates,
+                reference_fallback=reference_fallback,
+                retained_protein_count=getattr(result, "num_protein_sequences", None),
+            )
+            assessments = variant_report.record_rna(result, outcome)
         gene_expr = (
             gene_expr_dict.get(extracted["gene_id"])
             if gene_expr_dict else None
@@ -2844,6 +2923,7 @@ def fragments_from_variants(
                 fragment.annotations.update(reconstruction_annotations)
                 fragments.append(fragment)
                 emitted_any = True
+        before_nc_orfs = len(fragments)
         if include_nc_orf_candidates:
             for nc_fragment in nc_orf_fragments_from_isovar_result(
                 result,
@@ -2854,6 +2934,8 @@ def fragments_from_variants(
                 fragments.append(nc_fragment)
                 emitted_any = True
         if variant_report is not None:
+            outcome["nc_orf_fragments"] = len(fragments) - before_nc_orfs
+            outcome["selected_fragment_ids"] = [f.fragment_id for f in fragments[before:]]
             variant_report.record_fragments(result.variant, fragments[before:])
         if not emitted_any:
             variant = getattr(result, "variant", None)

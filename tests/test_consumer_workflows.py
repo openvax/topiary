@@ -1545,6 +1545,7 @@ def test_missing_indel_rna_to_prediction_is_source_grounded(
         "isovar_variant_sequence_assembly", "isovar_min_assembly_overlap_size",
         "isovar_min_transcript_prefix_length", "isovar_max_transcript_mismatches",
         "isovar_count_mismatches_after_variant", "isovar_max_protein_sequences_per_variant",
+        "isovar_min_flank_base_quality",
     }
     for direct, adapted in zip(observed[0], observed[1]):
         assert set(direct["annotations"]) - set(adapted["annotations"]) == provenance
@@ -6152,6 +6153,120 @@ def test_oncoref_antigen_filters_change_self_proteome_and_target_sources_togethe
     assert {f.gene_id for f in frags_male} == {kept_in_male}
     assert set(non_cta_all) == {f"P_{healthy_gene}"}
     assert set(non_cta_male) == {f"P_{healthy_gene}", f"P_{protected_in_male}"}
+
+
+def test_cli_native_isovar_output_works_without_prediction_and_refuses_collisions(tmp_path, monkeypatch, capsys):
+    import json
+    from topiary.cli import args as cli
+    from topiary.cli.script import main
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: variants)
+    output = tmp_path / "native"
+    base = ["--variant", "1", "158", "G", "A", "--output-isovar-dir", str(output)]
+    with pytest.raises(SystemExit):
+        main(base)
+    assert "--output-isovar-dir requires --bam" in capsys.readouterr().err
+    base += ["--bam", str(bam)]
+    with pytest.raises(SystemExit):
+        main(base + ["--output-fragments", str(output)])
+    assert "must differ" in capsys.readouterr().err
+    assert not output.exists()
+    assert main(base) == 0
+    assert not capsys.readouterr().out
+    assert len(json.loads((output / "hypotheses.json").read_text())["events"]) == 1
+
+
+def test_isovar_exports_keep_predictions_and_explain_model_context(tmp_path):
+    from topiary import TopiaryPredictor, VariantReport
+    from topiary.cli.args import create_arg_parser
+    from topiary.cli.targets import run_unified_target_pipeline
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+    from tests.test_protein_fallback import ProteinModel
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    model = ProteinModel()
+    model.flank_length = 18
+    predictor = TopiaryPredictor(models=model)
+
+    def predict(options):
+        args = create_arg_parser().parse_args(["--bam", str(bam), "--variant", "1", "158", "G", "A", *options])
+        report = VariantReport()
+        rows = run_unified_target_pipeline(
+            args, predictor=predictor, variants=variants, variant_ctx={"variant_report": report},
+            filter_by=None, sort_by=None, sort_direction="auto",
+        )
+        return rows, next(report.rows())["rna_outcomes"][0]
+
+    expected, expanded = predict([])
+    saved, reported = predict(["--output-isovar-dir", str(tmp_path / "run")])
+    assert not expected.empty
+    pd.testing.assert_frame_equal(saved, expected)
+    assert expanded == reported
+    assert expanded["rna_context_source"] == "model_flanks"
+    assert expanded["reconstruction"]["protein_sequence_length"] == 53
+    _, explicit = predict(["--protein-context-peptide-length", "12"])
+    assert explicit["rna_context_source"] == "explicit"
+    assert explicit["reconstruction"]["protein_sequence_length"] == 23
+    assert len(explicit["protein_sequence"]) < len(expanded["protein_sequence"])
+
+
+def test_empty_isovar_export_round_trips_as_an_empty_sample(tmp_path):
+    import json
+    from topiary import fragments_from_isovar, write_isovar_results
+
+    output = write_isovar_results(iter(()), tmp_path / "empty", sample_id="T", source="tumor.bam")
+    assert json.loads((output / "hypotheses.json").read_text())["events"] == []
+    assert fragments_from_isovar(output / "candidates.json") == []
+
+
+def test_live_isovar_exports_keep_raw_outcomes_without_changing_selection(tmp_path, monkeypatch):
+    import json
+    import isovar
+    from varcode import StructuralVariant, Variant, VariantCollection
+    from topiary import VariantReport, fragments_from_isovar
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    genome = variants[0].genome
+    mixed = VariantCollection([variants[0], Variant("1", 9, "A", "G", genome=genome),
+                               StructuralVariant("1", 140, "DEL", 180, genome=genome)])
+    options = dict(alignment_file=str(bam), sample_name="tumor", sv_options={"max_scanned_records": 1})
+    expected = fragments_from_variants(mixed, **options)
+    assert len(expected) == 1
+    run = isovar.run_isovar
+    calls = []
+
+    def run_once(**kwargs):
+        calls.append(kwargs)
+        yield from run(**kwargs)
+
+    monkeypatch.setattr(isovar, "run_isovar", run_once)
+    output = tmp_path / "raw"
+    report = VariantReport()
+    actual = fragments_from_variants(mixed, output_isovar_dir=output, variant_report=report, **options)
+    assert len(calls) == 1
+    assert [f.to_dict() for f in actual] == [f.to_dict() for f in expected]
+    assert len(pd.read_csv(output / "results.tsv", sep="\t")) == 3
+    assert len(json.loads((output / "hypotheses.json").read_text())["events"]) == 3
+    assert (output / "hypotheses.tsv").is_file()
+    for file in ("hypotheses.json", "candidates.json"):
+        fragment, = fragments_from_isovar(output / file)
+        assert fragment.sequence == expected[0].sequence
+        assert fragment.target_intervals == expected[0].target_intervals
+        assert fragment.sample_name == "tumor"
+    outcomes = {r["variant_start"]: r["rna_outcomes"][0] for r in report.rows()}
+    assert outcomes[9]["selected_fragment_ids"] == []
+    assert outcomes[140]["status"] == "unassessed"
+    assert outcomes[158]["reconstruction"]["protein_sequence_length"] == 49
+    assert outcomes[158]["retained_protein_count"] == outcomes[158]["representative_protein_count"] == 1
+    assert outcomes[158]["nc_orf_fragments"] == 0
+    assert not outcomes[158]["nc_orf_emission_requested"]
+    assert outcomes[158]["selected_fragment_ids"] == [actual[0].fragment_id]
+    with pytest.raises(ValueError, match="new directory"):
+        fragments_from_variants(mixed, output_isovar_dir=output, **options)
+    assert len(calls) == 1
 
 
 def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):
