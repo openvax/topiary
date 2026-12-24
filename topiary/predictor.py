@@ -1627,6 +1627,7 @@ class TopiaryPredictor:
         cryptic_splice_policy=None,
         all_isoforms: bool = False,
         variant_report=None,
+        output_effects_json=None,
     ):
         """
         Predict epitopes from a Variant collection, filtering options, and
@@ -1639,6 +1640,10 @@ class TopiaryPredictor:
         variant_report : topiary.VariantReport, optional
             Capture DNA effects and fragment IDs for every genomic input
             before peptide scoring and filtering.
+
+        output_effects_json : path, optional
+            Archive the complete Varcode effects for the genomic input
+            before selection. Excludes separately supplied additional effects.
 
         expression_data : dict, optional
             From expression_data_from_args(). Keys: 'gene', 'transcript',
@@ -1697,6 +1702,7 @@ class TopiaryPredictor:
         effects = _effects_for(
             variants,
             raise_on_error=self.raise_on_error,
+            output_effects_json=output_effects_json,
             germline=germline,
             phase_resolver=phase_resolver,
             annotate_noncanonical_coding=annotate_noncanonical_coding,

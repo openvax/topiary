@@ -210,6 +210,37 @@ Isovar is the only source that *counts* the reads supporting an assembled
 sequence. Everything else derives them or counts something adjacent, which is
 what the derivation names record.
 
+### Save all DNA effects
+
+For a DNA-only run, `--output-effects-json effects.json` uses
+[Varcode](https://github.com/openvax/varcode) to save the complete effect
+graph from the annotation pass that supplies Topiary. It includes unselected
+transcripts, noncoding effects and retained annotation failures.
+`--output-variants` remains the per-input summary.
+
+```bash
+topiary --vcf tumor.vcf --output-effects-json effects.json \
+  --output-fragments selected.tsv --output-variants variants.tsv
+```
+
+Both `fragments_from_variants` and `TopiaryPredictor.predict_from_variants`
+accept `output_effects_json`. Read the saved graph without annotating again.
+
+```python
+from pathlib import Path
+from varcode import DNAAnnotation
+
+annotation = DNAAnnotation.from_json(Path("effects.json").read_text())
+all_effects = annotation.effects
+coding_view = annotation.select(only_coding=True)
+```
+
+The archive covers genomic inputs before transcript selection and merging
+phased protein products. It excludes separately supplied protein changes.
+With `--bam`, Isovar owns the DNA annotation for the run. Topiary rejects
+`--output-effects-json` in that case because a second DNA annotation could
+differ from the one Isovar used.
+
 ### Save a live RNA run
 
 Use a new directory to keep the [Isovar](https://github.com/openvax/isovar)

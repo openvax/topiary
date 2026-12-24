@@ -2414,6 +2414,7 @@ def fragments_from_variants(
     library_counts=None,
     variant_report=None,
     output_isovar_dir: str | os.PathLike[str] | None = None,
+    output_effects_json: str | os.PathLike[str] | None = None,
     **isovar_kwargs,
 ):
     """Fragments for *variants*, assembled from RNA when RNA is available.
@@ -2577,6 +2578,9 @@ def fragments_from_variants(
     variant_report : topiary.VariantReport, optional
         Fresh report to receive each input, including cases without a
         translated product. Observes the same selection and fallback run.
+    output_effects_json : path, optional
+        Write the original Varcode effect graph before transcript selection.
+        Requires DNA-only input. Isovar owns the annotation used with RNA.
     output_isovar_dir : path, optional
         Save native RNA results before fragment selection with
         write_isovar_results. Requires a named alignment and a new directory.
@@ -2645,6 +2649,8 @@ def fragments_from_variants(
             padding_around_mutation, epitope_lengths
         )
 
+    if output_effects_json is not None and alignment_file is not None:
+        raise ValueError("output_effects_json requires DNA-only input without alignment_file")
     if output_isovar_dir is not None:
         filename = getattr(alignment_file, "filename", alignment_file)
         if not isinstance(filename, (str, bytes, os.PathLike)):
@@ -2699,6 +2705,7 @@ def fragments_from_variants(
             )
         effects = _resolve_effects(
             variants,
+            output_effects_json=output_effects_json,
             raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
@@ -2981,6 +2988,7 @@ def _resolve_effects(
     variants,
     *,
     raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
+    output_effects_json=None,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,
@@ -2988,7 +2996,8 @@ def _resolve_effects(
 ):
     """Call ``_effects_for`` without extra kwargs when no advanced options are set."""
     if (
-        raise_on_error is not DEFAULT_RAISE_ON_ERROR
+        output_effects_json is not None
+        or raise_on_error is not DEFAULT_RAISE_ON_ERROR
         or germline is not None
         or phase_resolver is not None
         or annotate_noncanonical_coding
@@ -2996,6 +3005,7 @@ def _resolve_effects(
     ):
         return _effects_for(
             variants,
+            output_effects_json=output_effects_json,
             raise_on_error=raise_on_error,
             germline=germline,
             phase_resolver=phase_resolver,
@@ -3023,6 +3033,7 @@ def _effects_for(
     variants,
     *,
     raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
+    output_effects_json=None,
     germline=None,
     phase_resolver=None,
     annotate_noncanonical_coding: bool = False,
@@ -3035,6 +3046,7 @@ def _effects_for(
         EffectCollection,
         Variant,
         VariantCollection,
+        annotate_variants,
         combine_cis_snvs,
         load_vcf,
     )
@@ -3058,6 +3070,8 @@ def _effects_for(
 
     if isinstance(variants, VariantCollection):
         collection = variants
+    elif output_effects_json is not None:
+        collection = VariantCollection(list(variants))
     elif hasattr(variants, "effects") and not has_advanced_options:
         return variants.effects(raise_on_error=raise_on_error)
     else:
@@ -3071,6 +3085,18 @@ def _effects_for(
 
     if phase_resolver is not None:
         collection = combine_cis_snvs(collection, phase_resolver=phase_resolver)
+    if output_effects_json is not None:
+        # Request the native graph only for an archive. Varcode fingerprints
+        # the reference FASTA for this operation. Collapse phased products
+        # after archiving, as in VariantCollection.effects(collapse_cis=True).
+        annotation = annotate_variants(
+            collection, annotator=annotator, phase_resolver=phase_resolver,
+            germline=germline, raise_on_error=raise_on_error,
+            output_effects_json=Path(output_effects_json).expanduser(),
+        )
+        if phase_resolver is not None:
+            return annotation.effects.collapse_cis_haplotypes()
+        return annotation.effects
     if not has_advanced_options:
         return collection.effects(raise_on_error=raise_on_error)
     return collection.effects(

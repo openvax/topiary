@@ -135,6 +135,11 @@ def add_target_space_args(arg_parser):
         ),
     )
     group.add_argument(
+        "--output-effects-json",
+        help="Write the complete Varcode DNA annotation before transcript selection. "
+             "Requires genomic variants without --bam.",
+    )
+    group.add_argument(
         "--output-variants",
         help="Write one outcome per genomic input to TSV[.gz], including untranslated calls. "
              "Can run without an MHC predictor.",
@@ -201,6 +206,13 @@ def uses_unified_target_pipeline(args) -> bool:
     ])
 
 
+def target_output_requested(args) -> bool:
+    """Whether the run can produce a requested target file before MHC prediction."""
+    return any(getattr(args, name, None) for name in (
+        "output_fragments", "output_variants", "output_isovar_dir", "output_effects_json",
+    ))
+
+
 def mhc_source_optional(args) -> bool:
     """Return True when --mhc-predictor / cache flags are legitimately omitted."""
     policy = getattr(args, "external_policy", None) or "keep"
@@ -208,9 +220,7 @@ def mhc_source_optional(args) -> bool:
         if policy in ("augment", "rescore"):
             return False
         return True
-    if any(getattr(args, name, None) for name in ("output_fragments", "output_variants", "output_isovar_dir")):
-        return True
-    return False
+    return target_output_requested(args)
 
 
 def initiation_requested(args) -> bool:
@@ -220,6 +230,7 @@ def initiation_requested(args) -> bool:
 
 def validate_target_space_args(args) -> None:
     """Validate flag combinations for unified target-space CLI options."""
+    genomic_input = any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants"))
     if getattr(args, "compare_transcript_products", False) and not getattr(args, "output_variants", None):
         raise ValueError("--compare-transcript-products requires --output-variants.")
     if getattr(args, "compare_normal_dna", False) and not (
@@ -229,13 +240,14 @@ def validate_target_space_args(args) -> None:
     if getattr(args, "output_variant_exons", None) and not getattr(args, "output_variants", None):
         raise ValueError("--output-variant-exons requires --output-variants.")
     if getattr(args, "output_variants", None) or initiation_requested(args):
-        if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
+        if not genomic_input:
             option = "--output-variants" if getattr(args, "output_variants", None) else "--assess-initiation"
             raise ValueError(f"{option} requires genomic variants.")
+    if getattr(args, "output_effects_json", None) is not None:
+        if getattr(args, "bam", None) or not genomic_input:
+            raise ValueError("--output-effects-json requires genomic variants without --bam.")
     if getattr(args, "output_isovar_dir", None) is not None:
-        if not getattr(args, "bam", None) or not any(
-            getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")
-        ):
+        if not getattr(args, "bam", None) or not genomic_input:
             raise ValueError("--output-isovar-dir requires --bam and genomic variants.")
         destination = Path(args.output_isovar_dir).expanduser()
         if destination.exists() or not destination.parent.is_dir() or args.output_isovar_dir == "-":
@@ -257,7 +269,7 @@ def validate_target_space_args(args) -> None:
     if getattr(args, "normal_bam", None):
         if not getattr(args, "bam", None):
             raise ValueError("--normal-bam requires --bam.")
-        if not any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants")):
+        if not genomic_input:
             raise ValueError("--normal-bam requires genomic variants.")
     if getattr(args, "reference_fallback", None) and not getattr(args, "bam", None):
         raise ValueError("--reference-fallback requires --bam.")

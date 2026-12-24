@@ -5080,6 +5080,50 @@ def test_self_reference_keeps_sequences_with_repeated_fasta_ids(tmp_path):
     assert result.self_nearest_gene_id.eq("shared").all()
 
 
+def test_dna_archive_uses_the_same_annotation_as_predictions_and_fragments(tmp_path, monkeypatch):
+    from varcode import DNAAnnotation, VariantCollection
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+    from topiary.cli.script import main
+
+    base = ["--genome", "GRCh37:75", "--variant", "7", "140453136", "A", "T"]
+    predictor = ["--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-peptide-lengths", "9"]
+    parser = create_arg_parser()
+    calls = []
+    annotate = VariantCollection.effects
+
+    def count_calls(collection, *args, **kwargs):
+        result = annotate(collection, *args, **kwargs)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(VariantCollection, "effects", count_calls)
+    saved = []
+    for flags in ([], ["--output-fragments", str(tmp_path / "fragments.tsv")]):
+        args = base + predictor + flags
+        before = predict_epitopes_from_args(parser.parse_args(args))
+        assert not before.empty
+        calls.clear()
+        path = tmp_path / f"effects-{len(flags)}.json"
+        after = predict_epitopes_from_args(parser.parse_args([*args, "--output-effects-json", str(path)]))
+        assert len(calls) == 1
+        archive = DNAAnnotation.from_json(path.read_text())
+        assert archive.settings["stage"] == "input"
+        assert archive.settings["transcript_scope"] == "all"
+        assert len(archive.effects) == len(calls[0]) > 1
+        saved.append([(type(e).__name__, str(e)) for e in archive.effects])
+        for name in ("peptide", "variant", "peptide_offset", "allele"):
+            assert after[name].tolist() == before[name].tolist()
+    assert saved[0] == saved[1]
+    standalone = tmp_path / "standalone.json"
+    assert main([*base, "--output-effects-json", str(standalone)]) == 0
+    graph = DNAAnnotation.from_json(standalone.read_text())
+    assert [(type(e).__name__, str(e)) for e in graph.effects] == saved[0]
+    with pytest.raises(ValueError, match="without --bam"):
+        predict_epitopes_from_args(parser.parse_args([
+            *base, "--bam", "tumor.bam", "--output-effects-json", str(standalone),
+        ]))
+
+
 @pytest.mark.parametrize("policy", [[], ["--skip-errors"], ["--skip-variant-errors"]])
 @pytest.mark.parametrize("variant,reason", [
     (["7", "140453136", "C", "T"], "Reference allele mismatch"),
@@ -5095,9 +5139,11 @@ def test_dna_exports_preserve_annotation_failures(tmp_path, policy, variant, rea
     base = ["--genome", "GRCh37:75", "--variant", *variant, *policy]
     predictor = ["--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-peptide-lengths", "8"]
     reports = []
-    for mode in ("prediction", "report", "fragments", "both", "fragments-only"):
+    for mode in ("prediction", "report", "fragments", "both", "fragments-only", "archive"):
         options = [] if mode == "fragments-only" else predictor.copy()
         report = tmp_path / f"{mode}.variants.tsv"
+        if mode == "archive":
+            options.extend(["--output-effects-json", str(tmp_path / "effects.json")])
         if mode in ("report", "both"):
             options.extend(["--output-variants", str(report)])
         if mode in ("fragments", "both", "fragments-only"):
@@ -5113,6 +5159,10 @@ def test_dna_exports_preserve_annotation_failures(tmp_path, policy, variant, rea
         else:
             result = predict_epitopes_from_args(args)
         assert len(result) == 0
+        if mode == "archive":
+            from varcode import DNAAnnotation
+            archived = DNAAnnotation.from_json((tmp_path / "effects.json").read_text())
+            assert any(reason in str(getattr(e, "error", "")) for e in archived.effects)
         if mode in ("report", "both"):
             row, = pd.read_csv(report, sep="\t").to_dict("records")
             reports.append((json.loads(row["dna_effects"]), json.loads(row["dna_reasons"])))

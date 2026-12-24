@@ -2,6 +2,7 @@
 
 ## 6.31.0
 
+- Save unfiltered DNA annotations with Varcode 15.16.0 and `--output-effects-json` on DNA-only runs (#806).
 - Save the actual Isovar results and retained alternatives before fragment selection with `--output-isovar-dir` (#806).
 - Report the number of conflicting ranking groups with examples that pair distinct scores and their source observations for each candidate and allele (#796).
 
