@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.31.1
+
+- Pass the sample name to Isovar before reconstructing RNA and verify nested evidence when saving candidate files (#818).
+
 ## 6.31.0
 
 - Save unfiltered DNA annotations with Varcode 15.16.0 and `--output-effects-json` on DNA-only runs (#806).

@@ -257,7 +257,9 @@ a prediction run to inspect its inputs. In Python, pass
 `output_isovar_dir="rna"` to `fragments_from_variants`, or call
 `write_isovar_results(results, "rna", sample_id="T", source="tumor.bam")`
 on live results. Exporting buffers the results in memory. The destination
-must be new and its parent must exist.
+must be new and its parent must exist. Use the same sample and alignment
+source throughout reconstruction and export. Topiary verifies that Isovar can
+read the candidate file before making the directory visible.
 
 | File | What it records |
 |---|---|
