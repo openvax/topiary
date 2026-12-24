@@ -6287,16 +6287,21 @@ def test_live_isovar_exports_keep_raw_outcomes_without_changing_selection(tmp_pa
     assert len(expected) == 1
     run = isovar.run_isovar
     calls = []
+    results = []
 
     def run_once(**kwargs):
         calls.append(kwargs)
-        yield from run(**kwargs)
+        results.extend(run(**kwargs))
+        yield from results
 
     monkeypatch.setattr(isovar, "run_isovar", run_once)
     output = tmp_path / "raw"
     report = VariantReport()
     actual = fragments_from_variants(mixed, output_isovar_dir=output, variant_report=report, **options)
     assert len(calls) == 1
+    # The evidence must be scoped during reconstruction, before the writer
+    # supplies a sample label for the outer candidate set (#818).
+    assert {row.sample_id for row in results} == {"tumor"}
     assert [f.to_dict() for f in actual] == [f.to_dict() for f in expected]
     assert len(pd.read_csv(output / "results.tsv", sep="\t")) == 3
     assert len(json.loads((output / "hypotheses.json").read_text())["events"]) == 3
@@ -6317,6 +6322,35 @@ def test_live_isovar_exports_keep_raw_outcomes_without_changing_selection(tmp_pa
     with pytest.raises(ValueError, match="new directory"):
         fragments_from_variants(mixed, output_isovar_dir=output, **options)
     assert len(calls) == 1
+    with pytest.raises(ValueError, match="same sample"):
+        fragments_from_variants(mixed, sample_id="control", output_isovar_dir=tmp_path / "bad", **options)
+    assert len(calls) == 1
+    assert not (tmp_path / "bad").exists()
+
+
+def test_unreadable_nested_evidence_never_leaves_a_partial_export(tmp_path, monkeypatch):
+    import json
+    import isovar
+    from topiary import write_isovar_results
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    results = isovar.run_isovar(variants, str(bam), sample_id="T")
+    write = isovar.write_rna_candidates
+
+    def write_with_wrong_scope(candidates, path, **kwargs):
+        # Reproduce the inconsistent nested evidence from isovar#954.
+        write(candidates, path, **kwargs)
+        payload = json.loads(path.read_text())
+        evidence = next(iter(payload["evidence_sets"].values()))
+        evidence["evidence_scope"][0] = "wrong"
+        path.write_text(json.dumps(payload))
+
+    monkeypatch.setattr(isovar, "write_rna_candidates", write_with_wrong_scope)
+    output = tmp_path / "raw"
+    with pytest.raises(ValueError, match="scope"):
+        write_isovar_results(results, output, sample_id="T", source=str(bam))
+    assert not output.exists()
 
 
 def test_mixed_variant_report_preserves_missing_and_measured_outcomes(tmp_path):

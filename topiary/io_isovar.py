@@ -2371,6 +2371,9 @@ def write_isovar_results(results, directory: str | os.PathLike[str], *,
             rows, sample_id=sample_id, source=source, filter_thresholds=filter_thresholds,
         )
         isovar.write_rna_candidates(candidates, staged / "candidates.json", write_tsv=False)
+        # A nested evidence set can have its own scope. Validate the actual
+        # saved data before exposing any part of the export to the caller.
+        isovar.load_rna_candidates(staged / "candidates.json")
         staged.rename(directory)
     return directory
 
@@ -2765,10 +2768,13 @@ def fragments_from_variants(
             reconstruction_annotations[f"isovar_{name}"] = normalize_python_types(value)
 
     run_kwargs = dict(isovar_kwargs)
+    if sample_name is not None:
+        # Isovar scopes evidence IDs during reconstruction, before any export.
+        if run_kwargs.get("sample_id") not in (None, sample_name):
+            raise ValueError("sample_name and Isovar sample_id must identify the same sample")
+        run_kwargs["sample_id"] = sample_name
     if normal_bam is not None:
         run_kwargs["normal_bam"] = os.fspath(normal_bam)
-        if sample_name is not None:
-            run_kwargs.setdefault("sample_id", sample_name)
     if normal_cram_reference is not None:
         run_kwargs["normal_cram_reference"] = os.fspath(normal_cram_reference)
     if nc_orf_catalog is not None:
