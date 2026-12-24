@@ -15,6 +15,7 @@ from topiary import (
     parse_junction_protein,
     read_fragments,
     write_fragments,
+    write_isovar_results,
 )
 
 # EIF3K--CYP39A1 protein context from the HCC1395 recall fixture.
@@ -257,3 +258,27 @@ def test_fusion_support_stays_with_each_sample_and_breakpoint(tmp_path):
         ("A", fragments[0].fragment_id, 2), ("B", fragments[0].fragment_id, 7),
         ("A", fragments[2].fragment_id, 4),
     }
+
+
+RNA_REPLAY_TWINS = (
+    lambda results, path, bam: fragments_from_isovar(results, sample_name="T", source_label=str(bam)),
+    lambda results, path, bam: fragments_from_isovar(path / "hypotheses.json"),
+    lambda results, path, bam: fragments_from_isovar(path / "candidates.json"),
+)
+
+
+def test_live_and_saved_rna_alternatives_preserve_order_identity_and_support(tmp_path):
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    results = list(isovar.run_isovar(
+        variants=variants, alignment_file=str(bam),
+        protein_sequence_creator=isovar.ProteinSequenceCreator(max_protein_sequences_per_variant=0),
+    ))
+    path = write_isovar_results(iter(results), tmp_path / "run", sample_id="T", source=str(bam))
+    outputs = [convert(results, path, bam) for convert in RNA_REPLAY_TWINS]
+    live, *saved = outputs
+    assert len(live) == len({f.fragment_id for f in live}) == results[0].num_protein_sequences > 1
+    assert len(results[0].distinct_reading_frame_protein_sequences) == 1
+    for replayed in saved:
+        assert [f.to_dict() for f in replayed] == [f.to_dict() for f in live]

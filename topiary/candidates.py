@@ -381,10 +381,30 @@ def _select_ranked_representatives(frame, keys, *, ascending, duplicates):
     is_dup_row = group_sizes[group_ids] > 1
     if duplicates == "error":
         dup_scores = frame["candidate_score"].iloc[is_dup_row]
-        if dup_scores.groupby(group_ids[is_dup_row], sort=False).nunique(dropna=False).gt(1).any():
+        distinct = dup_scores.groupby(group_ids[is_dup_row], sort=False).nunique(dropna=False)
+        conflicts = distinct[distinct > 1]
+        if not conflicts.empty:
+            examples = []
+            for gid, count in conflicts.iloc[:3].items():
+                rows = frame.iloc[np.flatnonzero(group_ids == gid)]
+                first = rows.iloc[0]
+                # Show one observation per score so repeated ties cannot hide the conflict.
+                sample = rows.drop_duplicates("candidate_score").head(3)
+                observations = []
+                for observation, score in zip(sample.source_observation_id, sample.candidate_score):
+                    value = "missing" if pd.isna(score) else str(score)
+                    observations.append(f"source_observation_id={observation} candidate_score={value}")
+                if count > len(sample):
+                    remaining = count - len(sample)
+                    observations.append(f"{remaining} more distinct score" + ("s" if remaining != 1 else ""))
+                examples.append(
+                    f"candidate_id={first.candidate_id} candidate_allele={first.candidate_allele} "
+                    + ", ".join(observations)
+                )
+            groups = "group" if len(conflicts) == 1 else "groups"
             raise ValueError(
-                "Candidate observations have conflicting scores; "
-                "choose duplicates='best' or 'worst'"
+                f"Candidate observations have conflicting scores in {len(conflicts)} {groups}. "
+                "Choose duplicates='best' or 'worst'.\n" + "\n".join(examples)
             )
 
     order = ascending if duplicates != "worst" else not ascending

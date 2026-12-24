@@ -1127,6 +1127,10 @@ def predict_epitopes_from_args(args):
     validate_cta_options(args)
     validate_target_space_args(args)
     unified_mode = uses_unified_target_pipeline(args)
+    if getattr(args, "output_effects_json", None) and not (
+        cached_predictor_in_use(args) or getattr(args, "mhc_predictor", None)
+    ):
+        unified_mode = True
     scorers = ()
     weights_dir = getattr(args, "titer_weights_dir", None)
     if getattr(args, "titer", False) or weights_dir is not None:
@@ -1240,6 +1244,8 @@ def predict_epitopes_from_args(args):
         )
 
     variant_ctx = _build_variant_context(args, variants) if variants is not None else {}
+    if getattr(args, "output_effects_json", None):
+        variant_ctx["output_effects_json"] = args.output_effects_json
     if variant_report is not None:
         baseline = variant_ctx.get("germline")
         if variant_report.compare_transcript_products and baseline is not None and variants:

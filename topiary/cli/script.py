@@ -44,6 +44,7 @@ from .args import (
 )
 from .cached_predictor import cached_predictor_in_use
 from .outputs import print_default_columns, write_outputs
+from .targets import target_output_requested
 
 
 def parse_args(args_list=None):
@@ -132,7 +133,7 @@ def _report_path(args, field):
         if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
                          "transcript_expression", "variant_expression", "output_html",
                          "output_provenance", "output_fragments", "output_variants", "output_variant_exons",
-                         "cache_miss_report", "germline_vcf", "phase_vcf",
+                         "output_effects_json", "output_isovar_dir", "cache_miss_report", "germline_vcf", "phase_vcf",
                          "bam", "cram_reference", "normal_bam", "normal_cram_reference",
                          "input_isovar", "external_input", "fusions",
                          "nc_orf_catalog")
@@ -146,7 +147,7 @@ def _report_path(args, field):
             other = Path(item).expanduser()
             if other.is_file() or name in (
                 "output_csv", "output_html", "output_provenance", "output_fragments", "mhc_cache_directory",
-                "output_variants", "output_variant_exons", "cache_miss_report",
+                "output_variants", "output_variant_exons", "output_effects_json", "output_isovar_dir", "cache_miss_report",
             ):
                 other = other.resolve()
                 if (path == other or (path.exists() and other.exists() and path.samefile(other))
@@ -167,6 +168,7 @@ def _check_paths_before_predicting(args):
         ("--output-provenance", getattr(args, "output_provenance", None)),
         ("--output-fragments", getattr(args, "output_fragments", None)),
         ("--output-variants", getattr(args, "output_variants", None)),
+        ("--output-effects-json", getattr(args, "output_effects_json", None)),
         ("--output-variant-exons", getattr(args, "output_variant_exons", None)),
     ):
         if not value or value == "-":
@@ -207,7 +209,7 @@ def main(args_list=None):
     cache_misses = []
     try:
         report_path = _report_path(args, "cache_miss_report")
-        for name in ("output_variants", "output_variant_exons"):
+        for name in ("output_variants", "output_variant_exons", "output_effects_json", "output_isovar_dir"):
             _report_path(args, name)
         _check_paths_before_predicting(args)
         # Predictor and input-reader progress belongs with diagnostics; stdout
@@ -241,7 +243,7 @@ def main(args_list=None):
         _exit_with_error(format_actionable_error(e))
 
     fragments_only = (
-        bool(getattr(args, "output_fragments", None) or getattr(args, "output_variants", None))
+        target_output_requested(args)
         and not cached_predictor_in_use(args)
         and not getattr(args, "mhc_predictor", None)
         and not getattr(args, "input_external", None)

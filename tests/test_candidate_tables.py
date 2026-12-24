@@ -337,8 +337,12 @@ def test_conflicting_predictions_need_source_or_run_identity_before_dsl_evaluati
     rows["prediction_run_name"] = ["first", "first", "second", "second"]
     combined = combine_sources({"one": rows}, sample_name="p")
     assert combined.df.source_observation_id.nunique() == 4
-    with pytest.raises(ValueError, match="conflicting scores"):
+    with pytest.raises(ValueError, match="conflicting scores in 2 groups") as caught:
         rank_candidates(combined, "affinity.value")
+    message = str(caught.value)
+    for row in combined.df.itertuples():
+        assert f"candidate_id={row.candidate_id} candidate_allele={row.candidate_allele}" in message
+        assert f"source_observation_id={row.source_observation_id} candidate_score={row.value}" in message
     assert rank_candidates(combined, "affinity.value", duplicates="best").candidate_score.tolist() == [600., 60.]
 
 
@@ -431,3 +435,23 @@ def test_supported_multi_kind_and_processing_only_models_still_rescore(kinds):
     output = rescore_candidates(inputs, model, prefix="fresh")
     for kind in kinds:
         assert output.df[f"fresh__testmodel__{kind}__value"].notna().all()
+
+
+def test_rank_conflict_examples_bound_groups_and_show_distinct_scores():
+    peptides = ["SIINFEKL", "GILGFVFTL", "NLVPMVATV", "ELAGIGILT"]
+    sources = {
+        str(i): pd.concat([source(peptides=[p], values=[score]).df for p in peptides], ignore_index=True)
+        for i, score in enumerate([50., 50., 50., np.nan, 51., 52.])
+    }
+    result = combine_sources(sources, sample_name="p")
+    with pytest.raises(ValueError, match="conflicting scores in 4 groups") as caught:
+        rank_candidates(result, "affinity.value")
+    header, *examples = str(caught.value).splitlines()
+    assert "duplicates='best' or 'worst'" in header
+    assert len(examples) == 3
+    for example in examples:
+        assert example.count("source_observation_id=") == 3
+        assert "candidate_score=50.0" in example
+        assert "candidate_score=missing" in example
+        assert "candidate_score=51.0" in example
+        assert example.endswith("1 more distinct score")
