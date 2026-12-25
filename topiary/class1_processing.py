@@ -15,16 +15,17 @@
 """Class I processing recipes adapted from MHCTools 4.41.0."""
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from importlib.resources import files
 import json
 import math
 from numbers import Real
+from types import MappingProxyType
 from typing import Any
 
 from mhctools import DeepTAP, ERAMER, Kind, MHCflurry_Processing, PeptideResult, Prediction, expand_tap_precursors
-from mhctools.base_predictor import BasePredictor
-from mhctools.pred import aligned_peptide_results
+from mhctools.base_predictor import BasePredictor, _normalize_sequence_dict
+from mhctools.pred import aligned_peptide_results, peptide_results_dataframe
 
 from .defaults import DEFAULT_CLASS1_EPITOPE_LENGTHS
 from .protein_inputs import predict_precursor_evidence
@@ -269,6 +270,97 @@ def processing_weights(
     return {k: v / total for k, v in cleaned.items()}
 
 
+@dataclass(frozen=True, slots=True)
+class Class1PrecursorEvidence:
+    """Substrate scores for one occurrence, before the ranking policy is applied.
+
+    Parameters
+    ----------
+    peptide, n_flank : str
+        Mature peptide and observed upstream context.
+    deeptap, eramer : mapping of int to mhctools.Prediction, optional
+        Predictions keyed by extension length. None means the component was
+        omitted. An empty mapping means no substrate fit the model.
+    """
+
+    peptide: str
+    n_flank: str
+    deeptap: Mapping[int, Prediction] | None = None
+    eramer: Mapping[int, Prediction] | None = None
+
+    def __post_init__(self):
+        for name, kind, predictor, minimum in (
+            ("deeptap", Kind.tap_transport, "deeptap_cla", 0),
+            ("eramer", Kind.erap_trimming, "eramer", 1),
+        ):
+            raw = getattr(self, name)
+            if raw is None:
+                continue
+            values = dict(raw)
+            for k, pred in values.items():
+                if type(k) is not int or not minimum <= k <= len(self.n_flank):
+                    raise ValueError(f"Invalid {name} extension length {k} for {self.peptide}")
+                substrate = (self.n_flank[-k:] if k else "") + self.peptide
+                if (pred.kind != kind or pred.predictor_name != predictor or pred.peptide != substrate
+                        or pred.score is None or not math.isfinite(pred.score)):
+                    raise ValueError(f"Invalid {name} prediction at extension {k} for {self.peptide}")
+            object.__setattr__(self, name, MappingProxyType(values))
+
+    def aggregate(self, kind, substrates, aggregation, c_flank=""):
+        """Reduce the requested substrates onto the mature peptide.
+
+        Parameters
+        ----------
+        kind : str
+            TAP transport or ERAP trimming.
+        substrates : iterable of str
+            Exact eligible precursor sequences for the consuming model.
+        aggregation : {"max", "mean"}
+            Reduction used by the scoring policy.
+        c_flank : str
+            Downstream context for reporting only.
+
+        Returns
+        -------
+        mhctools.Prediction
+            Mature-peptide score, missing only for an empty substrate list.
+        """
+        if kind == Kind.tap_transport:
+            values, name = self.deeptap, "deeptap_cla"
+        elif kind == Kind.erap_trimming:
+            values, name = self.eramer, "eramer"
+        else:
+            raise ValueError(f"Unsupported precursor kind {kind}")
+        if values is None:
+            raise ValueError(f"No {name} evidence was collected")
+        if aggregation not in ("max", "mean"):
+            raise ValueError(f"Unsupported precursor aggregation {aggregation}")
+        scores = []
+        for sequence in substrates:
+            pred = values.get(len(sequence) - len(self.peptide))
+            if pred is None or pred.peptide != sequence or pred.score is None:
+                raise ValueError(f"Missing {name} prediction for valid precursor {sequence}")
+            scores.append(pred.score)
+        score = None
+        if scores:
+            score = max(scores) if aggregation == "max" else sum(scores) / len(scores)
+        return Prediction(kind=kind, score=score, peptide=self.peptide, n_flank=self.n_flank,
+                          c_flank=c_flank, predictor_name=name)
+
+
+def aligned_precursor_evidence(peptides, n_flanks, evidence):
+    """Require the same occurrence order and observed upstream sequences."""
+    if n_flanks is None:
+        raise ValueError("Reusing precursor evidence requires explicit n_flanks")
+    rows = list(evidence)
+    if len(rows) != len(peptides):
+        raise ValueError("Expected one precursor evidence record per peptide")
+    for i, (pep, n, row) in enumerate(zip(peptides, n_flanks, rows, strict=True)):
+        if (row.peptide, row.n_flank) != (pep.strip().upper(), n.strip().upper()):
+            raise ValueError(f"Mismatched precursor evidence at input {i}")
+    return rows
+
+
 class Class1Processing(BasePredictor):
     """Combine allele-independent class I processing predictions.
 
@@ -337,7 +429,46 @@ class Class1Processing(BasePredictor):
     def protein_input_flank_lengths(self):
         return self.protein_flank_lengths()
 
-    def predict(self, peptides, n_flanks=None, c_flanks=None):
+    def predict_precursors(self, peptides, n_flanks) -> list[Class1PrecursorEvidence]:
+        """Collect individual DeepTAP and optional ERAMER predictions once.
+
+        Parameters
+        ----------
+        peptides, n_flanks : str or iterable of str
+            Mature peptides and aligned, observed upstream context.
+
+        Returns
+        -------
+        list of Class1PrecursorEvidence
+            One record per occurrence. Pass these to processing and
+            presentation as ``precursor_evidence`` to share a single run.
+        """
+        peptides, nf, _ = self._check_flank_inputs(peptides, n_flanks)
+        if nf is None:
+            raise ValueError("predict_precursors requires explicit n_flanks")
+        peptides = [p.strip().upper() for p in peptides]
+        nf = [n.strip().upper() for n in nf]
+        batches = {}
+        for name, model_type in (("deeptap", DeepTAP), ("eramer", ERAMER)):
+            if name not in self.components:
+                continue
+            _, model = self.components[name]
+            if not isinstance(model, model_type):
+                raise TypeError(f"Expected a {model_type.__name__} adapter to collect {name} evidence")
+            batch = model.predict_precursors(peptides, nf)
+            for pep, n, row in zip(peptides, nf, batch, strict=True):
+                expected = model.precursor_sequences(pep, n)
+                if {p.peptide for p in row.values()} != set(expected):
+                    raise ValueError(f"Incomplete {name} precursor predictions for {pep}")
+            batches[name] = batch
+        if not batches:
+            raise ValueError("Configure DeepTAP or ERAMER to collect precursor evidence")
+        return [
+            Class1PrecursorEvidence(p, n, **{name: batch[i] for name, batch in batches.items()})
+            for i, (p, n) in enumerate(zip(peptides, nf, strict=True))
+        ]
+
+    def predict(self, peptides, n_flanks=None, c_flanks=None, *, precursor_evidence=None):
         """Score mature epitopes and their processing components.
 
         Parameters
@@ -347,6 +478,8 @@ class Class1Processing(BasePredictor):
         n_flanks, c_flanks : sequence of str, optional
             Aligned upstream and downstream context. Omit for unflanked
             inference. An explicit empty string denotes a known terminus.
+        precursor_evidence : sequence of Class1PrecursorEvidence, optional
+            Reuse the output of ``predict_precursors`` for this batch.
 
         Returns
         -------
@@ -354,18 +487,36 @@ class Class1Processing(BasePredictor):
             Composite first, followed by the aligned component evidence.
             Components without a possible precursor have missing scores.
         """
+        return self.predict_components(
+            peptides, n_flanks, c_flanks, precursor_evidence=precursor_evidence)
+
+    def predict_components(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None, cleavage=None):
+        """Combine aligned inputs, retaining native cleavage results for protein scans."""
         peptides, nf, cf = self._check_flank_inputs(peptides, n_flanks, c_flanks)
+        if precursor_evidence is not None:
+            precursor_evidence = aligned_precursor_evidence(peptides, nf, precursor_evidence)
         if not peptides:
             return []
         upstream, downstream = nf or [""] * len(peptides), cf or [""] * len(peptides)
         by_component = {}
         for name, (kind, model) in self.components.items():
+            if precursor_evidence is not None and name in ("deeptap", "eramer"):
+                if not isinstance(model, (DeepTAP, ERAMER)):
+                    raise TypeError(f"Expected a native {name} adapter to reuse precursor evidence")
+                by_component[name] = [
+                    row.aggregate(kind, model.precursor_sequences(row.peptide, row.n_flank),
+                                  model.aggregation, c)
+                    for row, c in zip(precursor_evidence, downstream, strict=True)
+                ]
+                continue
             if model is None:
                 if name != "mhcflurry_processing":
                     raise ValueError(f"Missing component predictor for {name}")
                 model = MHCflurry_Processing()
                 self.components[name] = (kind, model)
-            if isinstance(model, (DeepTAP, ERAMER)) and (nf is not None or isinstance(model, ERAMER)):
+            if name == "pepsickle" and cleavage is not None:
+                rows = cleavage
+            elif isinstance(model, (DeepTAP, ERAMER)) and (nf is not None or isinstance(model, ERAMER)):
                 rows = predict_precursor_evidence(model, peptides, upstream, downstream)
             else:
                 rows = model.predict(peptides, n_flanks=nf, c_flanks=cf)
@@ -404,5 +555,68 @@ class Class1Processing(BasePredictor):
             results.append(PeptideResult(preds=(combined, *evidence)))
         return results
 
-    def predict_with_flanks(self, peptides, n_flanks, c_flanks):
-        return self.predict(peptides, n_flanks, c_flanks)
+    @property
+    def protein_cleavage_model(self):
+        """Return the native protein scanner when cleavage is part of the recipe."""
+        from mhctools import Pepsickle
+        model = self.components.get("pepsickle", (None, None))[1]
+        return model if isinstance(model, Pepsickle) else None
+
+    def predict_proteins(self, sequence_dict, peptide_lengths=None):
+        """Scan complete sequences with native protein cleavage at their ends."""
+        if self.protein_cleavage_model is None:
+            return super().predict_proteins(sequence_dict, peptide_lengths)
+        from .protein_predictions import _protein_windows
+        sources = _normalize_sequence_dict(sequence_dict)
+        windows = _protein_windows(sources, self._check_peptide_lengths(peptide_lengths))
+        return self.predict_cleavage_windows(sources, windows)
+
+    def predict_cleavage_windows(self, sources, windows):
+        """Combine native protein cleavage with the other components.
+
+        Parameters
+        ----------
+        sources : mapping of str to str
+            Original protein sequences.
+        windows : iterable of (str, int, int)
+            Source, zero-based offset and length of each selected peptide.
+
+        Returns
+        -------
+        dict of str to list of mhctools.PeptideResult
+            Scores for the requested windows at their original locations.
+        """
+        scanner = self.protein_cleavage_model
+        if scanner is None:
+            raise ValueError("Native cleavage windows require Pepsickle")
+        n, c = self.protein_flank_lengths()
+        windows = list(windows)
+        # With the X-free windows policy, an unselected part of the source
+        # can still contain X. Supply the complete declared input window,
+        # never a fragment ending at the nearest unknown residue.
+        inputs = sources
+        requests = windows
+        if any("X" in sources[name].upper() for name in {w[0] for w in windows}):
+            inputs, requests = {}, []
+            for i, (name, offset, length) in enumerate(windows):
+                start = max(0, offset - n)
+                inputs[str(i)] = sources[name][start:offset + length + c]
+                requests.append((str(i), offset - start, length))
+        cleavage = scanner.predict_protein_windows(inputs, requests)
+        peptides = [row.preds[0].peptide for row in cleavage]
+        upstream = [sources[name][max(0, pos - n):pos] for name, pos, _ in windows]
+        downstream = [sources[name][pos + size:pos + size + c] for name, pos, size in windows]
+        combined = self.predict_components(peptides, upstream, downstream, cleavage=cleavage)
+        results = {name: [] for name in sources}
+        for (name, pos, _), row in zip(windows, combined, strict=True):
+            results[name].append(PeptideResult(preds=tuple(
+                replace(pred, source_sequence_name=name, offset=pos) for pred in row.preds)))
+        return results
+
+    def predict_with_flanks(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None):
+        return self.predict(peptides, n_flanks, c_flanks, precursor_evidence=precursor_evidence)
+
+    def predict_dataframe(self, peptides, sample_name="", n_flanks=None, c_flanks=None, *, precursor_evidence=None):
+        """Return processing scores and their components in long form."""
+        rows = self.predict(peptides, n_flanks, c_flanks, precursor_evidence=precursor_evidence)
+        return peptide_results_dataframe(rows, sample_name)

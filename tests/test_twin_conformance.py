@@ -303,11 +303,13 @@ def processing_models(tmp_path):
     pwm.touch()
 
     class Tap(DeepTAP):
-        def __init__(self):
-            super().__init__(deeptap_home=tmp_path)
+        def __init__(self, **kwargs):
+            super().__init__(deeptap_home=tmp_path, **kwargs)
+            self.calls = []
 
         def _run_deeptap_batch(self, peptides):
             from mhctools import Kind, Prediction
+            self.calls.append(list(peptides))
             return {p: [Prediction(kind=Kind.tap_transport, score=len(p)/20, peptide=p,
                                    predictor_name="deeptap_cla")] for p in peptides}
 
@@ -434,3 +436,94 @@ def test_mechanistic_processing_uses_c_terminal_cleavage_and_reports_eramer(tmp_
     scores = frame.loc[frame.predictor_name.eq("class1_processing"), "score"]
     assert scores.iloc[0] > scores.iloc[1]
     assert pd.notna(scores.iloc[2])
+
+
+def test_class1_precursor_reuse_matches_fresh_and_legacy_scores(tmp_path):
+    import mhctools
+    from topiary import Class1Processing
+
+    tap, eramer, mf, _ = processing_models(tmp_path)
+    model = Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap, eramer_predictor=eramer)
+    peptides, n, c = [PRAME] * 4, ["LQCL", "", "QCL", "LQCL"], ["L", "", "L", ""]
+    evidence = model.predict_precursors(iter(peptides), iter(n))
+    assert len(tap.calls) == 1
+    assert len(tap.calls[0]) == 5
+    assert [sorted(row.deeptap) for row in evidence] == [[0, 1, 2, 3, 4], [0], [0, 1, 2, 3], [0, 1, 2, 3, 4]]
+    assert [sorted(row.eramer) for row in evidence] == [[3, 4], [], [3], [3, 4]]
+    assert evidence[0].eramer[3].peptide == evidence[0].deeptap[3].peptide == "QCL" + PRAME
+    reused = model.predict(peptides, n, c, precursor_evidence=iter(evidence))
+    assert reused[1].filter(predictor_name="eramer")[0].score is None
+    assert reused[0].processing.score != reused[3].processing.score
+    assert len(tap.calls) == 1
+    assert reused == model.predict(peptides, n, c)
+    assert len(tap.calls) == 2
+    legacy = mhctools.Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap)
+    assert [r.processing.score for r in reused] == pytest.approx(
+        [r.processing.score for r in legacy.predict(peptides, n, c)])
+    pd.testing.assert_frame_equal(
+        model.predict_dataframe(peptides, n_flanks=n, c_flanks=c, precursor_evidence=evidence),
+        model.predict_dataframe(peptides, n_flanks=n, c_flanks=c))
+
+
+def test_class1_rejects_misaligned_or_incomplete_precursors(tmp_path):
+    from dataclasses import replace
+    from topiary import Class1Processing
+
+    tap, eramer, mf, model = processing_models(tmp_path)
+    peptides, n = [PRAME, PRAME], ["LQCL", ""]
+    rows = model.predict_precursors(peptides, n)
+    assert rows[0].eramer is None
+    with pytest.raises(ValueError, match="Mismatched precursor evidence"):
+        model.predict(peptides, n, precursor_evidence=rows[::-1])
+    with pytest.raises(ValueError, match="explicit n_flanks"):
+        model.predict(peptides, precursor_evidence=rows)
+    with pytest.raises(ValueError, match="one precursor evidence"):
+        model.predict(peptides, n, precursor_evidence=rows[:1])
+    with pytest.raises(ValueError, match="valid precursor"):
+        model.predict(peptides, n, precursor_evidence=[replace(rows[0], deeptap={}), rows[1]])
+    with pytest.raises(ValueError, match="Invalid deeptap"):
+        replace(rows[0], deeptap={3: rows[0].deeptap[4]})
+    with pytest.raises(ValueError, match="Invalid deeptap"):
+        replace(rows[0], deeptap={3: replace(rows[0].deeptap[3], predictor_name="deeptap_reg")})
+    extra = Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap, eramer_predictor=eramer)
+    with pytest.raises(ValueError, match="No eramer evidence"):
+        extra.predict(peptides, n, precursor_evidence=rows)
+    assert len(tap.calls) == 1
+
+
+def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
+    from mhctools import Panel, Pepsickle
+    from topiary import Class1Processing, predict_protein_windows
+
+    class Cleavage(Pepsickle):
+        def cleavage_batch(self, sequences):
+            assert all("X" not in seq for seq in sequences)
+            return {seq: [0.3] * (len(seq) - 1) + [0.] for seq in sequences}, {}
+
+    proteins = {"ova": "SGLEQLKSIINFEKL"}
+    pepsickle = Cleavage(scoring="cterm")
+    tap, _, _, _ = processing_models(tmp_path)
+    proc = Class1Processing(mode="mechanistic", pepsickle_predictor=pepsickle, deeptap_predictor=tap,
+                            default_peptide_lengths=[8])
+    native = pepsickle.predict_proteins(proteins, [8])["ova"]
+    expected = [row.cleavage.score for row in native]
+    assert expected[-3:] == [.3, .3, 1.]
+    combined = proc.predict_proteins(proteins)["ova"]
+    assert [row.cleavage.score for row in combined] == expected
+    assert [row.processing.offset for row in combined] == list(range(8))
+    # Short isolated flanks do not establish a protein terminus.
+    fragment = proc.predict(["SIINFEKL"], ["SGLEQLK"], [""])[0]
+    assert fragment.filter(predictor_name="pepsickle")[0].score is None
+
+    windows = [("ova", 7, 8), ("ova", 5, 8)]
+    for model in (proc, Panel([proc], default_peptide_lengths=[8])):
+        selected = predict_protein_windows(model, proteins, windows)
+        scores = selected.loc[selected.prediction_method_name == "pepsickle"].set_index("peptide_offset").score
+        assert scores.to_dict() == {7: 1., 5: .3}
+
+    from topiary.protein_inputs import predict_x_free_proteins
+    sequence = "X" + "A" * 15 + "SIINFEKL"
+    frame = predict_x_free_proteins(proc, {"extended": sequence})
+    terminal = frame[frame.prediction_method_name == "pepsickle"]
+    assert terminal.peptide_offset.tolist() == [16]
+    assert terminal.score.tolist() == [1.]

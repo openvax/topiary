@@ -42,6 +42,12 @@ trimming and precursor-only DeepTAP scores are missing. Topiary keeps
 the occurrence. Missing output for an available precursor raises an error.
 The same peptide at different positions can have different scores.
 
+For complete protein scans that include Pepsickle, Topiary uses the
+original protein cleavage profile even when you select just a few windows.
+The protein C terminus needs no cut. Peptide inputs with fewer than three
+downstream residues lack sufficient context for Pepsickle C-terminal
+scoring and keep a missing measurement.
+
 ## Inspect a presentation score
 
 `Class1Presentation` also requires [NetMHCpan 4.2](https://services.healthtech.dtu.dk/services/NetMHCpan-4.2/)
@@ -69,6 +75,44 @@ a scalar, a list aligned with peptides, or a mapping keyed by source name
 for `model.predict_proteins`. The occurrence API reads an `alt_tpm` column.
 A measured zero contributes to ranking. An omitted or unknown value
 selects the RNA-free recipe. No RNA gate applies to this predictor.
+
+## Share precursor scores between models
+
+The default processing recipe takes the maximum over available DeepTAP
+extensions of zero to four residues. Presentation uses the mean over
+extensions of three and four. Use the same batch of individual scores
+for both reductions. The example also reports ERAMER trimming for matching
+substrates. Trimming carries no weight in either recipe.
+
+```python
+from topiary import Class1Processing, Class1Presentation
+
+peptides = ["SLLQHLIGL", "SLLQHLIGL"]
+n, c = ["LQCL", ""], ["L", "L"]
+processing = Class1Processing(include_eramer=True)
+presentation = Class1Presentation(["HLA-A*02:01"])
+evidence = processing.predict_precursors(peptides, n)
+processed = processing.predict(peptides, n, c, precursor_evidence=evidence)
+presented = presentation.predict(
+    peptides, n, c, alt_tpm=[3.0, None], precursor_evidence=evidence
+)
+
+for row in evidence:
+    for k, tap in row.deeptap.items():
+        trim = row.eramer.get(k)
+        print(row.peptide, k, tap.peptide, tap.score, trim.score if trim else None)
+```
+
+An omitted component is `None`. An empty mapping means no requested
+substrate exists for that occurrence. At the protein start, processing
+can use the mature TAP score. Presentation has no extended substrate
+and assigns zero standardized TAP contribution. Keep the peptides and
+upstream flanks in the same order when reusing the records. Downstream
+context and RNA can vary independently. Only the precursor scores are
+reused. MHCflurry, NetMHCpan and any cleavage model run as usual.
+
+The scores describe separate models. Even for the same substrate, they
+do not estimate a joint probability of transport, trimming and binding.
 
 ## Choose a policy for an existing report
 

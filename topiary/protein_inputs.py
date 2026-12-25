@@ -175,7 +175,6 @@ def predict_precursor_evidence(model, peptides, n_flanks, c_flanks):
         precursors raise. Empty input returns an empty list.
     """
     from mhctools import DeepTAP, ERAMER, Kind, PeptideResult, Prediction
-    from mhctools import expand_eramer_precursors, expand_tap_precursors
     from mhctools.pred import aligned_peptide_results
 
     if isinstance(model, DeepTAP):
@@ -193,11 +192,7 @@ def predict_precursor_evidence(model, peptides, n_flanks, c_flanks):
     results = []
     for peptide, n, c, result in zip(peptides, n_flanks, c_flanks, checked, strict=True):
         if not result.preds:
-            if isinstance(model, DeepTAP):
-                precursors = expand_tap_precursors(peptide, n, model.precursor_overhangs, model.max_peptide_length)
-            else:
-                precursors = expand_eramer_precursors(peptide, n, model.precursor_overhangs)
-            if precursors:
+            if model.precursor_sequences(peptide, n):
                 raise ValueError(f"Missing {name} prediction for {peptide} with valid precursor")
             result = PeptideResult(preds=(Prediction(
                 kind=kind, score=None, peptide=peptide, n_flank=n, c_flank=c, predictor_name=name,
@@ -235,6 +230,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
     from mhctools import DeepTAP, ERAMER, Panel
     from mhctools.base_predictor import BasePredictor
     from .cached import CachedPredictor
+    from .class1_processing import Class1Processing
     from .peptide_occurrences import predict_peptide_occurrences
     from .predictor import from_predictions
     from .protein_predictions import _protein_windows, validate_protein_predictions
@@ -248,6 +244,11 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
         return from_predictions([])
     if isinstance(model, CachedPredictor):
         return model.predict_proteins_dataframe(named_sequences, windows=windows)
+    if isinstance(model, Class1Processing) and model.protein_cleavage_model is not None:
+        from mhctools import peptide_results_dataframe
+        rows = model.predict_cleavage_windows(named_sequences, windows)
+        return validate_protein_predictions(
+            peptide_results_dataframe(rows), named_sequences, model, peptide_lengths=lengths, windows=windows)
     # A panel can include a peptide-only step (e.g. Calis) that supplies
     # predict() and kind_support(), but no protein scanner.
     peptide_only = peptide_lengths is not None and _peptide_only_step(model)

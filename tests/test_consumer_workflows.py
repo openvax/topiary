@@ -7067,13 +7067,11 @@ def test_class1_presets_replay_and_use_the_eligible_population():
         np.testing.assert_allclose(run(class1_dna_only(anchor=anchor)), .8*z(presentation) + .2*z(tap[::-1]))
 
 
-def test_class1_presentation_separates_rna_and_competing_alleles():
+def presentation_backends():
     from types import SimpleNamespace
     from mhctools import Kind, PeptideResult, Prediction
-    from topiary import Class1Presentation, predict_peptide_occurrences, presentation_contributions
 
     a, b = "HLA-A*02:01", "HLA-B*07:02"
-    peptide = "SLLQHLIGL"
 
     def affinity(peptides, alleles, **kwargs):
         return pd.DataFrame(dict(peptide=peptides, allele=alleles, prediction=100.0, prediction_percentile=1.0))
@@ -7091,15 +7089,27 @@ def test_class1_presentation_separates_rna_and_competing_alleles():
             for kind, rank in [(Kind.pMHC_affinity, ba), (Kind.pMHC_presentation, el)]
         )) for p in peptides]
 
+    return dict(
+        alleles=[a, b], predictor=SimpleNamespace(
+            supported_alleles=[a, b], predict=presentation,
+            affinity_predictor=SimpleNamespace(predict_to_dataframe=affinity)),
+        netmhcpan_predictor=SimpleNamespace(predict=net))
+
+
+def test_class1_presentation_separates_rna_and_competing_alleles():
+    from types import SimpleNamespace
+    from mhctools import Kind, PeptideResult, Prediction
+    from topiary import Class1Presentation, predict_peptide_occurrences, presentation_contributions
+
+    peptide = "SLLQHLIGL"
+    components = presentation_backends()
+    a, b = components["alleles"]
+
     def tap(peptides, n_flanks, c_flanks):
         return [PeptideResult(preds=(Prediction(kind=Kind.tap_transport, score=.6753, peptide=p,
                                                predictor_name="deeptap_cla"),)) for p in peptides]
 
-    model = Class1Presentation(
-        [a, b], predictor=SimpleNamespace(
-            supported_alleles=[a, b], predict=presentation,
-            affinity_predictor=SimpleNamespace(predict_to_dataframe=affinity)),
-        netmhcpan_predictor=SimpleNamespace(predict=net), deeptap_predictor=SimpleNamespace(predict=tap))
+    model = Class1Presentation(**components, deeptap_predictor=SimpleNamespace(predict=tap))
     rows = [dict(prediction_id=str(i), peptide=peptide, n_flank="LQCL", c_flank="L", alt_tpm=tpm)
             for i, tpm in enumerate([None, 0, 3])]
     frame = predict_peptide_occurrences(rows, model)
@@ -7117,6 +7127,37 @@ def test_class1_presentation_separates_rna_and_competing_alleles():
     start = predict_peptide_occurrences([dict(rows[0], n_flank="")], model)
     assert start.loc[start.kind == Kind.tap_transport, "score"].isna().all()
     assert start.loc[start.kind == Kind.pMHC_presentation, "score"].iloc[0] != observed.score.iloc[0]
+
+
+def test_class1_recipes_share_one_tap_batch_with_optional_rna(tmp_path):
+    import mhctools
+    from topiary import Class1Presentation
+    from tests.test_twin_conformance import PRAME, processing_models
+
+    tap, _, _, processing = processing_models(tmp_path)
+    peptides = [PRAME] * 4
+    n, c = ["LQCL", "", "QCL", "LQCL"], ["L", "L", "L", ""]
+    tpm = [None, 0.0, 3.0, 3.0]
+    evidence = processing.predict_precursors(peptides, n)
+    processed = processing.predict(peptides, n, c, precursor_evidence=evidence)
+    assert processed[0].tap_transport.score == pytest.approx(.65)
+    model = Class1Presentation(**presentation_backends())
+    output = list(model.predict_with_contributions(peptides, n, c, alt_tpm=tpm, precursor_evidence=evidence))
+    assert [reports[0]["deeptap_score"] for _, reports in output] == pytest.approx([.625, None, .6, .625])
+    assert [reports[0]["alt_tpm"] for _, reports in output] == tpm
+    assert model.deeptap_predictor is None
+    assert len(tap.calls) == 1
+
+    # The original presentation recipe runs a separate mean over 3 and 4.
+    independent = type(tap)(aggregation="mean", precursor_overhangs=(3, 4))
+    components = presentation_backends()
+    for cls in (Class1Presentation, mhctools.Class1Presentation):
+        fresh = cls(**components, deeptap_predictor=independent).predict(peptides, n, c, alt_tpm=tpm)
+        assert [row.presentation.score for row, _ in output] == pytest.approx(
+            [row.presentation.score for row in fresh])
+    assert len(independent.calls) == 2
+    with pytest.raises(ValueError, match="Mismatched precursor evidence"):
+        model.predict(peptides, n, c, alt_tpm=tpm, precursor_evidence=evidence[::-1])
 
 
 def test_class1_processing_cli_scans_only_requested_lengths(monkeypatch, tmp_path):

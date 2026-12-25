@@ -236,7 +236,7 @@ def _describe_model_record(model_key, model):
     else:
         alleles = [str(allele) for allele in declared_alleles]
 
-    declared_lengths = _scanner_lengths(model)
+    declared_lengths = getattr(model, "default_peptide_lengths", None)
     if declared_lengths is None:
         default_lengths = None
     elif isinstance(declared_lengths, (str, bytes)):
@@ -403,25 +403,11 @@ def model_accepts_peptide_length(model, length: int) -> bool:
     return True
 
 
-def _scanner_lengths(model):
-    if hasattr(model, "default_peptide_lengths"):
-        return model.default_peptide_lengths
-    if not callable(getattr(model, "protein_input_flank_lengths", None)):
-        return None
-    from mhctools import DeepTAP, ERAMER, MHCflurry_Processing
-    from mhctools.base_predictor import DEFAULT_CLASS_I_PEPTIDE_LENGTHS
-
-    # These scanners apply the shared class I default inside predict_proteins.
-    return DEFAULT_CLASS_I_PEPTIDE_LENGTHS if isinstance(
-        model, (DeepTAP, ERAMER, MHCflurry_Processing)
-    ) else None
-
-
 def model_scan_peptide_lengths(model) -> list[int]:
     """Return peptide lengths *model* can scan on its own (or empty if unspecified)."""
     default_lengths = (
         model.resolve_peptide_lengths() if isinstance(model, Panel)
-        else _scanner_lengths(model)
+        else getattr(model, "default_peptide_lengths", None)
     )
     if default_lengths is not None:
         lengths = sorted({int(x) for x in default_lengths})
