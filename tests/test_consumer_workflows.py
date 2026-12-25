@@ -7156,6 +7156,17 @@ def test_class1_recipes_share_one_tap_batch_with_optional_rna(tmp_path):
         assert [row.presentation.score for row, _ in output] == pytest.approx(
             [row.presentation.score for row in fresh])
     assert len(independent.calls) == 2
+    # Lowercase and padded inputs normalize consistently across fresh and reused paths.
+    lower_fresh = Class1Presentation(**components, deeptap_predictor=independent).predict(
+        [" " + PRAME.lower() + " "], [" lqcl "], [" l "], alt_tpm=[3.0],
+    )
+    lower_reused = model.predict(
+        [" " + PRAME.lower() + " "], [" lqcl "], [" l "], alt_tpm=[3.0], precursor_evidence=evidence[:1],
+    )
+    assert lower_fresh == lower_reused
+    assert {p.peptide for p in lower_reused[0].preds} == {PRAME}
+    assert {p.n_flank for p in lower_reused[0].preds} == {"LQCL"}
+    assert {p.c_flank for p in lower_reused[0].preds} == {"L"}
     with pytest.raises(ValueError, match="Mismatched precursor evidence"):
         model.predict(peptides, n, c, alt_tpm=tpm, precursor_evidence=evidence[::-1])
 

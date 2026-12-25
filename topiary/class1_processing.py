@@ -289,6 +289,14 @@ class Class1PrecursorEvidence:
     eramer: Mapping[int, Prediction] | None = None
 
     def __post_init__(self):
+        if not isinstance(self.peptide, str) or not isinstance(self.n_flank, str):
+            raise TypeError("Class1PrecursorEvidence peptide and n_flank must be strings")
+        peptide = self.peptide.strip().upper()
+        n_flank = self.n_flank.strip().upper()
+        if not peptide:
+            raise ValueError("Class1PrecursorEvidence peptide must be non-empty")
+        object.__setattr__(self, "peptide", peptide)
+        object.__setattr__(self, "n_flank", n_flank)
         for name, kind, predictor, minimum in (
             ("deeptap", Kind.tap_transport, "deeptap_cla", 0),
             ("eramer", Kind.erap_trimming, "eramer", 1),
@@ -296,14 +304,17 @@ class Class1PrecursorEvidence:
             raw = getattr(self, name)
             if raw is None:
                 continue
+            if not isinstance(raw, Mapping):
+                raise TypeError(f"Expected a mapping of extension length to Prediction for {name}")
             values = dict(raw)
             for k, pred in values.items():
-                if type(k) is not int or not minimum <= k <= len(self.n_flank):
-                    raise ValueError(f"Invalid {name} extension length {k} for {self.peptide}")
-                substrate = (self.n_flank[-k:] if k else "") + self.peptide
-                if (pred.kind != kind or pred.predictor_name != predictor or pred.peptide != substrate
+                if type(k) is not int or not minimum <= k <= len(n_flank):
+                    raise ValueError(f"Invalid {name} extension length {k} for {peptide}")
+                substrate = (n_flank[-k:] if k else "") + peptide
+                if (not isinstance(pred, Prediction) or pred.kind != kind
+                        or pred.predictor_name != predictor or pred.peptide != substrate
                         or pred.score is None or not math.isfinite(pred.score)):
-                    raise ValueError(f"Invalid {name} prediction at extension {k} for {self.peptide}")
+                    raise ValueError(f"Invalid {name} prediction at extension {k} for {peptide}")
             object.__setattr__(self, name, MappingProxyType(values))
 
     def aggregate(self, kind, substrates, aggregation, c_flank=""):
@@ -341,6 +352,9 @@ class Class1PrecursorEvidence:
             if pred is None or pred.peptide != sequence or pred.score is None:
                 raise ValueError(f"Missing {name} prediction for valid precursor {sequence}")
             scores.append(pred.score)
+        if not isinstance(c_flank, str):
+            raise TypeError("c_flank must be a string")
+        c_flank = c_flank.strip().upper()
         score = None
         if scores:
             score = max(scores) if aggregation == "max" else sum(scores) / len(scores)
@@ -493,11 +507,21 @@ class Class1Processing(BasePredictor):
     def predict_components(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None, cleavage=None):
         """Combine aligned inputs, retaining native cleavage results for protein scans."""
         peptides, nf, cf = self._check_flank_inputs(peptides, n_flanks, c_flanks)
+        peptides = [p.strip().upper() for p in peptides]
+        nf = [n.strip().upper() for n in nf] if nf is not None else None
+        cf = [c.strip().upper() for c in cf] if cf is not None else None
+        if cleavage is not None:
+            if "pepsickle" not in self.components:
+                raise ValueError("Precomputed cleavage requires a pepsickle component")
+            cleavage = list(cleavage)
+            if len(cleavage) != len(peptides):
+                raise ValueError("Expected one cleavage result per peptide")
         if precursor_evidence is not None:
             precursor_evidence = aligned_precursor_evidence(peptides, nf, precursor_evidence)
         if not peptides:
             return []
-        upstream, downstream = nf or [""] * len(peptides), cf or [""] * len(peptides)
+        upstream = nf if nf is not None else [""] * len(peptides)
+        downstream = cf if cf is not None else [""] * len(peptides)
         by_component = {}
         for name, (kind, model) in self.components.items():
             if precursor_evidence is not None and name in ("deeptap", "eramer"):
@@ -515,12 +539,21 @@ class Class1Processing(BasePredictor):
                 model = MHCflurry_Processing()
                 self.components[name] = (kind, model)
             if name == "pepsickle" and cleavage is not None:
-                rows = cleavage
-            elif isinstance(model, (DeepTAP, ERAMER)) and (nf is not None or isinstance(model, ERAMER)):
-                rows = predict_precursor_evidence(model, peptides, upstream, downstream)
+                aligned = list(aligned_peptide_results(peptides, cleavage))
+                for result, n, c in zip(aligned, upstream, downstream, strict=True):
+                    for pred in result.preds:
+                        if nf is not None and pred.n_flank and not n.endswith(pred.n_flank.strip().upper()):
+                            raise ValueError(
+                                f"Cleavage n_flank {pred.n_flank!r} disagrees with {n!r} for {pred.peptide}")
+                        if cf is not None and pred.c_flank and not c.startswith(pred.c_flank.strip().upper()):
+                            raise ValueError(
+                                f"Cleavage c_flank {pred.c_flank!r} disagrees with {c!r} for {pred.peptide}")
             else:
-                rows = model.predict(peptides, n_flanks=nf, c_flanks=cf)
-            aligned = aligned_peptide_results(peptides, rows, n_flanks=nf, c_flanks=cf)
+                if isinstance(model, (DeepTAP, ERAMER)) and (nf is not None or isinstance(model, ERAMER)):
+                    rows = predict_precursor_evidence(model, peptides, upstream, downstream)
+                else:
+                    rows = model.predict(peptides, n_flanks=nf, c_flanks=cf)
+                aligned = aligned_peptide_results(peptides, rows, n_flanks=nf, c_flanks=cf)
             predictions = []
             for peptide, result in zip(peptides, aligned, strict=True):
                 matches = [p for p in result.preds if p.kind == kind]
@@ -544,7 +577,12 @@ class Class1Processing(BasePredictor):
         results = []
         for i, (peptide, n, c) in enumerate(zip(peptides, upstream, downstream, strict=True)):
             references["deeptap"] = "deeptap_cla_k0"
-            if n and extensions and expand_tap_precursors(peptide, n, extensions):
+            has_extension = (
+                any(len(seq) > len(peptide) for seq in tap.precursor_sequences(peptide, n))
+                if isinstance(tap, DeepTAP)
+                else bool(n and extensions and expand_tap_precursors(peptide, n, extensions))
+            )
+            if has_extension:
                 references["deeptap"] = ("deeptap_cla_mean_k3_4" if getattr(tap, "aggregation", None) == "mean"
                                          else "deeptap_cla_max_k0_4")
             scores = {name: rows[i].score for name, rows in by_component.items() if rows[i].score is not None}
@@ -591,17 +629,31 @@ class Class1Processing(BasePredictor):
             raise ValueError("Native cleavage windows require Pepsickle")
         n, c = self.protein_flank_lengths()
         windows = list(windows)
-        # With the X-free windows policy, an unselected part of the source
-        # can still contain X. Supply the complete declared input window,
-        # never a fragment ending at the nearest unknown residue.
-        inputs = sources
-        requests = windows
-        if any("X" in sources[name].upper() for name in {w[0] for w in windows}):
+        if not windows:
+            return {name: [] for name in sources}
+        for name, _, _ in windows:
+            if name not in sources:
+                raise ValueError(f"Unknown protein source {name!r}")
+        # With the X-free windows policy, an unselected part of an X-containing
+        # source can still contain X. Slice only affected sources to the
+        # complete declared input window while keeping clean proteins intact.
+        dirty = {name for name in {w[0] for w in windows} if "X" in sources[name].upper()}
+        if dirty:
             inputs, requests = {}, []
             for i, (name, offset, length) in enumerate(windows):
-                start = max(0, offset - n)
-                inputs[str(i)] = sources[name][start:offset + length + c]
-                requests.append((str(i), offset - start, length))
+                if name in dirty:
+                    key = f"__window_{i}"
+                    while key in inputs or key in sources:
+                        key = "_" + key
+                    start = max(0, offset - n)
+                    inputs[key] = sources[name][start:offset + length + c]
+                    requests.append((key, offset - start, length))
+                else:
+                    inputs[name] = sources[name]
+                    requests.append((name, offset, length))
+        else:
+            inputs = sources
+            requests = windows
         cleavage = scanner.predict_protein_windows(inputs, requests)
         peptides = [row.preds[0].peptide for row in cleavage]
         upstream = [sources[name][max(0, pos - n):pos] for name, pos, _ in windows]

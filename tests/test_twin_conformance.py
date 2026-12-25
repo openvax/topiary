@@ -467,7 +467,7 @@ def test_class1_precursor_reuse_matches_fresh_and_legacy_scores(tmp_path):
 
 def test_class1_rejects_misaligned_or_incomplete_precursors(tmp_path):
     from dataclasses import replace
-    from topiary import Class1Processing
+    from topiary import Class1PrecursorEvidence, Class1Processing
 
     tap, eramer, mf, model = processing_models(tmp_path)
     peptides, n = [PRAME, PRAME], ["LQCL", ""]
@@ -485,10 +485,51 @@ def test_class1_rejects_misaligned_or_incomplete_precursors(tmp_path):
         replace(rows[0], deeptap={3: rows[0].deeptap[4]})
     with pytest.raises(ValueError, match="Invalid deeptap"):
         replace(rows[0], deeptap={3: replace(rows[0].deeptap[3], predictor_name="deeptap_reg")})
+    with pytest.raises(ValueError, match="non-empty"):
+        Class1PrecursorEvidence("", "LQCL", deeptap={})
+    with pytest.raises(TypeError, match="mapping"):
+        Class1PrecursorEvidence(PRAME, "LQCL", deeptap=[(0, rows[0].deeptap[0])])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid deeptap"):
+        Class1PrecursorEvidence(PRAME, "LQCL", deeptap={0: 0.5})  # type: ignore[dict-item]
+    normalized = Class1PrecursorEvidence(" " + PRAME.lower() + " ", " lqcl ", deeptap={0: rows[0].deeptap[0]})
+    assert (normalized.peptide, normalized.n_flank) == (PRAME, "LQCL")
     extra = Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap, eramer_predictor=eramer)
     with pytest.raises(ValueError, match="No eramer evidence"):
         extra.predict(peptides, n, precursor_evidence=rows)
     assert len(tap.calls) == 1
+
+
+def test_class1_processing_uses_adapter_length_limits_and_normalizes_inputs(tmp_path):
+    from topiary import Class1Processing, combine_processing_scores
+
+    tap, eramer, mf, _ = processing_models(tmp_path)
+    capped_tap = type(tap)(max_peptide_length=12)
+    capped = Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=capped_tap)
+    pep12 = "ACDEFGHIKLMN"
+    ev12 = capped.predict_precursors([pep12], ["LQCL"])
+    assert sorted(ev12[0].deeptap) == [0]
+    fresh12 = capped.predict([pep12], ["LQCL"], ["L"])
+    reused12 = capped.predict([pep12], ["LQCL"], ["L"], precursor_evidence=ev12)
+    assert fresh12 == reused12
+    mf_score = fresh12[0].filter(predictor_name="mhcflurry_processing")[0].score
+    tap_score = fresh12[0].filter(predictor_name="deeptap_cla")[0].score
+    expected_k0, _, _ = combine_processing_scores(
+        {"mhcflurry_processing": mf_score, "deeptap": tap_score},
+        capped.weights,
+        {"mhcflurry_processing": "mhcflurry_processing_with_flanks", "deeptap": "deeptap_cla_k0"},
+    )
+    assert fresh12[0].processing.score == pytest.approx(expected_k0)
+
+    model = Class1Processing(mhcflurry_predictor=mf, deeptap_predictor=tap, eramer_predictor=eramer)
+    ev = model.predict_precursors([" " + PRAME.lower() + " "], [" lqcl "])
+    fresh = model.predict([" " + PRAME.lower() + " "], [" lqcl "], [" l "])
+    reused = model.predict([" " + PRAME.lower() + " "], [" lqcl "], [" l "], precursor_evidence=ev)
+    assert fresh == reused
+    assert {p.peptide for p in reused[0].preds} == {PRAME}
+    assert {p.n_flank for p in reused[0].preds} == {"LQCL"}
+    assert {p.c_flank for p in reused[0].preds} == {"L"}
+    with pytest.raises(ValueError, match="pepsickle"):
+        model.predict_components([PRAME], ["LQCL"], ["L"], cleavage=[])
 
 
 def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
@@ -496,9 +537,15 @@ def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
     from topiary import Class1Processing, predict_protein_windows
 
     class Cleavage(Pepsickle):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.batches = []
+
         def cleavage_batch(self, sequences):
-            assert all("X" not in seq for seq in sequences)
-            return {seq: [0.3] * (len(seq) - 1) + [0.] for seq in sequences}, {}
+            unique = list(dict.fromkeys(sequences))
+            self.batches.append(unique)
+            assert all("X" not in seq for seq in unique)
+            return {seq: [0.3] * (len(seq) - 1) + [0.] for seq in unique}, {}
 
     proteins = {"ova": "SGLEQLKSIINFEKL"}
     pepsickle = Cleavage(scoring="cterm")
@@ -515,6 +562,13 @@ def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
     fragment = proc.predict(["SIINFEKL"], ["SGLEQLK"], [""])[0]
     assert fragment.filter(predictor_name="pepsickle")[0].score is None
 
+    # Precomputed cleavage with recorded sub-flanks is accepted; mismatched flanks raise.
+    with_flanks = pepsickle.predict_protein_windows(proteins, [("ova", 7, 8)], flank_length=3)
+    accepted = proc.predict_components(["SIINFEKL"], ["SGLEQLK"], [""], cleavage=with_flanks)
+    assert accepted[0].cleavage.score == 1.0
+    with pytest.raises(ValueError, match="Cleavage n_flank"):
+        proc.predict_components(["SIINFEKL"], ["AAAAAAA"], [""], cleavage=with_flanks)
+
     windows = [("ova", 7, 8), ("ova", 5, 8)]
     for model in (proc, Panel([proc], default_peptide_lengths=[8])):
         selected = predict_protein_windows(model, proteins, windows)
@@ -523,7 +577,13 @@ def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
 
     from topiary.protein_inputs import predict_x_free_proteins
     sequence = "X" + "A" * 15 + "SIINFEKL"
-    frame = predict_x_free_proteins(proc, {"extended": sequence})
-    terminal = frame[frame.prediction_method_name == "pepsickle"]
+    clean_long = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+    pepsickle.batches.clear()
+    frame = predict_x_free_proteins(proc, {"clean": clean_long, "extended": sequence})
+    # Clean proteins stay intact in a single sequence; only X-containing sources slice per window.
+    assert pepsickle.batches[-1] == [clean_long, "A" * 15 + "SIINFEKL"]
+    terminal = frame[(frame.source_sequence_name == "extended") & (frame.prediction_method_name == "pepsickle")]
     assert terminal.peptide_offset.tolist() == [16]
     assert terminal.score.tolist() == [1.]
+    clean_terminal = frame[(frame.source_sequence_name == "clean") & (frame.prediction_method_name == "pepsickle")]
+    assert clean_terminal.sort_values("peptide_offset").score.iloc[-1] == 1.0
