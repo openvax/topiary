@@ -5118,9 +5118,9 @@ def test_dna_archive_uses_the_same_annotation_as_predictions_and_fragments(tmp_p
     assert main([*base, "--output-effects-json", str(standalone)]) == 0
     graph = DNAAnnotation.from_json(standalone.read_text())
     assert [(type(e).__name__, str(e)) for e in graph.effects] == saved[0]
-    with pytest.raises(ValueError, match="without --bam"):
+    with pytest.raises(ValueError, match="requires genomic variants"):
         predict_epitopes_from_args(parser.parse_args([
-            *base, "--bam", "tumor.bam", "--output-effects-json", str(standalone),
+            "--fasta", "protein.fa", "--output-effects-json", str(standalone),
         ]))
 
 
@@ -7670,3 +7670,227 @@ def test_class1_rna_fixed_expression_reference_and_custom_presentation_calibrati
     custom_res = custom_model.predict(["SLLQHLIGL"], alt_tpm=[3.0])
     default_res = default_model.predict(["SLLQHLIGL"], alt_tpm=[3.0])
     assert custom_res[0].presentation.score != default_res[0].presentation.score
+
+
+def test_rna_exports_single_pass_dna_and_isovar_replay_parity(tmp_path, monkeypatch):
+    """End-to-end #806 workflow: single-pass DNA/RNA export, metadata, disposition, and replay parity."""
+    import json
+    from types import SimpleNamespace
+
+    import isovar
+    from varcode import DNAAnnotation, StructuralVariant, Variant, VariantCollection
+    from topiary import (
+        TopiaryPredictor,
+        VariantReport,
+        describe_isovar_result,
+        fragments_from_isovar,
+        fragments_from_variants,
+    )
+    from topiary.cli.args import create_arg_parser
+    from topiary.cli.targets import run_unified_target_pipeline
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+    from tests.test_protein_fallback import ProteinModel
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    genome = variants[0].genome
+    deletion = StructuralVariant("1", 140, "DEL", 180, genome=genome)
+    cpx = StructuralVariant("1", 130, "CPX", 161, genome=genome)
+    intergenic = Variant("1", 9, "A", "G", genome=genome)
+    mixed = VariantCollection([variants[0], deletion, cpx, intergenic])
+
+    # Track both VariantCollection.effects and isovar.run_isovar calls to verify
+    # a single annotation pass even with reference_fallback="always" + both exports.
+    effect_calls = []
+    orig_effects = VariantCollection.effects
+
+    def spy_effects(self, *args, **kwargs):
+        effect_calls.append(len(self))
+        return orig_effects(self, *args, **kwargs)
+
+    isovar_calls = []
+    orig_run_isovar = isovar.run_isovar
+
+    def spy_run_isovar(*args, **kwargs):
+        isovar_calls.append(kwargs)
+        return orig_run_isovar(*args, **kwargs)
+
+    monkeypatch.setattr(VariantCollection, "effects", spy_effects)
+    monkeypatch.setattr(isovar, "run_isovar", spy_run_isovar)
+
+    baseline = fragments_from_variants(
+        mixed,
+        alignment_file=str(bam),
+        sample_name="tumor",
+        reference_fallback="always",
+        max_protein_sequences_per_variant=0,
+    )
+    assert len(baseline) == 2
+
+    effect_calls.clear()
+    isovar_calls.clear()
+    out_dir = tmp_path / "isovar_raw"
+    effects_path = tmp_path / "effects.json"
+    lib_counts = isovar.LibraryCounts.from_flagstat(bam, sample_id="tumor")
+    report = VariantReport()
+    exported = fragments_from_variants(
+        mixed,
+        alignment_file=str(bam),
+        sample_name="tumor",
+        reference_fallback="always",
+        max_protein_sequences_per_variant=0,
+        library_counts=lib_counts,
+        library_ids=["LIB1"],
+        output_isovar_dir=out_dir,
+        output_effects_json=effects_path,
+        variant_report=report,
+    )
+    assert len(isovar_calls) == 1
+    assert len(effect_calls) == 1
+    assert [f.sequence for f in exported] == [f.sequence for f in baseline]
+    assert [f.target_intervals for f in exported] == [f.target_intervals for f in baseline]
+
+    # Complete DNA archive preserves <CPX> (Unresolved), <DEL> (FrameShift), SNV, and Intergenic.
+    archive = DNAAnnotation.from_json(effects_path.read_text())
+    assert archive.settings["stage"] == "input"
+    assert "catalog_comparison" in archive.settings["input"]
+    effect_types = {type(e).__name__ for e in archive.effects}
+    assert {"Substitution", "FrameShift", "Unresolved", "Intergenic"} <= effect_types
+
+    # candidates.json carries IsovarRunConfig retention_policy, run_settings, and library_ids.
+    cand_payload = json.loads((out_dir / "candidates.json").read_text())
+    meta = cand_payload["metadata"]
+    assert meta["retention_policy"]["max_protein_sequences_per_variant"] == 0
+    assert "run_settings" in meta
+    assert meta["library_ids"] == ["LIB1"]
+
+    # results.tsv carries whole-library normalized columns from library_counts.
+    results_df = pd.read_csv(out_dir / "results.tsv", sep="\t")
+    assert any("per_million" in col or "library" in col for col in results_df.columns)
+
+    # Candidate disposition annotations distinguish raw vs representative vs failing views.
+    all_saved = fragments_from_isovar(out_dir / "candidates.json")
+    rep_saved = fragments_from_isovar(
+        out_dir / "candidates.json",
+        require_passing_filters=True,
+        only_representatives=True,
+    )
+    assert len(all_saved) > len(rep_saved) == 1
+    assert any(f.annotations["isovar_representative"] is False for f in all_saved)
+    assert all(f.annotations["isovar_representative"] is True for f in rep_saved)
+    assert rep_saved[0].sequence == baseline[0].sequence
+    assert rep_saved[0].target_intervals == baseline[0].target_intervals
+
+    # Filter-failing candidate is dropped when require_passing_filters=True.
+    failing_dir = tmp_path / "failing_raw"
+    fragments_from_variants(
+        variants,
+        alignment_file=str(bam),
+        sample_name="tumor",
+        filter_thresholds={"min_num_alt_reads": 999999},
+        output_isovar_dir=failing_dir,
+    )
+    raw_failed = fragments_from_isovar(failing_dir / "candidates.json")
+    assert len(raw_failed) >= 1
+    assert all(f.annotations["isovar_passes_all_filters"] is False for f in raw_failed)
+    assert fragments_from_isovar(failing_dir / "candidates.json", require_passing_filters=True) == []
+
+    # CLI parity: adding --output-effects-json + --output-isovar-dir on --bam leaves predictions identical,
+    # and --input-isovar --isovar-passing-only --isovar-representatives-only recovers the live view.
+    parser = create_arg_parser()
+    predictor = TopiaryPredictor(models=ProteinModel())
+    cli_base_args = parser.parse_args([
+        "--bam", str(bam), "--variant", "1", "158", "G", "A", "--sample-name", "tumor",
+        "--max-protein-sequences-per-variant", "0",
+    ])
+    cli_base = run_unified_target_pipeline(
+        cli_base_args, predictor=predictor, variants=mixed,
+        filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    cli_effects = tmp_path / "cli_effects.json"
+    cli_isovar = tmp_path / "cli_isovar"
+    cli_exp_args = parser.parse_args([
+        "--bam", str(bam), "--variant", "1", "158", "G", "A", "--sample-name", "tumor",
+        "--max-protein-sequences-per-variant", "0",
+        "--output-isovar-dir", str(cli_isovar),
+        "--output-effects-json", str(cli_effects),
+    ])
+    cli_exp = run_unified_target_pipeline(
+        cli_exp_args, predictor=predictor, variants=mixed,
+        variant_ctx={"output_effects_json": str(cli_effects)},
+        filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    pd.testing.assert_frame_equal(cli_exp, cli_base)
+    assert cli_effects.is_file()
+    replay_args = parser.parse_args([
+        "--input-isovar", str(cli_isovar / "hypotheses.json"),
+        "--isovar-passing-only", "--isovar-representatives-only",
+        "--output-fragments", str(tmp_path / "replayed.tsv"),
+    ])
+    cli_replayed = run_unified_target_pipeline(
+        replay_args, predictor=predictor, filter_by=None, sort_by=None, sort_direction="auto",
+    )
+    assert cli_replayed["peptide"].tolist() == cli_base["peptide"].tolist()
+
+    # RNA phasing provenance appears on refined results only (zero extra keys on unrefined).
+    unrefined = SimpleNamespace(
+        variant=variants[0], top_protein_sequence=None, passes_all_filters=False,
+        filter_values={}, num_total_reads=0, num_alt_reads=0, num_ref_reads=0, num_other_reads=0,
+        num_total_fragments=0, num_alt_fragments=0, num_ref_fragments=0, num_other_fragments=0,
+        predicted_effect=None, dna_predicted_effect=None, predicted_effect_stage="dna",
+    )
+    unrefined_desc = describe_isovar_result(unrefined)
+    assert "dna_predicted_effect" not in unrefined_desc
+    assert "predicted_effect_stage" not in unrefined_desc
+
+    class _FakeDNAEffect:
+        short_description = "p.V600E"
+
+    refined = SimpleNamespace(
+        **{
+            **unrefined.__dict__,
+            "dna_predicted_effect": _FakeDNAEffect(),
+            "predicted_effect_stage": "rna_phase_refined",
+        }
+    )
+    refined_desc = describe_isovar_result(refined)
+    assert refined_desc["predicted_effect_stage"] == "rna_phase_refined"
+    assert refined_desc["dna_predicted_effect_class"] == "_FakeDNAEffect"
+    assert refined_desc["dna_predicted_effect"] == "p.V600E"
+
+    # Guardrails: reject conflicting paths/options before running Isovar.
+    with pytest.raises(ValueError, match="collide"):
+        fragments_from_variants(
+            variants, alignment_file=str(bam),
+            output_isovar_dir=tmp_path / "same_target",
+            output_effects_json=tmp_path / "same_target",
+        )
+    with pytest.raises(ValueError, match="existing directory"):
+        fragments_from_variants(
+            variants, alignment_file=str(bam),
+            output_isovar_dir=tmp_path / "colliding",
+            output_effects_json=tmp_path / "colliding" / "effects.json",
+        )
+    with pytest.raises(ValueError, match="not both"):
+        fragments_from_variants(
+            variants, alignment_file=str(bam),
+            output_effects_json=tmp_path / "dup.json",
+            output_varcode_effects=tmp_path / "dup2.json",
+        )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        fragments_from_variants(variants, alignment_file=str(bam), max_protein_sequences_per_variant=-1)
+
+    # DNAAnnotationOptions forwarding: raise_on_error=False retains Failure records in effects.json.
+    ref_mismatch = Variant("1", 158, "C", "A", genome=genome)
+    with_failure = VariantCollection([variants[0], ref_mismatch])
+    fail_effects_path = tmp_path / "with_failure.json"
+    fragments_from_variants(
+        with_failure,
+        alignment_file=str(bam),
+        sample_name="tumor",
+        raise_on_error=False,
+        annotate_noncanonical_coding=True,
+        output_effects_json=fail_effects_path,
+    )
+    fail_archive = DNAAnnotation.from_json(fail_effects_path.read_text())
+    assert fail_archive.settings["raise_on_error"] is False
+    assert any(type(e).__name__ == "Failure" for e in fail_archive.effects)

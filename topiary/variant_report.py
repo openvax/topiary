@@ -364,6 +364,9 @@ class VariantReport:
         """Keep the complete Isovar outcome and return optional RNA assessments."""
         if self.rna_context_source is not None:
             outcome["rna_context_source"] = self.rna_context_source
+        stage = getattr(result, "predicted_effect_stage", None)
+        if stage is not None:
+            outcome.setdefault("predicted_effect_stage", stage)
         # Keep the RNA prediction distinct from full reference fallback.
         reason = getattr(result.predicted_effect, "reason", None)
         if reason:

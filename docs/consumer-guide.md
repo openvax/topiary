@@ -205,7 +205,7 @@ def support(fragment):
 Isovar is installed with Topiary. `fragments_from_variants` imports it when
 given an `alignment_file`; other inputs retain lazy startup.
 
-Topiary requires `isovar>=2.29.0,<3` and `osteosarc>=0.15.18,<0.16`.
+Topiary requires `isovar>=2.31.0,<3` and `osteosarc>=0.15.18,<0.16`.
 Osteosarc uses the SAMtools library bundled with pysam for indexed BAM and
 CRAM extraction. No separate SAMtools installation is required.
 Isovar supplies [structural variant RNA path evidence](sv-interest.md#interpret-rna-paths)

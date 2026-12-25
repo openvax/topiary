@@ -212,14 +212,19 @@ what the derivation names record.
 
 ### Save all DNA effects
 
-For a DNA-only run, `--output-effects-json effects.json` uses
-[Varcode](https://github.com/openvax/varcode) to save the complete effect
-graph from the annotation pass that supplies Topiary. It includes unselected
-transcripts, noncoding effects and retained annotation failures.
+For both DNA-only and `--bam` RNA runs, `--output-effects-json effects.json`
+uses [Varcode](https://github.com/openvax/varcode) to save the complete
+input-stage effect graph from the same annotation pass that supplies Topiary.
+It includes unselected transcripts, noncoding effects, non-actionable
+structural variants (such as `<CPX>`), and retained annotation failures.
 `--output-variants` remains the per-input summary.
 
 ```bash
 topiary --vcf tumor.vcf --output-effects-json effects.json \
+  --output-fragments selected.tsv --output-variants variants.tsv
+
+topiary --vcf tumor.vcf --bam tumor.bam --sample-name T \
+  --output-effects-json effects.json --output-isovar-dir rna \
   --output-fragments selected.tsv --output-variants variants.tsv
 ```
 
@@ -237,9 +242,10 @@ coding_view = annotation.select(only_coding=True)
 
 The archive covers genomic inputs before transcript selection and merging
 phased protein products. It excludes separately supplied protein changes.
-With `--bam`, Isovar owns the DNA annotation for the run. Topiary rejects
-`--output-effects-json` in that case because a second DNA annotation could
-differ from the one Isovar used.
+On `--bam` RNA runs, Isovar (`isovar>=2.31.0`) writes the input-stage archive
+inside the same run (recording DNA/RNA `catalog_comparison` metadata) and
+retains the effects for reference fallback without running Varcode a second
+time.
 
 ### Save a live RNA run
 
@@ -263,18 +269,23 @@ read the candidate file before making the directory visible.
 
 | File | What it records |
 |---|---|
-| `rna/results.tsv` | Isovar’s per-result table, including failed filters and results without a protein |
+| `rna/results.tsv` | Isovar’s per-result table, including failed filters, empty results, and whole-library RPM/FPM columns when `library_counts` is given |
 | `rna/hypotheses.json`, `rna/hypotheses.tsv` | Events and retained protein hypotheses, with the table for inspection |
-| `rna/candidates.json` | Isovar’s candidate set, including supported additional RNA candidate types |
-| `variants.tsv` | Topiary’s assessment for each input, including `rna_outcomes` and final fragment IDs |
+| `rna/candidates.json` | Isovar’s candidate set built with `IsovarRunConfig` (`retention_policy`, `run_settings`, `library_ids`, and supported RNA candidate families) |
+| `variants.tsv` | Topiary’s assessment for each input, including `rna_outcomes`, `predicted_effect_stage`, and final fragment IDs |
 | `selected.tsv` | Fragments selected for prediction |
 
-Zero removes Isovar’s retention limit. A file can only contain hypotheses
-the run kept. To review the retained alternatives, run
+Zero removes Isovar’s retention limit (`max_protein_sequences_per_variant=0`
+in Python or `--max-protein-sequences-per-variant 0` at the CLI). A file can
+only contain hypotheses the run kept. To review all retained alternatives, run
 `topiary --input-isovar rna/hypotheses.json --output-fragments alternatives.tsv`.
-A live run normally selects one representative per expressed reading frame
-from passing results. Reading a candidate or hypothesis file can return
-many more windows.
+Each loaded fragment records candidate disposition annotations
+(`isovar_rank`, `isovar_representative`, `isovar_passes_all_filters`,
+`isovar_protein_sequence_limit`, `isovar_protein_hypotheses_complete`, and
+`isovar_is_amino_acid_changing` for ncORFs). To recover the live
+representative view from saved exports, pass
+`fragments_from_isovar(..., require_passing_filters=True, only_representatives=True)`
+in Python or `--isovar-passing-only --isovar-representatives-only` at the CLI.
 
 In each `rna_outcomes` entry, compare `retained_protein_count` and
 `representative_protein_count` with `passes_all_filters` and

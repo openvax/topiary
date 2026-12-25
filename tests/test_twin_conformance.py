@@ -665,3 +665,70 @@ def test_class1_processing_predictor_and_dsl_expression_agree(tmp_path):
         for pep in peptides:
             got = direct_scores[df["peptide"] == pep].iloc[0]
             assert got == pytest.approx(expected[pep]), f"mismatch for {label} on {pep}"
+
+
+def test_live_isovar_and_saved_exports_agree_under_matched_policy(tmp_path):
+    """Direct live fragments_from_variants and saved candidates/hypotheses exports must agree (#806)."""
+    from topiary import fragments_from_isovar, fragments_from_variants
+    from tests.test_cram_alignments import _build_detached_cram_fixture
+
+    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    out_dir = tmp_path / "isovar_export"
+    live = fragments_from_variants(
+        variants,
+        alignment_file=str(bam),
+        sample_name="tumor",
+        max_protein_sequences_per_variant=0,
+        output_isovar_dir=out_dir,
+    )
+    assert len(live) == 1
+
+    # Unfiltered exports retain all assembled protein hypotheses (>1 here).
+    all_from_candidates = fragments_from_isovar(out_dir / "candidates.json")
+    all_from_hypotheses = fragments_from_isovar(out_dir / "hypotheses.json")
+    assert len(all_from_candidates) == len(all_from_hypotheses) > len(live)
+
+    # Under the matched representative + passing policy, both saved doors match live fragments.
+    rep_from_candidates = fragments_from_isovar(
+        out_dir / "candidates.json",
+        require_passing_filters=True,
+        only_representatives=True,
+    )
+    rep_from_hypotheses = fragments_from_isovar(
+        out_dir / "hypotheses.json",
+        require_passing_filters=True,
+        only_representatives=True,
+    )
+    assert len(rep_from_candidates) == len(rep_from_hypotheses) == len(live)
+    import json
+
+    hyp_payload = json.loads((out_dir / "hypotheses.json").read_text())
+    allele_support = hyp_payload["events"][0]["allele_support"]
+    assert allele_support["alt"]["reads"] == live[0].n_rna_alt_reads
+    assert allele_support["alt"]["fragments"] == live[0].n_rna_alt_fragments
+    assert allele_support["total"]["reads"] == live[0].n_rna_overlapping_reads
+    assert allele_support["total"]["fragments"] == live[0].n_rna_overlapping_fragments
+
+    for door_name, frags in (
+        ("candidates.json", rep_from_candidates),
+        ("hypotheses.json", rep_from_hypotheses),
+    ):
+        got, exp = frags[0], live[0]
+        assert got.sequence == exp.sequence, door_name
+        assert got.target_intervals == exp.target_intervals, door_name
+        assert got.sample_name == exp.sample_name == "tumor", door_name
+        # Protein-supporting counts match directly; locus-level allele_support
+        # forwarding into RNASupport.extra is tracked in openvax/isovar#967.
+        assert (
+            got.n_rna_alt_reads_supporting_protein_sequence
+            == exp.n_rna_alt_reads_supporting_protein_sequence
+        ), door_name
+        assert (
+            got.n_rna_alt_fragments_supporting_protein_sequence
+            == exp.n_rna_alt_fragments_supporting_protein_sequence
+        ), door_name
+        assert got.annotations["isovar_representative"] is True, door_name
+        assert got.annotations["isovar_passes_all_filters"] is True, door_name
+        assert got.annotations["isovar_rank"] == 1, door_name
+        assert got.annotations["isovar_protein_sequence_limit"] == 0, door_name
+        assert got.annotations["isovar_protein_hypotheses_complete"] is True, door_name

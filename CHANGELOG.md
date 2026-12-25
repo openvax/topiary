@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.35.0
+
+- Support `--output-effects-json` / `fragments_from_variants(..., output_effects_json=...)` on both DNA-only and `--bam` RNA runs via Isovar 2.31+'s single-pass `output_varcode_effects` and `DNAAnnotationOptions`, preserving non-actionable structural variants (such as `<CPX>`), zero-ALT loci, retained failures, and DNA/RNA `catalog_comparison` provenance while reusing retained Varcode effects during reference fallback without running Varcode twice (#806).
+- Upgrade `write_isovar_results()` and `--output-isovar-dir` to build live candidate exports via `isovar.build_live_candidate_set()` with `IsovarRunConfig` (`retention_policy`, `run_settings`, `library_ids`, and `library_counts` on both `candidates.json` and `results.tsv`), expose `max_protein_sequences_per_variant` directly on `fragments_from_variants()`, and record RNA phasing provenance (`predicted_effect_stage`, `dna_predicted_effect_class`, `dna_predicted_effect`) on refined outcomes (#806).
+- Promote Isovar candidate disposition annotations (`isovar_rank`, `isovar_representative`, `isovar_passes_all_filters`, `isovar_protein_sequence_limit`, `isovar_protein_hypotheses_complete`, `isovar_is_amino_acid_changing`) in `fragment_from_rna_candidate()` and add `require_passing_filters` / `only_representatives` filtering to `fragments_from_isovar()` (and CLI `--isovar-passing-only` / `--isovar-representatives-only`) so saved candidate/hypothesis exports align with live representative selection (#806).
+- Raise minimum Isovar dependency to `isovar>=2.31.0,<3`.
+
 ## 6.34.0
 
 - Fix `predict_peptide_occurrences()` and `TopiaryPredictor.predict_from_peptide_occurrences()` on `mhctools.Panel` (dispatching validated leaf steps instead of failing on missing top-level `.alleles`) and batch distinct `(n_flank, c_flank, alt_tpm)` peptide occurrences into conflict-free rounds instead of spawning one subprocess per occurrence, including `CachedPredictor` contextual fallback (#826).

@@ -71,6 +71,18 @@ def add_target_space_args(arg_parser):
         choices=("variant", "ncorf", "sv", "fusion", "viral", "antigen_isoform"),
         help="Subset of Isovar candidate kinds to retain from --input-isovar.",
     )
+    group.add_argument(
+        "--isovar-passing-only",
+        action="store_true",
+        default=False,
+        help="Keep only candidates passing Isovar filters when loading --input-isovar.",
+    )
+    group.add_argument(
+        "--isovar-representatives-only",
+        action="store_true",
+        default=False,
+        help="Keep only representative protein hypotheses when loading --input-isovar.",
+    )
     add_nc_orf_catalog_arg(
         group, default=None,
         help_text="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
@@ -136,8 +148,8 @@ def add_target_space_args(arg_parser):
     )
     group.add_argument(
         "--output-effects-json",
-        help="Write the complete Varcode DNA annotation before transcript selection. "
-             "Requires genomic variants without --bam.",
+        help="Write the complete Varcode DNA annotation before transcript selection "
+             "on DNA-only or --bam RNA runs. Requires genomic variants.",
     )
     group.add_argument(
         "--output-variants",
@@ -244,8 +256,8 @@ def validate_target_space_args(args) -> None:
             option = "--output-variants" if getattr(args, "output_variants", None) else "--assess-initiation"
             raise ValueError(f"{option} requires genomic variants.")
     if getattr(args, "output_effects_json", None) is not None:
-        if getattr(args, "bam", None) or not genomic_input:
-            raise ValueError("--output-effects-json requires genomic variants without --bam.")
+        if not genomic_input:
+            raise ValueError("--output-effects-json requires genomic variants.")
     if getattr(args, "output_isovar_dir", None) is not None:
         if not getattr(args, "bam", None) or not genomic_input:
             raise ValueError("--output-isovar-dir requires --bam and genomic variants.")
@@ -254,6 +266,10 @@ def validate_target_space_args(args) -> None:
             raise ValueError("--output-isovar-dir requires a new directory in an existing parent.")
     if getattr(args, "isovar_kinds", None) and not getattr(args, "input_isovar", None):
         raise ValueError("--isovar-kinds requires --input-isovar.")
+    if getattr(args, "isovar_passing_only", False) and not getattr(args, "input_isovar", None):
+        raise ValueError("--isovar-passing-only requires --input-isovar.")
+    if getattr(args, "isovar_representatives_only", False) and not getattr(args, "input_isovar", None):
+        raise ValueError("--isovar-representatives-only requires --input-isovar.")
     if getattr(args, "external_policy", None) and not getattr(args, "external_input", None):
         raise ValueError("--external-policy requires --external-input.")
     if getattr(args, "min_fusion_reads", None) is not None and not getattr(args, "fusions", None):
@@ -475,6 +491,8 @@ def run_unified_target_pipeline(
                 fragments_from_isovar(
                     isovar_path,
                     kinds=getattr(args, "isovar_kinds", None),
+                    require_passing_filters=bool(getattr(args, "isovar_passing_only", False)),
+                    only_representatives=bool(getattr(args, "isovar_representatives_only", False)),
                     sample_name=sample_name,
                 )
             )
