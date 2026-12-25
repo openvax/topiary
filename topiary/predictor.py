@@ -353,10 +353,10 @@ class TopiaryPredictor:
             self.name = name or None
 
     def _check_predictor_species(self, *, alleles=None, species=None):
-        """Validate human-trained processing/presentation models against host alleles/species."""
-        from .class1_processing import check_predictor_species, _normalize_host_species_names
+        """Validate species-specific processing, presentation, and TAP models against host alleles/species."""
+        from .class1_processing import _normalize_all_host_species_names, check_predictor_species
 
-        host_species = _normalize_host_species_names(species)
+        host_species = _normalize_all_host_species_names(species)
         extra_alleles = (
             [alleles]
             if isinstance(alleles, str)

@@ -414,22 +414,33 @@ def evaluate_selection_policy(result, policy, *, group_keys=None, alleles=None,
     frame = result.long_df.copy().reset_index(drop=True)
     if not frame.columns.is_unique:
         raise ValueError("Evidence must have distinct column names")
-    from .alleles import non_human_alleles
+    from .alleles import alleles_incompatible_with_species
     from .class1_processing import SpeciesMismatchWarning
-    from .selection_policy import policy_human_only_methods
+    from .selection_policy import policy_species_only_methods
     import warnings
 
-    human_methods = policy_human_only_methods(policy)
-    if human_methods and "allele" in frame.columns:
-        non_human = non_human_alleles(frame["allele"].dropna().unique())
-        if non_human:
-            formatted = ", ".join(f"{allele} ({sp})" for allele, sp in non_human)
-            warnings.warn(
-                f"SelectionPolicy {policy.name!r} references human-trained processing/TAP/ERAP "
-                f"method(s) ({', '.join(human_methods)}) on non-human MHC allele(s): {formatted}.",
-                SpeciesMismatchWarning,
-                stacklevel=2,
-            )
+    species_methods = policy_species_only_methods(policy)
+    if species_methods and "allele" in frame.columns:
+        unique_alleles = frame["allele"].dropna().unique()
+        for expected_species, methods in species_methods.items():
+            incompatible = alleles_incompatible_with_species(unique_alleles, expected_species)
+            if incompatible:
+                formatted = ", ".join(f"{allele} ({sp})" for allele, sp in incompatible)
+                if expected_species == "Homo sapiens":
+                    warnings.warn(
+                        f"SelectionPolicy {policy.name!r} references human-trained processing/TAP/ERAP "
+                        f"method(s) ({', '.join(methods)}) on non-human MHC allele(s): {formatted}.",
+                        SpeciesMismatchWarning,
+                        stacklevel=2,
+                    )
+                else:
+                    warnings.warn(
+                        f"SelectionPolicy {policy.name!r} references {expected_species}-specific "
+                        f"processing/TAP method(s) ({', '.join(methods)}) on incompatible MHC "
+                        f"allele(s): {formatted}.",
+                        SpeciesMismatchWarning,
+                        stacklevel=2,
+                    )
     options = dict(group_keys=group_keys, alleles=alleles,
                    default_methods=policy.default_methods, default_versions=policy.default_versions,
                    kind_support=result._kind_support() if kind_support is None else kind_support)

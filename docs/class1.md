@@ -191,18 +191,27 @@ These class I processing and presentation recipes are **human-specific**:
   cell lines (COLO829, HCC1395).
 
 Topiary classifies MHC alleles through [mhcgnomes](https://github.com/openvax/mhcgnomes)
-(`allele_species()`, `non_human_alleles()`) rather than name prefixes:
+(`allele_species()`, `alleles_incompatible_with_species()`, `non_human_alleles()`)
+rather than name prefixes:
 
+- `mhctools.TAPSMM` (`HumanTAPSMM` / Peters 2003 and `MouseTAPSMM` / Burgevin 2008)
+  carries an explicit `species` (`"Homo sapiens"` or `"Mus musculus"`) and raises
+  `ValueError` in `check_predictor_species()`, `TopiaryPredictor`, and the CLI when
+  paired with incompatible MHC alleles or host species (for example `HumanTAPSMM`
+  with `H2-Kb` / `Mus musculus`, `MouseTAPSMM` with `HLA-A*02:01` / `Homo sapiens`,
+  or either with canine/primate hosts). `HumanTAPSMM` on human hosts and
+  `MouseTAPSMM` on murine hosts pass without warning.
 - `Class1Presentation` and `Class1Processing` raise `ValueError` when paired
   with non-human host alleles (such as mouse `H2-Kb` or canine `DLA-88*508:01`)
   or a non-human host species/genome.
 - Standalone `DeepTAP`, `ERAMER`, `MHCflurry_Processing`,
   `Pepsickle(human_only=True)`, and `SelectionPolicy` evaluations referencing
-  those methods emit `SpeciesMismatchWarning` when paired with non-human host
-  alleles or species. `Pepsickle(human_only=False)` (`pepsickle-in-vivo-all-mammal`)
+  species-restricted methods (`deeptap_cla`, `tap_smm_human`, `tap_smm_mouse`,
+  `eramer`, etc.) emit `SpeciesMismatchWarning` when paired with incompatible
+  host alleles or species. `Pepsickle(human_only=False)` (`pepsickle-in-vivo-all-mammal`)
   does not warn for non-human mammals. Viral proteins presented on human HLA
-  alleles are evaluated against the human host machinery and do not trigger a
-  host mismatch.
+  or murine H2 alleles are evaluated against the host machinery and do not
+  trigger a host mismatch.
 
 The default anchor is the best flanked MHCflurry presentation percentile.
 The policies standardize negative log10 percentile (floor 0.01, preventing
