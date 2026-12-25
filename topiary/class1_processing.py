@@ -410,6 +410,7 @@ def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
     from mhctools import Pepsickle
     from .alleles import alleles_incompatible_with_species, non_human_alleles
     from .class1_presentation import Class1Presentation
+    from .mouse_class1_processing import MouseClass1Processing
 
     presentation_types = tuple(
         cls
@@ -432,30 +433,48 @@ def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
 
     host_entries = _resolve_host_species_entries(species)
 
-    if isinstance(tap_smm_cls, type) and (collected_alleles or host_entries):
+    if collected_alleles or host_entries:
         for model in leaf_models:
-            if not isinstance(model, tap_smm_cls):
-                continue
-            model_species = getattr(model, "species", None)
-            if not model_species:
-                continue
-            bad_alleles = alleles_incompatible_with_species(collected_alleles, model_species)
-            bad_host_species = _incompatible_host_species(host_entries, model_species)
-            if bad_alleles or bad_host_species:
-                mismatch_parts: list[str] = []
-                if bad_alleles:
-                    formatted = ", ".join(f"{a} ({sp})" for a, sp in bad_alleles)
-                    mismatch_parts.append(f"incompatible MHC allele(s): {formatted}")
-                if bad_host_species:
-                    mismatch_parts.append(
-                        f"incompatible host species: {', '.join(bad_host_species)}"
+            if isinstance(model, MouseClass1Processing):
+                bad_alleles = alleles_incompatible_with_species(collected_alleles, "Mus musculus")
+                bad_host_species = _incompatible_host_species(host_entries, "Mus musculus")
+                if bad_alleles or bad_host_species:
+                    mismatch_parts: list[str] = []
+                    if bad_alleles:
+                        formatted = ", ".join(f"{a} ({sp})" for a, sp in bad_alleles)
+                        mismatch_parts.append(f"incompatible MHC allele(s): {formatted}")
+                    if bad_host_species:
+                        mismatch_parts.append(
+                            f"incompatible host species: {', '.join(bad_host_species)}"
+                        )
+                    raise ValueError(
+                        "MouseClass1Processing combines murine MouseTAPSMM and fixed "
+                        "GRCm39 mouse proteome calibration "
+                        "(mouse_class1_processing_calibration.json); "
+                        + "; ".join(mismatch_parts)
+                        + ". Use Class1Processing for human hosts."
                     )
-                raise ValueError(
-                    f"{type(model).__name__} models {model_species} TAP transport "
-                    "(human and murine TAP have incompatible C-terminal specificities); "
-                    + "; ".join(mismatch_parts)
-                    + ". Use HumanTAPSMM for human hosts or MouseTAPSMM for murine hosts."
-                )
+            if isinstance(tap_smm_cls, type) and isinstance(model, tap_smm_cls):
+                model_species = getattr(model, "species", None)
+                if not model_species:
+                    continue
+                bad_alleles = alleles_incompatible_with_species(collected_alleles, model_species)
+                bad_host_species = _incompatible_host_species(host_entries, model_species)
+                if bad_alleles or bad_host_species:
+                    mismatch_parts = []
+                    if bad_alleles:
+                        formatted = ", ".join(f"{a} ({sp})" for a, sp in bad_alleles)
+                        mismatch_parts.append(f"incompatible MHC allele(s): {formatted}")
+                    if bad_host_species:
+                        mismatch_parts.append(
+                            f"incompatible host species: {', '.join(bad_host_species)}"
+                        )
+                    raise ValueError(
+                        f"{type(model).__name__} models {model_species} TAP transport "
+                        "(human and murine TAP have incompatible C-terminal specificities); "
+                        + "; ".join(mismatch_parts)
+                        + ". Use HumanTAPSMM for human hosts or MouseTAPSMM for murine hosts."
+                    )
 
     non_human_allele_pairs = non_human_alleles(collected_alleles)
     non_human_host_species = [norm for norm, _ in host_entries if norm != "homo_sapiens"]

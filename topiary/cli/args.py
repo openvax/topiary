@@ -434,10 +434,62 @@ INPUT_SOURCE_ERROR = (
 )
 
 
+_TOPIARY_EXTRA_CLI_PREDICTORS = frozenset({"mouse-class1-processing"})
+
+
+def _extend_topiary_predictor_action(arg_parser):
+    """Register Topiary-specific composite predictor names on ``--predictor``."""
+    from argparse import ArgumentTypeError
+
+    for action in arg_parser._actions:
+        if action.dest != "mhc_predictor":
+            continue
+        base_type = action.type
+        base_completer = getattr(action, "completer", None)
+
+        def _parse_with_topiary_predictors(value, _base=base_type):
+            tokens = [s.strip().lower() for s in str(value).split(",") if s.strip()]
+            if not tokens:
+                return _base(value) if callable(_base) else []
+            out = []
+            for tok in tokens:
+                if tok in _TOPIARY_EXTRA_CLI_PREDICTORS:
+                    out.append(tok)
+                elif callable(_base):
+                    try:
+                        out.extend(_base(tok))
+                    except ArgumentTypeError as err:
+                        raise ArgumentTypeError(
+                            f"{err}, {', '.join(sorted(_TOPIARY_EXTRA_CLI_PREDICTORS))}"
+                        ) from err
+                else:
+                    out.append(tok)
+            return out
+
+        action.type = _parse_with_topiary_predictors
+        if isinstance(action.help, str) and "Available:" in action.help:
+            prefix, avail = action.help.rsplit("Available:", 1)
+            names = sorted(
+                {s.strip() for s in avail.split(",") if s.strip()} | set(_TOPIARY_EXTRA_CLI_PREDICTORS)
+            )
+            action.help = f"{prefix}Available: {', '.join(names)}"
+        if callable(base_completer):
+            def _complete_with_topiary_predictors(prefix="", _base_c=base_completer, **kwargs):
+                base_hits = list(_base_c(prefix=prefix, **kwargs))
+                extra_hits = [
+                    name for name in sorted(_TOPIARY_EXTRA_CLI_PREDICTORS)
+                    if name.startswith(prefix)
+                ]
+                return sorted(set(base_hits) | set(extra_hits))
+
+            setattr(action, "completer", _complete_with_topiary_predictors)
+        break
+
+
 def _add_class1_processing_args(arg_parser):
     group = arg_parser.add_argument_group(
         title="Class I Processing Options",
-        description="Configure the human-calibrated class1-processing composite predictor",
+        description="Configure class1-processing (human) or mouse-class1-processing (murine) composites",
     )
     group.add_argument(
         "--class1-processing-mode",
@@ -552,6 +604,7 @@ def create_arg_parser(
         # --mhc-cache-file / --mhc-cache-directory; predict_epitopes_from_args
         # checks that at least one MHC source was given.
         add_mhc_args(arg_parser, predictor_required=False)
+        _extend_topiary_predictor_action(arg_parser)
         _add_class1_processing_args(arg_parser)
         add_cached_predictor_args(arg_parser)
     if variants:
@@ -1211,7 +1264,7 @@ def _cli_predictor_names(args):
 
 
 def _class1_processing_kwargs_from_args(args, names):
-    """Validate and resolve CLI options for ``--predictor class1-processing``."""
+    """Validate and resolve CLI options for ``class1-processing`` / ``mouse-class1-processing``."""
     mode = getattr(args, "class1_processing_mode", None)
     weights_spec = getattr(args, "class1_processing_weights", None)
     include_eramer = bool(getattr(args, "class1_include_eramer", False))
@@ -1238,50 +1291,89 @@ def _class1_processing_kwargs_from_args(args, names):
             f"Specify at most one proteasome conditioning source; got {', '.join(proteasome_flags)}."
         )
 
-    used = [
+    human_only_used = [
         flag
         for flag, present in (
             ("--class1-processing-mode", mode is not None),
-            ("--class1-processing-weights", weights_spec is not None),
             ("--class1-include-eramer", include_eramer),
             ("--class1-include-pepsickle", include_pepsickle),
+        )
+        if present
+    ]
+    shared_used = [
+        flag
+        for flag, present in (
+            ("--class1-processing-weights", weights_spec is not None),
             ("--proteasome-regime", proteasome_regime is not None),
             ("--immunoproteasome-weight", immuno_weight is not None),
             ("--apm-expression", apm_expression is not None),
         )
         if present
     ]
+    used = [*human_only_used, *shared_used]
     if not used:
-        return {}
-    if "class1-processing" not in names:
-        raise ValueError(f"{', '.join(used)} require --predictor class1-processing.")
+        return {}, {}
+
+    has_human = "class1-processing" in names
+    has_mouse = "mouse-class1-processing" in names
+    if human_only_used and not has_human:
+        raise ValueError(f"{', '.join(human_only_used)} require --predictor class1-processing.")
+    if not has_human and not has_mouse:
+        raise ValueError(
+            f"{', '.join(used)} require --predictor class1-processing or mouse-class1-processing."
+        )
+    if has_human and has_mouse and shared_used:
+        raise ValueError(
+            f"{', '.join(shared_used)} cannot be shared when both class1-processing and "
+            "mouse-class1-processing are selected."
+        )
+
     from ..apm_conditioning import infer_proteasome_state
-    from ..class1_processing import parse_processing_weights
 
-    kwargs: dict[str, Any] = {}
-    if mode is not None:
-        kwargs["mode"] = mode
-    if weights_spec is not None:
-        kwargs["weights"] = parse_processing_weights(weights_spec)
-    if include_eramer:
-        kwargs["include_eramer"] = True
-    if include_pepsickle:
-        kwargs["include_pepsickle"] = True
-    if proteasome_regime is not None:
-        kwargs["proteasome_state"] = infer_proteasome_state(regime=proteasome_regime)
-    elif immuno_weight is not None:
-        kwargs["proteasome_state"] = infer_proteasome_state(
-            immunoproteasome_weight=immuno_weight
-        )
-    elif apm_expression is not None:
-        from ..rna.proxy_expression import load_bulk_gene_expression
+    def _resolve_proteasome(*, species: str):
+        if proteasome_regime is not None:
+            return infer_proteasome_state(regime=proteasome_regime, species=species)
+        if immuno_weight is not None:
+            return infer_proteasome_state(
+                immunoproteasome_weight=immuno_weight,
+                species=species,
+            )
+        if apm_expression is not None:
+            from ..rna.proxy_expression import load_bulk_gene_expression
 
-        lookup = load_bulk_gene_expression(apm_expression)
-        kwargs["proteasome_state"] = infer_proteasome_state(
-            lookup,
-            expression_source=apm_source or "bulk_tumor",
-        )
-    return kwargs
+            lookup = load_bulk_gene_expression(apm_expression)
+            return infer_proteasome_state(
+                lookup,
+                expression_source=apm_source or "bulk_tumor",
+                species=species,
+            )
+        return None
+
+    human_kwargs: dict[str, Any] = {}
+    mouse_kwargs: dict[str, Any] = {}
+    if has_human:
+        from ..class1_processing import parse_processing_weights
+
+        if mode is not None:
+            human_kwargs["mode"] = mode
+        if weights_spec is not None:
+            human_kwargs["weights"] = parse_processing_weights(weights_spec)
+        if include_eramer:
+            human_kwargs["include_eramer"] = True
+        if include_pepsickle:
+            human_kwargs["include_pepsickle"] = True
+        pstate = _resolve_proteasome(species="human")
+        if pstate is not None:
+            human_kwargs["proteasome_state"] = pstate
+    elif has_mouse:
+        from ..mouse_class1_processing import mouse_processing_weights
+
+        if weights_spec is not None:
+            mouse_kwargs["weights"] = mouse_processing_weights(weights_spec)
+        pstate = _resolve_proteasome(species="mouse")
+        if pstate is not None:
+            mouse_kwargs["proteasome_state"] = pstate
+    return human_kwargs, mouse_kwargs
 
 
 def predictors_from_args(args):
@@ -1301,12 +1393,13 @@ def predictors_from_args(args):
     from copy import copy
 
     names = _cli_predictor_names(args)
-    class1_kwargs = _class1_processing_kwargs_from_args(args, names)
-    recipes = {"class1-presentation", "class1-processing"}
+    class1_kwargs, mouse_class1_kwargs = _class1_processing_kwargs_from_args(args, names)
+    recipes = {"class1-presentation", "class1-processing", "mouse-class1-processing"}
     if not recipes.intersection(names):
         return mhctools_predictors_from_args(args)
     from ..class1_processing import Class1Processing
     from ..class1_presentation import Class1Presentation
+    from ..mouse_class1_processing import MouseClass1Processing
 
     options = copy(args)
     options.mhc_predictor = [[name] for name in names if name not in recipes]
@@ -1327,6 +1420,10 @@ def predictors_from_args(args):
     for name in names:
         if name == "class1-processing":
             models.append(Class1Processing(default_peptide_lengths=lengths, **class1_kwargs))
+        elif name == "mouse-class1-processing":
+            models.append(
+                MouseClass1Processing(default_peptide_lengths=lengths, **mouse_class1_kwargs)
+            )
         elif name == "class1-presentation":
             models.append(Class1Presentation(mhc_alleles_from_args(args), default_peptide_lengths=lengths,
                                              models_path=models_path))
@@ -1371,7 +1468,7 @@ def _validate_predictor_alleles(args):
 
         tap_species_specs = (
             (("tap-smm", "tap-smm-human"), "Homo sapiens"),
-            (("tap-smm-mouse",), "Mus musculus"),
+            (("tap-smm-mouse", "mouse-class1-processing"), "Mus musculus"),
         )
         for cli_names, expected_species in tap_species_specs:
             matched = [name for name in names if name in cli_names]

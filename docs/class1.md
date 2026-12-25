@@ -304,3 +304,46 @@ Guardrails applied across all APM helpers:
 - **mRNA is provenance, not activation**: mRNA abundance never establishes
   proenzyme cleavage, active-site availability, ERAP1 allotype kinetics, or
   compartment pH.
+
+## Murine (H2) class I processing and policies
+
+Human `Class1Processing` and `class1_*` policies depend on human-only models
+(`DeepTAP`, `MHCflurry_Processing`, `ERAMER`, `Pepsickle(human_only=True)`)
+and GRCh38 calibration. For murine models (such as B16-F10, MC38, and CT26 on
+`H2-Kb` / `H2-Db` / `H2-Kd`), Topiary provides a dedicated murine stack with
+zero human-only components:
+
+- **`MouseClass1Processing`** (`--predictor mouse-class1-processing`): combines
+  all-mammal [Pepsickle](https://github.com/pirl-unc/pepsickle) cleavage
+  (`Pepsickle(human_only=False)`) and Burgevin et al. (2008) murine TAP SMM
+  transport (`mhctools.MouseTAPSMM`), standardized against Ensembl GRCm39
+  canonical mouse proteins (`mouse_class1_processing_calibration.json`,
+  5,000 random 8–12mers with 15-aa flanks). Optional `proteasome_state`
+  blends all-mammal `in-vitro-2` constitutive and immunoproteasome cleavage
+  z-scores so the reference scale stays invariant across `lambda` in `[0, 1]`.
+- **`mouse_class1_processing_expression()`**: builds the exact same
+  GRCm39-calibrated processing transform inline in the Topiary ranking DSL from
+  standalone `pepsickle` and `tap_smm_mouse` rows.
+- **Murine `SelectionPolicy` presets**:
+  - `mouse_class1_dna_only(anchor="netmhcpan_el" | "netmhcpan_ba" | "mhcflurry_ba")`
+    (0.80 standardized `-log10` rank + 0.20 murine processing)
+  - `mouse_class1_rna_precision()` (`alt_tpm >= 0.25`; 0.55 anchor rank +
+    0.35 fixed-reference RNA + 0.10 murine processing)
+  - `mouse_class1_rna_high_sensitivity(tap_gate=True/False, tap_gate_quantile=0.25)`
+    (`alt_tpm >= 0.25` + optional `tap_smm_mouse` quantile gate; 0.65 anchor
+    rank + 0.35 fixed-reference RNA)
+
+```python
+from mhctools import NetMHCpan
+from topiary import MouseClass1Processing, TopiaryPredictor, mouse_class1_dna_only
+
+predictor = TopiaryPredictor(
+    models=[NetMHCpan(alleles=["H2-Kb", "H2-Db"]), MouseClass1Processing()],
+)
+policy = mouse_class1_dna_only(anchor="netmhcpan_el")
+```
+
+`MouseClass1Processing` raises `ValueError` in `check_predictor_species()`,
+`TopiaryPredictor`, and the CLI when paired with human (`HLA-*`) or other
+non-mouse hosts, and murine policies emit `SpeciesMismatchWarning` on non-mouse
+alleles.

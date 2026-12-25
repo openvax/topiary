@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.39.0
+
+- Add murine (`Mus musculus`) class I antigen-processing predictor and DSL recipes (`topiary/mouse_class1_processing.py`, calibrated on 5,000 random 8–12mers from 21,534 canonical Ensembl GRCm39 Release 115 mouse proteins in `mouse_class1_processing_calibration.json`): `MouseClass1Processing`, `mouse_class1_processing_expression()`, `mouse_processing_weights()`, and `load_mouse_processing_calibration()`, combining all-mammal `Pepsickle(human_only=False)` cleavage (with optional constitutive/immunoproteasome `proteasome_state` z-score blending) and Burgevin 2008 `mhctools.MouseTAPSMM` transport with zero human-only components.
+- Add murine `SelectionPolicy` presets (`mouse_class1_dna_only()`, `mouse_class1_rna_precision()`, and `mouse_class1_rna_high_sensitivity()` with optional `tap_smm_mouse` quantile gate) registered in `BUILTIN_SELECTION_POLICIES`, CLI `--predictor mouse-class1-processing` support (with `--class1-processing-weights`, `--proteasome-regime`, `--immunoproteasome-weight`, and `--apm-expression`), and strict host-species guards rejecting non-mouse alleles/hosts in `check_predictor_species()`, `TopiaryPredictor`, and CLI validation.
+
 ## 6.38.0
 
 - Raise minimum upstream floors to `isovar>=2.34.3,<3`, `varcode>=15.21.1,<16`, and `pyensembl>=2.48.0,<3.0.0` (aligning with Isovar 2.34.x's O(N^2) `alignment_score` fix and locus-level `allele_support` forwarding from `openvax/isovar#967`, Varcode 15.21.1's VCF 4.5 / multi-gene RNA reconciliation, and PyEnsembl 2.48.0's chunked `gtf_stream`).
