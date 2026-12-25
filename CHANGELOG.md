@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.38.0
+
+- Raise minimum upstream floors to `isovar>=2.34.3,<3`, `varcode>=15.21.1,<16`, and `pyensembl>=2.48.0,<3.0.0` (aligning with Isovar 2.34.x's O(N^2) `alignment_score` fix and locus-level `allele_support` forwarding from `openvax/isovar#967`, Varcode 15.21.1's VCF 4.5 / multi-gene RNA reconciliation, and PyEnsembl 2.48.0's chunked `gtf_stream`).
+- Verify full locus-level RNA read and fragment count parity (`n_rna_alt_reads`, `n_rna_ref_reads`, `n_rna_other_reads`, `n_rna_overlapping_reads`, and `*_fragments`) between live `fragments_from_variants()` and saved `fragments_from_isovar(candidates.json / hypotheses.json)` in `tests/test_twin_conformance.py`, and remove the legacy `varcode <15.19` conflict-message compatibility branch.
+
 ## 6.37.0
 
 - Validate `mhctools.TAPSMM` (`HumanTAPSMM` / Peters 2003 and `MouseTAPSMM` / Burgevin 2008) species compatibility in `check_predictor_species()`, `TopiaryPredictor` (including `mhctools.Panel`, `CachedPredictor`, and human/murine fragment and variant host species), and CLI `--predictor tap-smm` / `tap-smm-human` / `tap-smm-mouse`, raising `ValueError` on conflicting alleles or host species while allowing matched human and murine hosts without warning (#835).

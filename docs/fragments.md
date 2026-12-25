@@ -242,7 +242,7 @@ coding_view = annotation.select(only_coding=True)
 
 The archive covers genomic inputs before transcript selection and merging
 phased protein products. It excludes separately supplied protein changes.
-On `--bam` RNA runs, Isovar (`isovar>=2.31.0`) writes the input-stage archive
+On `--bam` RNA runs, Isovar (`isovar>=2.34.3`) writes the input-stage archive
 inside the same run (recording DNA/RNA `catalog_comparison` metadata) and
 retains the effects for reference fallback without running Varcode a second
 time.
