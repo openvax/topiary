@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v6.32.0 (Python 3.11+, pandas 3.x), 2026-12-24</span>
+<span><strong>Software:</strong> Topiary v6.33.0 (Python 3.11+, pandas 3.x), 2026-12-24</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -12,7 +12,7 @@
 
 ### Abstract
 
-Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants (including structural variants partitioned automatically from `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, Isovar JSON), DNA/RNA noncanonical ORFs (`orfdata`), protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto, and Topiary TSV), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors or `mhctools.Panel` compositions through `mhctools` (defaulting to 8–12-mer Class I coverage), and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's v6.32.0 architecture, unified `ProteinFragment` target space, hybrid measured/cohort-proxy expression, ranking expressions, multi-species OncoRef self-proteome and antigen annotation, and related-work comparisons, alongside a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12,107,129-unique-9-mer human OncoRef proteome bundle.
+Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants (including structural variants partitioned automatically from `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, Isovar JSON), DNA/RNA noncanonical ORFs (`orfdata`), protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto, and Topiary TSV), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors or `mhctools.Panel` compositions through `mhctools` (defaulting to 8–12-mer Class I coverage), and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's v6.33.0 architecture, unified `ProteinFragment` target space, hybrid measured/cohort-proxy expression, ranking expressions, multi-species OncoRef self-proteome and antigen annotation, and related-work comparisons, alongside a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.38, Varcode 14.7.0, and the 12,107,129-unique-9-mer human OncoRef proteome bundle.
 
 ---
 
@@ -62,7 +62,7 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 - **External report cohabitation:** `load_external_source()` and `evaluate_external_source()` auto-detect LENS, pVACseq, Exacto, and Topiary TSV reports into aligned `ProteinFragment`s plus normalized long-form carried predictions, evaluating exact reported occurrences under `"keep"`, `"augment"`, or `"rescore"` policies without re-slicing extra windows.
 - **Multi-species OncoRef antigens, AA21 bundles, and fail-closed I/O:** Antigen/CTA membership and role-based filtering query `oncoref.antigens` (`oncoref>=1.67.18`) across human, mouse, and dog with AA21 sequence-bundle support and GENCODE `_PAR_Y` preservation. Fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting provenance or metadata rows.
 
-**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.32.0 targets `varcode>=15.16.0,<16`, `isovar>=2.29.0,<3`, `mhctools>=4.41.0`, `oncoref>=1.67.18`).**
+**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.33.0 targets `varcode>=15.16.0,<16`, `isovar>=2.29.0,<3`, `mhctools>=4.42.0`, `oncoref>=1.67.18`).**
 
 | Package | Version | Role |
 |---|---|---|
@@ -151,6 +151,18 @@ Ensembl GRCh38 release 110 canonical proteins (seed 2026). The processing
 score is the sigmoid of the weighted standardized features. Its approximate
 percentile uses the Gaussian upper tail. Empirical component quantiles
 are recorded separately in `class1_processing_calibration.json`.
+
+[Per-occurrence evidence](class1.md#share-precursor-scores-between-models)
+retains individual DeepTAP and optional ERAMER predictions by extension
+length. Both recipes can reuse one DeepTAP batch. Processing takes the
+maximum over eligible zero- to four-residue extensions by default.
+Presentation selects a different subset of the same substrates. Missing
+eligible measurements raise an error. At a known protein start there
+is no N-terminal extension and the mature TAP score remains available.
+ERAMER reports trimming evidence separately. For recipes that include
+Pepsickle, complete and selected protein windows retain the original
+cleavage profile. This preserves the C-terminal no-cut rule without
+treating a short peptide fragment as a complete protein.
 
 The [fixed presentation recipe](https://github.com/openvax/mhctools/blob/f8f7164/docs/technical-report.md#class-i-presentation-ranking)
 uses the raw MHCflurry score (40%), negative log10 NetMHCpan binding and

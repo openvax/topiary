@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.32.0"
+__version__ = "6.33.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         compare_policy_evaluations as compare_policy_evaluations,
     )
     from .class1_processing import (
+        Class1PrecursorEvidence as Class1PrecursorEvidence,
         Class1Processing as Class1Processing,
         load_processing_calibration as load_processing_calibration,
         standardize_processing_score as standardize_processing_score,
@@ -522,6 +523,7 @@ LAZY_EXPORTS = {
     'class1_rna_precision': ('.selection_policy', 'class1_rna_precision'),
     'class1_dna_only': ('.selection_policy', 'class1_dna_only'),
     'class1_rna_high_sensitivity': ('.selection_policy', 'class1_rna_high_sensitivity'),
+    'Class1PrecursorEvidence': ('.class1_processing', 'Class1PrecursorEvidence'),
     'Class1Processing': ('.class1_processing', 'Class1Processing'),
     'load_processing_calibration': ('.class1_processing', 'load_processing_calibration'),
     'standardize_processing_score': ('.class1_processing', 'standardize_processing_score'),

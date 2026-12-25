@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.33.0
+
+- Share one DeepTAP batch between class I processing and presentation. Inspect individual TAP and optional ERAMER measurements by occurrence and extension length.
+- Read scan lengths and precursor eligibility from the adapters in MHCTools 4.42.0. Preserve the existing class I recipes, including optional RNA.
+- Preserve Pepsickle cleavage at protein ends in full scans, selected windows and panels (#824).
+
 ## 6.32.0
 
 - Add class I processing and presentation predictors to Topiary, with fixed reference scales and optional RNA evidence.

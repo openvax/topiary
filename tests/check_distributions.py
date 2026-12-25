@@ -35,7 +35,7 @@ def check_runtime_metadata(metadata):
     assert any(value in ("varcode>=15.16.0,<16", "varcode<16,>=15.16.0")
                for value in requirements)
     assert "pyarrow>=18" in requirements
-    assert "mhctools>=4.41.0" in requirements
+    assert "mhctools>=4.42.0" in requirements
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo", "serializable"):
         assert any(value.startswith(name + ">=") or value.startswith(name + "<")
                    for value in requirements if ";" not in value), name

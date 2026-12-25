@@ -21,6 +21,9 @@ from mhctools.pred import (
     finite_number_or_none, peptide_results_dataframe,
 )
 
+from .class1_processing import aligned_precursor_evidence
+
+
 # Pooled means and sample SDs, COLO829 and HCC1395. See the technical report
 # for the reference populations. Never estimate these from the prediction batch.
 REFERENCE = {
@@ -168,8 +171,19 @@ class Class1Presentation(MHCflurry):
         n, c = super().protein_flank_lengths()
         return max(n, max(OVERHANGS)), c
 
-    def precursor_predictions(self, peptides, n_flanks, c_flanks):
+    def precursor_predictions(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None):
         """Only request observed extensions. A missing precursor contributes zero z."""
+        peptides = [p.strip().upper() for p in peptides]
+        n_flanks = [n.strip().upper() for n in n_flanks] if n_flanks is not None else None
+        c_flanks = [c.strip().upper() for c in c_flanks] if c_flanks is not None else None
+        if precursor_evidence is not None:
+            rows = aligned_precursor_evidence(peptides, n_flanks, precursor_evidence)
+            downstream = [""] * len(rows) if c_flanks is None else c_flanks
+            return [
+                row.aggregate(Kind.tap_transport,
+                              expand_tap_precursors(row.peptide, row.n_flank, OVERHANGS), "mean", c)
+                for row, c in zip(rows, downstream, strict=True)
+            ]
         results = [None] * len(peptides)
         if n_flanks is None:
             return results
@@ -191,7 +205,7 @@ class Class1Presentation(MHCflurry):
             results[i] = tap
         return results
 
-    def predict(self, peptides, n_flanks=None, c_flanks=None, *, alt_tpm=None):
+    def predict(self, peptides, n_flanks=None, c_flanks=None, *, alt_tpm=None, precursor_evidence=None):
         """Score each peptide in input order, preserving repeated occurrences.
 
         Parameters
@@ -201,6 +215,9 @@ class Class1Presentation(MHCflurry):
         alt_tpm : float or iterable of float, optional
             Nonnegative variant-supporting TPM shared or aligned by occurrence.
             Omit or supply None for an occurrence to use the RNA-free ranking.
+        precursor_evidence : sequence of Class1PrecursorEvidence, optional
+            Use the observed three- and four-residue extensions from
+            ``Class1Processing.predict_precursors`` instead of running DeepTAP.
 
         Returns
         -------
@@ -209,14 +226,15 @@ class Class1Presentation(MHCflurry):
             DeepTAP scores where an N-extended precursor exists.
         """
         return [result for result, _ in self.predict_with_contributions(
-            peptides, n_flanks, c_flanks, alt_tpm=alt_tpm)]
+            peptides, n_flanks, c_flanks, alt_tpm=alt_tpm, precursor_evidence=precursor_evidence)]
 
-    def predict_with_contributions(self, peptides, n_flanks=None, c_flanks=None, *, alt_tpm=None):
+    def predict_with_contributions(
+            self, peptides, n_flanks=None, c_flanks=None, *, alt_tpm=None, precursor_evidence=None):
         """Report the inputs and contributions behind each presentation prediction.
 
         Parameters
         ----------
-        peptides, n_flanks, c_flanks, alt_tpm
+        peptides, n_flanks, c_flanks, alt_tpm, precursor_evidence
             Same inputs as :meth:`predict`.
 
         Yields
@@ -226,12 +244,15 @@ class Class1Presentation(MHCflurry):
             record, in presentation order, including the allele for each rank.
         """
         peptides, nf, cf = self._check_flank_inputs(peptides, n_flanks, c_flanks)
+        peptides = [p.strip().upper() for p in peptides]
+        nf = [n.strip().upper() for n in nf] if nf is not None else None
+        cf = [c.strip().upper() for c in cf] if cf is not None else None
         expression = expression_values(alt_tpm, len(peptides))
+        taps = self.precursor_predictions(peptides, nf, cf, precursor_evidence=precursor_evidence)
         if not peptides:
             return
         mf = super().predict(peptides, n_flanks=nf, c_flanks=cf)
         net = aligned_peptide_results(peptides, self.netmhcpan_predictor.predict(peptides))
-        taps = self.precursor_predictions(peptides, nf, cf)
         haplotype = self.presentation_allele_mode == "haplotype"
         for row, net_row, tap, tpm in zip(mf, net, taps, expression, strict=True):
             ranks = netmhcpan_ranks(net_row, self.alleles)
@@ -274,12 +295,12 @@ class Class1Presentation(MHCflurry):
             preds.append(tap)
             yield PeptideResult(preds=tuple(preds)), evidence
 
-    def predict_with_flanks(self, peptides, n_flanks, c_flanks, *, alt_tpm=None):
-        return self.predict(peptides, n_flanks, c_flanks, alt_tpm=alt_tpm)
+    def predict_with_flanks(self, peptides, n_flanks, c_flanks, *, alt_tpm=None, precursor_evidence=None):
+        return self.predict(peptides, n_flanks, c_flanks, alt_tpm=alt_tpm, precursor_evidence=precursor_evidence)
 
     def predict_dataframe(
-            self, peptides, sample_name="", n_flanks=None, c_flanks=None, *, alt_tpm=None):
-        rows = self.predict(peptides, n_flanks, c_flanks, alt_tpm=alt_tpm)
+            self, peptides, sample_name="", n_flanks=None, c_flanks=None, *, alt_tpm=None, precursor_evidence=None):
+        rows = self.predict(peptides, n_flanks, c_flanks, alt_tpm=alt_tpm, precursor_evidence=precursor_evidence)
         return peptide_results_dataframe(rows, sample_name)
 
     def predict_proteins(self, sequence_dict, peptide_lengths=None, *, alt_tpm=None):
