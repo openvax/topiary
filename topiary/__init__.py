@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.33.0"
+__version__ = "6.34.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -18,10 +18,12 @@ if TYPE_CHECKING:
         allele_chains as allele_chains,
         allele_expression_caveats as allele_expression_caveats,
         allele_rejection_reason as allele_rejection_reason,
+        allele_species as allele_species,
         canonical_allele_name as canonical_allele_name,
         canonical_allele_names_or_raw as canonical_allele_names_or_raw,
         canonical_native_allele_name as canonical_native_allele_name,
         derive_mhc_class as derive_mhc_class,
+        non_human_alleles as non_human_alleles,
         parse_allele as parse_allele,
         resolve_old_allele_name as resolve_old_allele_name,
     )
@@ -57,7 +59,11 @@ if TYPE_CHECKING:
     from .class1_processing import (
         Class1PrecursorEvidence as Class1PrecursorEvidence,
         Class1Processing as Class1Processing,
+        SpeciesMismatchWarning as SpeciesMismatchWarning,
+        check_predictor_species as check_predictor_species,
+        class1_processing_expression as class1_processing_expression,
         load_processing_calibration as load_processing_calibration,
+        parse_processing_weights as parse_processing_weights,
         standardize_processing_score as standardize_processing_score,
         processing_percentile_rank as processing_percentile_rank,
         processing_score_from_z as processing_score_from_z,
@@ -69,10 +75,13 @@ if TYPE_CHECKING:
         presentation_contributions as presentation_contributions,
     )
     from .selection_policy import (
+        BUILTIN_SELECTION_POLICIES as BUILTIN_SELECTION_POLICIES,
+        DEFAULT_RNA_EXPRESSION_REFERENCE as DEFAULT_RNA_EXPRESSION_REFERENCE,
         class1_rna_precision as class1_rna_precision,
         class1_dna_only as class1_dna_only,
         class1_rna_high_sensitivity as class1_rna_high_sensitivity,
         SelectionPolicy as SelectionPolicy,
+        load_selection_policy as load_selection_policy,
         resolve_selection_policy as resolve_selection_policy,
         read_selection_policy as read_selection_policy,
         write_selection_policy as write_selection_policy,
@@ -520,12 +529,18 @@ LAZY_EXPORTS = {
     'select_policy_representatives': ('.policy_evaluation', 'select_policy_representatives'),
     'describe_evaluation_context': ('.policy_evaluation', 'describe_evaluation_context'),
     'evaluate_filter': ('.ranking', 'evaluate_filter'),
+    'BUILTIN_SELECTION_POLICIES': ('.selection_policy', 'BUILTIN_SELECTION_POLICIES'),
+    'DEFAULT_RNA_EXPRESSION_REFERENCE': ('.selection_policy', 'DEFAULT_RNA_EXPRESSION_REFERENCE'),
     'class1_rna_precision': ('.selection_policy', 'class1_rna_precision'),
     'class1_dna_only': ('.selection_policy', 'class1_dna_only'),
     'class1_rna_high_sensitivity': ('.selection_policy', 'class1_rna_high_sensitivity'),
     'Class1PrecursorEvidence': ('.class1_processing', 'Class1PrecursorEvidence'),
     'Class1Processing': ('.class1_processing', 'Class1Processing'),
+    'SpeciesMismatchWarning': ('.class1_processing', 'SpeciesMismatchWarning'),
+    'check_predictor_species': ('.class1_processing', 'check_predictor_species'),
+    'class1_processing_expression': ('.class1_processing', 'class1_processing_expression'),
     'load_processing_calibration': ('.class1_processing', 'load_processing_calibration'),
+    'parse_processing_weights': ('.class1_processing', 'parse_processing_weights'),
     'standardize_processing_score': ('.class1_processing', 'standardize_processing_score'),
     'processing_percentile_rank': ('.class1_processing', 'processing_percentile_rank'),
     'processing_score_from_z': ('.class1_processing', 'processing_score_from_z'),
@@ -534,6 +549,7 @@ LAZY_EXPORTS = {
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),
+    'load_selection_policy': ('.selection_policy', 'load_selection_policy'),
     'resolve_selection_policy': ('.selection_policy', 'resolve_selection_policy'),
     'read_selection_policy': ('.selection_policy', 'read_selection_policy'),
     'write_selection_policy': ('.selection_policy', 'write_selection_policy'),
@@ -751,7 +767,9 @@ LAZY_EXPORTS = {
     'Metadata': ('.io', 'Metadata'),
     'model_version_str': ('.io', 'model_version_str'),
     'join_annotations': ('.annotations', 'join_annotations'),
+    'allele_species': ('.alleles', 'allele_species'),
     'derive_mhc_class': ('.alleles', 'derive_mhc_class'),
+    'non_human_alleles': ('.alleles', 'non_human_alleles'),
     'detect_lens_version': ('.io_lens', 'detect_lens_version'),
     'fragments_from_lens': ('.io_lens', 'fragments_from_lens'),
     'detect_pvacseq_format': ('.io_pvacseq', 'detect_pvacseq_format'),

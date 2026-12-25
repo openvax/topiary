@@ -649,6 +649,72 @@ def _normalize_native_allele_name_or_raw(value, *, classic_netmhc=False):
         raise
 
 
+def allele_species(value):
+    """Return the ``mhcgnomes.Species`` of an allele string, or ``None``.
+
+    Parses *value* with ``mhcgnomes`` without guessing from string prefixes.
+    Blank, missing, or unparseable values return ``None``.
+
+    Parameters
+    ----------
+    value : object
+        Allele name (for example ``"HLA-A*02:01"``, ``"H2-Kb"``,
+        ``"DLA-88*508:01"``, or a class II pair).
+
+    Returns
+    -------
+    mhcgnomes.Species or None
+        Species parsed by ``mhcgnomes``, or ``None`` when unavailable.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = mhcgnomes.parse(value.strip(), raise_on_error=False)
+    except Exception:  # noqa: BLE001 — mhcgnomes raises many types
+        return None
+    if parsed is None:
+        return None
+    return getattr(parsed, "species", None)
+
+
+def non_human_alleles(alleles):
+    """Return non-human ``(allele, species_latin_name)`` pairs identified by ``mhcgnomes``.
+
+    Deduplicates repeated allele spellings in input order. Blank, missing,
+    human (``Homo sapiens``), and unparseable tokens are omitted.
+
+    Parameters
+    ----------
+    alleles : iterable of object
+        Allele strings to classify.
+
+    Returns
+    -------
+    list of (str, str)
+        One ``(canonical_or_raw_allele, latin_name)`` pair per distinct
+        non-human allele.
+    """
+    found = []
+    seen = set()
+    for raw in alleles or ():
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        try:
+            parsed = mhcgnomes.parse(text, raise_on_error=False)
+        except Exception:  # noqa: BLE001
+            continue
+        species = getattr(parsed, "species", None)
+        if species is None or getattr(species, "is_human", False):
+            continue
+        label = parsed.to_string() if hasattr(parsed, "to_string") else text
+        found.append((label, species.latin_name))
+    return found
+
+
 def _class_of_allele(allele):
     """Return ``"I"`` / ``"II"`` for an allele string, else ``pd.NA``.
 

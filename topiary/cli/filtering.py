@@ -116,4 +116,19 @@ def add_filter_args(arg_parser):
         type=str,
     )
 
+    filter_group.add_argument(
+        "--selection-policy",
+        metavar="POLICY",
+        help=(
+            "Apply a built-in SelectionPolicy preset (for example "
+            "'class1_rna_precision', 'class1_rna_high_sensitivity', "
+            "'class1_rna_high_sensitivity:tap_gate', 'class1_dna_only', "
+            "'class1_dna_only:netmhcpan_el', 'class1_dna_only:netmhcpan_el:mechanistic') "
+            "or a saved SelectionPolicy JSON file. Cannot be combined with "
+            "--filter-by, --sort-by, --sort-direction, or cutoff flags."
+        ),
+        default=None,
+        type=str,
+    )
+
     return filter_group

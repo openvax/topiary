@@ -6849,7 +6849,18 @@ def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existin
             "--compare-normal-dna", "--output-variants", str(target),
         ])
     assert exit_info.value.code == 1
-    assert str(error.value) in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    # varcode <15.19 raises GenotypeConflictError inside compare_normal_dna();
+    # varcode >=15.19 detects the same cross-VCF normal conflict earlier inside
+    # germline_context_from_args() with "Incompatible repeated calls for ...".
+    assert (
+        str(error.value) in stderr
+        or (
+            "Incompatible repeated calls" in stderr
+            and "Variant(contig='1', start=2, ref='C', alt='T', reference_name='GRCh37')" in stderr
+            and "TUMOR" in stderr
+        )
+    )
     if existing:
         assert pd.read_csv(target, sep="\t").variant.tolist() == ["previous"]
     else:
@@ -7049,18 +7060,26 @@ def test_class1_presets_replay_and_use_the_eligible_population():
     def z(x):
         return (x - x.mean()) / x.std()
 
-    presentation = -np.log10(ranks.clip(1e-6))
+    from topiary import DEFAULT_RNA_EXPRESSION_REFERENCE
+
+    ref_mean, ref_std = DEFAULT_RNA_EXPRESSION_REFERENCE
+    presentation = -np.log10(ranks.clip(0.01))
     stability = np.log1p(half_life)
     expression = np.log2(1 + tpm)
+    fixed_expression = (expression - ref_mean) / ref_std
     precision = run(class1_rna_precision())
     assert precision.index.tolist() == peptides[1:]
-    np.testing.assert_allclose(precision, .55*z(presentation[1:]) + .35*z(expression[1:])
+    np.testing.assert_allclose(precision, .55*z(presentation[1:]) + .35*fixed_expression[1:]
+                               + .05*z(tap[1:]) + .05*z(stability[1:]))
+    # Explicit rna_reference=None retains cohort z-score standardization when requested.
+    precision_cohort = run(class1_rna_precision(rna_reference=None))
+    np.testing.assert_allclose(precision_cohort, .55*z(presentation[1:]) + .35*z(expression[1:])
                                + .05*z(tap[1:]) + .05*z(stability[1:]))
     sensitive = run(class1_rna_high_sensitivity())
-    np.testing.assert_allclose(sensitive, .65*z(presentation[1:]) + .35*z(expression[1:]))
+    np.testing.assert_allclose(sensitive, .65*z(presentation[1:]) + .35*fixed_expression[1:])
     gated = run(class1_rna_high_sensitivity(tap_gate=True))
     assert gated.index.tolist() == peptides[2:]
-    np.testing.assert_allclose(gated, .65*z(presentation[2:]) + .35*z(expression[2:]))
+    np.testing.assert_allclose(gated, .65*z(presentation[2:]) + .35*fixed_expression[2:])
     evidence = TopiaryResult(evidence.df.drop(columns="alt_tpm"))
     np.testing.assert_allclose(run(class1_dna_only()), .8*z(presentation) + .1*z(tap) + .1*z(stability))
     for anchor in ("netmhcpan_el", "mhcflurry_ba"):
@@ -7190,3 +7209,464 @@ def test_class1_processing_cli_scans_only_requested_lengths(monkeypatch, tmp_pat
     output = TopiaryPredictor(models=[random, model]).predict_from_named_sequences(inputs)
     assert set(output.peptide_length) == {9}
     assert len(output[output.prediction_method_name == "class1_processing"]) == 6
+
+
+def test_class1_cli_processing_options_and_selection_policy(tmp_path, monkeypatch):
+    """CLI configures Class1Processing modes/weights and evaluates SelectionPolicy presets and JSON files."""
+    from mhctools import Kind, PeptideResult, Prediction
+    from topiary import (
+        BUILTIN_SELECTION_POLICIES,
+        Class1Processing,
+        SelectionPolicy,
+        TopiaryResult,
+        apply_filter,
+        apply_sort,
+        class1_dna_only,
+        class1_rna_high_sensitivity,
+        evaluate_selection_policy,
+        load_selection_policy,
+        write_selection_policy,
+    )
+    from topiary import class1_processing
+    from topiary.cli.args import (
+        CommandLineError,
+        _build_filter_and_sort,
+        create_arg_parser,
+        predictors_from_args,
+    )
+    from .test_twin_conformance import processing_models
+
+    tap, eramer, mf, _ = processing_models(tmp_path)
+    monkeypatch.setattr(class1_processing, "MHCflurry_Processing", lambda: mf)
+    monkeypatch.setattr(class1_processing, "DeepTAP", type(tap))
+    monkeypatch.setattr(class1_processing, "ERAMER", lambda **kw: eramer)
+
+    parser = create_arg_parser()
+
+    # 1. Configurable weights + ERAMER via CLI.
+    args = parser.parse_args([
+        "--predictor", "class1-processing",
+        "--class1-processing-weights", "mhcflurry_processing=0.75,deeptap=0.25",
+        "--class1-include-eramer",
+        "--mhc-peptide-lengths", "9",
+    ])
+    model, = predictors_from_args(args)
+    assert isinstance(model, Class1Processing)
+    assert model.weights == pytest.approx({"mhcflurry_processing": 0.75, "deeptap": 0.25})
+    assert "eramer" in model.components
+
+    # 2. Mechanistic mode via CLI (Pepsickle + DeepTAP).
+    fake_pepsickle = type("FakePepsickle", (), {
+        "__init__": lambda self, **kw: None,
+        "predict": lambda self, peps, **kw: [
+            PeptideResult(preds=(Prediction(peptide=p, kind=Kind.proteasome_cleavage,
+                                            score=0.7, predictor_name="pepsickle"),))
+            for p in peps
+        ],
+    })
+    import mhctools
+    monkeypatch.setattr(mhctools, "Pepsickle", fake_pepsickle)
+    mech_args = parser.parse_args([
+        "--predictor", "class1-processing",
+        "--class1-processing-mode", "mechanistic",
+        "--mhc-peptide-lengths", "9",
+    ])
+    mech_model, = predictors_from_args(mech_args)
+    assert mech_model.mode == "mechanistic"
+    assert mech_model.weights == pytest.approx({"pepsickle": 0.5, "deeptap": 0.5})
+
+    # Reject dangling class1 options without class1-processing.
+    with pytest.raises(ValueError, match="require --predictor class1-processing"):
+        predictors_from_args(parser.parse_args([
+            "--predictor", "random", "--mhc-alleles", "HLA-A*02:01",
+            "--class1-processing-mode", "mechanistic",
+        ]))
+
+    # 3. Configurable tap_gate_quantile (bottom 30% vs 25%) and inline DSL processing_mode.
+    peptides = ["SLLQHLIGL", "EMLGDLSAG", "MLGDLSAGL", "LGDLSAGLK", "GDLSAGLKT"]
+    tpm = np.array([0.0, 0.5, 1.0, 2.0, 8.0])
+    ranks = np.array([0.5, 0.1, 2.0, 3.0, 1.0])
+    tap_scores = np.array([0.01, 0.20, 0.30, 0.60, 0.95])
+    pep_scores = np.array([0.90, 0.80, 0.20, 0.10, 0.70])
+    evidence_df = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=range(len(peptides)), peptide=peptides,
+            allele=allele, kind=kind, prediction_method_name=method, alt_tpm=tpm,
+            score=score, value=value, percentile_rank=rank,
+        ))
+        for allele, kind, method, score, value, rank in [
+            ("HLA-A*02:01", "pMHC_presentation", "mhcflurry", 0.5, None, ranks),
+            ("HLA-A*02:01", "pMHC_presentation", "netmhcpan42", 0.5, None, ranks),
+            ("HLA-A*02:01", "pMHC_affinity", "mhcflurry", 0.2, 15.0, ranks),
+            ("", "tap_transport", "deeptap_cla", tap_scores, None, None),
+            ("", "proteasome_cleavage", "pepsickle", pep_scores, None, None),
+            ("", "antigen_processing", "mhcflurry_processing", pep_scores[::-1], None, None),
+        ]
+    ], ignore_index=True)
+
+    q25 = evaluate_selection_policy(
+        TopiaryResult(evidence_df),
+        class1_rna_high_sensitivity(tap_gate=True, tap_gate_quantile=0.25),
+    )
+    q50 = evaluate_selection_policy(
+        TopiaryResult(evidence_df),
+        class1_rna_high_sensitivity(tap_gate=True, tap_gate_quantile=0.50),
+    )
+    assert len(q50.selected) < len(q25.selected)
+    with pytest.raises(ValueError, match="tap_gate=True"):
+        class1_rna_high_sensitivity(tap_gate=False, tap_gate_quantile=0.30)
+    with pytest.raises(ValueError, match="unflanked anchors"):
+        class1_dna_only(anchor="mhcflurry_presentation", processing_mode="mechanistic")
+
+    # Inline DSL mechanistic vs default processing produces different rankings.
+    mech_policy = load_selection_policy("class1_dna_only:netmhcpan_el:mechanistic")
+    def_policy = load_selection_policy("class1_dna_only:netmhcpan_el:default")
+    mech_eval = evaluate_selection_policy(TopiaryResult(evidence_df), mech_policy)
+    def_eval = evaluate_selection_policy(TopiaryResult(evidence_df), def_policy)
+    assert not np.allclose(mech_eval.selected["score"], def_eval.selected["score"])
+
+    # 4. --selection-policy CLI matches evaluate_selection_policy for preset AND saved JSON.
+    saved_path = tmp_path / "custom_policy.json"
+    write_selection_policy(mech_policy, saved_path)
+    for spec in ("class1_dna_only:netmhcpan_el:mechanistic", str(saved_path)):
+        p_args = parser.parse_args(["--selection-policy", spec])
+        f_node, s_nodes, direction = _build_filter_and_sort(p_args)
+        assert f_node is None
+        assert direction == "desc"
+        sorted_df = apply_sort(evidence_df, s_nodes, sort_direction=direction)
+        cli_order = list(dict.fromkeys(sorted_df["peptide"]))
+        eval_order = list(
+            dict.fromkeys(mech_eval.selected.sort_values("score", ascending=False)["peptide"])
+        )
+        assert cli_order == eval_order
+
+    # RNA preset filters and ranks identically via CLI DSL nodes.
+    rna_args = parser.parse_args(["--selection-policy", "class1_rna_high_sensitivity:tap_gate"])
+    f_node, s_nodes, direction = _build_filter_and_sort(rna_args)
+    cli_filtered = apply_sort(apply_filter(evidence_df, f_node), s_nodes, sort_direction=direction)
+    assert list(dict.fromkeys(cli_filtered["peptide"])) == list(
+        dict.fromkeys(q25.selected.sort_values("score", ascending=False)["peptide"])
+    )
+
+    # Reject conflicting flags, unknown preset names, and unsupported post-score gates.
+    with pytest.raises(CommandLineError, match="cannot be combined"):
+        _build_filter_and_sort(parser.parse_args([
+            "--selection-policy", "class1_dna_only", "--sort-by", "affinity",
+        ]))
+    with pytest.raises(ValueError, match="Unknown selection policy"):
+        load_selection_policy("not_a_real_preset")
+    assert "class1_rna_high_sensitivity:tap_gate_30" in BUILTIN_SELECTION_POLICIES
+    gated_policy = SelectionPolicy(name="gated", score_by="affinity.score", min_score=0.5)
+    gated_path = tmp_path / "gated.json"
+    write_selection_policy(gated_policy, gated_path)
+    with pytest.raises(ValueError, match="min_score"):
+        _build_filter_and_sort(parser.parse_args(["--selection-policy", str(gated_path)]))
+
+
+def test_class1_species_guards_protect_non_human_hosts(tmp_path):
+    """Human-calibrated composites fail loudly on non-human hosts; standalone human models warn."""
+    from mhctools import Pepsickle, RandomBindingPredictor
+    from topiary import (
+        Class1Presentation,
+        Class1Processing,
+        ProteinFragment,
+        SelectionPolicy,
+        SpeciesMismatchWarning,
+        TopiaryPredictor,
+        TopiaryResult,
+        allele_species,
+        check_predictor_species,
+        class1_dna_only,
+        class1_rna_high_sensitivity,
+        class1_rna_precision,
+        evaluate_selection_policy,
+        non_human_alleles,
+    )
+    from topiary.cli.args import _validate_predictor_alleles, create_arg_parser
+    from .test_twin_conformance import processing_models
+
+    # 1. mhcgnomes species classification (no string prefix hacks).
+    assert allele_species("HLA-A*02:01").is_human is True
+    assert allele_species("H2-Kb").latin_name == "Mus musculus"
+    assert allele_species("DLA-88*508:01").is_human is False
+    assert allele_species("") is None
+    assert non_human_alleles(["HLA-A*02:01", "H2-Kb", "DLA-88*508:01"]) == [
+        ("H2-K*b", "Mus musculus"),
+        ("DLA-88*508:01", "Canis sp."),
+    ]
+
+    # 2. Class1Presentation refuses non-human alleles immediately.
+    backends = presentation_backends()
+    with pytest.raises(ValueError, match="Mus musculus"):
+        Class1Presentation(
+            alleles=["H2-Kb"],
+            predictor=backends["predictor"],
+            netmhcpan_predictor=backends["netmhcpan_predictor"],
+        )
+
+    # 3. CLI rejects non-human alleles for class1-presentation and class1-processing before weight load.
+    parser = create_arg_parser()
+    for pred_name in ("class1-presentation", "class1-processing"):
+        with pytest.raises(ValueError, match="Mus musculus"):
+            _validate_predictor_alleles(parser.parse_args([
+                "--predictor", pred_name, "--mhc-alleles", "H2-Kb",
+            ]))
+
+    # 4. Class1Processing fails loudly in TopiaryPredictor with non-human alleles or host species,
+    #    while viral pathogen species on human host passes cleanly.
+    tap, eramer, mf, proc = processing_models(tmp_path)
+    mouse_binding = RandomBindingPredictor(alleles=["H2-Kb"], default_peptide_lengths=[9])
+    human_binding = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[9])
+    with pytest.raises(ValueError, match="Class1Processing"):
+        TopiaryPredictor(models=[mouse_binding, proc])
+
+    human_pred = TopiaryPredictor(models=[human_binding, proc])
+    mouse_frag = ProteinFragment(
+        fragment_id="m1",
+        source_type="variant:reference",
+        sequence="LQCLSLLQHLIGLL",
+        annotations={"species": "mouse"},
+    )
+    with pytest.raises(ValueError, match="mus_musculus"):
+        human_pred.predict_from_fragments([mouse_frag])
+
+    viral_frag = ProteinFragment(
+        fragment_id="v1",
+        source_type="viral:rna_assembled",
+        sequence="LQCLSLLQHLIGLL",
+        annotations={"species": "hpv16"},
+    )
+    viral_df = human_pred.predict_from_fragments([viral_frag])
+    assert not viral_df.empty
+
+    # 5. Standalone human-trained models warn on non-human hosts; all-mammal Pepsickle does not.
+    with pytest.warns(SpeciesMismatchWarning, match="Mus musculus.*DeepTAP"):
+        TopiaryPredictor(models=[mouse_binding, tap])
+    with pytest.warns(SpeciesMismatchWarning, match="Mus musculus.*ERAMER"):
+        check_predictor_species([mouse_binding, eramer])
+    with pytest.warns(SpeciesMismatchWarning, match="mus_musculus.*MHCflurry_Processing"):
+        check_predictor_species([mf], species="mouse")
+    with pytest.warns(SpeciesMismatchWarning, match="human_only=True"):
+        check_predictor_species([mouse_binding, Pepsickle(human_only=True)])
+    assert check_predictor_species([mouse_binding, Pepsickle(human_only=False)]) == []
+    assert check_predictor_species([human_binding, tap, eramer, mf, proc]) == []
+
+    # 6. evaluate_selection_policy warns when human-trained policy methods score non-human alleles.
+    mouse_df = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0, 1], peptide=["SLLQHLIGL", "EMLGDLSAG"],
+            allele=allele, kind=kind, prediction_method_name=method, alt_tpm=[1.0, 2.0],
+            score=score, value=value, percentile_rank=rank,
+        ))
+        for allele, kind, method, score, value, rank in [
+            ("H2-K*b", "pMHC_presentation", "mhcflurry", [0.4, 0.6], None, [1.0, 2.0]),
+            ("H2-K*b", "pMHC_affinity", "mhcflurry", [0.4, 0.6], [50.0, 100.0], [1.0, 2.0]),
+            ("H2-K*b", "pMHC_stability", "netmhcstabpan", [0.4, 0.6], [2.0, 4.0], None),
+            ("", "tap_transport", "deeptap_cla", [0.3, 0.8], None, None),
+        ]
+    ], ignore_index=True)
+    for human_policy in (
+        class1_dna_only(),
+        class1_rna_precision(),
+        class1_rna_high_sensitivity(tap_gate=True),
+    ):
+        with pytest.warns(SpeciesMismatchWarning, match="deeptap_cla.*Mus musculus"):
+            evaluate_selection_policy(TopiaryResult(mouse_df), human_policy)
+    # Generic binding policy and RNA policy without TAP gate do not warn on mouse.
+    generic = SelectionPolicy(name="ba_only", score_by="-Affinity['mhcflurry'].best_value")
+    assert not evaluate_selection_policy(TopiaryResult(mouse_df), generic).selected.empty
+    assert not evaluate_selection_policy(
+        TopiaryResult(mouse_df), class1_rna_high_sensitivity(tap_gate=False)
+    ).selected.empty
+
+
+def test_peptide_occurrences_support_panel_and_batch_distinct_flanks_and_tpm(tmp_path):
+    """Regression for #826: Panel steps work and distinct flanks/TPM batch into one model call."""
+    from mhctools import Panel, RandomBindingPredictor
+    from topiary import (
+        Class1Presentation,
+        TopiaryPredictor,
+        predict_peptide_occurrences,
+    )
+    from .test_twin_conformance import processing_models
+
+    tap, _, mf, proc = processing_models(tmp_path)
+    binding = RandomBindingPredictor(alleles=["HLA-A*02:01", "HLA-B*07:02"], default_peptide_lengths=[9])
+    panel = Panel([("binding", binding), ("processing", proc)])
+
+    peptides = [
+        "SLLQHLIGL", "EMLGDLSAG", "MLGDLSAGL", "LGDLSAGLK",
+        "GDLSAGLKT", "GILGFVFTL", "SIINFEKLA", "NLVPMVATV",
+    ]
+    n_flanks = ["LQCL", "AAAA", "CCCC", "DDDD", "EEEE", "FFFF", "GGGG", "HHHH"]
+    c_flanks = ["L", "M", "N", "P", "Q", "R", "S", "T"]
+    occ = pd.DataFrame([
+        dict(
+            prediction_id=f"p{i}",
+            peptide=pep,
+            n_flank=nf,
+            c_flank=cf,
+            peptide_offset=i,
+            alt_tpm=0.5 * (i + 1),
+        )
+        for i, (pep, nf, cf) in enumerate(zip(peptides, n_flanks, c_flanks, strict=True))
+    ])
+
+    # 1. Panel containing allele-dependent + allele-free steps runs via both occurrence doors,
+    #    and batches all 8 distinct-(n_flank, c_flank) occurrences into ONE DeepTAP call.
+    tap.calls.clear()
+    direct = predict_peptide_occurrences(occ, panel)
+    assert len(tap.calls) == 1
+    assert set(direct["prediction_method_name"]) == {
+        "random", "class1_processing", "mhcflurry_processing", "deeptap_cla",
+    }
+    assert set(direct.loc[direct["prediction_method_name"] == "random", "allele"]) == {
+        "HLA-A*02:01", "HLA-B*07:02",
+    }
+
+    tap.calls.clear()
+    via_predictor = TopiaryPredictor(models=panel).predict_from_peptide_occurrences(occ)
+    assert len(tap.calls) == 1
+    assert len(via_predictor) == len(direct)
+
+    # 2. Class1Presentation batches distinct (n_flank, c_flank, alt_tpm) occurrences into ONE call.
+    pres_tap = type(tap)(aggregation="mean", precursor_overhangs=(3, 4))
+    pres = Class1Presentation(**presentation_backends(), deeptap_predictor=pres_tap)
+    pres_df = predict_peptide_occurrences(occ, pres)
+    assert len(pres_tap.calls) == 1
+    pres_scores = pres_df.loc[pres_df["prediction_method_name"] == "class1_presentation", "score"]
+    assert pres_scores.nunique() == len(peptides)
+
+    # 3. Same peptide under two distinct flanks splits into 2 conflict-free rounds without cross-joining.
+    dup_occ = pd.concat([
+        occ.iloc[:2],
+        pd.DataFrame([dict(
+            prediction_id="p0_alt_flank",
+            peptide=peptides[0],
+            n_flank="",
+            c_flank="L",
+            peptide_offset=99,
+            alt_tpm=0.5,
+        )]),
+    ], ignore_index=True)
+    tap.calls.clear()
+    dup_df = predict_peptide_occurrences(dup_occ, proc)
+    assert len(tap.calls) == 2
+    by_pid = dup_df.loc[dup_df["prediction_method_name"] == "class1_processing"].set_index("prediction_id")["score"]
+    assert by_pid["p0"] != by_pid["p0_alt_flank"]
+
+
+def test_evaluate_selection_policy_vectorized_parity_and_scale():
+    """Regression for #827: fast vectorized _partition_decisions matches occurrence IDs and scales."""
+    import hashlib
+    import json
+    from topiary import SelectionPolicy, TopiaryResult, evaluate_selection_policy, replay_selection_policy
+
+    n_peptides = 600
+    peptides = [f"AA{i:04d}FKL" for i in range(n_peptides)]
+    alleles = ["HLA-A*02:01", "HLA-B*07:02", "HLA-C*07:01"]
+    rows = []
+    for i, pep in enumerate(peptides):
+        for a_idx, allele in enumerate(alleles):
+            rows.append(dict(
+                source_sequence_name="src",
+                peptide_offset=i,
+                peptide=pep,
+                allele=allele,
+                kind="pMHC_presentation",
+                prediction_method_name="mhcflurry",
+                percentile_rank=0.05 + ((i + a_idx) % 20) * 0.1,
+                score=0.5,
+                value=None,
+                alt_tpm=float(i % 10),
+                candidate_sample="S1",
+            ))
+    df = pd.DataFrame(rows)
+    policy = SelectionPolicy(
+        name="scale_check",
+        filter_by="column(alt_tpm) >= 1",
+        score_by="-Presentation['mhcflurry'].best_rank.clip(0.01).log10()",
+    )
+    ev = evaluate_selection_policy(TopiaryResult(df), policy)
+    assert len(ev.occurrences) == n_peptides * len(alleles)
+
+    # Verify SHA-256 occurrence_id matches canonical [partition, identity] serialization exactly.
+    first = ev.occurrences.iloc[0]
+    expected_identity = {
+        "source_sequence_name": first["source_sequence_name"],
+        "peptide_offset": int(first["peptide_offset"]),
+        "peptide": first["peptide"],
+        "allele": first["allele"],
+    }
+    expected_id = hashlib.sha256(
+        json.dumps([None, expected_identity], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+    assert first["occurrence_id"] == expected_id
+
+    # Verify replay parity on a slice.
+    small = TopiaryResult(df.iloc[:30].copy())
+    small_ev = evaluate_selection_policy(small, policy)
+    replayed = replay_selection_policy(small_ev.evidence)
+    pd.testing.assert_frame_equal(small_ev.occurrences, replayed.occurrences)
+
+
+def test_class1_rna_fixed_expression_reference_and_custom_presentation_calibration():
+    """Regression for #828: fixed RNA scaling prevents post-filter penalty on low-TPM true binders."""
+    from topiary import (
+        Class1Presentation,
+        TopiaryResult,
+        class1_rna_high_sensitivity,
+        class1_rna_precision,
+        evaluate_selection_policy,
+        presentation_contributions,
+    )
+    from topiary.class1_presentation import REFERENCE
+
+    # Model HCC1395 RING1-like low-expression strong binder (alt_tpm=0.35, pr=0.075%)
+    # alongside higher-expression weaker binders and many zero-TPM calls.
+    base_rows = [
+        ("FRPHHLLV", 0.075, 0.35, 0.70, 5.0),
+        ("WEAKHIGH1", 1.50, 25.0, 0.60, 2.0),
+        ("WEAKHIGH2", 2.00, 30.0, 0.60, 2.0),
+        ("WEAKHIGH3", 2.50, 40.0, 0.60, 2.0),
+        ("ZEROEXP1", 0.0001, 0.0, 0.50, 1.0),
+    ]
+    df = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=range(len(base_rows)),
+            peptide=[r[0] for r in base_rows],
+            allele=allele, kind=kind, prediction_method_name=method,
+            alt_tpm=[r[2] for r in base_rows],
+            score=score, value=value, percentile_rank=rank,
+        ))
+        for allele, kind, method, score, value, rank in [
+            ("HLA-A*02:01", "pMHC_presentation", "mhcflurry", 0.5, None, [r[1] for r in base_rows]),
+            ("HLA-A*02:01", "pMHC_stability", "netmhcstabpan", 0.5, [r[4] for r in base_rows], None),
+            ("", "tap_transport", "deeptap_cla", [r[3] for r in base_rows], None, None),
+        ]
+    ], ignore_index=True)
+
+    # Fixed RNA scaling avoids the cohort post-filter penalty that pushed low-TPM RING1 down.
+    fixed_ev = evaluate_selection_policy(TopiaryResult(df), class1_rna_precision())
+    cohort_ev = evaluate_selection_policy(TopiaryResult(df), class1_rna_precision(rna_reference=None))
+    fixed_scores = fixed_ev.selected.groupby("peptide", sort=False)["score"].first()
+    cohort_scores = cohort_ev.selected.groupby("peptide", sort=False)["score"].first()
+    assert fixed_scores["FRPHHLLV"] > cohort_scores["FRPHHLLV"]
+    assert fixed_scores.idxmax() == "FRPHHLLV"
+
+    # High-sensitivity preset also keeps FRPHHLLV ahead with fixed RNA scaling.
+    hs_ev = evaluate_selection_policy(TopiaryResult(df), class1_rna_high_sensitivity())
+    assert hs_ev.selected.groupby("peptide", sort=False)["score"].first().idxmax() == "FRPHHLLV"
+
+    # Class1Presentation accepts an external reference calibration without mutating REFERENCE.
+    custom_ref = {k: (m + 0.1, s) for k, (m, s) in REFERENCE.items()}
+    base_terms = presentation_contributions(0.75, 0.1, 0.4, with_flanks=True, deeptap_score=0.6, alt_tpm=3.0)
+    custom_terms = presentation_contributions(
+        0.75, 0.1, 0.4, with_flanks=True, deeptap_score=0.6, alt_tpm=3.0, calibration=custom_ref
+    )
+    assert custom_terms != base_terms
+    custom_model = Class1Presentation(**presentation_backends(), calibration=custom_ref)
+    default_model = Class1Presentation(**presentation_backends())
+    custom_res = custom_model.predict(["SLLQHLIGL"], alt_tpm=[3.0])
+    default_res = default_model.predict(["SLLQHLIGL"], alt_tpm=[3.0])
+    assert custom_res[0].presentation.score != default_res[0].presentation.score

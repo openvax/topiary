@@ -587,3 +587,81 @@ def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
     assert terminal.score.tolist() == [1.]
     clean_terminal = frame[(frame.source_sequence_name == "clean") & (frame.prediction_method_name == "pepsickle")]
     assert clean_terminal.sort_values("peptide_offset").score.iloc[-1] == 1.0
+
+
+def test_class1_processing_predictor_and_dsl_expression_agree(tmp_path):
+    """Class1Processing composite scores match class1_processing_expression() across modes and weights."""
+    from mhctools import Kind, PeptideResult, Prediction
+    from topiary import (
+        Class1Processing,
+        class1_processing_expression,
+        evaluate_scores,
+        parse,
+    )
+
+    tap, _, mf, _ = processing_models(tmp_path)
+
+    def cleavage(peptides, n_flanks, c_flanks):
+        return [
+            PeptideResult(
+                preds=(
+                    Prediction(
+                        peptide=pep,
+                        n_flank=n,
+                        c_flank=c,
+                        kind=Kind.proteasome_cleavage,
+                        score=0.85 if len(c) > 0 else 0.15,
+                        predictor_name="pepsickle",
+                    ),
+                )
+            )
+            for pep, n, c in zip(peptides, n_flanks, c_flanks, strict=True)
+        ]
+
+    pepsickle = SimpleNamespace(predict=cleavage)
+    peptides = [PRAME, "SIINFEKLA"]
+    n_flanks = ["LQCL", "QCL"]
+    c_flanks = ["L", ""]
+
+    cases = [
+        ("default", None, "default"),
+        ("default", {"mhcflurry_processing": 0.75, "deeptap": 0.25}, "custom_default"),
+        ("mechanistic", None, "mechanistic"),
+        ("mechanistic", "pepsickle=0.3,deeptap=0.7", "custom_mech"),
+    ]
+    for mode, weights, label in cases:
+        model = Class1Processing(
+            mode=mode,
+            weights=None if isinstance(weights, str) else weights,
+            mhcflurry_predictor=mf if mode == "default" else None,
+            pepsickle_predictor=pepsickle if mode == "mechanistic" else None,
+            deeptap_predictor=tap,
+        )
+        if isinstance(weights, str):
+            from topiary import parse_processing_weights
+
+            model = Class1Processing(
+                mode=mode,
+                weights=parse_processing_weights(weights),
+                pepsickle_predictor=pepsickle,
+                deeptap_predictor=tap,
+            )
+        raw = model.predict_dataframe(peptides, n_flanks=n_flanks, c_flanks=c_flanks)
+        df = raw.rename(columns={"predictor_name": "prediction_method_name"})
+        df["source_sequence_name"] = "src"
+        df["peptide_offset"] = df["peptide"].map({PRAME: 0, "SIINFEKLA": 1})
+        df["allele"] = ""
+
+        expr = class1_processing_expression(mode=mode, weights=weights)
+        parsed = parse(repr(expr))
+        direct_scores = evaluate_scores(df, expr)
+        parsed_scores = evaluate_scores(df, parsed)
+        pd.testing.assert_series_equal(direct_scores, parsed_scores)
+
+        expected = (
+            df.loc[df["prediction_method_name"] == "class1_processing"]
+            .set_index("peptide")["score"]
+        )
+        for pep in peptides:
+            got = direct_scores[df["peptide"] == pep].iloc[0]
+            assert got == pytest.approx(expected[pep]), f"mismatch for {label} on {pep}"

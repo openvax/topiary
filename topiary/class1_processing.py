@@ -14,7 +14,7 @@
 
 """Class I processing recipes adapted from MHCTools 4.41.0."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from importlib.resources import files
 import json
@@ -22,6 +22,7 @@ import math
 from numbers import Real
 from types import MappingProxyType
 from typing import Any
+import warnings
 
 from mhctools import DeepTAP, ERAMER, Kind, MHCflurry_Processing, PeptideResult, Prediction, expand_tap_precursors
 from mhctools.base_predictor import BasePredictor, _normalize_sequence_dict
@@ -50,6 +51,321 @@ _SUPPORTED_WEIGHT_COMPONENTS = frozenset((
     "deeptap",
     "pepsickle",
 ))
+
+
+class SpeciesMismatchWarning(UserWarning):
+    """Warning emitted when human-trained processing/TAP/ERAP models score non-human hosts."""
+
+
+def parse_processing_weights(spec: str | Mapping[str, float]) -> dict[str, float]:
+    """Parse ``component=weight`` pairs into normalized processing weights.
+
+    Parameters
+    ----------
+    spec : str or mapping of str to float
+        Comma-separated ``component=weight`` string (for example
+        ``"mhcflurry_processing=0.6,deeptap=0.4"`` or
+        ``"pepsickle=0.5,deeptap=0.5"``) or an explicit mapping.
+
+    Returns
+    -------
+    dict of str to float
+        Validated nonnegative weights summing to one.
+    """
+    if isinstance(spec, Mapping):
+        return processing_weights("default", spec)
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(
+            "Processing weights must be a nonempty comma-separated 'component=weight' string "
+            "(for example 'mhcflurry_processing=0.6,deeptap=0.4')."
+        )
+    parsed: dict[str, float] = {}
+    for token in spec.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid processing weight entry {item!r}; expected 'component=weight'."
+            )
+        raw_name, raw_val = item.split("=", 1)
+        name = raw_name.strip().lower()
+        if name in parsed:
+            raise ValueError(f"Duplicate processing weight component {name!r}.")
+        try:
+            value = float(raw_val.strip())
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid numeric weight for {name!r}: {raw_val.strip()!r}."
+            ) from error
+        parsed[name] = value
+    return processing_weights("default", parsed)
+
+
+def class1_processing_expression(
+    *,
+    mode: str = "default",
+    weights: Mapping[str, float] | str | None = None,
+    with_flanks: bool = True,
+    deeptap_reference: str = "deeptap_cla_max_k0_4",
+    pepsickle_reference: str = "pepsickle_human_cterm",
+    calibration: Mapping[str, Any] | None = None,
+):
+    """Build an adjustable Topiary DSL expression for fixed-scale class I processing.
+
+    Standardizes each component prediction against the fixed human GRCh38
+    reference distributions in ``class1_processing_calibration.json`` and
+    combines them with the same weighted sigmoid transform used by
+    :class:`Class1Processing` and :func:`combine_processing_scores`.
+
+    Parameters
+    ----------
+    mode : {"default", "mechanistic"}
+        Default combines ``mhcflurry_processing`` (0.6) and ``deeptap`` (0.4);
+        ``mechanistic`` combines ``pepsickle`` (0.5) and ``deeptap`` (0.5).
+    weights : mapping or str, optional
+        Optional component weight override (mapping or ``"comp=w,..."`` string).
+    with_flanks : bool, default True
+        Whether to use the flanked or unflanked ``mhcflurry_processing``
+        reference distribution.
+    deeptap_reference : str, default "deeptap_cla_max_k0_4"
+        Calibration key for ``deeptap_cla`` (for example
+        ``"deeptap_cla_max_k0_4"``, ``"deeptap_cla_mean_k3_4"``, or
+        ``"deeptap_cla_k0"``).
+    pepsickle_reference : str, default "pepsickle_human_cterm"
+        Calibration key for ``pepsickle`` (``"pepsickle_human_cterm"`` or
+        ``"pepsickle_human_nterm_cterm"``).
+    calibration : mapping, optional
+        Calibration dictionary; defaults to :func:`load_processing_calibration`.
+
+    Returns
+    -------
+    topiary.ranking.DSLNode
+        Composable, serializable DSL expression returning scores in ``(0, 1)``.
+        Uses ``mhcflurry_processing``, ``deeptap_cla``, and/or ``pepsickle``
+        component rows without running a predictor.
+    """
+    from .ranking.nodes import Processing, ProteasomeCleavage, TapTransport, peptide_view
+
+    if isinstance(weights, str):
+        resolved_weights = parse_processing_weights(weights)
+    else:
+        resolved_weights = processing_weights(mode, weights)
+    cal = load_processing_calibration() if calibration is None else calibration
+    components = cal["components"]
+    reference_keys = {
+        "mhcflurry_processing": (
+            "mhcflurry_processing_with_flanks"
+            if with_flanks
+            else "mhcflurry_processing_without_flanks"
+        ),
+        "deeptap": deeptap_reference,
+        "pepsickle": pepsickle_reference,
+    }
+    accessors = {
+        "mhcflurry_processing": peptide_view(Processing["mhcflurry_processing"].score),
+        "deeptap": peptide_view(TapTransport["deeptap_cla"].score),
+        "pepsickle": peptide_view(ProteasomeCleavage["pepsickle"].score),
+    }
+
+    z_expr = None
+    for name, weight in resolved_weights.items():
+        ref_key = reference_keys[name]
+        if ref_key not in components:
+            raise KeyError(
+                "Unknown processing calibration component %r; choose from %s"
+                % (ref_key, sorted(components))
+            )
+        stats = components[ref_key]
+        mean = float(stats["mean"])
+        std = float(stats["std"])
+        if not math.isfinite(mean) or not math.isfinite(std) or std <= 0.0:
+            raise ValueError(
+                f"Invalid calibration statistics for {ref_key!r}: mean={mean!r}, std={std!r}"
+            )
+        standardized = (accessors[name] - mean) / std
+        term = weight * standardized
+        z_expr = term if z_expr is None else (z_expr + term)
+
+    assert z_expr is not None
+    return 1.0 / (1.0 + (-(z_expr.clip(-30.0, 30.0))).exp())
+
+
+def _iter_leaf_models(models) -> Iterable[Any]:
+    """Yield configured predictor instances, unwrapping Panels and CachedPredictors."""
+    from mhctools import Panel
+    from .cached import CachedPredictor
+
+    items = [models] if not isinstance(models, (list, tuple, set)) else list(models)
+    for model in items:
+        if model is None:
+            continue
+        yield model
+        if isinstance(model, Panel):
+            for _, step in model.steps:
+                yield from _iter_leaf_models(step)
+        elif isinstance(model, CachedPredictor) and getattr(model, "fallback", None) is not None:
+            yield from _iter_leaf_models(model.fallback)
+
+
+def _normalize_host_species_names(species) -> list[str]:
+    """Return normalized non-human host species names (sorted, unique)."""
+    if species is None:
+        return []
+    raw_items = [species] if isinstance(species, str) else list(species)
+    if not raw_items:
+        return []
+    import pyensembl
+
+    non_human: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None:
+            continue
+        text = getattr(item, "latin_name", None) or getattr(item, "species_name", None) or str(item)
+        text = str(text).strip()
+        if not text:
+            continue
+        norm = pyensembl.normalize_species_name(text)
+        if norm != "homo_sapiens" and norm not in seen:
+            seen.add(norm)
+            non_human.append(norm)
+    return non_human
+
+
+def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
+    """Validate species assumptions of human-trained class I processing and presentation models.
+
+    Checks MHC alleles (via ``mhcgnomes``) and optional host species names
+    (via ``pyensembl``) against predictors whose weights or fixed reference
+    calibrations are human-specific:
+
+    - :class:`Class1Presentation` and :class:`Class1Processing` combine
+      human-trained TAP/processing models with fixed human (GRCh38 /
+      COLO829-HCC1395) reference calibrations and raise ``ValueError`` when
+      paired with non-human host alleles or species.
+    - Standalone ``DeepTAP`` (human TAP1/TAP2; mouse TAP selects against
+      basic C-termini), ``ERAMER`` (human ERAP1; mice lack ERAP2 and have
+      distinct ERAAP specificity), ``MHCflurry_Processing`` (human HLA-I
+      MS ligands), and ``Pepsickle(human_only=True)`` emit a
+      :class:`SpeciesMismatchWarning` when paired with non-human host alleles
+      or species. ``Pepsickle(human_only=False)`` (all-mammal) does not warn.
+
+    Parameters
+    ----------
+    models : predictor or iterable of predictors
+        Live predictor(s), ``mhctools.Panel``, or ``CachedPredictor``.
+    alleles : iterable of str, optional
+        Additional MHC alleles beyond those attached to *models*.
+    species : str or iterable of str, optional
+        Optional host species name(s) (for example from ``--species`` or
+        variant reference genomes). Do not pass pathogen/viral species here.
+
+    Returns
+    -------
+    list of str
+        Warning messages emitted (empty when all inputs are human or no
+        human-only model is present).
+
+    Raises
+    ------
+    ValueError
+        When ``Class1Presentation`` or ``Class1Processing`` is paired with
+        non-human host alleles or species.
+    """
+    import mhctools
+    from mhctools import Pepsickle
+    from .alleles import non_human_alleles
+    from .class1_presentation import Class1Presentation
+
+    presentation_types = tuple(
+        cls
+        for cls in (Class1Presentation, getattr(mhctools, "Class1Presentation", None))
+        if isinstance(cls, type)
+    )
+    processing_types = tuple(
+        cls
+        for cls in (Class1Processing, getattr(mhctools, "Class1Processing", None))
+        if isinstance(cls, type)
+    )
+
+    leaf_models = list(_iter_leaf_models(models))
+    collected_alleles = list(alleles or ())
+    for model in leaf_models:
+        model_alleles = getattr(model, "alleles", None)
+        if model_alleles:
+            collected_alleles.extend(model_alleles)
+
+    non_human_allele_pairs = non_human_alleles(collected_alleles)
+    non_human_host_species = _normalize_host_species_names(species)
+    if not non_human_allele_pairs and not non_human_host_species:
+        return []
+
+    target_parts: list[str] = []
+    if non_human_allele_pairs:
+        formatted = ", ".join(f"{a} ({sp})" for a, sp in non_human_allele_pairs)
+        target_parts.append(f"non-human MHC allele(s): {formatted}")
+    if non_human_host_species:
+        target_parts.append(f"non-human host species: {', '.join(non_human_host_species)}")
+    target_desc = "; ".join(target_parts)
+
+    for model in leaf_models:
+        if isinstance(model, presentation_types):
+            raise ValueError(
+                "Class1Presentation combines human-trained DeepTAP and fixed human "
+                "(COLO829/HCC1395) reference distributions; incompatible with "
+                f"{target_desc}. Use species-appropriate MHC predictors (such as "
+                "NetMHCpan or MHCflurry affinity) directly instead."
+            )
+        if isinstance(model, processing_types):
+            raise ValueError(
+                "Class1Processing combines human-trained TAP/processing models with fixed "
+                "human GRCh38 proteome calibration (class1_processing_calibration.json); "
+                f"incompatible with {target_desc}. For non-human mammals, use "
+                "pepsickle-in-vivo-all-mammal (Pepsickle(human_only=False)) or "
+                "species-appropriate MHC predictors directly."
+            )
+
+    advisories: list[str] = []
+    seen_labels: set[str] = set()
+    for model in leaf_models:
+        if isinstance(model, DeepTAP) and "DeepTAP" not in seen_labels:
+            seen_labels.add("DeepTAP")
+            advisories.append(
+                "DeepTAP is trained on human TAP1/TAP2 (non-human TAP such as mouse Tap1/Tap2 "
+                "has distinct C-terminal specificity and excludes basic C-termini)"
+            )
+        elif isinstance(model, ERAMER) and "ERAMER" not in seen_labels:
+            seen_labels.add("ERAMER")
+            advisories.append(
+                "ERAMER models human ERAP1 trimming (non-human aminopeptidases such as mouse "
+                "ERAAP differ and mice lack ERAP2)"
+            )
+        elif isinstance(model, MHCflurry_Processing) and "MHCflurry_Processing" not in seen_labels:
+            seen_labels.add("MHCflurry_Processing")
+            advisories.append(
+                "MHCflurry_Processing is trained on human HLA-I mass-spectrometry ligands"
+            )
+        elif (
+            isinstance(model, Pepsickle)
+            and getattr(model, "human_only", False)
+            and "Pepsickle(human_only=True)" not in seen_labels
+        ):
+            seen_labels.add("Pepsickle(human_only=True)")
+            advisories.append(
+                "Pepsickle(human_only=True) uses human-only cleavage weights "
+                "(use human_only=False / pepsickle-in-vivo-all-mammal for non-human mammals)"
+            )
+
+    if not advisories:
+        return []
+    message = (
+        f"Human-trained processing predictor(s) used with {target_desc}: "
+        + "; ".join(advisories)
+        + "."
+    )
+    warnings.warn(message, SpeciesMismatchWarning, stacklevel=2)
+    return [message]
 
 
 def load_processing_calibration() -> dict[str, Any]:

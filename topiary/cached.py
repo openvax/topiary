@@ -968,48 +968,62 @@ class CachedPredictor:
                     None, dependence="haplotype", allele_set=fallback_alleles) != prediction_mhc_scope(
                         None, dependence="haplotype", allele_set=alleles):
                     raise ValueError("Fallback genotype differs from the requested genotype")
-            batches: dict[tuple[str | None, str | None, str], list[tuple[str, PeptideInput | None]]] = {}
-            for peptide, n_flank, c_flank, peptide_input in missing:
-                identity = "" if peptide_input is None else str(peptide_input.inference_identity_sha256)
-                batches.setdefault((n_flank, c_flank, identity), []).append((peptide, peptide_input))
-            for (n_flank, c_flank, _identity), batch in batches.items():
-                # Use the public occurrence workflow for output validation and
-                # scope stamping, so fresh and fallback inference cannot drift.
-                from .peptide_occurrences import predict_peptide_occurrences
-                records = []
-                for index, (peptide, peptide_input) in enumerate(batch):
-                    rec: dict[str, Any] = dict(
-                        prediction_id=str(index), peptide=peptide,
-                        n_flank=n_flank, c_flank=c_flank,
-                    )
-                    if peptide_input is not None:
-                        rec["peptide_input"] = peptide_input
-                    records.append(rec)
-                fresh = predict_peptide_occurrences(records, self.fallback, use_flanks=supplied)
-                self._verify_fallback_version(fresh)
-                normalized = self._normalize(fresh)
-                conflicts = conflicting_predictions(normalized)
-                if not conflicts.empty:
-                    raise ValueError(_conflict_message("Contextual fallback", conflicts))
-                # A legacy row can answer the same query without carrying
-                # the explicit metadata emitted by fresh inference. Retain
-                # that measurement too, rather than introducing a second answer.
-                existing = {
-                    (row["peptide"], row["kind"], self._row_mhc_scope(row)[1],
-                     row.get("peptide_inference_identity", ""))
-                    for peptide, peptide_input in batch
-                    for row in contextual_rows(peptide, n_flank, c_flank, peptide_input).to_dict("records")
-                }
-                novel = normalized.loc[[
-                    (row["peptide"], row["kind"], self._row_mhc_scope(row)[1],
-                     row.get("peptide_inference_identity", "")) not in existing
-                    for row in normalized.to_dict("records")
-                ]]
-                if not novel.empty:
-                    self._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
-                    self._index, self._prefix_index = self._build_index(self._df)
-                    self._records = None
-                    self._alleles_cache = None
+            # Use the public occurrence workflow for output validation, batched
+            # execution (#826), and scope stamping, so fresh and fallback
+            # inference cannot drift.
+            from .peptide_occurrences import predict_peptide_occurrences
+
+            records = []
+            for index, (peptide, n_flank, c_flank, peptide_input) in enumerate(missing):
+                rec: dict[str, Any] = dict(
+                    prediction_id=str(index), peptide=peptide,
+                    n_flank=n_flank, c_flank=c_flank,
+                )
+                if peptide_input is not None:
+                    rec["peptide_input"] = peptide_input
+                records.append(rec)
+            fresh = predict_peptide_occurrences(records, self.fallback, use_flanks=supplied)
+            self._verify_fallback_version(fresh)
+            normalized = self._normalize(fresh)
+            conflicts = conflicting_predictions(normalized)
+            if not conflicts.empty:
+                raise ValueError(_conflict_message("Contextual fallback", conflicts))
+            # A legacy row can answer the same query without carrying
+            # the explicit metadata emitted by fresh inference. Retain
+            # that measurement too, rather than introducing a second answer.
+            def _norm_flank(val):
+                if not supplied or val is None or (pd.api.types.is_scalar(val) and pd.isna(val)):
+                    return None
+                return val
+
+            existing = {
+                (
+                    row["peptide"],
+                    _norm_flank(n_flank),
+                    _norm_flank(c_flank),
+                    row["kind"],
+                    self._row_mhc_scope(row)[1],
+                    row.get("peptide_inference_identity", ""),
+                )
+                for peptide, n_flank, c_flank, peptide_input in missing
+                for row in contextual_rows(peptide, n_flank, c_flank, peptide_input).to_dict("records")
+            }
+            novel = normalized.loc[[
+                (
+                    row["peptide"],
+                    _norm_flank(row.get("n_flank")),
+                    _norm_flank(row.get("c_flank")),
+                    row["kind"],
+                    self._row_mhc_scope(row)[1],
+                    row.get("peptide_inference_identity", ""),
+                ) not in existing
+                for row in normalized.to_dict("records")
+            ]]
+            if not novel.empty:
+                self._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
+                self._index, self._prefix_index = self._build_index(self._df)
+                self._records = None
+                self._alleles_cache = None
             output, missing = lookup()
         if missing:
             raise CachedPredictorCoverageError(

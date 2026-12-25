@@ -139,50 +139,121 @@ def _prepare_wt_comparators(frame, *, use_flanks, flank_dependent):
     return frame
 
 
-def _partition_occurrence_indices(frame, *, use_flanks, has_flanks, genotypes, has_peptide_input, model):
-    """Group occurrence row indices by sample, flank, genotype, and chemical identity."""
+def _iter_panel_leaf_steps(model):
+    """Yield leaf predictors inside a ``mhctools.Panel`` in declaration order."""
+    from mhctools import Panel
+
+    if isinstance(model, Panel):
+        if not model.steps:
+            raise ValueError("Panel must contain at least one predictor step")
+        for _, step in model.steps:
+            yield from _iter_panel_leaf_steps(step)
+    else:
+        yield model
+
+
+def _partition_occurrence_batches(
+    frame, *, use_flanks, has_flanks, genotypes, has_peptide_input, model,
+):
+    """Group occurrences into conflict-free batched inference rounds (#826).
+
+    Partitions first by batch-incompatible keys ``(sample_name,
+    candidate_sample, has_flank_flag, genotype)``, deduplicates identical
+    ``(peptide, n_flank, c_flank, alt_tpm, inference_id)`` contexts within each
+    partition, and packs distinct peptides (even with distinct flanks or
+    ``alt_tpm``) into the same batched model call. Only when the *same*
+    peptide string appears under multiple distinct contexts does it spill into
+    an additional round, preserving exact per-peptide validation and merge.
+    """
+    import mhctools
     from .class1_presentation import Class1Presentation
 
-    expression = isinstance(model, Class1Presentation) and "alt_tpm" in frame
-    partitions: dict[tuple[Any, ...], list[int]] = {}
-    for index, row in frame.iterrows():
-        flanks = (row.n_flank, row.c_flank) if use_flanks and has_flanks.iloc[index] else (None, None)
-        samples = tuple(
-            None if pd.isna(row.get(column)) else row[column]
-            for column in ("sample_name", "candidate_sample")
-        )
-        inference_id = row["peptide_inference_identity"] if has_peptide_input else ""
-        tpm = row.alt_tpm if expression and pd.notna(row.alt_tpm) else None
-        partitions.setdefault((*samples, tpm, *flanks, genotypes.iloc[index], inference_id), []).append(index)
-    return partitions
+    presentation_types = tuple(
+        cls
+        for cls in (Class1Presentation, getattr(mhctools, "Class1Presentation", None))
+        if isinstance(cls, type)
+    )
+    expression = isinstance(model, presentation_types) and "alt_tpm" in frame
+    has_sample = "sample_name" in frame
+    has_cand_sample = "candidate_sample" in frame
+
+    # outer_key -> {context_key -> [row_indices]}
+    outer_groups: dict[tuple[Any, ...], dict[tuple[Any, ...], list[int]]] = {}
+    peptides_col = frame["peptide"].tolist()
+    n_flanks_col = frame["n_flank"].tolist()
+    c_flanks_col = frame["c_flank"].tolist()
+    has_flanks_col = has_flanks.tolist()
+    genotypes_col = genotypes.tolist()
+    sample_col = frame["sample_name"].tolist() if has_sample else [None] * len(frame)
+    cand_sample_col = frame["candidate_sample"].tolist() if has_cand_sample else [None] * len(frame)
+    inf_col = frame["peptide_inference_identity"].tolist() if has_peptide_input else [""] * len(frame)
+    tpm_col = frame["alt_tpm"].tolist() if expression else [None] * len(frame)
+
+    for index in range(len(frame)):
+        flank_flag = bool(use_flanks and has_flanks_col[index])
+        nf = n_flanks_col[index] if flank_flag else None
+        cf = c_flanks_col[index] if flank_flag else None
+        s1 = None if (sample_col[index] is None or pd.isna(sample_col[index])) else sample_col[index]
+        s2 = None if (cand_sample_col[index] is None or pd.isna(cand_sample_col[index])) else cand_sample_col[index]
+        raw_tpm = tpm_col[index]
+        tpm_key = None if (not expression or raw_tpm is None or pd.isna(raw_tpm)) else float(raw_tpm)
+        outer_key = (s1, s2, flank_flag, genotypes_col[index])
+        context_key = (peptides_col[index], nf, cf, tpm_key, inf_col[index])
+        outer_groups.setdefault(outer_key, {}).setdefault(context_key, []).append(index)
+
+    batches: list[tuple[bool, str, list[int], list[int]]] = []
+    for (_s1, _s2, flank_flag, genotype), context_map in outer_groups.items():
+        # Greedy conflict-free round packing: each round contains at most one
+        # context per distinct peptide string.
+        rounds_unique: list[list[int]] = []
+        rounds_all: list[list[int]] = []
+        peptide_next_round: dict[str, int] = {}
+        for context_key, row_indices in context_map.items():
+            peptide = context_key[0]
+            round_idx = peptide_next_round.get(peptide, 0)
+            peptide_next_round[peptide] = round_idx + 1
+            if round_idx == len(rounds_unique):
+                rounds_unique.append([])
+                rounds_all.append([])
+            rounds_unique[round_idx].append(row_indices[0])
+            rounds_all[round_idx].extend(row_indices)
+        for unique_indices, all_indices in zip(rounds_unique, rounds_all, strict=True):
+            batches.append((flank_flag, genotype, unique_indices, all_indices))
+    return batches
 
 
 def _validate_partition_predictions(
-    predicted, *, peptides, model_spec: _OccurrenceModelSpec, n_flank, c_flank,
+    predicted, *, peptides, model_spec: _OccurrenceModelSpec, flank_contexts,
 ):
-    """Validate coverage, MHC scope, and flank compatibility for one predicted partition."""
+    """Validate coverage, MHC scope, and per-peptide flank compatibility for one batch."""
     support = model_spec.support
     alleles = model_spec.alleles
     if predicted.empty:
         raise ValueError(f"Model returned no prediction for {peptides}")
-    if not predicted.peptide.isin(peptides).all():
+    peptide_set = set(peptides)
+    if not predicted.peptide.isin(peptide_set).all():
         raise ValueError("Model returned a different peptide than the requested occurrences")
     if not predicted.kind.isin(support).all():
         raise ValueError("Model returned an undeclared prediction kind")
     predicted["allele"] = predicted.allele.map(
         lambda value: canonical_allele_name(value) if isinstance(value, str) and value.strip() else ""
     )
+    allele_set = set(alleles)
+    grouped = {
+        key: sub
+        for key, sub in predicted.groupby(["peptide", "kind"], sort=False)
+    }
     for peptide in peptides:
         for kind, spec in support.items():
-            rows = predicted[predicted.peptide.eq(peptide) & predicted.kind.eq(kind)]
+            rows = grouped.get((peptide, kind))
             dependence = spec["mhc_dependence"]
-            expected_alleles = set(alleles) if dependence == "single_allele" else None
-            actual = set(rows.allele)
-            if rows.empty or (expected_alleles is not None and expected_alleles != actual):
+            expected_alleles = allele_set if dependence == "single_allele" else None
+            actual = set(rows.allele) if rows is not None else set()
+            if rows is None or rows.empty or (expected_alleles is not None and expected_alleles != actual):
                 raise ValueError(f"Model returned no complete {kind} prediction for {peptide}/{','.join(alleles)}")
             if dependence == "none" and actual != {""}:
                 raise ValueError(f"Allele-free {kind} output must not name an allele")
-            if dependence == "haplotype" and not actual <= set(alleles) | {""}:
+            if dependence == "haplotype" and not actual <= allele_set | {""}:
                 raise ValueError("Haplotype output names an allele outside the configured genotype")
             # Composite and component processing share a kind, never a method.
             identity = ["allele"]
@@ -190,48 +261,63 @@ def _validate_partition_predictions(
                 identity.append("prediction_method_name")
             if rows.duplicated(identity).any() or (dependence == "haplotype" and len(rows) != 1):
                 raise ValueError(f"Conflicting or ambiguous {kind} predictions for {peptide}")
-    for column, context in (("n_flank", n_flank), ("c_flank", c_flank)):
+    for side_idx, column in enumerate(("n_flank", "c_flank")):
         if column not in predicted:
             continue
-        reported = predicted[column].dropna()
-        if context is None:
-            matches = reported.eq("")
+        reported_col = predicted[column]
+        not_null = reported_col.notna()
+        if not not_null.any():
+            continue
+        peps_nonnull = predicted.loc[not_null, "peptide"].tolist()
+        vals_nonnull = reported_col.loc[not_null].tolist()
+        if flank_contexts is None:
+            if any(val != "" for val in vals_nonnull):
+                raise ValueError("Returned flank context does not match the requested occurrence")
         elif model_spec.flank_model:
-            matches = reported.map(
-                lambda value: isinstance(value, str) and (
-                    context.endswith(value) if column == "n_flank" else context.startswith(value)
+            for pep, val in zip(peps_nonnull, vals_nonnull, strict=True):
+                expected = flank_contexts[pep][side_idx]
+                ok = isinstance(val, str) and (
+                    expected.endswith(val) if side_idx == 0 else expected.startswith(val)
                 )
-            )
-        else:
-            matches = pd.Series(True, index=reported.index)
-        if not matches.all():
-            raise ValueError("Returned flank context does not match the requested occurrence")
+                if not ok:
+                    raise ValueError("Returned flank context does not match the requested occurrence")
 
 
 def _predict_occurrence_partition(
     inputs,
     *,
+    unique_rows,
     model_spec: _OccurrenceModelSpec,
     parsed_peptide_inputs,
-    n_flank,
-    c_flank,
+    has_flank_flag: bool,
     genotype,
     frame_columns,
 ):
-    """Deduplicate peptides in one partition, invoke the model, validate, and expand back."""
+    """Invoke the model once for one conflict-free batch, validate, and expand back."""
+    import mhctools
     from mhctools import DeepTAP, ERAMER, peptide_results_dataframe
     from .protein_inputs import predict_precursor_evidence
     from .class1_presentation import Class1Presentation
 
-    unique_rows = inputs.drop_duplicates(subset=["peptide"])
+    presentation_types = tuple(
+        cls
+        for cls in (Class1Presentation, getattr(mhctools, "Class1Presentation", None))
+        if isinstance(cls, type)
+    )
+
     peptides = unique_rows.peptide.tolist()
     partition_peptide_inputs = [parsed_peptide_inputs[i] for i in unique_rows.index]
-    kwargs: dict[str, Any] = (
-        {}
-        if n_flank is None
-        else dict(n_flanks=[n_flank] * len(peptides), c_flanks=[c_flank] * len(peptides))
-    )
-    if isinstance(model_spec.model, Class1Presentation) and "alt_tpm" in inputs:
+    if has_flank_flag:
+        n_flanks = unique_rows.n_flank.tolist()
+        c_flanks = unique_rows.c_flank.tolist()
+        kwargs: dict[str, Any] = dict(n_flanks=n_flanks, c_flanks=c_flanks)
+        flank_contexts: dict[str, tuple[str, str]] | None = dict(
+            zip(peptides, zip(n_flanks, c_flanks, strict=True), strict=True)
+        )
+    else:
+        kwargs = {}
+        flank_contexts = None
+    if isinstance(model_spec.model, presentation_types) and "alt_tpm" in unique_rows:
         kwargs["alt_tpm"] = [None if pd.isna(x) else x for x in unique_rows.alt_tpm]
     predict = model_spec.contextual_predict or model_spec.model.predict_dataframe
     if any(item is not None for item in partition_peptide_inputs):
@@ -254,13 +340,12 @@ def _predict_occurrence_partition(
         predicted,
         peptides=peptides,
         model_spec=model_spec,
-        n_flank=n_flank,
-        c_flank=c_flank,
+        flank_contexts=flank_contexts,
     )
     predicted["prediction_mhc_dependence"] = predicted.kind.map(
         lambda kind: model_spec.support[kind]["mhc_dependence"]
     )
-    predicted["prediction_flanks_supplied"] = n_flank is not None
+    predicted["prediction_flanks_supplied"] = has_flank_flag
     if "allele_set" in predicted:
         reported = predicted.loc[predicted.prediction_mhc_dependence.eq("haplotype"), "allele_set"]
         if any(
@@ -362,6 +447,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         No sliding windows, additional peptide sequences or source candidates
         are created. Model errors propagate; input tables are never mutated.
     """
+    from mhctools import Panel
     from .historical import HistoricalPredictor
     if isinstance(model, HistoricalPredictor):
         raise TypeError("HistoricalPredictor is a sparse source; use lookup_occurrences or rescore_candidates")
@@ -369,6 +455,56 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         raise TypeError("use_flanks and predict_wt must be explicit booleans")
     if on_miss is not None and not callable(on_miss):
         raise TypeError("on_miss must be callable or None")
+    if isinstance(model, Panel):
+        leaf_steps = list(_iter_panel_leaf_steps(model))
+        # Validate every leaf step upfront before running any predictor (#826).
+        for step in leaf_steps:
+            if isinstance(step, HistoricalPredictor):
+                raise TypeError("HistoricalPredictor is a sparse source; use lookup_occurrences or rescore_candidates")
+            _validate_occurrence_model(step)
+        frame = pd.DataFrame(occurrences).copy().reset_index(drop=True)
+        if not frame.columns.is_unique:
+            raise ValueError("Occurrence columns must be unique")
+        if frame.empty:
+            return from_predictions([], extra_columns={column: [] for column in frame})
+        # Validate flank requirements across all leaf steps before invoking any step.
+        step_specs = [_validate_occurrence_model(step) for step in leaf_steps]
+        checked = _prepare_occurrence_context(frame)
+        has_flanks_all = (
+            checked.n_flank.map(lambda value: isinstance(value, str))
+            & checked.c_flank.map(lambda value: isinstance(value, str))
+        )
+        if use_flanks and any(spec.flank_dependent for spec in step_specs) and not has_flanks_all.all():
+            raise ValueError("Flank-dependent prediction requires both flanks; set use_flanks=False explicitly")
+        step_frames = [
+            predict_peptide_occurrences(
+                frame,
+                step,
+                use_flanks=use_flanks,
+                predict_wt=predict_wt,
+                on_miss=on_miss,
+            )
+            for step in leaf_steps
+        ]
+        non_empty = [sf for sf in step_frames if not sf.empty]
+        if not non_empty:
+            return step_frames[0]
+        combined = concat_frames(non_empty)
+        id_cols = ["prediction_id", "peptide", "peptide_offset"] + [
+            column for column in ("sample_name", "candidate_sample") if column in frame
+        ]
+        if "peptide_inference_identity" in combined and "peptide_inference_identity" in frame:
+            id_cols.append("peptide_inference_identity")
+        # Restore stable occurrence order across panel steps.
+        if all(col in frame and col in combined for col in id_cols):
+            positions = pd.MultiIndex.from_frame(frame[id_cols]).get_indexer(
+                pd.MultiIndex.from_frame(combined[id_cols])
+            )
+            if (positions >= 0).all():
+                order = np.argsort(positions, kind="stable")
+                combined = combined.iloc[order].reset_index(drop=True)
+        return combined
+
     frame = pd.DataFrame(occurrences).copy().reset_index(drop=True)
     if not frame.columns.is_unique:
         raise ValueError("Occurrence columns must be unique")
@@ -440,7 +576,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         )
         return reported if not reported.empty else predict_peptide_occurrences(frame.iloc[:0], model)
 
-    partitions = _partition_occurrence_indices(
+    batches = _partition_occurrence_batches(
         frame,
         use_flanks=use_flanks,
         has_flanks=has_flanks,
@@ -450,15 +586,15 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
     )
     expanded = [
         _predict_occurrence_partition(
-            frame.iloc[indices],
+            frame.iloc[all_indices],
+            unique_rows=frame.iloc[unique_indices],
             model_spec=model_spec,
             parsed_peptide_inputs=parsed_peptide_inputs,
-            n_flank=n_flank,
-            c_flank=c_flank,
+            has_flank_flag=has_flank_flag,
             genotype=genotype,
             frame_columns=frame.columns,
         )
-        for (*_, n_flank, c_flank, genotype, _inference_id), indices in partitions.items()
+        for has_flank_flag, genotype, unique_indices, all_indices in batches
     ]
     return _assemble_occurrence_output(
         expanded,
