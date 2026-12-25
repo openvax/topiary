@@ -501,6 +501,7 @@ def class1_dna_only(
     anchor="mhcflurry_presentation",
     processing_mode=None,
     processing_weights=None,
+    mhcflurry_method=None,
 ):
     """Rank class I candidates without RNA measurements.
 
@@ -516,11 +517,17 @@ def class1_dna_only(
         the combined processing term inline in the DSL from standalone
         component rows via :func:`~topiary.class1_processing_expression`
         instead of reading a pre-computed ``class1_processing`` row.
-        ``"default"`` combines ``mhcflurry_processing`` + ``deeptap_cla``;
+        ``"default"`` combines MHCflurry ``antigen_processing`` (either full
+        ``MHCflurry`` or standalone ``MHCflurry_Processing``) + ``deeptap_cla``;
         ``"mechanistic"`` combines ``pepsickle`` + ``deeptap_cla``.
     processing_weights : mapping or str, optional
         Optional component weights passed to
         :func:`~topiary.class1_processing_expression` for unflanked anchors.
+    mhcflurry_method : str, optional
+        Optional method selector forwarded to
+        :func:`~topiary.class1_processing_expression` (defaults to
+        ``"mhcflurry"``, matching both full ``MHCflurry`` and standalone
+        ``MHCflurry_Processing``).
 
     Returns
     -------
@@ -535,23 +542,32 @@ def class1_dna_only(
     alleles emits :class:`~topiary.SpeciesMismatchWarning`.
     """
     if anchor == "mhcflurry_presentation":
-        if processing_mode is not None or processing_weights is not None:
+        if (
+            processing_mode is not None
+            or processing_weights is not None
+            or mhcflurry_method is not None
+        ):
             raise ValueError(
-                "processing_mode and processing_weights only apply to unflanked anchors "
-                "('netmhcpan_el' or 'mhcflurry_ba'); flanked MHCflurry presentation "
-                "already models processing."
+                "processing_mode, processing_weights, and mhcflurry_method only apply "
+                "to unflanked anchors ('netmhcpan_el' or 'mhcflurry_ba'); flanked "
+                "MHCflurry presentation already models processing."
             )
         score = f"0.80 * {_PRESENTATION} + 0.10 * {_TAP}.zscore() + 0.10 * {_STABILITY}"
     else:
         anchors = {"netmhcpan_el": "Presentation['netmhcpan']", "mhcflurry_ba": "Affinity['mhcflurry']"}
         if anchor not in anchors:
             raise ValueError("Expected mhcflurry_presentation, netmhcpan_el or mhcflurry_ba")
-        if processing_mode is not None or processing_weights is not None:
+        if (
+            processing_mode is not None
+            or processing_weights is not None
+            or mhcflurry_method is not None
+        ):
             from .class1_processing import class1_processing_expression
 
             proc_expr = class1_processing_expression(
                 mode=processing_mode or "default",
                 weights=processing_weights,
+                mhcflurry_method=mhcflurry_method or "mhcflurry",
             )
             processing_term = f"({proc_expr!r}).zscore()"
         else:
@@ -633,6 +649,7 @@ _HUMAN_ONLY_POLICY_METHODS = frozenset({
 
 def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
     """Return sorted human-trained prediction method names referenced by *policy*."""
+    from .ranking.kinds import kind_value
     from .ranking.parser import parse
 
     expanded = policy.expanded
@@ -645,10 +662,12 @@ def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
 
     found: set[str] = set()
     if policy.default_methods:
-        for method in policy.default_methods.values():
+        for kind_key, method in policy.default_methods.items():
             norm = str(method).strip().lower()
             if norm in _HUMAN_ONLY_POLICY_METHODS:
                 found.add(norm)
+            elif norm == "mhcflurry" and kind_value(kind_key) == "antigen_processing":
+                found.add("mhcflurry_processing")
 
     def _walk(node):
         method = getattr(node, "method", None)
@@ -656,6 +675,12 @@ def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
             norm = method.strip().lower()
             if norm in _HUMAN_ONLY_POLICY_METHODS:
                 found.add(norm)
+            elif (
+                norm == "mhcflurry"
+                and getattr(node, "kind", None) is not None
+                and kind_value(node.kind) == "antigen_processing"
+            ):
+                found.add("mhcflurry_processing")
         for child in node.child_nodes():
             _walk(child)
 

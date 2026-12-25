@@ -42,10 +42,15 @@ extensions of zero through four residues. With `mode="mechanistic"`, human
 [pepsickle](https://pubmed.ncbi.nlm.nih.gov/34478497/) C-terminal cleavage
 and DeepTAP each receive 0.50. Pair these with an unflanked anchor.
 
-If component predictions (`mhcflurry_processing`, `deeptap_cla`, `pepsickle`)
-are already present in a table, `class1_processing_expression()` builds the
-same fixed-scale GRCh38-standardized combination directly as a composable
-Topiary DSL expression without rerunning predictors:
+If component predictions (`mhcflurry` or `mhcflurry_processing`,
+`deeptap_cla`, `pepsickle`) are already present in a table,
+`class1_processing_expression()` builds the same fixed-scale
+GRCh38-standardized combination directly as a composable Topiary DSL
+expression without rerunning predictors. By default `mhcflurry_method="mhcflurry"`
+matches both full `MHCflurry` output (`prediction_method_name="mhcflurry"`)
+and standalone `MHCflurry_Processing` (`"mhcflurry_processing"`) without
+matching `"class1_processing"`; pass `mhcflurry_method="mhcflurry_processing"`
+to pick standalone rows explicitly when both are present:
 
 ```python
 from topiary import apply_sort, class1_processing_expression

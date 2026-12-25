@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.35.1
+
+- Allow `class1_processing_expression()` and `class1_dna_only(..., processing_mode="default")` (including `class1_dna_only:mhcflurry_ba:default` and `class1_dna_only:netmhcpan_el:default`) to match `antigen_processing` rows emitted by both full `MHCflurry` (`prediction_method_name="mhcflurry"`) and standalone `MHCflurry_Processing` (`prediction_method_name="mhcflurry_processing"`), with optional `mhcflurry_method` override (#831).
+
 ## 6.35.0
 
 - Support `--output-effects-json` / `fragments_from_variants(..., output_effects_json=...)` on both DNA-only and `--bam` RNA runs via Isovar 2.31+'s single-pass `output_varcode_effects` and `DNAAnnotationOptions`, preserving non-actionable structural variants (such as `<CPX>`), zero-ALT loci, retained failures, and DNA/RNA `catalog_comparison` provenance while reusing retained Varcode effects during reference fallback without running Varcode twice (#806).
