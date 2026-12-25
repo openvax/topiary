@@ -231,6 +231,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
     from mhctools.base_predictor import BasePredictor
     from .cached import CachedPredictor
     from .class1_processing import Class1Processing
+    from .mouse_class1_processing import MouseClass1Processing
     from .peptide_occurrences import predict_peptide_occurrences
     from .predictor import from_predictions
     from .protein_predictions import _protein_windows, validate_protein_predictions
@@ -244,7 +245,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
         return from_predictions([])
     if isinstance(model, CachedPredictor):
         return model.predict_proteins_dataframe(named_sequences, windows=windows)
-    if isinstance(model, Class1Processing) and model.protein_cleavage_model is not None:
+    if isinstance(model, (Class1Processing, MouseClass1Processing)) and model.protein_cleavage_model is not None:
         from mhctools import peptide_results_dataframe
         rows = model.predict_cleavage_windows(named_sequences, windows)
         return validate_protein_predictions(

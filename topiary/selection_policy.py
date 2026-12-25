@@ -588,6 +588,193 @@ def class1_dna_only(
     return SelectionPolicy(name="class1_dna_only", score_by=score)
 
 
+_MOUSE_TAP = "peptide_view(tap_transport['tap_smm_mouse'].score)"
+_MOUSE_ANCHORS = {
+    "netmhcpan_el": "Presentation['netmhcpan']",
+    "netmhcpan_ba": "Affinity['netmhcpan']",
+    "mhcflurry_ba": "Affinity['mhcflurry']",
+}
+
+
+def _mouse_anchor_term(anchor: str) -> str:
+    if anchor not in _MOUSE_ANCHORS:
+        raise ValueError(
+            "Expected mouse anchor in ('netmhcpan_el', 'netmhcpan_ba', 'mhcflurry_ba'); "
+            f"got {anchor!r}"
+        )
+    return f"(-{_MOUSE_ANCHORS[anchor]}.best_rank.clip({_RANK_FLOOR}).log10()).zscore()"
+
+
+def _mouse_processing_term(
+    *,
+    inline_processing: bool = False,
+    processing_weights=None,
+    proteasome_state=None,
+) -> str:
+    if not isinstance(inline_processing, bool):
+        raise TypeError("inline_processing must be a boolean")
+    if inline_processing or processing_weights is not None or proteasome_state is not None:
+        from .mouse_class1_processing import mouse_class1_processing_expression
+
+        proc_expr = mouse_class1_processing_expression(
+            weights=processing_weights,
+            proteasome_state=proteasome_state,
+        )
+        return f"({proc_expr!r}).zscore()"
+    return "peptide_view(Processing['mouse_class1_processing'].score).zscore()"
+
+
+def mouse_class1_dna_only(
+    *,
+    anchor: str = "netmhcpan_el",
+    inline_processing: bool = False,
+    processing_weights=None,
+    proteasome_state=None,
+):
+    """Rank murine (H2) class I candidates without RNA measurements.
+
+    Uses a mouse-compatible MHC binding or eluted-ligand anchor (default
+    ``netmhcpan_el``, or ``netmhcpan_ba`` / ``mhcflurry_ba``) paired with
+    GRCm39-calibrated murine processing (``MouseClass1Processing``, combining
+    all-mammal ``Pepsickle`` cleavage and Burgevin 2008 ``MouseTAPSMM``).
+
+    Parameters
+    ----------
+    anchor : {"netmhcpan_el", "netmhcpan_ba", "mhcflurry_ba"}, default "netmhcpan_el"
+        Murine MHC rank anchor.
+    inline_processing : bool, default False
+        When ``True``, evaluate :func:`~topiary.mouse_class1_processing_expression`
+        inline from standalone ``pepsickle`` and ``tap_smm_mouse`` rows instead
+        of reading a pre-computed ``mouse_class1_processing`` row.
+    processing_weights : mapping or str, optional
+        Optional component weight override forwarded to
+        :func:`~topiary.mouse_class1_processing_expression` (implies inline
+        evaluation).
+    proteasome_state : ProteasomeState, float, or str, optional
+        Optional sample proteasome conditioning forwarded to
+        :func:`~topiary.mouse_class1_processing_expression` (implies inline
+        evaluation with all-mammal constitutive/immunoproteasome cleavage).
+
+    Returns
+    -------
+    SelectionPolicy
+        Weight standardized negative log rank by 0.80 and murine combined
+        processing by 0.20.
+    """
+    anchor_term = _mouse_anchor_term(anchor)
+    processing_term = _mouse_processing_term(
+        inline_processing=inline_processing,
+        processing_weights=processing_weights,
+        proteasome_state=proteasome_state,
+    )
+    return SelectionPolicy(
+        name="mouse_class1_dna_only",
+        score_by=f"0.80 * {anchor_term} + 0.20 * {processing_term}",
+    )
+
+
+def mouse_class1_rna_precision(
+    *,
+    anchor: str = "netmhcpan_el",
+    inline_processing: bool = False,
+    processing_weights=None,
+    proteasome_state=None,
+    rna_reference: tuple[float, float] | None = DEFAULT_RNA_EXPRESSION_REFERENCE,
+):
+    """Rank expressed murine (H2) class I candidates with RNA and murine processing.
+
+    Parameters
+    ----------
+    anchor : {"netmhcpan_el", "netmhcpan_ba", "mhcflurry_ba"}, default "netmhcpan_el"
+        Murine MHC rank anchor.
+    inline_processing : bool, default False
+        Evaluate :func:`~topiary.mouse_class1_processing_expression` inline
+        from standalone component rows instead of ``mouse_class1_processing``.
+    processing_weights : mapping or str, optional
+        Optional murine processing weight override.
+    proteasome_state : ProteasomeState, float, or str, optional
+        Optional sample proteasome conditioning.
+    rna_reference : (float, float) or None, optional
+        Fixed ``(mean, std)`` for ``log2(1 + alt_tpm)`` standardization
+        (default :data:`DEFAULT_RNA_EXPRESSION_REFERENCE`). Pass ``None`` for
+        cohort ``.zscore()``.
+
+    Returns
+    -------
+    SelectionPolicy
+        Require ``alt_tpm >= 0.25`` and rank by 0.55 anchor rank, 0.35
+        expression, and 0.10 murine combined processing.
+    """
+    anchor_term = _mouse_anchor_term(anchor)
+    expression = _rna_expression_term(rna_reference)
+    processing_term = _mouse_processing_term(
+        inline_processing=inline_processing,
+        processing_weights=processing_weights,
+        proteasome_state=proteasome_state,
+    )
+    return SelectionPolicy(
+        name="mouse_class1_rna_precision",
+        filter_by=_RNA_GATE,
+        score_by=f"0.55 * {anchor_term} + 0.35 * {expression} + 0.10 * {processing_term}",
+    )
+
+
+def mouse_class1_rna_high_sensitivity(
+    *,
+    anchor: str = "netmhcpan_el",
+    tap_gate: bool = False,
+    tap_gate_quantile: float = 0.25,
+    rna_reference: tuple[float, float] | None = DEFAULT_RNA_EXPRESSION_REFERENCE,
+):
+    """Screen expressed murine (H2) class I candidates with an optional MouseTAPSMM gate.
+
+    Parameters
+    ----------
+    anchor : {"netmhcpan_el", "netmhcpan_ba", "mhcflurry_ba"}, default "netmhcpan_el"
+        Murine MHC rank anchor.
+    tap_gate : bool, default False
+        When ``True``, also require ``tap_smm_mouse`` at or above
+        *tap_gate_quantile* among RNA-eligible groups (ties pass).
+    tap_gate_quantile : float, default 0.25
+        Quantile cutoff in ``(0, 1)`` used when ``tap_gate=True``.
+    rna_reference : (float, float) or None, optional
+        Fixed ``(mean, std)`` for ``log2(1 + alt_tpm)`` standardization.
+
+    Returns
+    -------
+    SelectionPolicy
+        Require ``alt_tpm >= 0.25`` (and optional murine TAP quantile gate),
+        then rank by 0.65 anchor rank and 0.35 expression.
+    """
+    if not isinstance(tap_gate, bool):
+        raise TypeError("tap_gate must be a boolean")
+    if (
+        isinstance(tap_gate_quantile, bool)
+        or not isinstance(tap_gate_quantile, (int, float))
+        or not math.isfinite(tap_gate_quantile)
+        or not 0.0 < float(tap_gate_quantile) < 1.0
+    ):
+        raise ValueError(
+            f"tap_gate_quantile must be a finite float in (0, 1); got {tap_gate_quantile!r}"
+        )
+    quantile = float(tap_gate_quantile)
+    if not tap_gate and quantile != 0.25:
+        raise ValueError("tap_gate_quantile requires tap_gate=True")
+    anchor_term = _mouse_anchor_term(anchor)
+    expression = _rna_expression_term(rna_reference)
+    gate = _RNA_GATE
+    if tap_gate:
+        gate = (
+            f"({_RNA_GATE}) & "
+            f"({_MOUSE_TAP} >= {_MOUSE_TAP}.population_quantile({quantile!r}, {_RNA_GATE}))"
+        )
+    return SelectionPolicy(
+        name="mouse_class1_rna_high_sensitivity",
+        filter_by=gate,
+        score_by=f"0.65 * {anchor_term} + 0.35 * {expression}",
+    )
+
+
 #: Built-in named selection policies accepted by :func:`load_selection_policy` and ``--selection-policy``.
 BUILTIN_SELECTION_POLICIES: Mapping[str, Any] = MappingProxyType({
     "class1_rna_precision": class1_rna_precision,
@@ -610,6 +797,27 @@ BUILTIN_SELECTION_POLICIES: Mapping[str, Any] = MappingProxyType({
     ),
     "class1_dna_only:mhcflurry_ba:mechanistic": lambda: class1_dna_only(
         anchor="mhcflurry_ba", processing_mode="mechanistic"
+    ),
+    "mouse_class1_dna_only": mouse_class1_dna_only,
+    "mouse_class1_dna_only:netmhcpan_el:inline": lambda: mouse_class1_dna_only(
+        anchor="netmhcpan_el", inline_processing=True
+    ),
+    "mouse_class1_dna_only:mhcflurry_ba": lambda: mouse_class1_dna_only(
+        anchor="mhcflurry_ba"
+    ),
+    "mouse_class1_dna_only:mhcflurry_ba:inline": lambda: mouse_class1_dna_only(
+        anchor="mhcflurry_ba", inline_processing=True
+    ),
+    "mouse_class1_rna_precision": mouse_class1_rna_precision,
+    "mouse_class1_rna_precision:mhcflurry_ba": lambda: mouse_class1_rna_precision(
+        anchor="mhcflurry_ba"
+    ),
+    "mouse_class1_rna_high_sensitivity": mouse_class1_rna_high_sensitivity,
+    "mouse_class1_rna_high_sensitivity:tap_gate": lambda: mouse_class1_rna_high_sensitivity(
+        tap_gate=True
+    ),
+    "mouse_class1_rna_high_sensitivity:tap_gate_30": lambda: mouse_class1_rna_high_sensitivity(
+        tap_gate=True, tap_gate_quantile=0.30
     ),
 })
 
@@ -663,6 +871,7 @@ _HUMAN_ONLY_POLICY_METHODS = frozenset({
 
 _MOUSE_ONLY_POLICY_METHODS = frozenset({
     "tap_smm_mouse",
+    "mouse_class1_processing",
 })
 
 _SPECIES_ONLY_POLICY_METHODS = (

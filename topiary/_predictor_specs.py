@@ -105,9 +105,12 @@ def _resolve_model_name(name):
     model_lookup = _build_model_lookup()
 
     key = name.lower().replace("-", "").replace("_", "").replace(" ", "")
-    if key in {"class1processing", "class1presentation"}:
+    if key in {"class1processing", "class1presentation", "mouseclass1processing"}:
         from .class1_processing import Class1Processing
         from .class1_presentation import Class1Presentation
+        from .mouse_class1_processing import MouseClass1Processing
+        if key == "mouseclass1processing":
+            return MouseClass1Processing
         return Class1Processing if key == "class1processing" else Class1Presentation
     factory = model_lookup.get(key)
     if factory is None:

@@ -73,7 +73,7 @@ include = ["topiary", "topiary.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-topiary = ["py.typed", "class1_processing_calibration.json"]
+topiary = ["py.typed", "class1_processing_calibration.json", "mouse_class1_processing_calibration.json"]
 
 [project.urls]
 "Homepage" = "https://github.com/openvax/topiary"

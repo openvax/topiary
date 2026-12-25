@@ -8284,3 +8284,63 @@ def test_tapsmm_species_validation_across_predictors_panels_cli_and_policies(tmp
     with pytest.warns(SpeciesMismatchWarning, match="tap_smm_human.*Mus musculus"):
         evaluate_selection_policy(TopiaryResult(mouse_table), human_tap_policy)
     assert not evaluate_selection_policy(TopiaryResult(mouse_table), mouse_tap_policy).selected.empty
+
+
+def test_mouse_class1_processing_and_policy_cli_workflow(tmp_path):
+    """End-to-end murine Class I processing + APM conditioning + SelectionPolicy CLI workflow."""
+    from topiary import MouseClass1Processing, PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args, predictors_from_args
+
+    fasta = tmp_path / "mouse.fa"
+    fasta.write_text(">ova\nSGLEQLESSIINFEKLTEWTSSNV\n", encoding="utf-8")
+    apm_file = tmp_path / "mouse_tpm.tsv"
+    pd.DataFrame({
+        "gene_symbol": ["Psmb5", "Psmb6", "Psmb7", "Psmb8", "Psmb9", "Psmb10"],
+        "tpm": [20.0, 20.0, 20.0, 180.0, 180.0, 180.0],
+    }).to_csv(apm_file, sep="\t", index=False)
+
+    parser = create_arg_parser()
+
+    # 1. End-to-end CLI run with mouse-class1-processing + mouse --apm-expression.
+    args = parser.parse_args([
+        "--fasta", str(fasta),
+        "--predictor", "mouse-class1-processing",
+        "--mhc-peptide-lengths", "8",
+        "--species", "mouse",
+        "--class1-processing-weights", "pepsickle=0.4,tap_smm_mouse=0.6",
+        "--apm-expression", str(apm_file),
+        "--apm-expression-source", "cell_type_specific",
+    ])
+    model, = predictors_from_args(args)
+    assert isinstance(model, MouseClass1Processing)
+    assert model.weights == pytest.approx({"pepsickle": 0.4, "tap_smm_mouse": 0.6})
+    assert model.proteasome_state is not None
+    assert model.proteasome_state.immunoproteasome_weight == pytest.approx(0.9)
+
+    df = predict_epitopes_from_args(args)
+    assert not df.empty
+    assert {
+        "mouse_class1_processing",
+        "tap_smm_mouse",
+        PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD,
+    } <= set(df["prediction_method_name"])
+
+    # 2. Reject human alleles, human host species, and human-only flags cleanly.
+    with pytest.raises(ValueError, match="mouse-class1-processing.*Homo sapiens"):
+        predict_epitopes_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "mouse-class1-processing",
+            "--mhc-alleles", "HLA-A*02:01",
+        ]))
+    with pytest.raises(ValueError, match="MouseClass1Processing.*Homo sapiens"):
+        predict_epitopes_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "mouse-class1-processing",
+            "--species", "human",
+        ]))
+    with pytest.raises(ValueError, match="require --predictor class1-processing"):
+        predictors_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "mouse-class1-processing",
+            "--class1-include-eramer",
+        ]))

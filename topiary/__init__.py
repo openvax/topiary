@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.38.0"
+__version__ = "6.39.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -71,6 +71,16 @@ if TYPE_CHECKING:
         combine_processing_scores as combine_processing_scores,
         processing_weights as processing_weights,
     )
+    from .mouse_class1_processing import (
+        DEFAULT_MOUSE_CLASS1_PROCESSING_WEIGHTS as DEFAULT_MOUSE_CLASS1_PROCESSING_WEIGHTS,
+        MouseClass1Processing as MouseClass1Processing,
+        PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD as PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD,
+        PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD as PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD,
+        PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD as PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD,
+        load_mouse_processing_calibration as load_mouse_processing_calibration,
+        mouse_class1_processing_expression as mouse_class1_processing_expression,
+        mouse_processing_weights as mouse_processing_weights,
+    )
     from .apm_conditioning import (
         APM_EXPRESSION_SOURCES as APM_EXPRESSION_SOURCES,
         APM_HUMAN_ENSEMBL_IDS as APM_HUMAN_ENSEMBL_IDS,
@@ -104,6 +114,9 @@ if TYPE_CHECKING:
         class1_rna_precision as class1_rna_precision,
         class1_dna_only as class1_dna_only,
         class1_rna_high_sensitivity as class1_rna_high_sensitivity,
+        mouse_class1_dna_only as mouse_class1_dna_only,
+        mouse_class1_rna_precision as mouse_class1_rna_precision,
+        mouse_class1_rna_high_sensitivity as mouse_class1_rna_high_sensitivity,
         SelectionPolicy as SelectionPolicy,
         load_selection_policy as load_selection_policy,
         resolve_selection_policy as resolve_selection_policy,
@@ -558,6 +571,9 @@ LAZY_EXPORTS = {
     'class1_rna_precision': ('.selection_policy', 'class1_rna_precision'),
     'class1_dna_only': ('.selection_policy', 'class1_dna_only'),
     'class1_rna_high_sensitivity': ('.selection_policy', 'class1_rna_high_sensitivity'),
+    'mouse_class1_dna_only': ('.selection_policy', 'mouse_class1_dna_only'),
+    'mouse_class1_rna_precision': ('.selection_policy', 'mouse_class1_rna_precision'),
+    'mouse_class1_rna_high_sensitivity': ('.selection_policy', 'mouse_class1_rna_high_sensitivity'),
     'Class1PrecursorEvidence': ('.class1_processing', 'Class1PrecursorEvidence'),
     'Class1Processing': ('.class1_processing', 'Class1Processing'),
     'SpeciesMismatchWarning': ('.class1_processing', 'SpeciesMismatchWarning'),
@@ -570,6 +586,14 @@ LAZY_EXPORTS = {
     'processing_score_from_z': ('.class1_processing', 'processing_score_from_z'),
     'combine_processing_scores': ('.class1_processing', 'combine_processing_scores'),
     'processing_weights': ('.class1_processing', 'processing_weights'),
+    'DEFAULT_MOUSE_CLASS1_PROCESSING_WEIGHTS': ('.mouse_class1_processing', 'DEFAULT_MOUSE_CLASS1_PROCESSING_WEIGHTS'),
+    'MouseClass1Processing': ('.mouse_class1_processing', 'MouseClass1Processing'),
+    'PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD': ('.mouse_class1_processing', 'PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD'),
+    'PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD': ('.mouse_class1_processing', 'PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD'),
+    'PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD': ('.mouse_class1_processing', 'PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD'),
+    'load_mouse_processing_calibration': ('.mouse_class1_processing', 'load_mouse_processing_calibration'),
+    'mouse_class1_processing_expression': ('.mouse_class1_processing', 'mouse_class1_processing_expression'),
+    'mouse_processing_weights': ('.mouse_class1_processing', 'mouse_processing_weights'),
     'APM_EXPRESSION_SOURCES': ('.apm_conditioning', 'APM_EXPRESSION_SOURCES'),
     'APM_HUMAN_ENSEMBL_IDS': ('.apm_conditioning', 'APM_HUMAN_ENSEMBL_IDS'),
     'CONSTITUTIVE_PROTEASOME_GENES': ('.apm_conditioning', 'CONSTITUTIVE_PROTEASOME_GENES'),

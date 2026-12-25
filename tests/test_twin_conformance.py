@@ -822,9 +822,9 @@ def test_proteasome_blended_processing_predictor_and_dsl_expression_agree():
 
 
 def test_tapsmm_species_doors_agree():
-    """check_predictor_species, TopiaryPredictor, Panel, and CLI agree on every TAPSMM species pair (#835)."""
+    """check_predictor_species, TopiaryPredictor, Panel, and CLI agree on every TAPSMM / MouseClass1Processing pair (#835)."""
     from mhctools import HumanTAPSMM, MouseTAPSMM, Panel, RandomBindingPredictor
-    from topiary import TopiaryPredictor, check_predictor_species
+    from topiary import MouseClass1Processing, TopiaryPredictor, check_predictor_species
     from topiary.cli.args import _validate_predictor_alleles, create_arg_parser
 
     parser = create_arg_parser()
@@ -835,19 +835,22 @@ def test_tapsmm_species_doors_agree():
         ("tap-smm-mouse", MouseTAPSMM, "H2-Kb", False),
         ("tap-smm-mouse", MouseTAPSMM, "HLA-A*02:01", True),
         ("tap-smm-mouse", MouseTAPSMM, "DLA-88*508:01", True),
+        ("mouse-class1-processing", MouseClass1Processing, "H2-Kb", False),
+        ("mouse-class1-processing", MouseClass1Processing, "HLA-A*02:01", True),
+        ("mouse-class1-processing", MouseClass1Processing, "DLA-88*508:01", True),
     ]
     for cli_name, cls, allele, should_fail in cases:
-        tap = cls()
+        model = cls()
         binding = RandomBindingPredictor(alleles=[allele], default_peptide_lengths=[9])
-        panel = Panel([("binding", binding), ("tap", tap)])
+        panel = Panel([("binding", binding), ("proc", model)])
         args = parser.parse_args(["--predictor", cli_name, "--mhc-alleles", allele])
 
         doors = [
-            ("check_predictor_species(list)", lambda: check_predictor_species([binding, tap])),
-            ("check_predictor_species(alleles)", lambda: check_predictor_species(tap, alleles=[allele])),
+            ("check_predictor_species(list)", lambda: check_predictor_species([binding, model])),
+            ("check_predictor_species(alleles)", lambda: check_predictor_species(model, alleles=[allele])),
             ("check_predictor_species(Panel)", lambda: check_predictor_species(panel)),
-            ("TopiaryPredictor(list)", lambda: TopiaryPredictor(models=[binding, tap])),
-            ("TopiaryPredictor(alleles)", lambda: TopiaryPredictor(models=[tap], alleles=[allele])),
+            ("TopiaryPredictor(list)", lambda: TopiaryPredictor(models=[binding, model])),
+            ("TopiaryPredictor(alleles)", lambda: TopiaryPredictor(models=[model], alleles=[allele])),
             ("CLI _validate_predictor_alleles", lambda: _validate_predictor_alleles(args)),
         ]
         for label, fn in doors:
@@ -856,3 +859,49 @@ def test_tapsmm_species_doors_agree():
                     fn()
             else:
                 fn()
+
+
+def test_mouse_class1_processing_predictor_and_dsl_expression_agree():
+    """MouseClass1Processing and mouse_class1_processing_expression() agree across unconditioned, weighted, and blended modes."""
+    from topiary import (
+        MouseClass1Processing,
+        evaluate_scores,
+        infer_proteasome_state,
+        mouse_class1_processing_expression,
+        parse,
+    )
+
+    peptides = ["SIINFEKL", "SIINFEKK", "VDWENVSPEL"]
+    n_flanks = ["SGLEQLES", "SGLEQLES", "PSKPSFQEF"]
+    c_flanks = ["TEWTSSNV", "TEWTSSNV", "NSTDQPFL"]
+
+    cases = [
+        (None, None, "default"),
+        ("pepsickle=0.3,tap_smm_mouse=0.7", None, "weighted"),
+        (None, 0.0, "lambda=0.0"),
+        (None, 0.35, "lambda=0.35"),
+        (None, 0.75, "lambda=0.75"),
+        (None, 1.0, "lambda=1.0"),
+    ]
+    for weights, lam, label in cases:
+        state = None if lam is None else infer_proteasome_state(immunoproteasome_weight=lam, species="mouse")
+        model = MouseClass1Processing(weights=weights, proteasome_state=state)
+        raw = model.predict_dataframe(peptides, n_flanks=n_flanks, c_flanks=c_flanks)
+        df = raw.rename(columns={"predictor_name": "prediction_method_name"})
+        df["source_sequence_name"] = "src"
+        df["peptide_offset"] = df["peptide"].map({p: i for i, p in enumerate(peptides)})
+        df["allele"] = ""
+
+        expr = mouse_class1_processing_expression(weights=weights, proteasome_state=state)
+        parsed = parse(repr(expr))
+        direct_scores = evaluate_scores(df, expr)
+        parsed_scores = evaluate_scores(df, parsed)
+        pd.testing.assert_series_equal(direct_scores, parsed_scores)
+
+        expected = (
+            df.loc[df["prediction_method_name"] == "mouse_class1_processing"]
+            .set_index("peptide")["score"]
+        )
+        for pep in peptides:
+            got = direct_scores[df["peptide"] == pep].iloc[0]
+            assert got == pytest.approx(expected[pep]), f"mismatch for {label} on {pep}"
