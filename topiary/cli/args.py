@@ -469,6 +469,47 @@ def _add_class1_processing_args(arg_parser):
         default=False,
         help="Also report human Pepsickle cleavage evidence alongside --predictor class1-processing.",
     )
+    group.add_argument(
+        "--proteasome-regime",
+        choices=["constitutive", "mixed", "immunoproteasome"],
+        default=None,
+        help=(
+            "Named constitutive vs. immunoproteasome cleavage blend regime for "
+            "--predictor class1-processing with Pepsickle active (constitutive=0.0, "
+            "mixed=0.5, immunoproteasome=1.0)."
+        ),
+    )
+    group.add_argument(
+        "--immunoproteasome-weight",
+        type=float,
+        default=None,
+        metavar="LAMBDA",
+        help=(
+            "Explicit immunoproteasome blend weight lambda in [0, 1] for "
+            "--predictor class1-processing with Pepsickle active (0=constitutive, "
+            "1=immunoproteasome)."
+        ),
+    )
+    group.add_argument(
+        "--apm-expression",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Gene expression TPM table (Salmon/Kallisto/TSV/CSV) used to infer "
+            "sample proteasome state (PSMB8/9/10 vs PSMB5/6/7) for "
+            "--predictor class1-processing with Pepsickle active."
+        ),
+    )
+    group.add_argument(
+        "--apm-expression-source",
+        choices=["bulk_tumor", "deconvolved_tumor", "cell_type_specific"],
+        default=None,
+        help=(
+            "Provenance of --apm-expression (default 'bulk_tumor'; pass "
+            "'deconvolved_tumor' or 'cell_type_specific' when immune admixture "
+            "has already been separated)."
+        ),
+    )
     return group
 
 
@@ -1175,6 +1216,28 @@ def _class1_processing_kwargs_from_args(args, names):
     weights_spec = getattr(args, "class1_processing_weights", None)
     include_eramer = bool(getattr(args, "class1_include_eramer", False))
     include_pepsickle = bool(getattr(args, "class1_include_pepsickle", False))
+    proteasome_regime = getattr(args, "proteasome_regime", None)
+    immuno_weight = getattr(args, "immunoproteasome_weight", None)
+    apm_expression = getattr(args, "apm_expression", None)
+    apm_source = getattr(args, "apm_expression_source", None)
+
+    if apm_source is not None and apm_expression is None:
+        raise ValueError("--apm-expression-source requires --apm-expression.")
+
+    proteasome_flags = [
+        flag
+        for flag, present in (
+            ("--proteasome-regime", proteasome_regime is not None),
+            ("--immunoproteasome-weight", immuno_weight is not None),
+            ("--apm-expression", apm_expression is not None),
+        )
+        if present
+    ]
+    if len(proteasome_flags) > 1:
+        raise ValueError(
+            f"Specify at most one proteasome conditioning source; got {', '.join(proteasome_flags)}."
+        )
+
     used = [
         flag
         for flag, present in (
@@ -1182,6 +1245,9 @@ def _class1_processing_kwargs_from_args(args, names):
             ("--class1-processing-weights", weights_spec is not None),
             ("--class1-include-eramer", include_eramer),
             ("--class1-include-pepsickle", include_pepsickle),
+            ("--proteasome-regime", proteasome_regime is not None),
+            ("--immunoproteasome-weight", immuno_weight is not None),
+            ("--apm-expression", apm_expression is not None),
         )
         if present
     ]
@@ -1189,6 +1255,7 @@ def _class1_processing_kwargs_from_args(args, names):
         return {}
     if "class1-processing" not in names:
         raise ValueError(f"{', '.join(used)} require --predictor class1-processing.")
+    from ..apm_conditioning import infer_proteasome_state
     from ..class1_processing import parse_processing_weights
 
     kwargs: dict[str, Any] = {}
@@ -1200,6 +1267,20 @@ def _class1_processing_kwargs_from_args(args, names):
         kwargs["include_eramer"] = True
     if include_pepsickle:
         kwargs["include_pepsickle"] = True
+    if proteasome_regime is not None:
+        kwargs["proteasome_state"] = infer_proteasome_state(regime=proteasome_regime)
+    elif immuno_weight is not None:
+        kwargs["proteasome_state"] = infer_proteasome_state(
+            immunoproteasome_weight=immuno_weight
+        )
+    elif apm_expression is not None:
+        from ..rna.proxy_expression import load_bulk_gene_expression
+
+        lookup = load_bulk_gene_expression(apm_expression)
+        kwargs["proteasome_state"] = infer_proteasome_state(
+            lookup,
+            expression_source=apm_source or "bulk_tumor",
+        )
     return kwargs
 
 

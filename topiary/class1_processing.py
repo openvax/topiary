@@ -110,6 +110,9 @@ def class1_processing_expression(
     mhcflurry_method: str = "mhcflurry",
     deeptap_reference: str = "deeptap_cla_max_k0_4",
     pepsickle_reference: str = "pepsickle_human_cterm",
+    proteasome_state=None,
+    pepsickle_constitutive_method: str | None = None,
+    pepsickle_immunoproteasome_method: str | None = None,
     calibration: Mapping[str, Any] | None = None,
 ):
     """Build an adjustable Topiary DSL expression for fixed-scale class I processing.
@@ -144,6 +147,20 @@ def class1_processing_expression(
     pepsickle_reference : str, default "pepsickle_human_cterm"
         Calibration key for ``pepsickle`` (``"pepsickle_human_cterm"`` or
         ``"pepsickle_human_nterm_cterm"``).
+    proteasome_state : ProteasomeState, float, or str, optional
+        Optional sample proteasome conditioning (``ProteasomeState``, explicit
+        immunoproteasome weight ``lambda`` in ``[0, 1]``, or named regime
+        ``"constitutive"`` / ``"mixed"`` / ``"immunoproteasome"``). When
+        resolved to a finite ``lambda``, blends constitutive and
+        immunoproteasome Pepsickle cleavage via
+        :func:`~topiary.proteasome_blend_expression`. Requires ``"pepsickle"``
+        to be active in the recipe. An unmeasured ``ProteasomeState``
+        (``immunoproteasome_weight=None``) falls back explicitly to the
+        unconditioned ``pepsickle`` accessor without fabricating a weight.
+    pepsickle_constitutive_method, pepsickle_immunoproteasome_method : str, optional
+        Method name overrides forwarded to
+        :func:`~topiary.proteasome_blend_expression` when *proteasome_state*
+        blends constitutive and immunoproteasome cleavage.
     calibration : mapping, optional
         Calibration dictionary; defaults to :func:`load_processing_calibration`.
 
@@ -155,6 +172,12 @@ def class1_processing_expression(
         or standalone ``MHCflurry_Processing``), ``deeptap_cla``, and/or
         ``pepsickle`` component rows without running a predictor.
     """
+    from .apm_conditioning import (
+        PEPSICKLE_CONSTITUTIVE_METHOD,
+        PEPSICKLE_IMMUNOPROTEASOME_METHOD,
+        coerce_proteasome_state,
+        proteasome_blend_expression,
+    )
     from .ranking.nodes import Processing, ProteasomeCleavage, TapTransport, peptide_view
 
     if not isinstance(mhcflurry_method, str) or not mhcflurry_method.strip():
@@ -167,6 +190,12 @@ def class1_processing_expression(
         resolved_weights = parse_processing_weights(weights)
     else:
         resolved_weights = processing_weights(mode, weights)
+    resolved_proteasome = coerce_proteasome_state(proteasome_state)
+    if resolved_proteasome is not None and "pepsickle" not in resolved_weights:
+        raise ValueError(
+            "proteasome_state requires a recipe containing 'pepsickle' "
+            "(for example mode='mechanistic' or explicit pepsickle weight)."
+        )
     cal = load_processing_calibration() if calibration is None else calibration
     components = cal["components"]
     reference_keys = {
@@ -178,10 +207,26 @@ def class1_processing_expression(
         "deeptap": deeptap_reference,
         "pepsickle": pepsickle_reference,
     }
+    if (
+        resolved_proteasome is not None
+        and resolved_proteasome.immunoproteasome_weight is not None
+    ):
+        pepsickle_accessor = proteasome_blend_expression(
+            resolved_proteasome,
+            constitutive_method=(
+                pepsickle_constitutive_method or PEPSICKLE_CONSTITUTIVE_METHOD
+            ),
+            immunoproteasome_method=(
+                pepsickle_immunoproteasome_method or PEPSICKLE_IMMUNOPROTEASOME_METHOD
+            ),
+        )
+    else:
+        pepsickle_accessor = peptide_view(ProteasomeCleavage["pepsickle"].score)
+
     accessors = {
         "mhcflurry_processing": peptide_view(Processing[mhcflurry_method].score),
         "deeptap": peptide_view(TapTransport["deeptap_cla"].score),
-        "pepsickle": peptide_view(ProteasomeCleavage["pepsickle"].score),
+        "pepsickle": pepsickle_accessor,
     }
 
     z_expr = None
@@ -736,13 +781,18 @@ class Class1Processing(BasePredictor):
     def __init__(
         self, mode="default", weights=None, *, mhcflurry_predictor=None,
         deeptap_predictor=None, pepsickle_predictor=None, eramer_predictor=None,
+        pepsickle_constitutive_predictor=None, pepsickle_immunoproteasome_predictor=None,
+        proteasome_state=None,
         include_eramer=False, include_pepsickle=False,
         default_peptide_lengths=DEFAULT_CLASS1_EPITOPE_LENGTHS, calibration=None,
     ):
+        from .apm_conditioning import coerce_proteasome_state
+
         super().__init__(default_peptide_lengths=default_peptide_lengths)
         self.mode = mode
         self.weights = processing_weights(mode, weights)
         self.calibration = load_processing_calibration() if calibration is None else calibration
+        self.proteasome_state = coerce_proteasome_state(proteasome_state)
         self.components = {}
         if "mhcflurry_processing" in self.weights or mhcflurry_predictor is not None:
             self.components["mhcflurry_processing"] = (Kind.antigen_processing, mhcflurry_predictor)
@@ -754,7 +804,56 @@ class Class1Processing(BasePredictor):
                     }):
                 raise ValueError("Expected a calibrated DeepTAP classifier configuration")
             self.components["deeptap"] = (Kind.tap_transport, tap)
-        if "pepsickle" in self.weights or include_pepsickle or pepsickle_predictor is not None:
+
+        has_custom_ci = (
+            pepsickle_constitutive_predictor is not None
+            or pepsickle_immunoproteasome_predictor is not None
+        )
+        pepsickle_active = (
+            "pepsickle" in self.weights
+            or include_pepsickle
+            or pepsickle_predictor is not None
+            or has_custom_ci
+        )
+        if self.proteasome_state is not None and not pepsickle_active:
+            raise ValueError(
+                "proteasome_state requires Pepsickle cleavage to be active "
+                "(use mode='mechanistic', include 'pepsickle' in weights, or pass include_pepsickle=True)."
+            )
+        if has_custom_ci and (
+            self.proteasome_state is None
+            or self.proteasome_state.immunoproteasome_weight is None
+        ):
+            raise ValueError(
+                "pepsickle_constitutive_predictor / pepsickle_immunoproteasome_predictor "
+                "require a proteasome_state with a finite immunoproteasome_weight."
+            )
+
+        self._blended_proteasome = (
+            self.proteasome_state is not None
+            and self.proteasome_state.immunoproteasome_weight is not None
+        )
+        if self._blended_proteasome:
+            if pepsickle_predictor is not None:
+                raise ValueError(
+                    "Cannot combine pepsickle_predictor with blended proteasome_state; "
+                    "pass pepsickle_constitutive_predictor and/or pepsickle_immunoproteasome_predictor."
+                )
+            from mhctools import Pepsickle
+
+            const_model = (
+                Pepsickle(model_type="in-vitro-2", human_only=True, proteasome_type="C", scoring="cterm")
+                if pepsickle_constitutive_predictor is None
+                else pepsickle_constitutive_predictor
+            )
+            immuno_model = (
+                Pepsickle(model_type="in-vitro-2", human_only=True, proteasome_type="I", scoring="cterm")
+                if pepsickle_immunoproteasome_predictor is None
+                else pepsickle_immunoproteasome_predictor
+            )
+            self.components["pepsickle_constitutive"] = (Kind.proteasome_cleavage, const_model)
+            self.components["pepsickle_immunoproteasome"] = (Kind.proteasome_cleavage, immuno_model)
+        elif pepsickle_active:
             if pepsickle_predictor is None:
                 from mhctools import Pepsickle
                 pepsickle_predictor = Pepsickle(model_type="epitope", human_only=True, scoring="cterm")
@@ -838,16 +937,29 @@ class Class1Processing(BasePredictor):
 
     def predict_components(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None, cleavage=None):
         """Combine aligned inputs, retaining native cleavage results for protein scans."""
+        from .apm_conditioning import PEPSICKLE_PROTEASOME_BLEND_METHOD
+
         peptides, nf, cf = self._check_flank_inputs(peptides, n_flanks, c_flanks)
         peptides = [p.strip().upper() for p in peptides]
         nf = [n.strip().upper() for n in nf] if nf is not None else None
         cf = [c.strip().upper() for c in cf] if cf is not None else None
+        cleavage_by_component: dict[str, list[Any]] = {}
         if cleavage is not None:
-            if "pepsickle" not in self.components:
-                raise ValueError("Precomputed cleavage requires a pepsickle component")
-            cleavage = list(cleavage)
-            if len(cleavage) != len(peptides):
-                raise ValueError("Expected one cleavage result per peptide")
+            if isinstance(cleavage, Mapping):
+                for key, val in cleavage.items():
+                    if key not in self.components:
+                        raise ValueError(f"Precomputed cleavage component {key!r} is not configured")
+                    rows_list = list(val)
+                    if len(rows_list) != len(peptides):
+                        raise ValueError(f"Expected one cleavage result per peptide for {key!r}")
+                    cleavage_by_component[key] = rows_list
+            else:
+                if "pepsickle" not in self.components:
+                    raise ValueError("Precomputed cleavage requires a pepsickle component")
+                rows_list = list(cleavage)
+                if len(rows_list) != len(peptides):
+                    raise ValueError("Expected one cleavage result per peptide")
+                cleavage_by_component["pepsickle"] = rows_list
         if precursor_evidence is not None:
             precursor_evidence = aligned_precursor_evidence(peptides, nf, precursor_evidence)
         if not peptides:
@@ -870,8 +982,8 @@ class Class1Processing(BasePredictor):
                     raise ValueError(f"Missing component predictor for {name}")
                 model = MHCflurry_Processing()
                 self.components[name] = (kind, model)
-            if name == "pepsickle" and cleavage is not None:
-                aligned = list(aligned_peptide_results(peptides, cleavage))
+            if name in cleavage_by_component:
+                aligned = list(aligned_peptide_results(peptides, cleavage_by_component[name]))
                 for result, n, c in zip(aligned, upstream, downstream, strict=True):
                     for pred in result.preds:
                         if nf is not None and pred.n_flank and not n.endswith(pred.n_flank.strip().upper()):
@@ -896,7 +1008,11 @@ class Class1Processing(BasePredictor):
 
         mf = self.components.get("mhcflurry_processing", (None, None))[1]
         tap = self.components.get("deeptap", (None, None))[1]
-        pep = self.components.get("pepsickle", (None, None))[1]
+        pep = (
+            self.components.get("pepsickle_constitutive", (None, None))[1]
+            if self._blended_proteasome
+            else self.components.get("pepsickle", (None, None))[1]
+        )
         flanked = (nf is not None or cf is not None) and getattr(mf, "use_flanks", True)
         references = {
             "mhcflurry_processing": ("mhcflurry_processing_with_flanks" if flanked
@@ -906,6 +1022,12 @@ class Class1Processing(BasePredictor):
                           else "pepsickle_human_cterm"),
         }
         extensions = tuple(k for k in getattr(tap, "precursor_overhangs", (0, 1, 2, 3, 4)) if k)
+        lam = (
+            float(self.proteasome_state.immunoproteasome_weight)
+            if (self._blended_proteasome and self.proteasome_state is not None
+                and self.proteasome_state.immunoproteasome_weight is not None)
+            else None
+        )
         results = []
         for i, (peptide, n, c) in enumerate(zip(peptides, upstream, downstream, strict=True)):
             references["deeptap"] = "deeptap_cla_k0"
@@ -917,24 +1039,60 @@ class Class1Processing(BasePredictor):
             if has_extension:
                 references["deeptap"] = ("deeptap_cla_mean_k3_4" if getattr(tap, "aggregation", None) == "mean"
                                          else "deeptap_cla_max_k0_4")
-            scores = {name: rows[i].score for name, rows in by_component.items() if rows[i].score is not None}
+            scores = {
+                name: rows[i].score
+                for name, rows in by_component.items()
+                if name not in ("pepsickle_constitutive", "pepsickle_immunoproteasome")
+                and rows[i].score is not None
+            }
+            extra_evidence: list[Prediction] = []
+            if lam is not None:
+                c_score = by_component["pepsickle_constitutive"][i].score
+                i_score = by_component["pepsickle_immunoproteasome"][i].score
+                blended = (
+                    ((1.0 - lam) * float(c_score) + lam * float(i_score))
+                    if (c_score is not None and i_score is not None)
+                    else None
+                )
+                if blended is not None:
+                    scores["pepsickle"] = blended
+                extra_evidence.append(
+                    Prediction(
+                        kind=Kind.proteasome_cleavage,
+                        score=blended,
+                        peptide=peptide,
+                        n_flank=n,
+                        c_flank=c,
+                        predictor_name=PEPSICKLE_PROTEASOME_BLEND_METHOD,
+                    )
+                )
             score, _, rank = combine_processing_scores(scores, self.weights, references, self.calibration)
             combined = Prediction(kind=Kind.antigen_processing, score=score, percentile_rank=rank,
                                   peptide=peptide, n_flank=n, c_flank=c, predictor_name=self.prediction_method_name)
-            evidence = [replace(rows[i], n_flank=n, c_flank=c) for rows in by_component.values()]
+            evidence = [*extra_evidence, *(replace(rows[i], n_flank=n, c_flank=c) for rows in by_component.values())]
             results.append(PeptideResult(preds=(combined, *evidence)))
         return results
 
     @property
-    def protein_cleavage_model(self):
-        """Return the native protein scanner when cleavage is part of the recipe."""
+    def protein_cleavage_models(self) -> dict[str, Any]:
+        """Return all configured native Pepsickle protein scanners keyed by component name."""
         from mhctools import Pepsickle
-        model = self.components.get("pepsickle", (None, None))[1]
-        return model if isinstance(model, Pepsickle) else None
+
+        return {
+            name: model
+            for name, (_, model) in self.components.items()
+            if isinstance(model, Pepsickle)
+        }
+
+    @property
+    def protein_cleavage_model(self):
+        """Return the primary native protein scanner when cleavage is part of the recipe."""
+        scanners = self.protein_cleavage_models
+        return next(iter(scanners.values()), None)
 
     def predict_proteins(self, sequence_dict, peptide_lengths=None):
         """Scan complete sequences with native protein cleavage at their ends."""
-        if self.protein_cleavage_model is None:
+        if not self.protein_cleavage_models:
             return super().predict_proteins(sequence_dict, peptide_lengths)
         from .protein_predictions import _protein_windows
         sources = _normalize_sequence_dict(sequence_dict)
@@ -956,8 +1114,8 @@ class Class1Processing(BasePredictor):
         dict of str to list of mhctools.PeptideResult
             Scores for the requested windows at their original locations.
         """
-        scanner = self.protein_cleavage_model
-        if scanner is None:
+        scanners = self.protein_cleavage_models
+        if not scanners:
             raise ValueError("Native cleavage windows require Pepsickle")
         n, c = self.protein_flank_lengths()
         windows = list(windows)
@@ -986,11 +1144,16 @@ class Class1Processing(BasePredictor):
         else:
             inputs = sources
             requests = windows
-        cleavage = scanner.predict_protein_windows(inputs, requests)
-        peptides = [row.preds[0].peptide for row in cleavage]
+        cleavage_map = {
+            comp_name: scanner.predict_protein_windows(inputs, requests)
+            for comp_name, scanner in scanners.items()
+        }
+        first_cleavage = next(iter(cleavage_map.values()))
+        peptides = [row.preds[0].peptide for row in first_cleavage]
         upstream = [sources[name][max(0, pos - n):pos] for name, pos, _ in windows]
         downstream = [sources[name][pos + size:pos + size + c] for name, pos, size in windows]
-        combined = self.predict_components(peptides, upstream, downstream, cleavage=cleavage)
+        cleavage_arg = cleavage_map["pepsickle"] if list(cleavage_map) == ["pepsickle"] else cleavage_map
+        combined = self.predict_components(peptides, upstream, downstream, cleavage=cleavage_arg)
         results = {name: [] for name in sources}
         for (name, pos, _), row in zip(windows, combined, strict=True):
             results[name].append(PeptideResult(preds=tuple(

@@ -136,7 +136,7 @@ def _report_path(args, field):
                          "output_effects_json", "output_isovar_dir", "cache_miss_report", "germline_vcf", "phase_vcf",
                          "bam", "cram_reference", "normal_bam", "normal_cram_reference",
                          "input_isovar", "external_input", "fusions",
-                         "nc_orf_catalog", "selection_policy")
+                         "nc_orf_catalog", "selection_policy", "apm_expression")
                 or name.endswith(("_file", "_files", "_csv", "_fasta", "_path", "_directory"))):
             continue
         for item in values if isinstance(values, (list, tuple)) else [values]:

@@ -294,8 +294,8 @@ class TopiaryPredictor:
                                 "rescore_candidates, or to_result instead of live TopiaryPredictor inference")
             self.models.append(model_from_spec(m, alleles))
         self._model_keys = _unique_model_keys(self.models)
-        self._warned_species_targets: set[tuple[str, ...]] = set()
-        self._check_predictor_species()
+        self._warned_species_targets: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+        self._check_predictor_species(alleles=alleles)
 
         # Whole-construct/PK models have no scanning window or flanking requirement;
         # epitope-level whole-peptide models contribute their declared scan lengths.
@@ -352,15 +352,24 @@ class TopiaryPredictor:
             name = str(name).strip()
             self.name = name or None
 
-    def _check_predictor_species(self, *, species=None):
+    def _check_predictor_species(self, *, alleles=None, species=None):
         """Validate human-trained processing/presentation models against host alleles/species."""
         from .class1_processing import check_predictor_species, _normalize_host_species_names
 
         host_species = _normalize_host_species_names(species)
-        key = tuple(host_species)
+        extra_alleles = (
+            [alleles]
+            if isinstance(alleles, str)
+            else list(alleles) if alleles is not None else []
+        )
+        key = (tuple(extra_alleles), tuple(host_species))
         if key in self._warned_species_targets:
             return
-        emitted = check_predictor_species(self.models, species=host_species or None)
+        emitted = check_predictor_species(
+            self.models,
+            alleles=extra_alleles,
+            species=host_species or None,
+        )
         if emitted:
             self._warned_species_targets.add(key)
 

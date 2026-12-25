@@ -7991,3 +7991,121 @@ def test_class1_dna_only_inline_processing_works_with_full_mhcflurry_and_standal
         score_by="-Affinity['mhcflurry'].best_rank.clip(0.01).log10()",
     )
     evaluate_selection_policy(TopiaryResult(mouse_df), affinity_only_policy)
+
+
+def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatch):
+    """End-to-end #829 CLI & policy workflow: --apm-expression / --proteasome-regime / --immunoproteasome-weight."""
+    from topiary import (
+        Class1Processing,
+        PEPSICKLE_CONSTITUTIVE_METHOD,
+        PEPSICKLE_IMMUNOPROTEASOME_METHOD,
+        build_sample_apm_profile,
+        class1_dna_only,
+        class1_processing,
+        evaluate_selection_policy,
+        TopiaryResult,
+    )
+    from topiary.cli.args import create_arg_parser, predictors_from_args
+    from tests.test_apm_conditioning import PRAME, _StubDeepTAP
+
+    monkeypatch.setattr(class1_processing, "DeepTAP", _StubDeepTAP)
+    parser = create_arg_parser()
+
+    # 1. CLI --proteasome-regime and --immunoproteasome-weight configure blended Class1Processing.
+    args_regime = parser.parse_args([
+        "--fasta", "dummy.fa",
+        "--predictor", "class1-processing",
+        "--class1-processing-mode", "mechanistic",
+        "--proteasome-regime", "immunoproteasome",
+    ])
+    model_regime, = predictors_from_args(args_regime)
+    assert isinstance(model_regime, Class1Processing)
+    assert model_regime.proteasome_state is not None
+    assert model_regime.proteasome_state.immunoproteasome_weight == 1.0
+    assert set(model_regime.components) >= {"pepsickle_constitutive", "pepsickle_immunoproteasome", "deeptap"}
+
+    # 2. CLI --apm-expression infers ProteasomeState from a real TPM file.
+    expr_file = tmp_path / "sample_tpm.tsv"
+    pd.DataFrame({
+        "gene_symbol": ["PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10", "PSMB11"],
+        "tpm": [20.0, 20.0, 20.0, 180.0, 180.0, 180.0, 0.0],
+    }).to_csv(expr_file, sep="\t", index=False)
+
+    args_apm = parser.parse_args([
+        "--fasta", "dummy.fa",
+        "--predictor", "class1-processing",
+        "--class1-processing-mode", "mechanistic",
+        "--apm-expression", str(expr_file),
+        "--apm-expression-source", "deconvolved_tumor",
+    ])
+    model_apm, = predictors_from_args(args_apm)
+    assert isinstance(model_apm, Class1Processing)
+    assert model_apm.proteasome_state is not None
+    assert model_apm.proteasome_state.immunoproteasome_weight == pytest.approx(0.9)
+    assert model_apm.proteasome_state.expression_source == "deconvolved_tumor"
+    assert model_apm.proteasome_state.thymoproteasome_detected is False
+
+    # 3. Conflict validation: multiple proteasome sources or wrong predictor fail loudly.
+    with pytest.raises(ValueError, match="at most one proteasome conditioning source"):
+        predictors_from_args(parser.parse_args([
+            "--fasta", "dummy.fa",
+            "--predictor", "class1-processing",
+            "--class1-processing-mode", "mechanistic",
+            "--proteasome-regime", "constitutive",
+            "--immunoproteasome-weight", "0.5",
+        ]))
+    with pytest.raises(ValueError, match="--apm-expression-source requires --apm-expression"):
+        predictors_from_args(parser.parse_args([
+            "--fasta", "dummy.fa",
+            "--predictor", "class1-processing",
+            "--apm-expression-source", "deconvolved_tumor",
+        ]))
+    with pytest.raises(ValueError, match="require --predictor class1-processing"):
+        predictors_from_args(parser.parse_args([
+            "--fasta", "dummy.fa",
+            "--predictor", "random",
+            "--mhc-alleles", "HLA-A*02:01",
+            "--proteasome-regime", "mixed",
+        ]))
+
+    # 4. End-to-end SampleAPMProfile -> SelectionPolicy ranking shifts with proteasome state.
+    const_profile = build_sample_apm_profile(
+        {"PSMB5": 100.0, "PSMB6": 100.0, "PSMB7": 100.0, "PSMB8": 0.0, "PSMB9": 0.0, "PSMB10": 0.0},
+        expression_source="cell_type_specific",
+    )
+    immuno_profile = build_sample_apm_profile(
+        {"PSMB5": 0.0, "PSMB6": 0.0, "PSMB7": 0.0, "PSMB8": 100.0, "PSMB9": 100.0, "PSMB10": 100.0},
+        expression_source="cell_type_specific",
+    )
+    # Two peptides with identical MHC rank and TAP score, opposite C vs I cleavage preferences.
+    peptides = [PRAME, "SIINFEKLA"]
+    table = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0, 1], peptide=peptides,
+            allele="HLA-A*02:01", kind="pMHC_affinity", prediction_method_name="mhcflurry",
+            value=[25.0, 25.0], percentile_rank=[0.20, 0.20], score=[0.80, 0.80],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0, 1], peptide=peptides,
+            allele="", kind="tap_transport", prediction_method_name="deeptap_cla",
+            score=[0.70, 0.70],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0, 1], peptide=peptides,
+            allele="", kind="proteasome_cleavage", prediction_method_name=PEPSICKLE_CONSTITUTIVE_METHOD,
+            score=[0.90, 0.10],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0, 1], peptide=peptides,
+            allele="", kind="proteasome_cleavage", prediction_method_name=PEPSICKLE_IMMUNOPROTEASOME_METHOD,
+            score=[0.10, 0.90],
+        )),
+    ], ignore_index=True)
+
+    pol_c = class1_dna_only(anchor="mhcflurry_ba", proteasome_state=const_profile.proteasome)
+    pol_i = class1_dna_only(anchor="mhcflurry_ba", proteasome_state=immuno_profile.proteasome)
+    top_c = evaluate_selection_policy(TopiaryResult(table), pol_c).selected.sort_values("score", ascending=False)["peptide"].iloc[0]
+    top_i = evaluate_selection_policy(TopiaryResult(table), pol_i).selected.sort_values("score", ascending=False)["peptide"].iloc[0]
+    assert top_c == PRAME
+    assert top_i == "SIINFEKLA"
+    assert _StubDeepTAP({PRAME: 0.8}).task_type == "cla"

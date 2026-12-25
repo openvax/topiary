@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.36.0
+
+- Add sample RNA-conditioned antigen-processing machinery (APM) profiling and enzyme panel selection (`topiary/apm_conditioning.py`, #829): `infer_proteasome_state()` / `ProteasomeState` (`PSMB8/9/10` vs `PSMB5/6/7`, keeping `PSMB11` thymoproteasome metadata strictly separate), `infer_er_trimming_state()` / `ERTrimmingState` (`ERAP1`/`ERAP2`, optional `erap2_null`, and mouse `ERAP2` absence keeping `ERAMER` quantitative PWM scores distinct from `erap2-basic` motif indicators), `select_endolysosomal_panel()` / `EndolysosomalPanelPlan` (`CTSS`/`CTSB`/`CTSH`/`ELANE`/`CTSG`/`LNPEP` with explicit tracking of unmodeled `CTSL`/`LGMN` and `annotate_cleavage_table()`), and `build_sample_apm_profile()` / `SampleAPMProfile`.
+- Support constitutive (`"C"`) vs. immunoproteasome (`"I"`) `Pepsickle(model_type="in-vitro-2", human_only=True)` blending in `Class1Processing(..., proteasome_state=...)`, `proteasome_blend_expression()`, `class1_processing_expression(..., proteasome_state=...)`, `class1_dna_only(..., proteasome_state=...)`, and CLI `--proteasome-regime`, `--immunoproteasome-weight`, `--apm-expression`, and `--apm-expression-source`, preserving unconditioned defaults and keeping both raw C and I cleavage predictions separately inspectable (#829).
+- Allow distinct `prediction_method_name` cleavage models under `Kind.proteasome_cleavage` in `predict_peptide_occurrences()` so proteasome-blended `Class1Processing` runs cleanly through occurrence and protein-scan workflows.
+
 ## 6.35.1
 
 - Allow `class1_processing_expression()` and `class1_dna_only(..., processing_mode="default")` (including `class1_dna_only:mhcflurry_ba:default` and `class1_dna_only:netmhcpan_el:default`) to match `antigen_processing` rows emitted by both full `MHCflurry` (`prediction_method_name="mhcflurry"`) and standalone `MHCflurry_Processing` (`prediction_method_name="mhcflurry_processing"`), with optional `mhcflurry_method` override (#831).

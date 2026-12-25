@@ -767,3 +767,47 @@ def test_live_isovar_and_saved_exports_agree_under_matched_policy(tmp_path):
         assert got.annotations["isovar_rank"] == 1, door_name
         assert got.annotations["isovar_protein_sequence_limit"] == 0, door_name
         assert got.annotations["isovar_protein_hypotheses_complete"] is True, door_name
+
+
+def test_proteasome_blended_processing_predictor_and_dsl_expression_agree():
+    """Class1Processing(mode='mechanistic', proteasome_state=...) and class1_processing_expression() agree (#829)."""
+    from topiary import (
+        Class1Processing,
+        class1_processing_expression,
+        evaluate_scores,
+        infer_proteasome_state,
+        parse,
+    )
+    from tests.test_apm_conditioning import PRAME, _StubDeepTAP
+
+    tap = _StubDeepTAP({PRAME: 0.85, "SIINFEKLA": 0.35})
+    peptides = [PRAME, "SIINFEKLA"]
+    n_flanks = ["LQCL", "AAAA"]
+    c_flanks = ["LLL", "GGG"]
+
+    for lam in (0.0, 0.35, 0.75, 1.0):
+        state = infer_proteasome_state(immunoproteasome_weight=lam)
+        model = Class1Processing(
+            mode="mechanistic",
+            deeptap_predictor=tap,
+            proteasome_state=state,
+        )
+        raw = model.predict_dataframe(peptides, n_flanks=n_flanks, c_flanks=c_flanks)
+        df = raw.rename(columns={"predictor_name": "prediction_method_name"})
+        df["source_sequence_name"] = "src"
+        df["peptide_offset"] = df["peptide"].map({PRAME: 0, "SIINFEKLA": 1})
+        df["allele"] = ""
+
+        expr = class1_processing_expression(mode="mechanistic", proteasome_state=state)
+        parsed = parse(repr(expr))
+        direct_scores = evaluate_scores(df, expr)
+        parsed_scores = evaluate_scores(df, parsed)
+        pd.testing.assert_series_equal(direct_scores, parsed_scores)
+
+        expected = (
+            df.loc[df["prediction_method_name"] == "class1_processing"]
+            .set_index("peptide")["score"]
+        )
+        for pep in peptides:
+            got = direct_scores[df["peptide"] == pep].iloc[0]
+            assert got == pytest.approx(expected[pep]), f"mismatch for lambda={lam} on {pep}"

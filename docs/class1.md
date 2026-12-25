@@ -234,3 +234,64 @@ A missing term leaves the score missing. Use one sample per evaluation,
 and keep consistent allele coverage because the unit of standardization is
 the evaluated group. See [within-allele normalization](report-wide-ranking.md#standardize-within-an-allele)
 and the [technical report](technical-report.md#class-i-scoring).
+
+## Condition processing on sample RNA expression
+
+Upstream antigen-processing predictors in [mhctools](https://github.com/openvax/mhctools)
+are stateless across tissues and cytokine states. Topiary provides explicit,
+provenance-preserving conditioning over sample RNA expression without changing
+any unconditioned default weights:
+
+1. **Constitutive vs. immunoproteasome cleavage blend (`infer_proteasome_state`, `ProteasomeState`)**:
+   computes an immunoproteasome blend weight `lambda` in `[0, 1]` from
+   `PSMB8`/`PSMB9`/`PSMB10` relative to constitutive `PSMB5`/`PSMB6`/`PSMB7`
+   (or accepts an explicit `immunoproteasome_weight` or named `regime` in
+   `{"constitutive", "mixed", "immunoproteasome"}`). `PSMB11` (thymoproteasome
+   beta5t) is recorded separately and never folded into `lambda`. Passing
+   `proteasome_state` to `Class1Processing(mode="mechanistic", ...)` or
+   `class1_processing_expression(mode="mechanistic", ...)` blends human
+   `Pepsickle(model_type="in-vitro-2", human_only=True, proteasome_type="C")`
+   and `proteasome_type="I"` while keeping both underlying component cleavage
+   scores separately inspectable. At the CLI, pass `--proteasome-regime`,
+   `--immunoproteasome-weight`, or `--apm-expression PATH` (with optional
+   `--apm-expression-source deconvolved_tumor|cell_type_specific`).
+2. **ER trimming context (`infer_er_trimming_state`, `ERTrimmingState`)**:
+   uses `ERAP1`/`ERAP2` expression, optional explicit `erap2_null` genotype
+   status (homozygous loss-of-function occurs in ~25% of humans), and host
+   species biology (mice lack `ERAP2`) to gate `ERAMER` and `erap2-basic`
+   while keeping quantitative canonical ERAP1 PWM scores semantically distinct
+   from binary `erap2-basic` motif indicators.
+3. **Endolysosomal and APC enzyme panel (`select_endolysosomal_panel`, `EndolysosomalPanelPlan`)**:
+   filters and annotates `mhctools` cleavage models across `CTSS`, `CTSL`,
+   `CTSB`, `CTSH`, `LGMN`, `ELANE`, `CTSG`, and `LNPEP` (`ITCellCleavage`
+   CatS/B/H, `PhageScout` ELANE/CTSG, and `lnpep-observed`), surfacing
+   expressed genes without standalone predictors (`CTSL`, `LGMN`) in
+   `unmodeled_expressed_genes` and attaching sample provenance onto
+   `from_cleavage_results()` tables via `plan.annotate_cleavage_table()`.
+
+```python
+from topiary import Class1Processing, build_sample_apm_profile
+
+profile = build_sample_apm_profile(
+    {"PSMB5": 20.0, "PSMB6": 18.0, "PSMB7": 22.0,
+     "PSMB8": 140.0, "PSMB9": 120.0, "PSMB10": 100.0,
+     "ERAP1": 45.0, "ERAP2": 0.0, "CTSS": 80.0, "CTSL": 35.0},
+    expression_source="deconvolved_tumor",
+)
+model = Class1Processing(mode="mechanistic", proteasome_state=profile.proteasome)
+```
+
+Guardrails applied across all APM helpers:
+
+- **Missing vs. measured zero**: unmeasured genes remain `None` and never
+  fabricate a blend weight or active call; an unmeasured `ProteasomeState`
+  (`immunoproteasome_weight=None`) falls back to the unconditioned Pepsickle
+  recipe rather than inventing `0.5`.
+- **Bulk tumor admixture**: bulk tumor RNA mixes malignant cells with
+  immune infiltrates that strongly express `PSMB8/9/10`, `CTSS`, `ELANE`, and
+  `CTSG`. Bulk-derived states carry an explicit admixture caveat unless the
+  caller provides `expression_source="deconvolved_tumor"` or
+  `"cell_type_specific"`.
+- **mRNA is provenance, not activation**: mRNA abundance never establishes
+  proenzyme cleavage, active-site availability, ERAP1 allotype kinetics, or
+  compartment pH.
