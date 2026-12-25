@@ -502,6 +502,7 @@ def class1_dna_only(
     processing_mode=None,
     processing_weights=None,
     mhcflurry_method=None,
+    proteasome_state=None,
 ):
     """Rank class I candidates without RNA measurements.
 
@@ -528,6 +529,11 @@ def class1_dna_only(
         :func:`~topiary.class1_processing_expression` (defaults to
         ``"mhcflurry"``, matching both full ``MHCflurry`` and standalone
         ``MHCflurry_Processing``).
+    proteasome_state : ProteasomeState, float, or str, optional
+        Optional sample proteasome conditioning (``ProteasomeState``,
+        ``lambda`` in ``[0, 1]``, or regime name) forwarded to
+        :func:`~topiary.class1_processing_expression` when ``pepsickle`` is
+        in the processing recipe.
 
     Returns
     -------
@@ -546,10 +552,11 @@ def class1_dna_only(
             processing_mode is not None
             or processing_weights is not None
             or mhcflurry_method is not None
+            or proteasome_state is not None
         ):
             raise ValueError(
-                "processing_mode, processing_weights, and mhcflurry_method only apply "
-                "to unflanked anchors ('netmhcpan_el' or 'mhcflurry_ba'); flanked "
+                "processing_mode, processing_weights, mhcflurry_method, and proteasome_state "
+                "only apply to unflanked anchors ('netmhcpan_el' or 'mhcflurry_ba'); flanked "
                 "MHCflurry presentation already models processing."
             )
         score = f"0.80 * {_PRESENTATION} + 0.10 * {_TAP}.zscore() + 0.10 * {_STABILITY}"
@@ -561,13 +568,15 @@ def class1_dna_only(
             processing_mode is not None
             or processing_weights is not None
             or mhcflurry_method is not None
+            or proteasome_state is not None
         ):
             from .class1_processing import class1_processing_expression
 
             proc_expr = class1_processing_expression(
-                mode=processing_mode or "default",
+                mode=processing_mode or ("mechanistic" if proteasome_state is not None and processing_weights is None else "default"),
                 weights=processing_weights,
                 mhcflurry_method=mhcflurry_method or "mhcflurry",
+                proteasome_state=proteasome_state,
             )
             processing_term = f"({proc_expr!r}).zscore()"
         else:
@@ -641,9 +650,14 @@ _HUMAN_ONLY_POLICY_METHODS = frozenset({
     "deeptap_cla",
     "deeptap_reg",
     "eramer",
+    "eramer-step",
+    "erap2-basic",
     "class1_processing",
     "mhcflurry_processing",
     "class1_presentation",
+    "pepsickle-in-vitro-2-human-only-constitutive",
+    "pepsickle-in-vitro-2-human-only-immunoproteasome",
+    "pepsickle_proteasome_blend",
 })
 
 
