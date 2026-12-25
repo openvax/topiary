@@ -294,6 +294,8 @@ class TopiaryPredictor:
                                 "rescore_candidates, or to_result instead of live TopiaryPredictor inference")
             self.models.append(model_from_spec(m, alleles))
         self._model_keys = _unique_model_keys(self.models)
+        self._warned_species_targets: set[tuple[str, ...]] = set()
+        self._check_predictor_species()
 
         # Whole-construct/PK models have no scanning window or flanking requirement;
         # epitope-level whole-peptide models contribute their declared scan lengths.
@@ -349,6 +351,18 @@ class TopiaryPredictor:
         else:
             name = str(name).strip()
             self.name = name or None
+
+    def _check_predictor_species(self, *, species=None):
+        """Validate human-trained processing/presentation models against host alleles/species."""
+        from .class1_processing import check_predictor_species, _normalize_host_species_names
+
+        host_species = _normalize_host_species_names(species)
+        key = tuple(host_species)
+        if key in self._warned_species_targets:
+            return
+        emitted = check_predictor_species(self.models, species=host_species or None)
+        if emitted:
+            self._warned_species_targets.add(key)
 
     @property
     def mhc_model(self):
@@ -1412,6 +1426,16 @@ class TopiaryPredictor:
         if not fragments:
             return pd.DataFrame()
 
+        # Viral fragments record pathogen species in annotations["species"], not host species.
+        host_species = [
+            f.annotations["species"]
+            for f in fragments
+            if f.annotations.get("species")
+            and not str(f.source_type or "").startswith("viral")
+        ]
+        if host_species:
+            self._check_predictor_species(species=host_species)
+
         name_to_seq = {f.fragment_id: f.sequence for f in fragments}
         windows = None
         if self.epitope_lengths and (
@@ -1587,6 +1611,18 @@ class TopiaryPredictor:
             else None
         )
 
+        effect_species = [
+            genome.species
+            for effect in effects
+            for genome in (
+                getattr(getattr(effect, "variant", None), "genome", None),
+                getattr(getattr(effect, "transcript", None), "genome", None),
+            )
+            if genome is not None and getattr(genome, "species", None) is not None
+        ]
+        if effect_species:
+            self._check_predictor_species(species=effect_species)
+
         from .io_isovar import fragments_from_effects
 
         fragments = fragments_from_effects(
@@ -1693,6 +1729,15 @@ class TopiaryPredictor:
         pandas.DataFrame
         """
         from .io_isovar import _effects_for
+
+        variant_species = [
+            genome.species
+            for variant in variants
+            for genome in (getattr(variant, "genome", None),)
+            if genome is not None and getattr(genome, "species", None) is not None
+        ]
+        if variant_species:
+            self._check_predictor_species(species=variant_species)
 
         if variant_report is not None:
             variants = variant_report.start(

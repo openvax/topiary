@@ -369,16 +369,55 @@ def write_selection_policy(policy, path):
 
 
 # These are expressions so serialized policies include the actual recipes.
-# Rounded zero percentile ranks need a finite lower bound before log10.
-_PRESENTATION = "(-Presentation['mhcflurry'].best_rank.clip(0.000001).log10()).zscore()"
-_EXPRESSION = "(1 + column(alt_tpm)).log2().zscore()"
+# Tightening the rank floor to 0.01 prevents rounded-zero percentile ranks
+# from producing extreme outlier z-scores (#828).
+_RANK_FLOOR = "0.01"
+_PRESENTATION = f"(-Presentation['mhcflurry'].best_rank.clip({_RANK_FLOOR}).log10()).zscore()"
+# Fixed reference (mean, std) for log2(1 + alt_tpm) avoids post-filter cohort
+# z-score truncation bias after alt_tpm >= 0.25 removes zero-TPM calls (#828).
+DEFAULT_RNA_EXPRESSION_REFERENCE: tuple[float, float] = (1.5799412247, 2.0514823839)
 _RNA_GATE = "column(alt_tpm) >= 0.25"
 _TAP = "peptide_view(tap_transport['deeptap_cla'].score)"
 _STABILITY = "Stability['netmhcstabpan'].best_value.log1p().zscore()"
 
 
-def class1_rna_precision():
+def _rna_expression_term(rna_reference: tuple[float, float] | None) -> str:
+    """Return the DSL expression for log2(1 + alt_tpm) scaling (#828)."""
+    if rna_reference is None:
+        return "(1 + column(alt_tpm)).log2().zscore()"
+    if not isinstance(rna_reference, (tuple, list)) or len(rna_reference) != 2:
+        raise ValueError(
+            "rna_reference must be a (mean, std) pair or None; "
+            f"got {rna_reference!r}"
+        )
+    mean, std = rna_reference
+    if (
+        isinstance(mean, bool)
+        or isinstance(std, bool)
+        or not isinstance(mean, (int, float))
+        or not isinstance(std, (int, float))
+        or not math.isfinite(mean)
+        or not math.isfinite(std)
+        or float(std) <= 0.0
+    ):
+        raise ValueError(
+            f"rna_reference must contain finite (mean, std) with std > 0; got {rna_reference!r}"
+        )
+    return f"(((1 + column(alt_tpm)).log2() - {float(mean)!r}) / {float(std)!r})"
+
+
+def class1_rna_precision(*, rna_reference: tuple[float, float] | None = DEFAULT_RNA_EXPRESSION_REFERENCE):
     """Rank class I candidates with measured alternate RNA abundance.
+
+    Parameters
+    ----------
+    rna_reference : (float, float) or None, optional
+        Fixed ``(mean, std)`` used to standardize ``log2(1 + alt_tpm)``
+        (default :data:`DEFAULT_RNA_EXPRESSION_REFERENCE`), avoiding the
+        post-filter cohort ``.zscore()`` shift that penalizes low-expression
+        binders after ``alt_tpm >= 0.25`` removes zero-expression calls
+        (#828). Pass ``None`` to standardize ``log2(1 + alt_tpm)`` within the
+        filtered sample instead.
 
     Returns
     -------
@@ -388,43 +427,81 @@ def class1_rna_precision():
         Use flanked presentation and maximum DeepTAP over extensions 0–4.
         No additional processing or cleavage term is applied.
     """
+    expression = _rna_expression_term(rna_reference)
     return SelectionPolicy(
         name="class1_rna_precision",
         filter_by=_RNA_GATE,
-        score_by=f"0.55 * {_PRESENTATION} + 0.35 * {_EXPRESSION} + "
+        score_by=f"0.55 * {_PRESENTATION} + 0.35 * {expression} + "
                  f"0.05 * {_TAP}.zscore() + 0.05 * {_STABILITY}",
     )
 
 
-def class1_rna_high_sensitivity(*, tap_gate=False):
+def class1_rna_high_sensitivity(
+    *,
+    tap_gate=False,
+    tap_gate_quantile=0.25,
+    rna_reference: tuple[float, float] | None = DEFAULT_RNA_EXPRESSION_REFERENCE,
+):
     """Screen class I candidates by flanked presentation and alternate RNA.
 
     Parameters
     ----------
     tap_gate : bool
-        Exclude values below the first quartile of mean DeepTAP scores
+        Exclude values below ``tap_gate_quantile`` of mean DeepTAP scores
         for 3- and 4-residue extensions after the RNA gate. Ties pass.
         The default requires no TAP measurements.
+    tap_gate_quantile : float, default 0.25
+        Quantile cutoff in ``(0, 1)`` used when ``tap_gate=True`` (for
+        example ``0.25`` for the first quartile or ``0.30`` for a bottom-30%
+        gate). Only allowed when ``tap_gate=True``.
+    rna_reference : (float, float) or None, optional
+        Fixed ``(mean, std)`` for ``log2(1 + alt_tpm)`` standardization
+        (default :data:`DEFAULT_RNA_EXPRESSION_REFERENCE`), preventing
+        post-filter truncation bias (#828). Pass ``None`` for cohort
+        ``.zscore()``.
 
     Returns
     -------
     SelectionPolicy
         Require at least 0.25 alternate TPM, then rank by standardized
         MHCflurry presentation and log-transformed alternate TPM.
+
+    Notes
+    -----
+    When ``tap_gate=True``, DeepTAP is human-trained (human TAP1/TAP2); do not
+    apply the TAP gate silently to non-human species such as mouse H2.
     """
     if not isinstance(tap_gate, bool):
         raise TypeError("tap_gate must be a boolean")
+    if (
+        isinstance(tap_gate_quantile, bool)
+        or not isinstance(tap_gate_quantile, (int, float))
+        or not math.isfinite(tap_gate_quantile)
+        or not 0.0 < float(tap_gate_quantile) < 1.0
+    ):
+        raise ValueError(
+            f"tap_gate_quantile must be a finite float in (0, 1); got {tap_gate_quantile!r}"
+        )
+    quantile = float(tap_gate_quantile)
+    if not tap_gate and quantile != 0.25:
+        raise ValueError("tap_gate_quantile requires tap_gate=True")
+    expression = _rna_expression_term(rna_reference)
     gate = _RNA_GATE
     if tap_gate:
-        gate = f"({_RNA_GATE}) & ({_TAP} >= {_TAP}.population_quantile(0.25, {_RNA_GATE}))"
+        gate = f"({_RNA_GATE}) & ({_TAP} >= {_TAP}.population_quantile({quantile!r}, {_RNA_GATE}))"
     return SelectionPolicy(
         name="class1_rna_high_sensitivity",
         filter_by=gate,
-        score_by=f"0.65 * {_PRESENTATION} + 0.35 * {_EXPRESSION}",
+        score_by=f"0.65 * {_PRESENTATION} + 0.35 * {expression}",
     )
 
 
-def class1_dna_only(*, anchor="mhcflurry_presentation"):
+def class1_dna_only(
+    *,
+    anchor="mhcflurry_presentation",
+    processing_mode=None,
+    processing_weights=None,
+):
     """Rank class I candidates without RNA measurements.
 
     Parameters
@@ -434,19 +511,155 @@ def class1_dna_only(*, anchor="mhcflurry_presentation"):
         extensions 0–4 and NetMHCstabpan half-life. For unflanked eluted
         ligand or binding affinity ranks, use the combined processing
         score instead.
+    processing_mode : {"default", "mechanistic"}, optional
+        For unflanked anchors (``netmhcpan_el`` or ``mhcflurry_ba``), build
+        the combined processing term inline in the DSL from standalone
+        component rows via :func:`~topiary.class1_processing_expression`
+        instead of reading a pre-computed ``class1_processing`` row.
+        ``"default"`` combines ``mhcflurry_processing`` + ``deeptap_cla``;
+        ``"mechanistic"`` combines ``pepsickle`` + ``deeptap_cla``.
+    processing_weights : mapping or str, optional
+        Optional component weights passed to
+        :func:`~topiary.class1_processing_expression` for unflanked anchors.
 
     Returns
     -------
     SelectionPolicy
         Weight standardized negative log rank by 0.8 and reserve the
         remaining 0.2 for processing or the two complementary features.
+
+    Notes
+    -----
+    DeepTAP, NetMHCstabpan, and the GRCh38 combined-processing calibrations
+    are trained on human class I data; evaluating this policy on non-human
+    alleles emits :class:`~topiary.SpeciesMismatchWarning`.
     """
     if anchor == "mhcflurry_presentation":
+        if processing_mode is not None or processing_weights is not None:
+            raise ValueError(
+                "processing_mode and processing_weights only apply to unflanked anchors "
+                "('netmhcpan_el' or 'mhcflurry_ba'); flanked MHCflurry presentation "
+                "already models processing."
+            )
         score = f"0.80 * {_PRESENTATION} + 0.10 * {_TAP}.zscore() + 0.10 * {_STABILITY}"
     else:
         anchors = {"netmhcpan_el": "Presentation['netmhcpan']", "mhcflurry_ba": "Affinity['mhcflurry']"}
         if anchor not in anchors:
             raise ValueError("Expected mhcflurry_presentation, netmhcpan_el or mhcflurry_ba")
-        score = (f"0.80 * (-{anchors[anchor]}.best_rank.clip(0.000001).log10()).zscore()"
-                 " + 0.20 * peptide_view(Processing['class1_processing'].score).zscore()")
+        if processing_mode is not None or processing_weights is not None:
+            from .class1_processing import class1_processing_expression
+
+            proc_expr = class1_processing_expression(
+                mode=processing_mode or "default",
+                weights=processing_weights,
+            )
+            processing_term = f"({proc_expr!r}).zscore()"
+        else:
+            processing_term = "peptide_view(Processing['class1_processing'].score).zscore()"
+        score = (
+            f"0.80 * (-{anchors[anchor]}.best_rank.clip({_RANK_FLOOR}).log10()).zscore()"
+            f" + 0.20 * {processing_term}"
+        )
     return SelectionPolicy(name="class1_dna_only", score_by=score)
+
+
+#: Built-in named selection policies accepted by :func:`load_selection_policy` and ``--selection-policy``.
+BUILTIN_SELECTION_POLICIES: Mapping[str, Any] = MappingProxyType({
+    "class1_rna_precision": class1_rna_precision,
+    "class1_rna_high_sensitivity": class1_rna_high_sensitivity,
+    "class1_rna_high_sensitivity:tap_gate": lambda: class1_rna_high_sensitivity(tap_gate=True),
+    "class1_rna_high_sensitivity:tap_gate_30": lambda: class1_rna_high_sensitivity(
+        tap_gate=True, tap_gate_quantile=0.30
+    ),
+    "class1_dna_only": class1_dna_only,
+    "class1_dna_only:netmhcpan_el": lambda: class1_dna_only(anchor="netmhcpan_el"),
+    "class1_dna_only:mhcflurry_ba": lambda: class1_dna_only(anchor="mhcflurry_ba"),
+    "class1_dna_only:netmhcpan_el:default": lambda: class1_dna_only(
+        anchor="netmhcpan_el", processing_mode="default"
+    ),
+    "class1_dna_only:netmhcpan_el:mechanistic": lambda: class1_dna_only(
+        anchor="netmhcpan_el", processing_mode="mechanistic"
+    ),
+    "class1_dna_only:mhcflurry_ba:default": lambda: class1_dna_only(
+        anchor="mhcflurry_ba", processing_mode="default"
+    ),
+    "class1_dna_only:mhcflurry_ba:mechanistic": lambda: class1_dna_only(
+        anchor="mhcflurry_ba", processing_mode="mechanistic"
+    ),
+})
+
+
+def load_selection_policy(name_or_path) -> SelectionPolicy:
+    """Resolve a built-in policy preset name or read a saved ``SelectionPolicy`` JSON file.
+
+    Parameters
+    ----------
+    name_or_path : str or pathlib.Path
+        Either a built-in preset name in :data:`BUILTIN_SELECTION_POLICIES`
+        (such as ``"class1_rna_precision"`` or ``"class1_dna_only:netmhcpan_el"``)
+        or a path to a JSON file written by :func:`write_selection_policy`.
+
+    Returns
+    -------
+    SelectionPolicy
+        Validated immutable policy.
+    """
+    if isinstance(name_or_path, str):
+        key = name_or_path.strip()
+        if key in BUILTIN_SELECTION_POLICIES:
+            return BUILTIN_SELECTION_POLICIES[key]()
+        path = Path(key).expanduser()
+        if not path.exists():
+            if "/" not in key and "\\" not in key and not key.endswith(".json"):
+                available = ", ".join(sorted(BUILTIN_SELECTION_POLICIES))
+                raise ValueError(
+                    f"Unknown selection policy {key!r}. Choose a built-in preset "
+                    f"({available}) or pass an existing SelectionPolicy JSON path."
+                )
+            raise FileNotFoundError(f"Selection policy file not found: {path}")
+        return read_selection_policy(path)
+    return read_selection_policy(name_or_path)
+
+
+_HUMAN_ONLY_POLICY_METHODS = frozenset({
+    "deeptap_cla",
+    "deeptap_reg",
+    "eramer",
+    "class1_processing",
+    "mhcflurry_processing",
+    "class1_presentation",
+})
+
+
+def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
+    """Return sorted human-trained prediction method names referenced by *policy*."""
+    from .ranking.parser import parse
+
+    expanded = policy.expanded
+    expressions = [
+        expanded["score_by"]["expression"],
+        *(item["expression"] for item in expanded["ranking_by"]),
+    ]
+    if expanded["filter_by"] is not None:
+        expressions.append(expanded["filter_by"]["expression"])
+
+    found: set[str] = set()
+    if policy.default_methods:
+        for method in policy.default_methods.values():
+            norm = str(method).strip().lower()
+            if norm in _HUMAN_ONLY_POLICY_METHODS:
+                found.add(norm)
+
+    def _walk(node):
+        method = getattr(node, "method", None)
+        if isinstance(method, str):
+            norm = method.strip().lower()
+            if norm in _HUMAN_ONLY_POLICY_METHODS:
+                found.add(norm)
+        for child in node.child_nodes():
+            _walk(child)
+
+    for text in expressions:
+        if text:
+            _walk(parse(text))
+    return sorted(found)

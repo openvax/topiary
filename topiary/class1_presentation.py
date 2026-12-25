@@ -45,7 +45,8 @@ def measurement(name, value, maximum=math.inf):
 
 
 def presentation_contributions(
-        mhcflurry_score, ba_rank, el_rank, *, with_flanks, deeptap_score=None, alt_tpm=None):
+        mhcflurry_score, ba_rank, el_rank, *, with_flanks, deeptap_score=None, alt_tpm=None,
+        calibration=None):
     """Explain the linear class I presentation score, including for archived predictions.
 
     Parameters
@@ -60,12 +61,15 @@ def presentation_contributions(
         Mean DeepTAP classifier score for available 3- and 4-residue extensions.
     alt_tpm : float, optional
         Variant-supporting RNA abundance in TPM, including measured zero.
+    calibration : mapping of str to (float, float), optional
+        Optional ``(mean, std)`` reference override replacing :data:`REFERENCE`.
 
     Returns
     -------
     dict of str to float
         Signed terms. The sigmoid of their sum is the presentation ranking score.
     """
+    ref = REFERENCE if calibration is None else calibration
     mf_key = "mhcflurry_with_flanks" if with_flanks else "mhcflurry_without_flanks"
     features = {mf_key: (0.4, measurement("mhcflurry_score", mhcflurry_score, 1))}
     for key, rank in (("ba_rank", ba_rank), ("el_rank", el_rank)):
@@ -77,10 +81,10 @@ def presentation_contributions(
     scale = 1.0 if alt_tpm is None else 0.65
     terms = {}
     for key, (weight, value) in features.items():
-        mean, std = REFERENCE[key]
+        mean, std = ref[key]
         terms[key] = scale * weight * (value - mean) / std
     if alt_tpm is not None:
-        mean, std = REFERENCE["log2_1p_alt_tpm"]
+        mean, std = ref["log2_1p_alt_tpm"]
         terms["log2_1p_alt_tpm"] = 0.35 * (math.log2(1 + measurement("alt_tpm", alt_tpm)) - mean) / std
     return terms
 
@@ -142,18 +146,53 @@ class Class1Presentation(MHCflurry):
             self, alleles, default_peptide_lengths=DEFAULT_CLASS_I_PEPTIDE_LENGTHS,
             predictor=None, models_path=None, include_affinity_percentile_ranks=True,
             presentation_allele_mode="auto", predictor_version=None, *,
-            netmhcpan_predictor=None, deeptap_predictor=None):
+            netmhcpan_predictor=None, deeptap_predictor=None, calibration=None):
+        from .alleles import non_human_alleles
+
+        raw_alleles = [alleles] if isinstance(alleles, str) else list(alleles or ())
+        non_human = non_human_alleles(raw_alleles)
+        if non_human:
+            formatted = ", ".join(f"{allele} ({sp})" for allele, sp in non_human)
+            raise ValueError(
+                "Class1Presentation combines human-trained DeepTAP and fixed human "
+                "(COLO829/HCC1395) reference distributions; unsupported non-human "
+                f"allele(s): {formatted}. Use species-appropriate MHC predictors "
+                "(such as NetMHCpan or MHCflurry affinity) directly instead."
+            )
         super().__init__(
             alleles, default_peptide_lengths, predictor, models_path,
             include_affinity_percentile_ranks, presentation_allele_mode, predictor_version)
         if not self.alleles:
             raise ValueError("Class1Presentation requires at least one allele")
+        non_human_resolved = non_human_alleles(self.alleles)
+        if non_human_resolved:
+            formatted = ", ".join(f"{allele} ({sp})" for allele, sp in non_human_resolved)
+            raise ValueError(
+                "Class1Presentation combines human-trained DeepTAP and fixed human "
+                "(COLO829/HCC1395) reference distributions; unsupported non-human "
+                f"allele(s): {formatted}. Use species-appropriate MHC predictors "
+                "(such as NetMHCpan or MHCflurry affinity) directly instead."
+            )
         if isinstance(deeptap_predictor, DeepTAP) and (
                 deeptap_predictor.task_type != "cla"
                 or deeptap_predictor.precursor_overhangs != OVERHANGS
                 or deeptap_predictor.aggregation != "mean"
                 or deeptap_predictor.max_peptide_length != DEEPTAP_MAX_PEPTIDE_LENGTH):
             raise ValueError("Expected DeepTAP classifier with mean over (3, 4) and 17-aa limit")
+        if calibration is not None:
+            missing = set(REFERENCE) - set(calibration)
+            if missing:
+                raise ValueError(
+                    f"Class1Presentation calibration missing keys: {sorted(missing)}"
+                )
+            self.calibration = {
+                key: (float(val[0]), float(val[1])) for key, val in calibration.items()
+            }
+            for key, (mean, std) in self.calibration.items():
+                if not math.isfinite(mean) or not math.isfinite(std) or std <= 0.0:
+                    raise ValueError(f"Invalid calibration stats for {key!r}: {(mean, std)!r}")
+        else:
+            self.calibration = None
         self.netmhcpan_predictor = (
             NetMHCpan42(alleles=self.alleles) if netmhcpan_predictor is None
             else netmhcpan_predictor)
@@ -270,7 +309,7 @@ class Class1Presentation(MHCflurry):
                 tap_score = None if tap is None else tap.score
                 terms = presentation_contributions(
                     pred.score, ba, el, with_flanks=nf is not None or cf is not None,
-                    deeptap_score=tap_score, alt_tpm=tpm)
+                    deeptap_score=tap_score, alt_tpm=tpm, calibration=self.calibration)
                 evidence.append(dict(
                     mhcflurry_score=pred.score, mhcflurry_allele=pred.allele,
                     ba_rank=ba, ba_allele=ba_allele, el_rank=el, el_allele=el_allele,

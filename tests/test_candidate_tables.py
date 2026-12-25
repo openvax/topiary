@@ -43,9 +43,9 @@ class Model:
 
     def predict_dataframe(self, peptides, **kwargs):
         self.calls.append((list(peptides), deepcopy(kwargs)))
-        flank = (kwargs.get("n_flanks") or [""])[0]
+        n_flanks = kwargs.get("n_flanks") or [""] * len(peptides)
         rows = []
-        for peptide in peptides:
+        for peptide, flank in zip(peptides, n_flanks, strict=True):
             value = (800. if peptide == "SIINFEKL" else 10.) + len(flank)
             rows.append(dict(peptide="ELAGIGILT" if self.other else peptide,
                              allele=self.alleles[0], kind="pMHC_affinity", value=value,

@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from typing import Any
 
 import numpy as np
@@ -27,7 +28,22 @@ _PRESERVED_IDENTITY_COLUMNS = (
 )
 
 
+_NA_KEY = object()
+_UNSET = object()
+
+
 def _json_value(value):
+    if value is None or value is pd.NA:
+        return None
+    vtype = type(value)
+    if vtype is str or vtype is int or vtype is bool:
+        return value
+    if vtype is float:
+        return None if math.isnan(value) else value
+    if vtype is list:
+        return [_json_value(item) for item in value]
+    if vtype is dict:
+        return {key: _json_value(item) for key, item in value.items()}
     value = normalize_python_types(value)
     if isinstance(value, Mapping):
         return {key: _json_value(item) for key, item in value.items()}
@@ -38,6 +54,63 @@ def _json_value(value):
 
 def _key(values):
     return json.dumps(_json_value(values), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _scalar_is_na(value) -> bool:
+    if value is None or value is pd.NA:
+        return True
+    if type(value) is float:
+        return math.isnan(value)
+    if isinstance(value, (str, int, bool)):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _tuple_part(value):
+    """Hashable lookup component matching pandas NA equality without JSON serialization."""
+    if _scalar_is_na(value):
+        return _NA_KEY
+    vtype = type(value)
+    if vtype is str or vtype is int or vtype is float or vtype is bool:
+        return (vtype, value)
+    norm = normalize_python_types(value)
+    if isinstance(norm, (list, dict)):
+        return ("json", json.dumps(norm, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    return (type(norm), norm)
+
+
+def _unique_group_value(arr, local_indices: list[int], column: str):
+    """Return the single distinct value across *local_indices*, raising on conflicts (#827)."""
+    if not local_indices:
+        return None
+    has_na = False
+    first_na = None
+    first_val = _UNSET
+    for idx in local_indices:
+        val = arr[idx]
+        if _scalar_is_na(val):
+            if first_val is not _UNSET:
+                raise ValueError(
+                    f"Occurrence group collapses distinct {column}; include it in group_keys"
+                )
+            if not has_na:
+                has_na = True
+                first_na = val
+        else:
+            if has_na:
+                raise ValueError(
+                    f"Occurrence group collapses distinct {column}; include it in group_keys"
+                )
+            if first_val is _UNSET:
+                first_val = val
+            elif val != first_val:
+                raise ValueError(
+                    f"Occurrence group collapses distinct {column}; include it in group_keys"
+                )
+    return first_na if first_val is _UNSET else first_val
 
 
 def describe_evaluation_context(context):
@@ -174,67 +247,119 @@ def _partition_decisions(frame, positions, context, policy, partition):
     for term, resolved in zip(policy.ranking_by, expanded["ranking_by"]):
         node = score_criteria.expression(term.expression) if score_criteria else as_dsl_node(resolved["expression"])
         tie_scores.append(node.eval(score_ctx).reindex(ctx.group_index))
-    criterion_records: dict[str, dict[str, dict[str, Any]]] = {}
+    criterion_records: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
+    group_keys = list(ctx.group_keys)
     for measurements in (filter_criteria, score_criteria):
         if measurements is None:
             continue
         for record in measurements.decisions.to_dict("records"):
-            identity = _key({key: record.pop(key) for key in ctx.group_keys})
-            slot = criterion_records.setdefault(identity, {})
+            identity_key = tuple(_tuple_part(record.pop(key)) for key in group_keys)
+            slot = criterion_records.setdefault(identity_key, {})
             if record["status"] != "not_evaluated" or record["criterion"] not in slot:
                 slot[record["criterion"]] = record
-    peptide_keys = _peptide_keys(ctx.group_keys)
-    by_peptide: dict[str, list[int]] = {}
-    for row, position in zip(ctx.key_frame.to_dict("records"), positions):
-        identity = _key([row[k] for k in peptide_keys])
-        by_peptide.setdefault(identity, []).append(int(position))
-    by_group: dict[int, list[int]] = {}
-    for code, position in zip(ctx.row_group_codes(), positions):
-        by_group.setdefault(int(code), []).append(int(position))
+    peptide_keys = _peptide_keys(group_keys)
+    by_peptide_pos: dict[tuple[Any, ...], list[int]] = {}
+    by_peptide_local: dict[tuple[Any, ...], list[int]] = {}
+    key_cols = [ctx.key_frame[k].tolist() for k in peptide_keys]
+    positions_list = [int(p) for p in positions]
+    for local_idx, (pos, *pvals) in enumerate(zip(positions_list, *key_cols)):
+        pkey = tuple(_tuple_part(v) for v in pvals)
+        by_peptide_pos.setdefault(pkey, []).append(pos)
+        by_peptide_local.setdefault(pkey, []).append(local_idx)
+
+    by_group_pos: dict[int, list[int]] = {}
+    by_group_local: dict[int, list[int]] = {}
+    for local_idx, (code, pos) in enumerate(zip(ctx.row_group_codes().tolist(), positions_list)):
+        by_group_pos.setdefault(code, []).append(pos)
+        by_group_local.setdefault(code, []).append(local_idx)
+
+    # Pre-extract preserved columns and scored vectors once in O(N) instead of
+    # slicing frame.loc[rows] per occurrence (#827).
+    group_key_set = set(group_keys)
+    preserved_arrays = {
+        col: frame[col].to_numpy()
+        for col in _PRESERVED_IDENTITY_COLUMNS
+        if col in frame.columns and col not in group_key_set
+    }
+    group_cols = [groups[k].tolist() for k in group_keys]
+    peptide_key_indices = [group_keys.index(k) for k in peptide_keys]
+    effective_list = effective.tolist()
+    raw_list = raw.tolist()
+    filter_val_list = filtered.value.tolist()
+    retained_list = retained.tolist()
+    tie_lists = [values.tolist() for values in tie_scores]
+    min_score = policy.min_score
+    has_criteria = bool(policy.criteria)
+    partition_json = _json_value(partition)
+
+    allele_class_cache: dict[Any, Any] = {}
+    mhc_class_resolver = None
+    candidate_id_fn = None
+
     decisions = []
-    for i, identity in enumerate(groups.to_dict("records")):
-        rows = by_group.get(i, [])
-        support = by_peptide.get(_key([identity[k] for k in peptide_keys]), [])
-        score = effective.iloc[i]
-        eligible = bool(retained[i] and (policy.min_score is None or (
-            pd.notna(score) and score >= policy.min_score)))
-        reason = ("filtered" if not retained[i] else
-                  "below_min_score" if pd.notna(score) and not eligible else
-                  "missing_score" if pd.isna(raw.iloc[i]) else "eligible")
-        record = dict(identity)
-        # Preserve source identity/annotations which are constant in a group.
-        local = frame.loc[rows if rows else support]
-        for column in _PRESERVED_IDENTITY_COLUMNS:
-            if not rows and column in {"candidate_id", "candidate_mhc_class"}:
-                # Supporting rows may name several other alleles. The projected
-                # candidate's identity is derived from its own allele below.
-                continue
-            if column in local and column not in record:
-                values = local[column].drop_duplicates()
-                if len(values) > 1:
-                    raise ValueError(f"Occurrence group collapses distinct {column}; include it in group_keys")
-                record[column] = values.iloc[0] if len(values) else None
-        if not rows and is_stated(record.get("candidate_sample")):
-            from .candidates import candidate_identifier
-            from .alleles import derive_mhc_class
-            record["candidate_id"] = candidate_identifier(record["candidate_sample"], identity.get("peptide"), identity.get("allele"))
-            record["candidate_mhc_class"] = derive_mhc_class(pd.Series([identity.get("allele")])).iloc[0]
-        record.update(
-            occurrence_id=hashlib.sha256(_key([partition, identity]).encode()).hexdigest(),
-            evidence_rows=rows, supporting_rows=support,
-            filter_value=filtered.value.iloc[i], filter_retained=bool(retained[i]),
-            raw_score=raw.iloc[i], score=score, eligible=eligible, reason=reason,
+    for i, gvals in enumerate(zip(*group_cols)):
+        rows = by_group_pos.get(i, [])
+        pkey = tuple(_tuple_part(gvals[idx]) for idx in peptide_key_indices)
+        support = by_peptide_pos.get(pkey, [])
+        local_rows = by_group_local.get(i) or by_peptide_local.get(pkey, [])
+        score = effective_list[i]
+        raw_val = raw_list[i]
+        score_not_na = not _scalar_is_na(score)
+        raw_is_na = _scalar_is_na(raw_val)
+        is_retained = bool(retained_list[i])
+        eligible = bool(is_retained and (min_score is None or (score_not_na and score >= min_score)))
+        reason = (
+            "filtered" if not is_retained else
+            "below_min_score" if score_not_na and not eligible else
+            "missing_score" if raw_is_na else "eligible"
         )
-        for j, values in enumerate(tie_scores):
-            record[f"ranking_{j}"] = values.iloc[i]
-        if policy.criteria:
-            audit = criterion_records.get(_key(identity), {})
+        identity = dict(zip(group_keys, gvals))
+        record = dict(identity)
+        has_rows = bool(rows)
+        for column, arr in preserved_arrays.items():
+            if not has_rows and column in {"candidate_id", "candidate_mhc_class"}:
+                continue
+            record[column] = _unique_group_value(arr, local_rows, column)
+        if not has_rows and is_stated(record.get("candidate_sample")):
+            if candidate_id_fn is None or mhc_class_resolver is None:
+                from .candidates import candidate_identifier as candidate_id_fn
+                from .alleles import _class_of_allele as mhc_class_resolver
+            allele_val = identity.get("allele")
+            record["candidate_id"] = candidate_id_fn(
+                record["candidate_sample"], identity.get("peptide"), allele_val
+            )
+            if not isinstance(allele_val, str):
+                record["candidate_mhc_class"] = pd.NA
+            else:
+                if allele_val not in allele_class_cache:
+                    allele_class_cache[allele_val] = mhc_class_resolver(allele_val)
+                record["candidate_mhc_class"] = allele_class_cache[allele_val]
+        id_payload = json.dumps(
+            [partition_json, _json_value(identity)],
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        record.update(
+            occurrence_id=hashlib.sha256(id_payload.encode()).hexdigest(),
+            evidence_rows=rows,
+            supporting_rows=support,
+            filter_value=filter_val_list[i],
+            filter_retained=is_retained,
+            raw_score=raw_val,
+            score=score,
+            eligible=eligible,
+            reason=reason,
+        )
+        for j, tlist in enumerate(tie_lists):
+            record[f"ranking_{j}"] = tlist[i]
+        if has_criteria:
+            id_tuple = tuple(_tuple_part(v) for v in gvals)
+            audit = criterion_records.get(id_tuple, {})
             record["criteria"] = []
             for criterion in policy.criteria:
                 detail = dict(audit.get(criterion.name, dict(
                     criterion=criterion.name, role=criterion.role, value=None,
                     status="not_evaluated", reason="not_referenced", detail=None)))
-                if detail["status"] == "not_evaluated" and not retained[i] and criterion.name in score_refs:
+                if detail["status"] == "not_evaluated" and not is_retained and criterion.name in score_refs:
                     detail["reason"] = "filtered_before_scoring"
                 record["criteria"].append(detail)
         decisions.append(record)
@@ -289,6 +414,22 @@ def evaluate_selection_policy(result, policy, *, group_keys=None, alleles=None,
     frame = result.long_df.copy().reset_index(drop=True)
     if not frame.columns.is_unique:
         raise ValueError("Evidence must have distinct column names")
+    from .alleles import non_human_alleles
+    from .class1_processing import SpeciesMismatchWarning
+    from .selection_policy import policy_human_only_methods
+    import warnings
+
+    human_methods = policy_human_only_methods(policy)
+    if human_methods and "allele" in frame.columns:
+        non_human = non_human_alleles(frame["allele"].dropna().unique())
+        if non_human:
+            formatted = ", ".join(f"{allele} ({sp})" for allele, sp in non_human)
+            warnings.warn(
+                f"SelectionPolicy {policy.name!r} references human-trained processing/TAP/ERAP "
+                f"method(s) ({', '.join(human_methods)}) on non-human MHC allele(s): {formatted}.",
+                SpeciesMismatchWarning,
+                stacklevel=2,
+            )
     options = dict(group_keys=group_keys, alleles=alleles,
                    default_methods=policy.default_methods, default_versions=policy.default_versions,
                    kind_support=result._kind_support() if kind_support is None else kind_support)

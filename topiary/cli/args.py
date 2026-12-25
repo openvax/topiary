@@ -434,6 +434,44 @@ INPUT_SOURCE_ERROR = (
 )
 
 
+def _add_class1_processing_args(arg_parser):
+    group = arg_parser.add_argument_group(
+        title="Class I Processing Options",
+        description="Configure the human-calibrated class1-processing composite predictor",
+    )
+    group.add_argument(
+        "--class1-processing-mode",
+        choices=["default", "mechanistic"],
+        default=None,
+        help=(
+            "Recipe for --predictor class1-processing: 'default' (MHCflurry processing 0.6 + "
+            "DeepTAP 0.4) or 'mechanistic' (human Pepsickle C-terminal cleavage 0.5 + DeepTAP 0.5)."
+        ),
+    )
+    group.add_argument(
+        "--class1-processing-weights",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Comma-separated component=weight overrides for --predictor class1-processing "
+            "(for example 'mhcflurry_processing=0.7,deeptap=0.3' or 'pepsickle=0.5,deeptap=0.5')."
+        ),
+    )
+    group.add_argument(
+        "--class1-include-eramer",
+        action="store_true",
+        default=False,
+        help="Also report human ERAMER trimming evidence alongside --predictor class1-processing.",
+    )
+    group.add_argument(
+        "--class1-include-pepsickle",
+        action="store_true",
+        default=False,
+        help="Also report human Pepsickle cleavage evidence alongside --predictor class1-processing.",
+    )
+    return group
+
+
 def create_arg_parser(
     expression=True,
     mhc=True,
@@ -473,6 +511,7 @@ def create_arg_parser(
         # --mhc-cache-file / --mhc-cache-directory; predict_epitopes_from_args
         # checks that at least one MHC source was given.
         add_mhc_args(arg_parser, predictor_required=False)
+        _add_class1_processing_args(arg_parser)
         add_cached_predictor_args(arg_parser)
     if variants:
         add_variant_args(arg_parser, include_germline=True)
@@ -498,12 +537,79 @@ def create_arg_parser(
 arg_parser = create_arg_parser()
 
 
-def _build_filter_and_sort(args):
+def _selection_policy_from_args(args):
+    """Resolve and validate ``--selection-policy``, returning ``SelectionPolicy | None``."""
+    spec = getattr(args, "selection_policy", None)
+    if spec is None:
+        return None
+    conflicts = [
+        flag
+        for flag, present in (
+            ("--filter-by", getattr(args, "filter_by", None) is not None),
+            ("--sort-by", getattr(args, "sort_by", None) is not None),
+            ("--ic50-cutoff", getattr(args, "ic50_cutoff", None) is not None),
+            ("--percentile-cutoff", getattr(args, "percentile_cutoff", None) is not None),
+            ("--presentation-cutoff", getattr(args, "presentation_cutoff", None) is not None),
+            (
+                "--sort-direction",
+                getattr(args, "sort_direction", "auto") not in (None, "auto"),
+            ),
+        )
+        if present
+    ]
+    if conflicts:
+        raise CommandLineError(
+            f"--selection-policy cannot be combined with: {', '.join(conflicts)}."
+        )
+    from ..selection_policy import load_selection_policy
+
+    policy = load_selection_policy(spec)
+    unsupported = []
+    if policy.min_score is not None:
+        unsupported.append("min_score")
+    if policy.score_fill is not None:
+        unsupported.append("score_fill")
+    if policy.default_methods is not None:
+        unsupported.append("default_methods")
+    if policy.default_versions is not None:
+        unsupported.append("default_versions")
+    if policy.unknown != "exclude":
+        unsupported.append(f"unknown={policy.unknown!r}")
+    if any(c.applies_to is not None for c in policy.criteria):
+        unsupported.append("scoped criteria (applies_to)")
+    if any(term.ascending != policy.ascending for term in policy.ranking_by):
+        unsupported.append("mixed ranking_by directions")
+    if unsupported:
+        raise ValueError(
+            f"SelectionPolicy {policy.name!r} uses occurrence-evaluation setting(s) "
+            f"not applied by single-pass CLI filtering/sorting ({', '.join(unsupported)}). "
+            "Use topiary.evaluate_selection_policy(TopiaryResult(df), policy) instead."
+        )
+    return policy
+
+
+def _build_filter_and_sort(args, *, selection_policy=None):
     """Build a (filter_by, sort_by, sort_direction) triple from CLI args.
 
     Returns ``(None, [], direction)`` when nothing is configured.
     """
     import operator as _op
+
+    policy = selection_policy if selection_policy is not None else _selection_policy_from_args(args)
+    if policy is not None:
+        parse = resolve_runtime_symbol("parse")
+        expanded = policy.expanded
+        filter_by = (
+            parse(expanded["filter_by"]["expression"])
+            if expanded["filter_by"] is not None
+            else None
+        )
+        sort_by = [
+            parse(expanded["score_by"]["expression"]),
+            *(parse(item["expression"]) for item in expanded["ranking_by"]),
+        ]
+        sort_direction = "asc" if policy.ascending else "desc"
+        return filter_by, sort_by, sort_direction
 
     ranking_text = getattr(args, "filter_by", None)
     has_presentation = getattr(args, "presentation_cutoff", None) is not None
@@ -1063,6 +1169,40 @@ def _cli_predictor_names(args):
     return names
 
 
+def _class1_processing_kwargs_from_args(args, names):
+    """Validate and resolve CLI options for ``--predictor class1-processing``."""
+    mode = getattr(args, "class1_processing_mode", None)
+    weights_spec = getattr(args, "class1_processing_weights", None)
+    include_eramer = bool(getattr(args, "class1_include_eramer", False))
+    include_pepsickle = bool(getattr(args, "class1_include_pepsickle", False))
+    used = [
+        flag
+        for flag, present in (
+            ("--class1-processing-mode", mode is not None),
+            ("--class1-processing-weights", weights_spec is not None),
+            ("--class1-include-eramer", include_eramer),
+            ("--class1-include-pepsickle", include_pepsickle),
+        )
+        if present
+    ]
+    if not used:
+        return {}
+    if "class1-processing" not in names:
+        raise ValueError(f"{', '.join(used)} require --predictor class1-processing.")
+    from ..class1_processing import parse_processing_weights
+
+    kwargs: dict[str, Any] = {}
+    if mode is not None:
+        kwargs["mode"] = mode
+    if weights_spec is not None:
+        kwargs["weights"] = parse_processing_weights(weights_spec)
+    if include_eramer:
+        kwargs["include_eramer"] = True
+    if include_pepsickle:
+        kwargs["include_pepsickle"] = True
+    return kwargs
+
+
 def predictors_from_args(args):
     """Resolve Topiary composites in request order alongside MHCTools predictors.
 
@@ -1080,6 +1220,7 @@ def predictors_from_args(args):
     from copy import copy
 
     names = _cli_predictor_names(args)
+    class1_kwargs = _class1_processing_kwargs_from_args(args, names)
     recipes = {"class1-presentation", "class1-processing"}
     if not recipes.intersection(names):
         return mhctools_predictors_from_args(args)
@@ -1104,7 +1245,7 @@ def predictors_from_args(args):
     models = []
     for name in names:
         if name == "class1-processing":
-            models.append(Class1Processing(default_peptide_lengths=lengths))
+            models.append(Class1Processing(default_peptide_lengths=lengths, **class1_kwargs))
         elif name == "class1-presentation":
             models.append(Class1Presentation(mhc_alleles_from_args(args), default_peptide_lengths=lengths,
                                              models_path=models_path))
@@ -1114,28 +1255,36 @@ def predictors_from_args(args):
 
 
 def _validate_predictor_alleles(args):
-    """Reject class II alleles for class-I-only MHCflurry predictors early (#574).
-
-    Echoes each allele exactly as the user typed it rather than leaking
-    mhctools' internal class II pairing spelling, and fails before loading
-    MHCflurry model weights.
-    """
+    """Reject class II alleles for class-I-only predictors and non-human alleles for human-calibrated composites (#574)."""
+    names = _cli_predictor_names(args)
+    raw_alleles = _raw_cli_alleles(args)
     predictors = [
-        name for name in _cli_predictor_names(args)
+        name for name in names
         if name in _CLASS1_ONLY_MHCFLURRY_PREDICTORS
     ]
-    if not predictors:
-        return
-    raw_alleles = _raw_cli_alleles(args)
-    class_of_allele = resolve_runtime_symbol("_class_of_allele")
-    class2 = [allele for allele in raw_alleles if class_of_allele(allele) == "II"]
-    if class2:
-        predictor_label = predictors[0]
-        noun = "allele" if len(class2) == 1 else "alleles"
-        raise ValueError(
-            f"{predictor_label} predicts class I only; unsupported class II "
-            f"{noun}: {', '.join(class2)}"
-        )
+    if predictors:
+        class_of_allele = resolve_runtime_symbol("_class_of_allele")
+        class2 = [allele for allele in raw_alleles if class_of_allele(allele) == "II"]
+        if class2:
+            predictor_label = predictors[0]
+            noun = "allele" if len(class2) == 1 else "alleles"
+            raise ValueError(
+                f"{predictor_label} predicts class I only; unsupported class II "
+                f"{noun}: {', '.join(class2)}"
+            )
+    human_composites = [name for name in names if name in ("class1-presentation", "class1-processing")]
+    if human_composites and raw_alleles:
+        from ..alleles import non_human_alleles
+
+        non_human = non_human_alleles(raw_alleles)
+        if non_human:
+            formatted = ", ".join(f"{allele} ({sp})" for allele, sp in non_human)
+            raise ValueError(
+                f"{human_composites[0]} uses human-trained TAP/processing models and fixed "
+                f"human reference calibrations; unsupported non-human allele(s): {formatted}. "
+                "Use species-appropriate MHC predictors (such as NetMHCpan or MHCflurry "
+                "affinity) directly instead."
+            )
 
 
 def predict_epitopes_from_args(args):
@@ -1170,7 +1319,10 @@ def predict_epitopes_from_args(args):
 
     # Read inputs and parse expressions before building predictors, which
     # can take seconds: a missing file or a bad --filter-by fails at once (#310).
-    filter_by, sort_by, sort_direction = _build_filter_and_sort(args)
+    selection_policy = _selection_policy_from_args(args)
+    filter_by, sort_by, sort_direction = _build_filter_and_sort(
+        args, selection_policy=selection_policy
+    )
     _validate_input_modes(args)
     _validate_variant_context_args(args)
     _validate_nearest_self_args(args)
@@ -1270,12 +1422,58 @@ def predict_epitopes_from_args(args):
     has_mhc_source = cached_predictor_in_use(args) or bool(getattr(args, "mhc_predictor", None))
     predictor = None
     raise_on_error = False if args.skip_variant_errors else collection_raise_on_error_from_args(args)
+    host_species_inputs: list[Any] = []
+    if getattr(args, "species", None) is not None:
+        host_species_inputs.append(args.species)
+    if variants is not None:
+        host_species_inputs.extend(
+            variant.genome.species
+            for variant in variants
+            if getattr(getattr(variant, "genome", None), "species", None) is not None
+        )
+    if getattr(args, "protein_change", None):
+        host_species_inputs.append(genome_from_args(args).species)
+    elif direct_input is None and not host_species_inputs and getattr(args, "genome", None):
+        host_species_inputs.append(genome_from_args(args).species)
+
     if has_mhc_source:
         if cached_predictor_in_use(args):
+            _class1_processing_kwargs_from_args(args, [])
             models = cached_predictor_from_args(args)
         else:
             _validate_predictor_alleles(args)
             models = predictors_from_args(args)
+        if host_species_inputs:
+            from ..class1_processing import check_predictor_species
+
+            check_predictor_species(models, alleles=_raw_cli_alleles(args), species=host_species_inputs)
+        if selection_policy is not None:
+            from ..alleles import non_human_alleles
+            from ..class1_processing import SpeciesMismatchWarning, _normalize_host_species_names
+            from ..selection_policy import policy_human_only_methods
+            import warnings
+
+            human_methods = policy_human_only_methods(selection_policy)
+            if human_methods:
+                non_human_a = non_human_alleles(_raw_cli_alleles(args))
+                non_human_sp = _normalize_host_species_names(host_species_inputs)
+                if non_human_a or non_human_sp:
+                    parts = []
+                    if non_human_a:
+                        parts.append(
+                            "non-human MHC allele(s): "
+                            + ", ".join(f"{a} ({sp})" for a, sp in non_human_a)
+                        )
+                    if non_human_sp:
+                        parts.append("non-human host species: " + ", ".join(non_human_sp))
+                    warnings.warn(
+                        f"--selection-policy {selection_policy.name!r} references human-trained "
+                        f"processing/TAP/ERAP method(s) ({', '.join(human_methods)}) with "
+                        + "; ".join(parts)
+                        + ".",
+                        SpeciesMismatchWarning,
+                        stacklevel=2,
+                    )
 
         self_proteome = _build_self_proteome(args, models, genomes)
         predictor = resolve_runtime_symbol("TopiaryPredictor")(

@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.34.0
+
+- Fix `predict_peptide_occurrences()` and `TopiaryPredictor.predict_from_peptide_occurrences()` on `mhctools.Panel` (dispatching validated leaf steps instead of failing on missing top-level `.alleles`) and batch distinct `(n_flank, c_flank, alt_tpm)` peptide occurrences into conflict-free rounds instead of spawning one subprocess per occurrence, including `CachedPredictor` contextual fallback (#826).
+- Vectorize `_partition_decisions()` in `evaluate_selection_policy()` to eliminate per-occurrence DataFrame `.loc` slicing and repeated JSON key formatting while preserving bit-for-bit `occurrence_id` digests and replay parity (#827).
+- Tighten the percentile-rank floor in `class1_*` `SelectionPolicy` presets from `1e-6` to `0.01`, switch `class1_rna_*` expression scaling to fixed reference standardization (`DEFAULT_RNA_EXPRESSION_REFERENCE`, overridable via `rna_reference=`) to avoid post-filter truncation bias against low-TPM binders, and add optional `calibration=` override to `Class1Presentation` and `presentation_contributions()` (#828).
+- Add `class1_processing_expression()` to build adjustable fixed-scale GRCh38-calibrated class I processing expressions directly in the Topiary DSL (supporting `default` MHCflurry processing + DeepTAP, `mechanistic` Pepsickle + DeepTAP, and custom weights).
+- Make `Class1Processing` and `SelectionPolicy` configurable from the CLI via `--class1-processing-mode`, `--class1-processing-weights`, `--class1-include-eramer`, `--class1-include-pepsickle`, and `--selection-policy` (accepting built-in presets via `load_selection_policy()` or saved `SelectionPolicy` JSON files). Add configurable `tap_gate_quantile` to `class1_rna_high_sensitivity()` and inline DSL `processing_mode`/`processing_weights` to `class1_dna_only()`.
+- Enforce human species assumptions using `mhcgnomes` (`allele_species()`, `non_human_alleles()`, `check_predictor_species()`, `SpeciesMismatchWarning`): reject non-human host alleles/species for human-calibrated `Class1Presentation` and `Class1Processing`, and warn when standalone human-trained processing models (`DeepTAP`, `ERAMER`, `MHCflurry_Processing`, `Pepsickle(human_only=True)`) or policies referencing them score non-human hosts.
+
 ## 6.33.0
 
 - Share one DeepTAP batch between class I processing and presentation. Inspect individual TAP and optional ERAMER measurements by occurrence and extension length.

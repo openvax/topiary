@@ -26,6 +26,12 @@ print(table.loc[table.peptide == "SLLQHLIGL", ["prediction_method_name", "score"
 ```bash
 printf '>PRAME\nLQCLSLLQHLIGLL\n' > prame.fasta
 topiary --fasta prame.fasta --predictor class1-processing --mhc-peptide-lengths 9
+
+# Mechanistic mode (human Pepsickle C-terminal cleavage + DeepTAP) or custom weights
+topiary --fasta prame.fasta --predictor class1-processing \
+  --class1-processing-mode mechanistic --class1-include-eramer --mhc-peptide-lengths 9
+topiary --fasta prame.fasta --predictor class1-processing \
+  --class1-processing-weights mhcflurry_processing=0.7,deeptap=0.3 --mhc-peptide-lengths 9
 ```
 
 `Class1Processing` returns the combined `class1_processing` score alongside
@@ -35,6 +41,18 @@ MHCflurry processing shares its prediction kind. The default weights are
 extensions of zero through four residues. With `mode="mechanistic"`, human
 [pepsickle](https://pubmed.ncbi.nlm.nih.gov/34478497/) C-terminal cleavage
 and DeepTAP each receive 0.50. Pair these with an unflanked anchor.
+
+If component predictions (`mhcflurry_processing`, `deeptap_cla`, `pepsickle`)
+are already present in a table, `class1_processing_expression()` builds the
+same fixed-scale GRCh38-standardized combination directly as a composable
+Topiary DSL expression without rerunning predictors:
+
+```python
+from topiary import apply_sort, class1_processing_expression
+
+expr = class1_processing_expression(mode="mechanistic", weights={"pepsickle": 0.4, "deeptap": 0.6})
+ranked = apply_sort(report, expr, sort_direction="desc")
+```
 
 Protein windows use the model's declared context. A known terminus has
 an empty flank. With no possible extension, [ERAMER](https://pubmed.ncbi.nlm.nih.gov/38925438/)
@@ -129,18 +147,75 @@ ranking goals and provide no guarantee of precision or sensitivity on a new samp
 
 For both RNA policies, keep `alt_tpm >= 0.25`. The optional
 `class1_rna_high_sensitivity(tap_gate=True)` also requires at least the
-first quartile of mean TAP score among RNA-eligible groups. Ties pass.
+first quartile (`tap_gate_quantile=0.25`, configurable such as `0.30` for a
+bottom-30% gate) of mean TAP score among RNA-eligible groups. Ties pass.
 Use `DeepTAP(precursor_overhangs=(3, 4), aggregation="mean")` for this
 gate and `DeepTAP()` for the maximum. Both configurations report
 `deeptap_cla`. Keep them in separate reports and record the configuration.
 
+For unflanked anchors (`netmhcpan_el`, `mhcflurry_ba`), `class1_dna_only()`
+defaults to `Processing["class1_processing"].score`. Pass
+`processing_mode="default"` or `processing_mode="mechanistic"` (with optional
+`processing_weights`) to combine standalone component columns inline via
+`class1_processing_expression()`.
+
+You can apply built-in presets or saved `SelectionPolicy` JSON files directly
+from the CLI with `--selection-policy`:
+
+```bash
+topiary --fasta prame.fasta --predictor mhcflurry,deeptap,netmhcstabpan \
+  --mhc-alleles HLA-A*02:01 --selection-policy class1_dna_only
+```
+
+Use `load_selection_policy()` in Python to resolve the same built-in preset
+names (`BUILTIN_SELECTION_POLICIES`) or JSON paths.
+
+## Species scope and assumptions
+
+These class I processing and presentation recipes are **human-specific**:
+
+- **DeepTAP** is trained on human TAP1/TAP2 binding. Non-human TAP transporters
+  differ markedly in specificity (for example, mouse Tap1/Tap2 strongly selects
+  against the basic C-termini transported by human TAP).
+- **ERAMER** models human ERAP1 trimming; mice express ERAAP, lack ERAP2, and
+  have distinct N-terminal trimming preferences.
+- **MHCflurry processing** is trained on human HLA-I mass-spectrometry ligands,
+  and `Class1Processing(mode="mechanistic")` uses `Pepsickle(human_only=True)`.
+- The fixed standardization constants in `class1_processing_calibration.json`
+  and `Class1Presentation` come from human proteomes (GRCh38) and human tumor
+  cell lines (COLO829, HCC1395).
+
+Topiary classifies MHC alleles through [mhcgnomes](https://github.com/openvax/mhcgnomes)
+(`allele_species()`, `non_human_alleles()`) rather than name prefixes:
+
+- `Class1Presentation` and `Class1Processing` raise `ValueError` when paired
+  with non-human host alleles (such as mouse `H2-Kb` or canine `DLA-88*508:01`)
+  or a non-human host species/genome.
+- Standalone `DeepTAP`, `ERAMER`, `MHCflurry_Processing`,
+  `Pepsickle(human_only=True)`, and `SelectionPolicy` evaluations referencing
+  those methods emit `SpeciesMismatchWarning` when paired with non-human host
+  alleles or species. `Pepsickle(human_only=False)` (`pepsickle-in-vivo-all-mammal`)
+  does not warn for non-human mammals. Viral proteins presented on human HLA
+  alleles are evaluated against the human host machinery and do not trigger a
+  host mismatch.
+
 The default anchor is the best flanked MHCflurry presentation percentile.
-The policies standardize negative log10 percentile (floor 0.000001),
-log2(1 + alternate TPM), raw TAP or combined processing scores and
+The policies standardize negative log10 percentile (floor 0.01, preventing
+rounded-zero ranks from producing extreme outlier z-scores), raw TAP or
+combined processing scores and
 log(1 + [NetMHCstabpan](https://pubmed.ncbi.nlm.nih.gov/27402703/) half-life in hours)
-over retained occurrence groups. The flanked anchor already includes
+over retained occurrence groups. For RNA policies, `log2(1 + alt_tpm)` uses
+fixed reference scaling (`DEFAULT_RNA_EXPRESSION_REFERENCE`, override with
+`rna_reference=(mean, std)` or `rna_reference=None` for cohort z-scoring) so
+filtering out zero-expression calls (`alt_tpm >= 0.25`) does not shift
+low-expression true binders downward. The flanked anchor already includes
 processing. The unflanked alternative assigns the full 0.20 supplementary
-weight to combined processing. That allocation is a policy choice.
+weight to combined processing. That allocation is a policy choice. For
+DNA-only cohorts where top-1% rank resolution matters, `class1_dna_only()`
+uses `-log10(rank)` rather than `Class1Presentation`'s linear `[0, 1]`
+MHCflurry presentation score. `Class1Presentation` and
+`presentation_contributions()` also accept an optional `calibration=` mapping
+to override the default `REFERENCE` constants.
 
 ```python
 from topiary import TopiaryResult, class1_rna_precision, evaluate_selection_policy
