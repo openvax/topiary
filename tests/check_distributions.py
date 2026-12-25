@@ -32,7 +32,11 @@ def check_runtime_metadata(metadata):
     assert any(value in ("pandas>=3,<4", "pandas<4,>=3") for value in requirements)
     assert any(value in ("osteosarc>=0.15.18,<0.16", "osteosarc<0.16,>=0.15.18")
                for value in requirements)
-    assert any(value in ("varcode>=15.16.0,<16", "varcode<16,>=15.16.0")
+    assert any(value in ("varcode>=15.21.1,<16", "varcode<16,>=15.21.1")
+               for value in requirements)
+    assert any(value in ("isovar>=2.34.3,<3", "isovar<3,>=2.34.3")
+               for value in requirements)
+    assert any(value in ("pyensembl>=2.48.0,<3.0.0", "pyensembl<3.0.0,>=2.48.0")
                for value in requirements)
     assert "pyarrow>=18" in requirements
     assert "mhctools>=4.43.0" in requirements

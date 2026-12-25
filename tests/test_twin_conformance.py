@@ -752,8 +752,16 @@ def test_live_isovar_and_saved_exports_agree_under_matched_policy(tmp_path):
         assert got.sequence == exp.sequence, door_name
         assert got.target_intervals == exp.target_intervals, door_name
         assert got.sample_name == exp.sample_name == "tumor", door_name
-        # Protein-supporting counts match directly; locus-level allele_support
-        # forwarding into RNASupport.extra is tracked in openvax/isovar#967.
+        # Both protein-supporting and locus-level allele_support counts match live
+        # IsovarResult directly (isovar>=2.34.3 / openvax/isovar#967).
+        assert got.n_rna_alt_reads == exp.n_rna_alt_reads, door_name
+        assert got.n_rna_alt_fragments == exp.n_rna_alt_fragments, door_name
+        assert got.n_rna_ref_reads == exp.n_rna_ref_reads, door_name
+        assert got.n_rna_ref_fragments == exp.n_rna_ref_fragments, door_name
+        assert got.n_rna_other_reads == exp.n_rna_other_reads, door_name
+        assert got.n_rna_other_fragments == exp.n_rna_other_fragments, door_name
+        assert got.n_rna_overlapping_reads == exp.n_rna_overlapping_reads, door_name
+        assert got.n_rna_overlapping_fragments == exp.n_rna_overlapping_fragments, door_name
         assert (
             got.n_rna_alt_reads_supporting_protein_sequence
             == exp.n_rna_alt_reads_supporting_protein_sequence
