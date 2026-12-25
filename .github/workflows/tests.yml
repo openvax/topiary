@@ -259,7 +259,7 @@ jobs:
       matrix:
         # Check both ends of the supported matched-normal API range.
         include:
-          - isovar: "isovar==2.29.0"
+          - isovar: "isovar==2.31.0"
             varcode: "varcode==15.16.0"
           - isovar: "isovar<3"
             varcode: "varcode<16"
@@ -296,7 +296,9 @@ jobs:
           # only the pinned original-read references during its offline audit.
           python -m pytest --no-cov tests/test_cram_alignments.py tests/test_isovar_library_counts.py \
             tests/test_isovar_phasing_provenance.py \
-            tests/test_consumer_workflows.py::test_normal_rna_survives_assembly_export_and_cache
+            tests/test_consumer_workflows.py::test_normal_rna_survives_assembly_export_and_cache \
+            tests/test_consumer_workflows.py::test_rna_exports_single_pass_dna_and_isovar_replay_parity \
+            tests/test_twin_conformance.py::test_live_isovar_and_saved_exports_agree_under_matched_policy
 
   installed-wheel:
     needs: build

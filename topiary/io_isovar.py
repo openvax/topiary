@@ -293,15 +293,22 @@ def _build_fallback_base_fragments(
 ) -> list[ProteinFragment]:
     """Translate Varcode fallback fragment(s) for an unassembled IsovarResult."""
     variant = getattr(isovar_result, "variant", None)
-    if all_isoforms and variant is not None and callable(getattr(variant, "effects", None)):
-        effects = _resolve_effects(
-            [variant],
-            raise_on_error=raise_on_error,
-            germline=germline,
-            phase_resolver=phase_resolver,
-            annotate_noncanonical_coding=annotate_noncanonical_coding,
-            cryptic_splice_policy=cryptic_splice_policy,
-        )
+    retained_effects = getattr(isovar_result, "varcode_effects", None)
+    if all_isoforms and (
+        (retained_effects is not None and phase_resolver is None)
+        or (variant is not None and callable(getattr(variant, "effects", None)))
+    ):
+        if retained_effects is not None and phase_resolver is None:
+            effects = retained_effects
+        else:
+            effects = _resolve_effects(
+                [variant],
+                raise_on_error=raise_on_error,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
+            )
         gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
         tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
         built = fragments_from_effects(
@@ -1307,6 +1314,15 @@ def _describe_result(result, extracted):
             described["sv_orfs"] = sv_orf_evidence(summary)
     if extracted.get("library_normalization"):
         described.update(extracted["library_normalization"])
+    dna_effect = getattr(result, "dna_predicted_effect", None)
+    if dna_effect is not None:
+        described["predicted_effect_stage"] = getattr(
+            result, "predicted_effect_stage", "rna_phase_refined"
+        )
+        described["dna_predicted_effect_class"] = type(dna_effect).__name__
+        described["dna_predicted_effect"] = getattr(
+            dna_effect, "short_description", str(dna_effect)
+        )
     return normalize_python_types(described)
 
 
@@ -2317,8 +2333,18 @@ def fragments_from_orf_annotations(
     return fragments
 
 
-def write_isovar_results(results, directory: str | os.PathLike[str], *,
-                         sample_id: str, source: str, filter_thresholds=None) -> Path:
+def write_isovar_results(
+    results,
+    directory: str | os.PathLike[str],
+    *,
+    sample_id: str,
+    source: str,
+    filter_thresholds=None,
+    config=None,
+    read_collector=None,
+    library_ids=None,
+    library_counts=None,
+) -> Path:
     """Save native Isovar tables and replay inputs from one reconstruction.
 
     Parameters
@@ -2334,6 +2360,17 @@ def write_isovar_results(results, directory: str | os.PathLike[str], *,
         Alignment path or read-set identifier for this sample.
     filter_thresholds : mapping, optional
         Thresholds used for the live Isovar run.
+    config : isovar.IsovarRunConfig, optional
+        Effective Isovar run configuration recorded as ``retention_policy``
+        and ``run_settings`` metadata inside ``candidates.json``.
+    read_collector : isovar.ReadCollector, optional
+        Read collector used for the live run, forwarded to hypothesis and
+        candidate export.
+    library_ids : sequence of str, optional
+        Explicit library identifiers recorded in ``candidates.json``.
+    library_counts : isovar.VariantLibraryCounts, optional
+        Whole-library denominators added to ``results.tsv`` and applied to
+        ``candidates.json``.
 
     Returns
     -------
@@ -2358,17 +2395,36 @@ def write_isovar_results(results, directory: str | os.PathLike[str], *,
     rows = results if isinstance(results, list) else list(results)
     if any(getattr(row, "sample_id", None) not in (None, sample_id) for row in rows):
         raise ValueError("Isovar results and export must identify the same sample")
+    effective_collector = (
+        read_collector
+        if read_collector is not None
+        else (getattr(config, "read_collector", None) if config is not None else None)
+    )
     with TemporaryDirectory(dir=directory.parent) as temporary:
         staged = Path(temporary) / "results"
         staged.mkdir()
         table = isovar.isovar_results_to_dataframe(rows)
+        if library_counts is not None and callable(getattr(library_counts, "add_to_dataframe", None)):
+            table = library_counts.add_to_dataframe(table)
         table.to_csv(staged / "results.tsv", sep="\t", index=False)
-        hypotheses = isovar.export_protein_hypotheses(
-            rows, sample_id=sample_id, source=source, filter_thresholds=filter_thresholds,
+        hyp_kwargs: dict = dict(
+            sample_id=sample_id,
+            source=source,
+            filter_thresholds=filter_thresholds,
         )
+        if effective_collector is not None:
+            hyp_kwargs["read_collector"] = effective_collector
+        hypotheses = isovar.export_protein_hypotheses(rows, **hyp_kwargs)
         isovar.write_protein_hypotheses(hypotheses, staged / "hypotheses.json")
-        candidates = isovar.candidates_from_result(
-            rows, sample_id=sample_id, source=source, filter_thresholds=filter_thresholds,
+        candidates = isovar.build_live_candidate_set(
+            rows,
+            sample_id=sample_id,
+            source=source,
+            config=config,
+            library_ids=library_ids,
+            library_counts=library_counts,
+            filter_thresholds=filter_thresholds,
+            read_collector=effective_collector,
         )
         isovar.write_rna_candidates(candidates, staged / "candidates.json", write_tsv=False)
         # A nested evidence set can have its own scope. Validate the actual
@@ -2376,6 +2432,57 @@ def write_isovar_results(results, directory: str | os.PathLike[str], *,
         isovar.load_rna_candidates(staged / "candidates.json")
         staged.rename(directory)
     return directory
+
+
+def _build_isovar_run_config(
+    *,
+    creator,
+    filter_thresholds,
+    sv_source_profile: str,
+    sv_options,
+    run_kwargs: Mapping,
+):
+    """Build ``isovar.IsovarRunConfig`` for live candidate export when native objects are used."""
+    from isovar import (
+        DEFAULT_NC_ORF_CATALOG,
+        IsovarRunConfig,
+        ProteinSequenceCreator,
+        ReadCollector,
+    )
+
+    if not isinstance(creator, ProteinSequenceCreator):
+        return None
+    read_collector = run_kwargs.get("read_collector")
+    if read_collector is not None and not isinstance(read_collector, ReadCollector):
+        return None
+
+    cfg_kwargs: dict = {
+        "protein_sequence_creator": creator,
+        "nc_orf_catalog": run_kwargs.get("nc_orf_catalog", DEFAULT_NC_ORF_CATALOG),
+        "sv_source_profile": sv_source_profile,
+    }
+    if read_collector is not None:
+        cfg_kwargs["read_collector"] = read_collector
+    if filter_thresholds is not None:
+        cfg_kwargs["filter_thresholds"] = dict(filter_thresholds)
+    if run_kwargs.get("filter_flags") is not None:
+        cfg_kwargs["filter_flags"] = tuple(run_kwargs["filter_flags"])
+    if sv_options is not None:
+        cfg_kwargs["sv_options"] = dict(sv_options)
+    for key in (
+        "min_shared_fragments_for_phasing",
+        "phasing_error_rate",
+        "max_p_value_for_phasing",
+        "phasing_error_rates",
+        "decompression_threads",
+        "num_workers",
+        "germline_window_bp",
+        "germline_overlap",
+        "dna_annotation_options",
+    ):
+        if key in run_kwargs and run_kwargs[key] is not None:
+            cfg_kwargs[key] = run_kwargs[key]
+    return IsovarRunConfig(**cfg_kwargs)
 
 
 def fragments_from_variants(
@@ -2390,6 +2497,7 @@ def fragments_from_variants(
     protein_sequence_preference: Optional[str] = None,
     min_protein_sequence_support_fraction: Optional[float] = None,
     min_variant_sequence_coverage: Optional[int] = None,
+    max_protein_sequences_per_variant: Optional[int] = None,
     protein_sequence_creator=None,
     raise_on_error: Optional[bool] = DEFAULT_RAISE_ON_ERROR,
     padding_around_mutation: Optional[int] = None,
@@ -2479,6 +2587,9 @@ def fragments_from_variants(
     min_variant_sequence_coverage : int, optional
         Independent absolute floor of RNA read objects covering each retained
         base (Isovar default 2). It is never relaxed to meet a length target.
+    max_protein_sequences_per_variant : int, optional
+        Maximum RNA protein hypotheses retained per variant by Isovar
+        (``0`` retains all hypotheses; default inherits Isovar's ``1``).
     raise_on_error : bool or None, optional
         Varcode collection policy for DNA annotation and reference fallback.
         None keeps missing contigs as failures and propagates other errors.
@@ -2582,8 +2693,10 @@ def fragments_from_variants(
         Fresh report to receive each input, including cases without a
         translated product. Observes the same selection and fallback run.
     output_effects_json : path, optional
-        Write the original Varcode effect graph before transcript selection.
-        Requires DNA-only input. Isovar owns the annotation used with RNA.
+        Write the complete Varcode DNA effect graph before transcript
+        selection on either DNA-only or RNA-backed runs. On RNA runs this
+        exports the input-stage annotation from the same Isovar pass without
+        re-running Varcode.
     output_isovar_dir : path, optional
         Save native RNA results before fragment selection with
         write_isovar_results. Requires a named alignment and a new directory.
@@ -2632,6 +2745,15 @@ def fragments_from_variants(
             f"protein_sequence_length is a count of amino acids and must "
             f"be positive (an integer); got {protein_sequence_length}."
         )
+    if max_protein_sequences_per_variant is not None and (
+        isinstance(max_protein_sequences_per_variant, bool)
+        or not isinstance(max_protein_sequences_per_variant, Integral)
+        or max_protein_sequences_per_variant < 0
+    ):
+        raise ValueError(
+            "max_protein_sequences_per_variant must be a non-negative integer; "
+            f"got {max_protein_sequences_per_variant!r}."
+        )
     creator_options = {
         name: value for name, value in (
             ("protein_sequence_length", protein_sequence_length),
@@ -2639,6 +2761,7 @@ def fragments_from_variants(
             ("protein_sequence_preference", protein_sequence_preference),
             ("min_protein_sequence_support_fraction", min_protein_sequence_support_fraction),
             ("min_variant_sequence_coverage", min_variant_sequence_coverage),
+            ("max_protein_sequences_per_variant", max_protein_sequences_per_variant),
         ) if value is not None
     }
     if padding_around_mutation is None:
@@ -2652,8 +2775,14 @@ def fragments_from_variants(
             padding_around_mutation, epitope_lengths
         )
 
-    if output_effects_json is not None and alignment_file is not None:
-        raise ValueError("output_effects_json requires DNA-only input without alignment_file")
+    effects_json_path: Optional[Path] = None
+    if output_effects_json is not None:
+        effects_json_path = Path(output_effects_json).expanduser()
+        if effects_json_path.is_dir() or not effects_json_path.parent.is_dir():
+            raise ValueError(
+                f"output_effects_json requires a file path in an existing directory: {effects_json_path}"
+            )
+    filename = None
     if output_isovar_dir is not None:
         filename = getattr(alignment_file, "filename", alignment_file)
         if not isinstance(filename, (str, bytes, os.PathLike)):
@@ -2661,6 +2790,13 @@ def fragments_from_variants(
         destination = Path(output_isovar_dir).expanduser()
         if destination.exists() or not destination.parent.is_dir():
             raise ValueError(f"Isovar output requires a new directory in an existing parent: {destination}")
+        if effects_json_path is not None:
+            resolved_dest = destination.resolve()
+            resolved_effects = effects_json_path.resolve()
+            if resolved_effects == resolved_dest or resolved_dest in resolved_effects.parents:
+                raise ValueError(
+                    "output_effects_json must not collide with or sit inside output_isovar_dir."
+                )
     if normal_cram_reference is not None and normal_bam is None:
         raise ValueError("normal_cram_reference requires normal_bam.")
     if variant_report is not None:
@@ -2773,6 +2909,42 @@ def fragments_from_variants(
         if run_kwargs.get("sample_id") not in (None, sample_name):
             raise ValueError("sample_name and Isovar sample_id must identify the same sample")
         run_kwargs["sample_id"] = sample_name
+    if effects_json_path is not None:
+        if "output_varcode_effects" in run_kwargs and run_kwargs["output_varcode_effects"] is not None:
+            raise ValueError("Pass either output_effects_json or output_varcode_effects, not both.")
+        run_kwargs["output_varcode_effects"] = os.fspath(effects_json_path)
+        if phase_resolver is None and (
+            reference_fallback == "always" or (reference_fallback == "rna_alt" and all_isoforms)
+        ):
+            run_kwargs.setdefault("retain_varcode_effects", True)
+
+    has_dna_annotation_overrides = (
+        bool(annotate_noncanonical_coding)
+        or cryptic_splice_policy is not None
+        or raise_on_error is not DEFAULT_RAISE_ON_ERROR
+    )
+    if has_dna_annotation_overrides:
+        if "dna_annotation_options" in run_kwargs and run_kwargs["dna_annotation_options"] is not None:
+            raise ValueError(
+                "Pass either dna_annotation_options or Topiary DNA annotation flags "
+                "(raise_on_error, annotate_noncanonical_coding, cryptic_splice_policy), not both."
+            )
+        from isovar import DNAAnnotationOptions
+        from varcode import DNAEffectAnnotator
+
+        annotator = (
+            DNAEffectAnnotator(
+                cryptic_policy=cryptic_splice_policy,
+                annotate_noncanonical_coding=bool(annotate_noncanonical_coding),
+            )
+            if annotate_noncanonical_coding or cryptic_splice_policy is not None
+            else None
+        )
+        run_kwargs["dna_annotation_options"] = DNAAnnotationOptions(
+            annotator=annotator,
+            raise_on_error=raise_on_error,
+        )
+
     if normal_bam is not None:
         run_kwargs["normal_bam"] = os.fspath(normal_bam)
     if normal_cram_reference is not None:
@@ -2792,23 +2964,20 @@ def fragments_from_variants(
             sv_variants, genome=sv_genome or (variants[0].genome if variants else None),
             profile=sv_source_profile,
         )
+    has_embedded_svs = False
     if hasattr(variants, "partition_structural_variants"):
         small_variants, partitioned_svs = variants.partition_structural_variants()
         if len(partitioned_svs) > 0:
-            variants = small_variants
-            if sv_variants is None:
-                sv_variants = partitioned_svs
-                if sv_genome is None and len(small_variants) == 0:
-                    sv_genome = getattr(partitioned_svs[0], "genome", None)
-            elif isinstance(sv_variants, str) or hasattr(sv_variants, "__fspath__"):
+            has_embedded_svs = True
+            if isinstance(sv_variants, (str, bytes)) or hasattr(sv_variants, "__fspath__"):
                 raise ValueError(
                     "Pass structural variants either inside variants or as a separate "
                     "sv_variants path, not both."
                 )
-            else:
-                sv_variants = [*partitioned_svs, *sv_variants]
+            if sv_genome is None and len(small_variants) == 0:
+                sv_genome = getattr(partitioned_svs[0], "genome", None)
 
-    if sv_variants is None:
+    if sv_variants is None and not has_embedded_svs:
         dangling_sv = sorted(
             name
             for name, val in (
@@ -2823,8 +2992,11 @@ def fragments_from_variants(
                 f"{dangling_sv} require sv_variants to be supplied."
             )
     else:
-        run_kwargs["sv_variants"] = sv_variants
-        run_kwargs["sv_source_profile"] = sv_source_profile
+        if sv_variants is not None:
+            run_kwargs["sv_variants"] = sv_variants
+            run_kwargs["sv_source_profile"] = sv_source_profile
+        elif sv_source_profile != DEFAULT_SV_SOURCE_PROFILE:
+            run_kwargs["sv_source_profile"] = sv_source_profile
         if sv_genome is not None:
             run_kwargs["sv_genome"] = sv_genome
         if sv_options is not None:
@@ -2833,6 +3005,11 @@ def fragments_from_variants(
         run_kwargs["reference_filename"] = os.fspath(reference_filename)
     if library_counts is not None:
         run_kwargs["library_counts"] = library_counts
+    export_source: Optional[str] = None
+    if output_isovar_dir is not None:
+        assert filename is not None
+        export_source = run_kwargs.get("source") or os.fsdecode(filename)
+        run_kwargs["source"] = export_source
     results = isovar.run_isovar(
         variants=variants,
         alignment_file=alignment_file,
@@ -2843,15 +3020,31 @@ def fragments_from_variants(
     )
 
     if output_isovar_dir is not None:
+        assert filename is not None
         results = list(results)
+        run_config = _build_isovar_run_config(
+            creator=creator,
+            filter_thresholds=filter_thresholds,
+            sv_source_profile=sv_source_profile,
+            sv_options=sv_options,
+            run_kwargs=run_kwargs,
+        )
         write_isovar_results(
-            results, output_isovar_dir, sample_id=sample_name or run_kwargs.get("sample_id") or "sample",
-            source=os.fsdecode(filename), filter_thresholds=filter_thresholds,
+            results,
+            output_isovar_dir,
+            sample_id=sample_name or run_kwargs.get("sample_id") or "sample",
+            source=export_source or os.fsdecode(filename),
+            filter_thresholds=filter_thresholds,
+            config=run_config,
+            read_collector=run_kwargs.get("read_collector"),
+            library_ids=run_kwargs.get("library_ids"),
+            library_counts=library_counts,
         )
 
     gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
     fragments = []
     unsupported = []
+    unsupported_results = []
     fallback_controls = {}
     for result in results:
         extracted = _extract_isovar_result(result)
@@ -2953,19 +3146,33 @@ def fragments_from_variants(
         if not emitted_any:
             variant = getattr(result, "variant", None)
             unsupported.append(variant)
-            if variant is not None and extracted["normal_rna"]:
-                fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
+            if variant is not None:
+                unsupported_results.append(result)
+                if extracted["normal_rna"]:
+                    fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
 
     if unsupported and reference_fallback == "always":
         fallback_variants = [v for v in unsupported if v is not None]
-        fallback_effects = _resolve_effects(
-            fallback_variants,
-            raise_on_error=raise_on_error,
-            germline=germline,
-            phase_resolver=phase_resolver,
-            annotate_noncanonical_coding=annotate_noncanonical_coding,
-            cryptic_splice_policy=cryptic_splice_policy,
-        )
+        if (
+            phase_resolver is None
+            and unsupported_results
+            and len(unsupported_results) == len(fallback_variants)
+            and all(getattr(r, "varcode_effects", None) is not None for r in unsupported_results)
+        ):
+            from varcode import EffectCollection
+
+            fallback_effects = EffectCollection(
+                [effect for r in unsupported_results for effect in r.varcode_effects]
+            )
+        else:
+            fallback_effects = _resolve_effects(
+                fallback_variants,
+                raise_on_error=raise_on_error,
+                germline=germline,
+                phase_resolver=phase_resolver,
+                annotate_noncanonical_coding=annotate_noncanonical_coding,
+                cryptic_splice_policy=cryptic_splice_policy,
+            )
         fallback = fragments_from_effects(
             fallback_effects,
             padding_around_mutation,
@@ -3325,6 +3532,28 @@ def fragment_from_rna_candidate(
     if origin:
         annotations["isovar_origin"] = normalize_python_types(origin)
         annotations.update(rna_initiation_annotations(origin))
+        if origin.get("isovar_rank") is not None:
+            annotations["isovar_rank"] = int(origin["isovar_rank"])
+        if origin.get("representative") is not None:
+            annotations["isovar_representative"] = bool(origin["representative"])
+        origin_filters = origin.get("filters")
+        passes_all = (
+            origin_filters.get("passes_all_filters")
+            if isinstance(origin_filters, Mapping)
+            else origin.get("passes_all_filters")
+        )
+        if passes_all is not None:
+            annotations["isovar_passes_all_filters"] = bool(passes_all)
+        if origin.get("protein_sequence_limit") is not None:
+            annotations["isovar_protein_sequence_limit"] = int(origin["protein_sequence_limit"])
+        if origin.get("protein_hypotheses_complete") is not None:
+            annotations["isovar_protein_hypotheses_complete"] = bool(
+                origin["protein_hypotheses_complete"]
+            )
+        if origin.get("is_amino_acid_changing") is not None:
+            annotations["isovar_is_amino_acid_changing"] = bool(
+                origin["is_amino_acid_changing"]
+            )
         if origin.get("sv_mode"):
             for key in ("event_id", "path_id"):
                 if origin.get(key) is not None:
@@ -3376,6 +3605,8 @@ def fragments_from_isovar(
     kinds=None,
     allow_partial: bool = True,
     allow_ambiguous: bool = True,
+    require_passing_filters: bool = False,
+    only_representatives: bool = False,
     sample_name: Optional[str] = None,
     source_label: Optional[str] = None,
     gene_expression=None,
@@ -3408,6 +3639,14 @@ def fragments_from_isovar(
     allow_ambiguous : bool, optional
         Keep ambiguous RNA candidates (default ``True``; provenance is always
         carried in ``annotations["isovar_ambiguous"]``).
+    require_passing_filters : bool, default False
+        When ``True``, drop candidates recorded as failing Isovar's filters
+        (``origin["filters"]["passes_all_filters"] is False`` or
+        ``"isovar_filters_failed" in candidate.reasons``).
+    only_representatives : bool, default False
+        When ``True``, drop non-representative protein hypotheses
+        (``origin.get("representative") is False``), matching the direct
+        representative view of :func:`fragments_from_variants`.
     sample_name : str, optional
         Override ``candidate_set.sample_id`` as the fragment ``sample_name``.
     source_label : str, optional
@@ -3423,6 +3662,15 @@ def fragments_from_isovar(
     list of ProteinFragment
     """
     from pathlib import Path
+
+    if not isinstance(require_passing_filters, bool):
+        raise TypeError(
+            f"require_passing_filters must be a bool; got {require_passing_filters!r}."
+        )
+    if not isinstance(only_representatives, bool):
+        raise TypeError(
+            f"only_representatives must be a bool; got {only_representatives!r}."
+        )
 
     isovar = require_dependency(
         "isovar",
@@ -3479,6 +3727,18 @@ def fragments_from_isovar(
         if not allow_partial and candidate.partial:
             continue
         if not allow_ambiguous and candidate.ambiguous:
+            continue
+        origin = candidate.origin if isinstance(getattr(candidate, "origin", None), Mapping) else {}
+        if require_passing_filters:
+            origin_filters = origin.get("filters")
+            passes_all = (
+                origin_filters.get("passes_all_filters")
+                if isinstance(origin_filters, Mapping)
+                else origin.get("passes_all_filters")
+            )
+            if passes_all is False or "isovar_filters_failed" in (getattr(candidate, "reasons", ()) or ()):
+                continue
+        if only_representatives and origin.get("representative") is False:
             continue
         first_gid = candidate.gene_ids[0] if candidate.gene_ids else None
         first_tid = candidate.transcript_ids[0] if candidate.transcript_ids else None

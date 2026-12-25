@@ -779,7 +779,7 @@ def test_fragments_from_variants_auto_partitions_structural_variants(monkeypatch
             self.variant_sequence_assembly = True
 
     fake_isovar = SimpleNamespace(
-        __version__="2.1.0",
+        __version__="2.31.0",
         ProteinSequenceCreator=FakeCreator,
         run_isovar=lambda **kwargs: (captured.update(kwargs) or []),
     )
@@ -787,17 +787,20 @@ def test_fragments_from_variants_auto_partitions_structural_variants(monkeypatch
 
     emitted = fragments_from_variants(mixed, alignment_file=object())
     assert emitted == []
-    assert list(captured["variants"]) == [small]
-    assert list(captured["sv_variants"]) == [sv]
+    # Isovar >=2.31 accepts mixed VariantCollection directly so non-actionable
+    # SVs (such as <CPX>) stay intact in complete DNA exports (#806).
+    assert list(captured["variants"]) == [small, sv]
+    assert "sv_variants" not in captured
 
     with pytest.raises(ValueError, match="either inside variants or as a separate sv_variants path"):
         fragments_from_variants(mixed, alignment_file=object(), sv_variants="extra_sv.vcf")
 
 
 def test_fragments_from_variants_partitions_varcode_14_9_oriented_tra_and_seq_ins(monkeypatch):
-    """Varcode 14.9+ CT/STRANDS-oriented TRA and sequence-resolved INS partition cleanly into sv_variants."""
+    """Varcode 14.9+ CT/STRANDS-oriented TRA and sequence-resolved INS pass cleanly to Isovar >=2.31."""
     from types import SimpleNamespace
 
+    from isovar.main import nominate_variants
     from varcode import StructuralVariant, Variant, VariantCollection
 
     import topiary.io_isovar
@@ -826,12 +829,14 @@ def test_fragments_from_variants_partitions_varcode_14_9_oriented_tra_and_seq_in
 
     captured = {}
     fake_isovar = SimpleNamespace(
-        __version__="2.4.0",
+        __version__="2.31.0",
         ProteinSequenceCreator=lambda **kw: SimpleNamespace(**kw),
         run_isovar=lambda **kw: (captured.update(kw) or []),
     )
     monkeypatch.setattr(topiary.io_isovar, "_check_isovar", lambda: fake_isovar)
 
     assert fragments_from_variants(mixed, alignment_file=object()) == []
-    assert list(captured["variants"]) == [small]
-    assert list(captured["sv_variants"]) == [ins, tra]
+    assert list(captured["variants"]) == [ins, tra, small]
+    nominations, _ = nominate_variants(captured["variants"])
+    assert [n.variant for n in nominations if n.from_literal] == [small]
+    assert [n.variant for n in nominations if not n.from_literal] == [ins, tra]

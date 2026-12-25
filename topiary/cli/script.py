@@ -151,7 +151,8 @@ def _report_path(args, field):
             ):
                 other = other.resolve()
                 if (path == other or (path.exists() and other.exists() and path.samefile(other))
-                        or name == "mhc_cache_directory" and other in path.parents):
+                        or (name in ("mhc_cache_directory", "output_isovar_dir") and other in path.parents)
+                        or (field == "output_isovar_dir" and path in other.parents)):
                     raise CommandLineError(f"{flag} must differ from inputs, cache directories and outputs")
     return path
 
