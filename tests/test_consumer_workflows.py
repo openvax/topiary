@@ -6849,7 +6849,18 @@ def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existin
             "--compare-normal-dna", "--output-variants", str(target),
         ])
     assert exit_info.value.code == 1
-    assert str(error.value) in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    # varcode <15.19 raises GenotypeConflictError inside compare_normal_dna();
+    # varcode >=15.19 detects the same cross-VCF normal conflict earlier inside
+    # germline_context_from_args() with "Incompatible repeated calls for ...".
+    assert (
+        str(error.value) in stderr
+        or (
+            "Incompatible repeated calls" in stderr
+            and "Variant(contig='1', start=2, ref='C', alt='T', reference_name='GRCh37')" in stderr
+            and "TUMOR" in stderr
+        )
+    )
     if existing:
         assert pd.read_csv(target, sep="\t").variant.tolist() == ["previous"]
     else:
