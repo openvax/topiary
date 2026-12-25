@@ -649,6 +649,7 @@ def load_selection_policy(name_or_path) -> SelectionPolicy:
 _HUMAN_ONLY_POLICY_METHODS = frozenset({
     "deeptap_cla",
     "deeptap_reg",
+    "tap_smm_human",
     "eramer",
     "eramer-step",
     "erap2-basic",
@@ -660,9 +661,18 @@ _HUMAN_ONLY_POLICY_METHODS = frozenset({
     "pepsickle_proteasome_blend",
 })
 
+_MOUSE_ONLY_POLICY_METHODS = frozenset({
+    "tap_smm_mouse",
+})
 
-def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
-    """Return sorted human-trained prediction method names referenced by *policy*."""
+_SPECIES_ONLY_POLICY_METHODS = (
+    ("Homo sapiens", _HUMAN_ONLY_POLICY_METHODS),
+    ("Mus musculus", _MOUSE_ONLY_POLICY_METHODS),
+)
+
+
+def policy_species_only_methods(policy: SelectionPolicy) -> dict[str, list[str]]:
+    """Return ``{species_latin_name: sorted_method_names}`` for species-specific methods in *policy*."""
     from .ranking.kinds import kind_value
     from .ranking.parser import parse
 
@@ -674,31 +684,33 @@ def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
     if expanded["filter_by"] is not None:
         expressions.append(expanded["filter_by"]["expression"])
 
-    found: set[str] = set()
+    found: dict[str, set[str]] = {}
+
+    def _record(norm: str, *, kind=None):
+        for species_name, methods in _SPECIES_ONLY_POLICY_METHODS:
+            if norm in methods:
+                found.setdefault(species_name, set()).add(norm)
+                return
+        if norm == "mhcflurry" and kind is not None and kind_value(kind) == "antigen_processing":
+            found.setdefault("Homo sapiens", set()).add("mhcflurry_processing")
+
     if policy.default_methods:
         for kind_key, method in policy.default_methods.items():
-            norm = str(method).strip().lower()
-            if norm in _HUMAN_ONLY_POLICY_METHODS:
-                found.add(norm)
-            elif norm == "mhcflurry" and kind_value(kind_key) == "antigen_processing":
-                found.add("mhcflurry_processing")
+            _record(str(method).strip().lower(), kind=kind_key)
 
     def _walk(node):
         method = getattr(node, "method", None)
         if isinstance(method, str):
-            norm = method.strip().lower()
-            if norm in _HUMAN_ONLY_POLICY_METHODS:
-                found.add(norm)
-            elif (
-                norm == "mhcflurry"
-                and getattr(node, "kind", None) is not None
-                and kind_value(node.kind) == "antigen_processing"
-            ):
-                found.add("mhcflurry_processing")
+            _record(method.strip().lower(), kind=getattr(node, "kind", None))
         for child in node.child_nodes():
             _walk(child)
 
     for text in expressions:
         if text:
             _walk(parse(text))
-    return sorted(found)
+    return {species_name: sorted(methods) for species_name, methods in found.items()}
+
+
+def policy_human_only_methods(policy: SelectionPolicy) -> list[str]:
+    """Return sorted human-trained prediction method names referenced by *policy*."""
+    return policy_species_only_methods(policy).get("Homo sapiens", [])

@@ -677,6 +677,66 @@ def allele_species(value):
     return getattr(parsed, "species", None)
 
 
+def alleles_incompatible_with_species(alleles, expected_species):
+    """Return ``(allele, species_latin_name)`` pairs incompatible with *expected_species*.
+
+    Uses ``mhcgnomes`` species compatibility rather than string prefixes.
+    Deduplicates repeated allele spellings in input order; blank, missing,
+    unparseable, and compatible alleles are omitted.
+
+    Parameters
+    ----------
+    alleles : iterable of object
+        Allele strings to classify.
+    expected_species : str or mhcgnomes.Species
+        Expected host species (for example ``"Homo sapiens"`` or
+        ``"Mus musculus"``).
+
+    Returns
+    -------
+    list of (str, str)
+        One ``(canonical_or_raw_allele, latin_name)`` pair per distinct
+        allele whose species is incompatible with *expected_species*.
+
+    Raises
+    ------
+    ValueError
+        If *expected_species* cannot be resolved by ``mhcgnomes``.
+    """
+    if isinstance(expected_species, mhcgnomes.Species):
+        target = expected_species
+    elif isinstance(expected_species, str) and expected_species.strip():
+        target = mhcgnomes.Species.get(expected_species.strip())
+    else:
+        target = None
+    if target is None:
+        raise ValueError(f"Unknown species {expected_species!r}")
+
+    found = []
+    seen = set()
+    for raw in alleles or ():
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        try:
+            parsed = mhcgnomes.parse(
+                text,
+                infer_class2_pairing=False,
+                raise_on_error=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        species = getattr(parsed, "species", None)
+        if species is None or target.compatible_with(species):
+            continue
+        label = parsed.to_string() if hasattr(parsed, "to_string") else text
+        found.append((label, species.latin_name))
+    return found
+
+
 def non_human_alleles(alleles):
     """Return non-human ``(allele, species_latin_name)`` pairs identified by ``mhcgnomes``.
 
@@ -694,25 +754,7 @@ def non_human_alleles(alleles):
         One ``(canonical_or_raw_allele, latin_name)`` pair per distinct
         non-human allele.
     """
-    found = []
-    seen = set()
-    for raw in alleles or ():
-        if not isinstance(raw, str):
-            continue
-        text = raw.strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        try:
-            parsed = mhcgnomes.parse(text, raise_on_error=False)
-        except Exception:  # noqa: BLE001
-            continue
-        species = getattr(parsed, "species", None)
-        if species is None or getattr(species, "is_human", False):
-            continue
-        label = parsed.to_string() if hasattr(parsed, "to_string") else text
-        found.append((label, species.latin_name))
-    return found
+    return alleles_incompatible_with_species(alleles, "Homo sapiens")
 
 
 def _class_of_allele(allele):

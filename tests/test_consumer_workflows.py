@@ -8109,3 +8109,184 @@ def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatc
     assert top_c == PRAME
     assert top_i == "SIINFEKLA"
     assert _StubDeepTAP({PRAME: 0.8}).task_type == "cla"
+
+
+def test_tapsmm_species_validation_across_predictors_panels_cli_and_policies(tmp_path):
+    """Regression for #835: validate mhctools.TAPSMM (HumanTAPSMM / MouseTAPSMM) species compatibility."""
+    import warnings
+    from mhctools import HumanTAPSMM, MouseTAPSMM, Panel, RandomBindingPredictor, TAPSMM
+    from topiary import (
+        CachedPredictor,
+        ProteinFragment,
+        SelectionPolicy,
+        SpeciesMismatchWarning,
+        TopiaryPredictor,
+        TopiaryResult,
+        alleles_incompatible_with_species,
+        check_predictor_species,
+        evaluate_selection_policy,
+    )
+    from topiary.cli.args import create_arg_parser, predict_epitopes_from_args
+
+    human_tap = HumanTAPSMM()
+    mouse_tap = MouseTAPSMM()
+    human_mhc = RandomBindingPredictor(alleles=["HLA-A*02:01"], default_peptide_lengths=[8, 9])
+    mouse_mhc = RandomBindingPredictor(alleles=["H2-Kb"], default_peptide_lengths=[8, 9])
+    dog_mhc = RandomBindingPredictor(alleles=["DLA-88*508:01"], default_peptide_lengths=[8, 9])
+
+    # 1. mhcgnomes species-compatibility helper (backs non_human_alleles).
+    assert alleles_incompatible_with_species(["HLA-A*02:01", "H2-Kb"], "Homo sapiens") == [
+        ("H2-K*b", "Mus musculus"),
+    ]
+    assert alleles_incompatible_with_species(["HLA-A*02:01", "H2-Kb"], "Mus musculus") == [
+        ("HLA-A*02:01", "Homo sapiens"),
+    ]
+    assert alleles_incompatible_with_species(["H2-Kb"], "Mus musculus") == []
+
+    # 2. Matched human and murine hosts pass silently without warnings and run real predictions.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert check_predictor_species([human_mhc, human_tap], species="human") == []
+        assert check_predictor_species([mouse_mhc, mouse_tap], species="mouse") == []
+        assert check_predictor_species(Panel([("mhc", mouse_mhc), ("tap", mouse_tap)]), species="Mus musculus") == []
+        assert check_predictor_species(TAPSMM(species="mouse"), alleles=["H2-Kb"]) == []
+        # Standalone allele-free usage without host species/alleles is permitted.
+        assert check_predictor_species([human_tap, mouse_tap]) == []
+    assert not [w for w in caught if issubclass(w.category, SpeciesMismatchWarning)]
+
+    # Real end-to-end scoring with matched hosts + biological sanity check on mouse TAP C-terminus.
+    mouse_pred = TopiaryPredictor(models=[mouse_mhc, mouse_tap])
+    mouse_frag = ProteinFragment(
+        fragment_id="m_ova",
+        source_type="variant:reference",
+        sequence="AAASIINFEKLAAA",
+        annotations={"species": "mouse"},
+    )
+    mouse_df = mouse_pred.predict_from_fragments([mouse_frag])
+    assert set(mouse_df["prediction_method_name"]) == {"random", "tap_smm_mouse"}
+    # Burgevin 2008: murine TAP disfavors basic C-termini (K/R) vs hydrophobic C-termini (L/W/M).
+    tap_scores = mouse_tap.predict_dataframe(["SIINFEKL", "SIINFEKK"]).set_index("peptide")["score"]
+    assert float(tap_scores["SIINFEKL"]) > float(tap_scores["SIINFEKK"])
+
+    # Viral fragments on either matched host do not trigger false host-species mismatches.
+    viral_frag = ProteinFragment(
+        fragment_id="v_hpv",
+        source_type="viral:rna_assembled",
+        sequence="LQCLSLLQHLIGLL",
+        annotations={"species": "hpv16"},
+    )
+    assert not TopiaryPredictor(models=[human_mhc, human_tap]).predict_from_fragments([viral_frag]).empty
+    assert not mouse_pred.predict_from_fragments([viral_frag]).empty
+
+    # 3. Direct, Panel, CachedPredictor, and TopiaryPredictor doors all reject mismatches loudly.
+    with pytest.raises(ValueError, match="HumanTAPSMM.*Homo sapiens.*H2-K\\*b.*Mus musculus"):
+        check_predictor_species([mouse_mhc, human_tap])
+    with pytest.raises(ValueError, match="HumanTAPSMM.*Mus musculus"):
+        check_predictor_species(human_tap, species="mouse")
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Mus musculus.*HLA-A\\*02:01.*Homo sapiens"):
+        check_predictor_species([human_mhc, mouse_tap])
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        check_predictor_species(mouse_tap, species="human")
+    with pytest.raises(ValueError, match="HumanTAPSMM.*Canis"):
+        check_predictor_species([dog_mhc, human_tap])
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Canis"):
+        check_predictor_species([dog_mhc, mouse_tap])
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        check_predictor_species(Panel([("mhc", human_mhc), ("tap", mouse_tap)]))
+
+    cached_mouse_tap = CachedPredictor(fallback=mouse_tap)
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        check_predictor_species([human_mhc, cached_mouse_tap])
+
+    # TopiaryPredictor checks human host fragments against MouseTAPSMM (not only non-human fragments!).
+    human_frag = ProteinFragment(
+        fragment_id="h_prame",
+        source_type="variant:reference",
+        sequence="LQCLSLLQHLIGLL",
+        annotations={"species": "human"},
+    )
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        TopiaryPredictor(models=[mouse_tap]).predict_from_fragments([human_frag])
+    with pytest.raises(ValueError, match="HumanTAPSMM.*Mus musculus"):
+        TopiaryPredictor(models=[human_tap]).predict_from_fragments([mouse_frag])
+
+    # Passing a TopiaryPredictor directly to check_predictor_species unwraps its models.
+    assert check_predictor_species(mouse_pred, species="mouse") == []
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        check_predictor_species(mouse_pred, species="human")
+
+    # 4. CLI end-to-end validation rejects incompatible alleles and --species early.
+    fasta = tmp_path / "peps.fa"
+    fasta.write_text(">p1\nLQCLSLLQHLIGLL\n", encoding="utf-8")
+    parser = create_arg_parser()
+    with pytest.raises(ValueError, match="tap-smm-mouse.*Homo sapiens"):
+        predict_epitopes_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "tap-smm-mouse",
+            "--mhc-alleles", "HLA-A*02:01",
+        ]))
+    with pytest.raises(ValueError, match="MouseTAPSMM.*Homo sapiens"):
+        predict_epitopes_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "tap-smm-mouse",
+            "--species", "human",
+        ]))
+    with pytest.raises(ValueError, match="tap-smm-human.*Mus musculus"):
+        predict_epitopes_from_args(parser.parse_args([
+            "--fasta", str(fasta),
+            "--predictor", "tap-smm-human",
+            "--mhc-alleles", "H2-Kb",
+        ]))
+    cli_mouse_df = predict_epitopes_from_args(parser.parse_args([
+        "--fasta", str(fasta),
+        "--predictor", "tap-smm-mouse",
+        "--mhc-alleles", "H2-Kb",
+        "--species", "mouse",
+    ]))
+    assert not cli_mouse_df.empty
+    assert set(cli_mouse_df["prediction_method_name"]) == {"tap_smm_mouse"}
+
+    # 5. SelectionPolicy evaluation warns on tap_smm_human vs mouse and tap_smm_mouse vs human.
+    human_tap_policy = SelectionPolicy(name="h_tap", score_by="peptide_view(tap_transport['tap_smm_human'].score)")
+    mouse_tap_policy = SelectionPolicy(name="m_tap", score_by="peptide_view(tap_transport['tap_smm_mouse'].score)")
+    human_table = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SLLQHLIGL"],
+            allele=["HLA-A*02:01"], kind=["pMHC_affinity"], prediction_method_name=["mhcflurry"],
+            value=[20.0], percentile_rank=[0.2], score=[0.8],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SLLQHLIGL"],
+            allele=[""], kind=["tap_transport"], prediction_method_name=["tap_smm_mouse"],
+            score=[-0.5],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SLLQHLIGL"],
+            allele=[""], kind=["tap_transport"], prediction_method_name=["tap_smm_human"],
+            score=[0.5],
+        )),
+    ], ignore_index=True)
+    with pytest.warns(SpeciesMismatchWarning, match="tap_smm_mouse.*Homo sapiens"):
+        evaluate_selection_policy(TopiaryResult(human_table), mouse_tap_policy)
+    assert not evaluate_selection_policy(TopiaryResult(human_table), human_tap_policy).selected.empty
+
+    mouse_table = pd.concat([
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SIINFEKL"],
+            allele=["H2-K*b"], kind=["pMHC_affinity"], prediction_method_name=["mhcflurry"],
+            value=[20.0], percentile_rank=[0.2], score=[0.8],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SIINFEKL"],
+            allele=[""], kind=["tap_transport"], prediction_method_name=["tap_smm_human"],
+            score=[0.5],
+        )),
+        pd.DataFrame(dict(
+            source_sequence_name="src", peptide_offset=[0], peptide=["SIINFEKL"],
+            allele=[""], kind=["tap_transport"], prediction_method_name=["tap_smm_mouse"],
+            score=[0.7],
+        )),
+    ], ignore_index=True)
+    with pytest.warns(SpeciesMismatchWarning, match="tap_smm_human.*Mus musculus"):
+        evaluate_selection_policy(TopiaryResult(mouse_table), human_tap_policy)
+    assert not evaluate_selection_policy(TopiaryResult(mouse_table), mouse_tap_policy).selected.empty

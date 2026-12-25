@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.37.0
+
+- Validate `mhctools.TAPSMM` (`HumanTAPSMM` / Peters 2003 and `MouseTAPSMM` / Burgevin 2008) species compatibility in `check_predictor_species()`, `TopiaryPredictor` (including `mhctools.Panel`, `CachedPredictor`, and human/murine fragment and variant host species), and CLI `--predictor tap-smm` / `tap-smm-human` / `tap-smm-mouse`, raising `ValueError` on conflicting alleles or host species while allowing matched human and murine hosts without warning (#835).
+- Export `alleles_incompatible_with_species()` (backing `non_human_alleles()` via `mhcgnomes` species compatibility), unwrap `TopiaryPredictor` directly in `check_predictor_species()`, extend `SelectionPolicy` species mismatch warnings to `tap_smm_human` and `tap_smm_mouse`, and raise the minimum `mhctools` dependency to `mhctools>=4.43.0` (#835).
+
 ## 6.36.0
 
 - Add sample RNA-conditioned antigen-processing machinery (APM) profiling and enzyme panel selection (`topiary/apm_conditioning.py`, #829): `infer_proteasome_state()` / `ProteasomeState` (`PSMB8/9/10` vs `PSMB5/6/7`, keeping `PSMB11` thymoproteasome metadata strictly separate), `infer_er_trimming_state()` / `ERTrimmingState` (`ERAP1`/`ERAP2`, optional `erap2_null`, and mouse `ERAP2` absence keeping `ERAMER` quantitative PWM scores distinct from `erap2-basic` motif indicators), `select_endolysosomal_panel()` / `EndolysosomalPanelPlan` (`CTSS`/`CTSB`/`CTSH`/`ELANE`/`CTSG`/`LNPEP` with explicit tracking of unmodeled `CTSL`/`LGMN` and `annotate_cleavage_table()`), and `build_sample_apm_profile()` / `SampleAPMProfile`.

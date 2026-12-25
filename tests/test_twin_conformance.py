@@ -811,3 +811,40 @@ def test_proteasome_blended_processing_predictor_and_dsl_expression_agree():
         for pep in peptides:
             got = direct_scores[df["peptide"] == pep].iloc[0]
             assert got == pytest.approx(expected[pep]), f"mismatch for lambda={lam} on {pep}"
+
+
+def test_tapsmm_species_doors_agree():
+    """check_predictor_species, TopiaryPredictor, Panel, and CLI agree on every TAPSMM species pair (#835)."""
+    from mhctools import HumanTAPSMM, MouseTAPSMM, Panel, RandomBindingPredictor
+    from topiary import TopiaryPredictor, check_predictor_species
+    from topiary.cli.args import _validate_predictor_alleles, create_arg_parser
+
+    parser = create_arg_parser()
+    cases = [
+        ("tap-smm-human", HumanTAPSMM, "HLA-A*02:01", False),
+        ("tap-smm-human", HumanTAPSMM, "H2-Kb", True),
+        ("tap-smm-human", HumanTAPSMM, "DLA-88*508:01", True),
+        ("tap-smm-mouse", MouseTAPSMM, "H2-Kb", False),
+        ("tap-smm-mouse", MouseTAPSMM, "HLA-A*02:01", True),
+        ("tap-smm-mouse", MouseTAPSMM, "DLA-88*508:01", True),
+    ]
+    for cli_name, cls, allele, should_fail in cases:
+        tap = cls()
+        binding = RandomBindingPredictor(alleles=[allele], default_peptide_lengths=[9])
+        panel = Panel([("binding", binding), ("tap", tap)])
+        args = parser.parse_args(["--predictor", cli_name, "--mhc-alleles", allele])
+
+        doors = [
+            ("check_predictor_species(list)", lambda: check_predictor_species([binding, tap])),
+            ("check_predictor_species(alleles)", lambda: check_predictor_species(tap, alleles=[allele])),
+            ("check_predictor_species(Panel)", lambda: check_predictor_species(panel)),
+            ("TopiaryPredictor(list)", lambda: TopiaryPredictor(models=[binding, tap])),
+            ("TopiaryPredictor(alleles)", lambda: TopiaryPredictor(models=[tap], alleles=[allele])),
+            ("CLI _validate_predictor_alleles", lambda: _validate_predictor_alleles(args)),
+        ]
+        for label, fn in doors:
+            if should_fail:
+                with pytest.raises(ValueError):
+                    fn()
+            else:
+                fn()

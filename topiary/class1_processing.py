@@ -252,55 +252,126 @@ def class1_processing_expression(
     return 1.0 / (1.0 + (-(z_expr.clip(-30.0, 30.0))).exp())
 
 
-def _iter_leaf_models(models) -> Iterable[Any]:
-    """Yield configured predictor instances, unwrapping Panels and CachedPredictors."""
+def _iter_leaf_models(models, *, _seen: set[int] | None = None) -> Iterable[Any]:
+    """Yield configured predictor instances, unwrapping TopiaryPredictor, Panels, and CachedPredictors."""
     from mhctools import Panel
     from .cached import CachedPredictor
+    from .predictor import TopiaryPredictor
 
+    seen = set() if _seen is None else _seen
     items = [models] if not isinstance(models, (list, tuple, set)) else list(models)
     for model in items:
-        if model is None:
+        if model is None or id(model) in seen:
+            continue
+        seen.add(id(model))
+        if isinstance(model, TopiaryPredictor):
+            yield from _iter_leaf_models(model.models, _seen=seen)
             continue
         yield model
         if isinstance(model, Panel):
             for _, step in model.steps:
-                yield from _iter_leaf_models(step)
+                yield from _iter_leaf_models(step, _seen=seen)
         elif isinstance(model, CachedPredictor) and getattr(model, "fallback", None) is not None:
-            yield from _iter_leaf_models(model.fallback)
+            yield from _iter_leaf_models(model.fallback, _seen=seen)
 
 
-def _normalize_host_species_names(species) -> list[str]:
-    """Return normalized non-human host species names (sorted, unique)."""
+def _resolve_host_species_entries(species) -> list[tuple[str, Any]]:
+    """Return unique ``(normalized_name, mhcgnomes_species_or_none)`` host entries.
+
+    Preserves all host species including ``homo_sapiens`` so species-specific
+    models such as ``MouseTAPSMM`` can reject human host inputs as well as
+    third-species hosts.
+    """
     if species is None:
         return []
-    raw_items = [species] if isinstance(species, str) else list(species)
-    if not raw_items:
-        return []
+    import mhcgnomes
     import pyensembl
 
-    non_human: list[str] = []
+    if isinstance(species, (str, mhcgnomes.Species)) or not isinstance(species, Iterable):
+        raw_items = [species]
+    else:
+        raw_items = list(species)
+    if not raw_items:
+        return []
+
+    entries: list[tuple[str, Any]] = []
     seen: set[str] = set()
     for item in raw_items:
         if item is None:
             continue
-        text = getattr(item, "latin_name", None) or getattr(item, "species_name", None) or str(item)
-        text = str(text).strip()
-        if not text:
-            continue
-        norm = pyensembl.normalize_species_name(text)
-        if norm != "homo_sapiens" and norm not in seen:
+        if isinstance(item, mhcgnomes.Species):
+            parsed = item
+            text = item.latin_name
+        else:
+            text = getattr(item, "latin_name", None) or getattr(item, "species_name", None) or str(item)
+            text = str(text).strip()
+            if not text:
+                continue
+            parsed = mhcgnomes.Species.get(text)
+        norm = pyensembl.normalize_species_name(
+            parsed.latin_name if parsed is not None else text
+        )
+        if parsed is None:
+            parsed = mhcgnomes.Species.get(norm)
+        if norm not in seen:
             seen.add(norm)
-            non_human.append(norm)
-    return non_human
+            entries.append((norm, parsed))
+    return entries
+
+
+def _normalize_all_host_species_names(species) -> list[str]:
+    """Return normalized host species names including human (unique, input order)."""
+    return [norm for norm, _ in _resolve_host_species_entries(species)]
+
+
+def _normalize_host_species_names(species) -> list[str]:
+    """Return normalized non-human host species names (unique, input order)."""
+    return [norm for norm, _ in _resolve_host_species_entries(species) if norm != "homo_sapiens"]
+
+
+def _incompatible_host_species(host_entries: list[tuple[str, Any]], expected_species) -> list[str]:
+    """Return host species labels from *host_entries* incompatible with *expected_species*."""
+    import mhcgnomes
+    import pyensembl
+
+    if isinstance(expected_species, mhcgnomes.Species):
+        target = expected_species
+    elif isinstance(expected_species, str) and expected_species.strip():
+        target = mhcgnomes.Species.get(expected_species.strip())
+    else:
+        target = None
+    expected_norm = pyensembl.normalize_species_name(
+        target.latin_name if target is not None else str(expected_species)
+    )
+
+    mismatched: list[str] = []
+    seen: set[str] = set()
+    for host_norm, host_sp in host_entries:
+        if target is not None and host_sp is not None:
+            compatible = bool(target.compatible_with(host_sp))
+            label = host_sp.latin_name
+        else:
+            compatible = host_norm == expected_norm
+            label = host_sp.latin_name if host_sp is not None else host_norm
+        if not compatible and label not in seen:
+            seen.add(label)
+            mismatched.append(label)
+    return mismatched
 
 
 def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
-    """Validate species assumptions of human-trained class I processing and presentation models.
+    """Validate species assumptions of class I processing, presentation, and TAP models.
 
     Checks MHC alleles (via ``mhcgnomes``) and optional host species names
-    (via ``pyensembl``) against predictors whose weights or fixed reference
-    calibrations are human-specific:
+    against predictors whose weights, scoring matrices, or fixed reference
+    calibrations are species-specific:
 
+    - ``mhctools.TAPSMM`` (``HumanTAPSMM`` / Peters 2003 and ``MouseTAPSMM`` /
+      Burgevin 2008) carries an explicit ``species`` (``"Homo sapiens"`` or
+      ``"Mus musculus"``) and raises ``ValueError`` when paired with
+      incompatible MHC alleles or host species (for example ``HumanTAPSMM``
+      with ``H2-Kb`` / ``Mus musculus``, ``MouseTAPSMM`` with ``HLA-A*02:01``
+      / ``Homo sapiens``, or either with a third species such as canine).
     - :class:`Class1Presentation` and :class:`Class1Processing` combine
       human-trained TAP/processing models with fixed human (GRCh38 /
       COLO829-HCC1395) reference calibrations and raise ``ValueError`` when
@@ -315,28 +386,29 @@ def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
     Parameters
     ----------
     models : predictor or iterable of predictors
-        Live predictor(s), ``mhctools.Panel``, or ``CachedPredictor``.
+        Live predictor(s), ``TopiaryPredictor``, ``mhctools.Panel``, or
+        ``CachedPredictor``.
     alleles : iterable of str, optional
         Additional MHC alleles beyond those attached to *models*.
-    species : str or iterable of str, optional
+    species : str, mhcgnomes.Species, or iterable, optional
         Optional host species name(s) (for example from ``--species`` or
         variant reference genomes). Do not pass pathogen/viral species here.
 
     Returns
     -------
     list of str
-        Warning messages emitted (empty when all inputs are human or no
-        human-only model is present).
+        Warning messages emitted (empty when all inputs match their model
+        species or no species-restricted warning model is present).
 
     Raises
     ------
     ValueError
-        When ``Class1Presentation`` or ``Class1Processing`` is paired with
-        non-human host alleles or species.
+        When ``TAPSMM``, ``Class1Presentation``, or ``Class1Processing`` is
+        paired with incompatible host alleles or species.
     """
     import mhctools
     from mhctools import Pepsickle
-    from .alleles import non_human_alleles
+    from .alleles import alleles_incompatible_with_species, non_human_alleles
     from .class1_presentation import Class1Presentation
 
     presentation_types = tuple(
@@ -349,6 +421,7 @@ def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
         for cls in (Class1Processing, getattr(mhctools, "Class1Processing", None))
         if isinstance(cls, type)
     )
+    tap_smm_cls = getattr(mhctools, "TAPSMM", None)
 
     leaf_models = list(_iter_leaf_models(models))
     collected_alleles = list(alleles or ())
@@ -357,8 +430,35 @@ def check_predictor_species(models, *, alleles=(), species=None) -> list[str]:
         if model_alleles:
             collected_alleles.extend(model_alleles)
 
+    host_entries = _resolve_host_species_entries(species)
+
+    if isinstance(tap_smm_cls, type) and (collected_alleles or host_entries):
+        for model in leaf_models:
+            if not isinstance(model, tap_smm_cls):
+                continue
+            model_species = getattr(model, "species", None)
+            if not model_species:
+                continue
+            bad_alleles = alleles_incompatible_with_species(collected_alleles, model_species)
+            bad_host_species = _incompatible_host_species(host_entries, model_species)
+            if bad_alleles or bad_host_species:
+                mismatch_parts: list[str] = []
+                if bad_alleles:
+                    formatted = ", ".join(f"{a} ({sp})" for a, sp in bad_alleles)
+                    mismatch_parts.append(f"incompatible MHC allele(s): {formatted}")
+                if bad_host_species:
+                    mismatch_parts.append(
+                        f"incompatible host species: {', '.join(bad_host_species)}"
+                    )
+                raise ValueError(
+                    f"{type(model).__name__} models {model_species} TAP transport "
+                    "(human and murine TAP have incompatible C-terminal specificities); "
+                    + "; ".join(mismatch_parts)
+                    + ". Use HumanTAPSMM for human hosts or MouseTAPSMM for murine hosts."
+                )
+
     non_human_allele_pairs = non_human_alleles(collected_alleles)
-    non_human_host_species = _normalize_host_species_names(species)
+    non_human_host_species = [norm for norm, _ in host_entries if norm != "homo_sapiens"]
     if not non_human_allele_pairs and not non_human_host_species:
         return []
 

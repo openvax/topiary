@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.36.0"
+__version__ = "6.37.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         allele_expression_caveats as allele_expression_caveats,
         allele_rejection_reason as allele_rejection_reason,
         allele_species as allele_species,
+        alleles_incompatible_with_species as alleles_incompatible_with_species,
         canonical_allele_name as canonical_allele_name,
         canonical_allele_names_or_raw as canonical_allele_names_or_raw,
         canonical_native_allele_name as canonical_native_allele_name,
@@ -812,6 +813,7 @@ LAZY_EXPORTS = {
     'model_version_str': ('.io', 'model_version_str'),
     'join_annotations': ('.annotations', 'join_annotations'),
     'allele_species': ('.alleles', 'allele_species'),
+    'alleles_incompatible_with_species': ('.alleles', 'alleles_incompatible_with_species'),
     'derive_mhc_class': ('.alleles', 'derive_mhc_class'),
     'non_human_alleles': ('.alleles', 'non_human_alleles'),
     'detect_lens_version': ('.io_lens', 'detect_lens_version'),

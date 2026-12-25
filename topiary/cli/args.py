@@ -1366,6 +1366,26 @@ def _validate_predictor_alleles(args):
                 "Use species-appropriate MHC predictors (such as NetMHCpan or MHCflurry "
                 "affinity) directly instead."
             )
+    if raw_alleles:
+        from ..alleles import alleles_incompatible_with_species
+
+        tap_species_specs = (
+            (("tap-smm", "tap-smm-human"), "Homo sapiens"),
+            (("tap-smm-mouse",), "Mus musculus"),
+        )
+        for cli_names, expected_species in tap_species_specs:
+            matched = [name for name in names if name in cli_names]
+            if not matched:
+                continue
+            incompatible = alleles_incompatible_with_species(raw_alleles, expected_species)
+            if incompatible:
+                formatted = ", ".join(f"{allele} ({sp})" for allele, sp in incompatible)
+                raise ValueError(
+                    f"{matched[0]} models {expected_species} TAP transport "
+                    "(human and murine TAP have incompatible C-terminal specificities); "
+                    f"incompatible MHC allele(s): {formatted}. "
+                    "Use tap-smm-human for human hosts or tap-smm-mouse for murine hosts."
+                )
 
 
 def predict_epitopes_from_args(args):
@@ -1529,32 +1549,59 @@ def predict_epitopes_from_args(args):
 
             check_predictor_species(models, alleles=_raw_cli_alleles(args), species=host_species_inputs)
         if selection_policy is not None:
-            from ..alleles import non_human_alleles
-            from ..class1_processing import SpeciesMismatchWarning, _normalize_host_species_names
-            from ..selection_policy import policy_human_only_methods
+            from ..alleles import alleles_incompatible_with_species
+            from ..class1_processing import (
+                SpeciesMismatchWarning,
+                _incompatible_host_species,
+                _resolve_host_species_entries,
+            )
+            from ..selection_policy import policy_species_only_methods
             import warnings
 
-            human_methods = policy_human_only_methods(selection_policy)
-            if human_methods:
-                non_human_a = non_human_alleles(_raw_cli_alleles(args))
-                non_human_sp = _normalize_host_species_names(host_species_inputs)
-                if non_human_a or non_human_sp:
-                    parts = []
-                    if non_human_a:
-                        parts.append(
-                            "non-human MHC allele(s): "
-                            + ", ".join(f"{a} ({sp})" for a, sp in non_human_a)
-                        )
-                    if non_human_sp:
-                        parts.append("non-human host species: " + ", ".join(non_human_sp))
-                    warnings.warn(
-                        f"--selection-policy {selection_policy.name!r} references human-trained "
-                        f"processing/TAP/ERAP method(s) ({', '.join(human_methods)}) with "
-                        + "; ".join(parts)
-                        + ".",
-                        SpeciesMismatchWarning,
-                        stacklevel=2,
-                    )
+            species_methods = policy_species_only_methods(selection_policy)
+            if species_methods:
+                cli_alleles = _raw_cli_alleles(args)
+                host_entries = _resolve_host_species_entries(host_species_inputs)
+                for expected_species, methods in species_methods.items():
+                    bad_a = alleles_incompatible_with_species(cli_alleles, expected_species)
+                    bad_sp = _incompatible_host_species(host_entries, expected_species)
+                    if bad_a or bad_sp:
+                        parts = []
+                        if bad_a:
+                            label = (
+                                "non-human MHC allele(s)"
+                                if expected_species == "Homo sapiens"
+                                else "incompatible MHC allele(s)"
+                            )
+                            parts.append(
+                                f"{label}: " + ", ".join(f"{a} ({sp})" for a, sp in bad_a)
+                            )
+                        if bad_sp:
+                            label = (
+                                "non-human host species"
+                                if expected_species == "Homo sapiens"
+                                else "incompatible host species"
+                            )
+                            parts.append(f"{label}: " + ", ".join(bad_sp))
+                        if expected_species == "Homo sapiens":
+                            warnings.warn(
+                                f"--selection-policy {selection_policy.name!r} references human-trained "
+                                f"processing/TAP/ERAP method(s) ({', '.join(methods)}) with "
+                                + "; ".join(parts)
+                                + ".",
+                                SpeciesMismatchWarning,
+                                stacklevel=2,
+                            )
+                        else:
+                            warnings.warn(
+                                f"--selection-policy {selection_policy.name!r} references "
+                                f"{expected_species}-specific processing/TAP method(s) "
+                                f"({', '.join(methods)}) with "
+                                + "; ".join(parts)
+                                + ".",
+                                SpeciesMismatchWarning,
+                                stacklevel=2,
+                            )
 
         self_proteome = _build_self_proteome(args, models, genomes)
         predictor = resolve_runtime_symbol("TopiaryPredictor")(
