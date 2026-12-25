@@ -666,6 +666,41 @@ def test_class1_processing_predictor_and_dsl_expression_agree(tmp_path):
             got = direct_scores[df["peptide"] == pep].iloc[0]
             assert got == pytest.approx(expected[pep]), f"mismatch for {label} on {pep}"
 
+        # Regression for #831: full MHCflurry emits antigen_processing rows under
+        # prediction_method_name="mhcflurry" (not "mhcflurry_processing"). Verify
+        # default mode matches identically on full MHCflurry output and when both
+        # full MHCflurry and standalone MHCflurry_Processing coexist in one table.
+        if mode == "default":
+            full_mf_df = df.copy()
+            full_mf_df.loc[
+                full_mf_df["prediction_method_name"] == "mhcflurry_processing",
+                "prediction_method_name",
+            ] = "mhcflurry"
+            full_mf_scores = evaluate_scores(full_mf_df, expr)
+            for pep in peptides:
+                got = full_mf_scores[full_mf_df["peptide"] == pep].iloc[0]
+                assert got == pytest.approx(expected[pep]), f"full MHCflurry mismatch for {label} on {pep}"
+
+            both_df = pd.concat(
+                [
+                    df,
+                    full_mf_df.loc[full_mf_df["prediction_method_name"] == "mhcflurry"],
+                ],
+                ignore_index=True,
+            )
+            both_scores = evaluate_scores(both_df, expr)
+            explicit_standalone_scores = evaluate_scores(
+                both_df,
+                class1_processing_expression(
+                    mode=mode,
+                    weights=weights,
+                    mhcflurry_method="mhcflurry_processing",
+                ),
+            )
+            for pep in peptides:
+                assert both_scores[both_df["peptide"] == pep].iloc[0] == pytest.approx(expected[pep])
+                assert explicit_standalone_scores[both_df["peptide"] == pep].iloc[0] == pytest.approx(expected[pep])
+
 
 def test_live_isovar_and_saved_exports_agree_under_matched_policy(tmp_path):
     """Direct live fragments_from_variants and saved candidates/hypotheses exports must agree (#806)."""

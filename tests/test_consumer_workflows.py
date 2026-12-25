@@ -7894,3 +7894,100 @@ def test_rna_exports_single_pass_dna_and_isovar_replay_parity(tmp_path, monkeypa
     fail_archive = DNAAnnotation.from_json(fail_effects_path.read_text())
     assert fail_archive.settings["raise_on_error"] is False
     assert any(type(e).__name__ == "Failure" for e in fail_archive.effects)
+
+
+def test_class1_dna_only_inline_processing_works_with_full_mhcflurry_and_standalone():
+    """Regression for #831: class1_dna_only:mhcflurry_ba:default works on full MHCflurry + DeepTAP."""
+    from topiary import (
+        SelectionPolicy,
+        SpeciesMismatchWarning,
+        TopiaryResult,
+        class1_dna_only,
+        class1_processing_expression,
+        evaluate_selection_policy,
+        load_selection_policy,
+    )
+
+    def _build_frame(proc_method: str, allele: str = "HLA-A*02:01") -> pd.DataFrame:
+        peptides = ["SLLQHLIGL", "SIINFEKLA", "GILGFVFTL"]
+        return pd.concat([
+            pd.DataFrame(dict(
+                source_sequence_name="src",
+                peptide_offset=[0, 1, 2],
+                peptide=peptides,
+                allele=allele,
+                kind="pMHC_affinity",
+                prediction_method_name="mhcflurry",
+                value=[15.0, 250.0, 40.0],
+                percentile_rank=[0.10, 1.50, 0.40],
+                score=[0.90, 0.30, 0.70],
+            )),
+            pd.DataFrame(dict(
+                source_sequence_name="src",
+                peptide_offset=[0, 1, 2],
+                peptide=peptides,
+                allele="",
+                kind="antigen_processing",
+                prediction_method_name=proc_method,
+                score=[0.80, 0.20, 0.55],
+            )),
+            pd.DataFrame(dict(
+                source_sequence_name="src",
+                peptide_offset=[0, 1, 2],
+                peptide=peptides,
+                allele="",
+                kind="tap_transport",
+                prediction_method_name="deeptap_cla",
+                score=[0.85, 0.35, 0.65],
+            )),
+        ], ignore_index=True)
+
+    policy_builtin = load_selection_policy("class1_dna_only:mhcflurry_ba:default")
+    policy_direct = class1_dna_only(anchor="mhcflurry_ba", processing_mode="default")
+
+    ev_full = evaluate_selection_policy(TopiaryResult(_build_frame("mhcflurry")), policy_builtin)
+    ev_standalone = evaluate_selection_policy(
+        TopiaryResult(_build_frame("mhcflurry_processing")), policy_direct
+    )
+    pd.testing.assert_series_equal(
+        ev_full.selected.set_index("peptide")["score"],
+        ev_standalone.selected.set_index("peptide")["score"],
+        check_names=False,
+    )
+    assert ev_full.selected.sort_values("score", ascending=False)["peptide"].iloc[0] == "SLLQHLIGL"
+
+    # Full MHCflurry table alongside pre-computed class1_processing must still resolve cleanly.
+    with_composite = pd.concat([
+        _build_frame("mhcflurry"),
+        pd.DataFrame(dict(
+            source_sequence_name="src",
+            peptide_offset=[0, 1, 2],
+            peptide=["SLLQHLIGL", "SIINFEKLA", "GILGFVFTL"],
+            allele="",
+            kind="antigen_processing",
+            prediction_method_name="class1_processing",
+            score=[0.99, 0.01, 0.50],
+        )),
+    ], ignore_index=True)
+    ev_with_comp = evaluate_selection_policy(TopiaryResult(with_composite), policy_builtin)
+    pd.testing.assert_series_equal(
+        ev_with_comp.selected.set_index("peptide")["score"],
+        ev_full.selected.set_index("peptide")["score"],
+        check_names=False,
+    )
+
+    # Processing['mhcflurry'] (human HLA-I processing) still warns on mouse alleles,
+    # whereas pure Affinity['mhcflurry'] does not.
+    mouse_df = _build_frame("mhcflurry", allele="H2-Kb")
+    proc_only_policy = SelectionPolicy(
+        name="mhcflurry_proc_only",
+        score_by=repr(class1_processing_expression(weights={"mhcflurry_processing": 1.0})),
+    )
+    with pytest.warns(SpeciesMismatchWarning, match="mhcflurry_processing"):
+        evaluate_selection_policy(TopiaryResult(mouse_df), proc_only_policy)
+
+    affinity_only_policy = SelectionPolicy(
+        name="mhcflurry_affinity_only",
+        score_by="-Affinity['mhcflurry'].best_rank.clip(0.01).log10()",
+    )
+    evaluate_selection_policy(TopiaryResult(mouse_df), affinity_only_policy)

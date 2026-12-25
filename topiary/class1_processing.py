@@ -107,6 +107,7 @@ def class1_processing_expression(
     mode: str = "default",
     weights: Mapping[str, float] | str | None = None,
     with_flanks: bool = True,
+    mhcflurry_method: str = "mhcflurry",
     deeptap_reference: str = "deeptap_cla_max_k0_4",
     pepsickle_reference: str = "pepsickle_human_cterm",
     calibration: Mapping[str, Any] | None = None,
@@ -121,13 +122,21 @@ def class1_processing_expression(
     Parameters
     ----------
     mode : {"default", "mechanistic"}
-        Default combines ``mhcflurry_processing`` (0.6) and ``deeptap`` (0.4);
+        Default combines MHCflurry processing (0.6) and ``deeptap`` (0.4);
         ``mechanistic`` combines ``pepsickle`` (0.5) and ``deeptap`` (0.5).
     weights : mapping or str, optional
         Optional component weight override (mapping or ``"comp=w,..."`` string).
     with_flanks : bool, default True
         Whether to use the flanked or unflanked ``mhcflurry_processing``
         reference distribution.
+    mhcflurry_method : str, default "mhcflurry"
+        Method selector for ``Processing[...]`` rows. The default
+        ``"mhcflurry"`` matches full ``MHCflurry`` output
+        (``prediction_method_name="mhcflurry"``) by exact match and standalone
+        ``MHCflurry_Processing`` (``"mhcflurry_processing"``) by substring
+        match without matching ``"class1_processing"``. Pass
+        ``"mhcflurry_processing"`` explicitly to select standalone rows when
+        both are present.
     deeptap_reference : str, default "deeptap_cla_max_k0_4"
         Calibration key for ``deeptap_cla`` (for example
         ``"deeptap_cla_max_k0_4"``, ``"deeptap_cla_mean_k3_4"``, or
@@ -142,10 +151,17 @@ def class1_processing_expression(
     -------
     topiary.ranking.DSLNode
         Composable, serializable DSL expression returning scores in ``(0, 1)``.
-        Uses ``mhcflurry_processing``, ``deeptap_cla``, and/or ``pepsickle``
-        component rows without running a predictor.
+        Uses MHCflurry ``antigen_processing`` (from either full ``MHCflurry``
+        or standalone ``MHCflurry_Processing``), ``deeptap_cla``, and/or
+        ``pepsickle`` component rows without running a predictor.
     """
     from .ranking.nodes import Processing, ProteasomeCleavage, TapTransport, peptide_view
+
+    if not isinstance(mhcflurry_method, str) or not mhcflurry_method.strip():
+        raise ValueError(
+            f"mhcflurry_method must be a nonempty string, got {mhcflurry_method!r}"
+        )
+    mhcflurry_method = mhcflurry_method.strip()
 
     if isinstance(weights, str):
         resolved_weights = parse_processing_weights(weights)
@@ -163,7 +179,7 @@ def class1_processing_expression(
         "pepsickle": pepsickle_reference,
     }
     accessors = {
-        "mhcflurry_processing": peptide_view(Processing["mhcflurry_processing"].score),
+        "mhcflurry_processing": peptide_view(Processing[mhcflurry_method].score),
         "deeptap": peptide_view(TapTransport["deeptap_cla"].score),
         "pepsickle": peptide_view(ProteasomeCleavage["pepsickle"].score),
     }
