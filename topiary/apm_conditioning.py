@@ -39,7 +39,7 @@ Guardrails enforced throughout:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from numbers import Real
 from types import MappingProxyType
@@ -170,6 +170,8 @@ _BULK_ADMIXTURE_CYTOSOLIC_CAVEAT = (
     "deconvolved_tumor or cell_type_specific expression when profiling a specific "
     "cell population."
 )
+
+_EMPTY_STR_MAPPING: Mapping[str, str] = MappingProxyType({})
 
 _ITCELL_VALID_MINUTES = (15, 60, 240)
 
@@ -1420,7 +1422,9 @@ class EndolysosomalPanelPlan:
     evidence_types: Mapping[str, str]
     caveats: tuple[str, ...]
     activation_required_models: tuple[str, ...] = ()
-    quantitative_gap_genes: Mapping[str, str] = MappingProxyType({})
+    quantitative_gap_genes: Mapping[str, str] = field(
+        default_factory=lambda: _EMPTY_STR_MAPPING
+    )
     lgmn_ph_scope: str = "both"
 
     def build_cleavage_models(self) -> list[Any]:
@@ -1685,7 +1689,9 @@ class CytosolicPeptidasePanelPlan:
     evidence_types: Mapping[str, str]
     caveats: tuple[str, ...]
     activation_required_models: tuple[str, ...] = ()
-    quantitative_gap_genes: Mapping[str, str] = MappingProxyType({})
+    quantitative_gap_genes: Mapping[str, str] = field(
+        default_factory=lambda: _EMPTY_STR_MAPPING
+    )
 
     def build_cleavage_models(self) -> list[Any]:
         """Instantiate every selected cleavage model via ``mhctools.get_cleavage_model``."""
