@@ -250,12 +250,13 @@ figcaption {
 
 table {
   width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
   margin: 6pt 0 10pt 0;
   border-top: 1.2pt solid #1c1c1c;
   border-bottom: 1.2pt solid #1c1c1c;
-  font-size: 8.0pt;
-  line-height: 1.35;
+  font-size: 7.1pt;
+  line-height: 1.32;
   page-break-inside: auto;
 }
 
@@ -266,19 +267,27 @@ tr {
 thead th {
   font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
   font-weight: 700;
-  font-size: 7.7pt;
+  font-size: 6.8pt;
   color: #111111;
   border-bottom: 0.75pt solid #1c1c1c;
-  padding: 4pt 5pt;
+  padding: 3.2pt 3.0pt;
   text-align: left;
   vertical-align: bottom;
+  overflow-wrap: break-word;
 }
 
 tbody td {
   border-bottom: 0.4pt solid #e6e9ec;
-  padding: 3.6pt 5pt;
+  padding: 2.8pt 3.0pt;
   vertical-align: top;
   text-align: left;
+  overflow-wrap: break-word;
+}
+
+table code {
+  font-size: 6.6pt;
+  padding: 0.3pt 1.5pt;
+  overflow-wrap: break-word;
 }
 
 tbody tr:last-child td {

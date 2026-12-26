@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.40.0
+
+- Refresh the living Technical Report live benchmark snapshot (`examples/technical-report/benchmark_results.json`), six single-panel SVG figures (`docs/assets/technical-report/figures/`), `docs/technical-report.md`, and `docs/assets/technical-report/topiary-technical-report.pdf` on Topiary 6.40.0, `mhctools 4.43.0`, `mhcflurry 2.5.45`, `NetMHCpan 4.2c`, `WEIRDO 2.9.7`, `varcode 15.21.1`, `isovar 2.34.3`, `pyensembl 2.48.0`, and the 12,107,483-unique-9-mer human AA21 OncoRef proteome bundle (`oncoref 1.67.38`).
+- Fix live `WEIRDO` foreignness scoring in `examples/technical-report/run_benchmarks.py` (`mhctools.WEIRDO` instead of the nonexistent `weirdo.ForeignnessPredictor`) and reconcile all Technical Report tables and captions with `benchmark_results.json`.
+- Raise minimum upstream floors to `oncoref>=1.67.38` (so installed wheels verify externalized `translation-qualification.csv.gz` when loading the pinned AA21 sequence bundle in `SelfProteome.from_oncoref_bundle()`, pirl-unc/oncoref#972) and `varcode>=15.21.2,<16` (adopting `orfdata.TranscriptORF` under `orfdata>=0.81`, openvax/varcode#994/#996).
+
 ## 6.39.0
 
 - Add murine (`Mus musculus`) class I antigen-processing predictor and DSL recipes (`topiary/mouse_class1_processing.py`, calibrated on 5,000 random 8–12mers from 21,534 canonical Ensembl GRCm39 Release 115 mouse proteins in `mouse_class1_processing_calibration.json`): `MouseClass1Processing`, `mouse_class1_processing_expression()`, `mouse_processing_weights()`, and `load_mouse_processing_calibration()`, combining all-mammal `Pepsickle(human_only=False)` cleavage (with optional constitutive/immunoproteasome `proteasome_state` z-score blending) and Burgevin 2008 `mhctools.MouseTAPSMM` transport with zero human-only components.
