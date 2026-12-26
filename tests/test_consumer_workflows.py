@@ -8344,3 +8344,121 @@ def test_mouse_class1_processing_and_policy_cli_workflow(tmp_path):
             "--predictor", "mouse-class1-processing",
             "--class1-include-eramer",
         ]))
+
+
+def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
+    """End-to-end #838 workflow: RNA expression file -> SampleAPMProfile -> live cleavage -> annotation -> TSV round-trip."""
+    from topiary import (
+        build_sample_apm_profile,
+        from_cleavage_results,
+        load_gene_expression,
+        read_tsv,
+        to_tsv,
+    )
+
+    expr_path = tmp_path / "apc_expression.tsv"
+    pd.DataFrame({
+        "gene_symbol": [
+            "PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10",
+            "ERAP1", "ERAP2",
+            "CTSS", "CTSL", "LGMN", "ELANE",
+            "TPP2", "NRDC", "IDE", "THOP1",
+        ],
+        "tpm": [
+            25.0, 22.0, 28.0, 140.0, 125.0, 110.0,
+            45.0, 18.0,
+            95.0, 60.0, 50.0, 0.0,
+            40.0, 32.0, 24.0, 0.0,
+        ],
+    }).to_csv(expr_path, sep="\t", index=False)
+
+    table = load_gene_expression(expr_path)
+    profile_ph6 = build_sample_apm_profile(
+        table,
+        lgmn_ph_scope="endosomal_ph6",
+        expression_source="cell_type_specific",
+    )
+    profile_ph4 = build_sample_apm_profile(
+        table,
+        lgmn_ph_scope="lysosomal_ph4",
+        expression_source="cell_type_specific",
+    )
+
+    assert profile_ph6.endolysosomal.activation_required_models == (
+        "ctsl-p2-aromatic",
+        "lgmn-ph6-asn",
+    )
+    assert profile_ph4.endolysosomal.activation_required_models == (
+        "ctsl-p2-aromatic",
+        "lgmn-ph4-asn-asp",
+    )
+    assert profile_ph6.cytosolic is not None
+    assert profile_ph6.cytosolic.selected_models == (
+        "tpp2-tripeptidyl",
+        "tpp2-observed",
+        "nrdc-dibasic",
+        "nrdc-observed",
+        "ide-observed",
+    )
+
+    # 1. Activation gating has a real behavioral effect on CTSL/LGMN motif rules
+    #    while leaving quantitative ITCell and exact-substrate reference tracks intact.
+    mbp_85_99 = "ENPVVHFFKNIVTPR"
+    res_unactivated = profile_ph6.endolysosomal.predict_cleavage(mbp_85_99)
+    res_activated = profile_ph6.endolysosomal.predict_cleavage(
+        mbp_85_99,
+        enzyme_states={"CTSL": "active", "LGMN": "active"},
+    )
+    df_unact = from_cleavage_results(res_unactivated)
+    df_act = from_cleavage_results(res_activated)
+    assert set(
+        df_unact.loc[df_unact["prediction_method_name"] == "ctsl-p2-aromatic", "status"]
+    ) == {"unsupported"}
+    assert set(
+        df_act.loc[df_act["prediction_method_name"] == "ctsl-p2-aromatic", "status"]
+    ) == {"matched", "not_matched"}
+    assert list(
+        df_unact.loc[df_unact["prediction_method_name"] == "lgmn-observed", "bond"]
+    ) == [10]
+
+    # 2. LGMN pH scope changes cleavage predictions on Asp-bearing prolegumain KLMNTNDLEESR.
+    prolegumain = "KLMNTNDLEESR"
+    ph6_sites = from_cleavage_results(
+        profile_ph6.endolysosomal.predict_cleavage(
+            prolegumain, enzyme_states={"CTSL": "active", "LGMN": "active"}
+        )
+    )
+    ph4_sites = from_cleavage_results(
+        profile_ph4.endolysosomal.predict_cleavage(
+            prolegumain, enzyme_states={"CTSL": "active", "LGMN": "active"}
+        )
+    )
+    assert list(
+        ph6_sites.loc[(ph6_sites["prediction_method_name"] == "lgmn-ph6-asn") & (ph6_sites["match"] == 1), "bond"]
+    ) == [4, 6]
+    assert list(
+        ph4_sites.loc[(ph4_sites["prediction_method_name"] == "lgmn-ph4-asn-asp") & (ph4_sites["match"] == 1), "bond"]
+    ) == [4, 6, 7]
+
+    # 3. Combined endolysosomal + cytosolic table annotates both compartments cleanly
+    #    and survives Topiary TSV round-trip without losing APM provenance.
+    cytosolic_results = profile_ph6.cytosolic.predict_cleavage("AKVTKSLFGRKKKSKNHAQER")
+    combined = profile_ph6.annotate_cleavage_table(
+        from_cleavage_results(res_activated + cytosolic_results)
+    )
+    assert set(combined["apm_gene"].dropna()) == {"CTSS", "CTSL", "LGMN", "TPP2", "NRDC", "IDE"}
+    out_tsv = tmp_path / "apm_cleavage.tsv"
+    to_tsv(combined, out_tsv)
+    reloaded = read_tsv(out_tsv).df
+    assert set(reloaded["apm_gene"].dropna()) == {"CTSS", "CTSL", "LGMN", "TPP2", "NRDC", "IDE"}
+    assert list(
+        reloaded.loc[reloaded["prediction_method_name"] == "nrdc-observed", "bond"]
+    ) == [9]
+    assert reloaded.loc[
+        reloaded["prediction_method_name"] == "ctsl-p2-aromatic",
+        "apm_requires_activation",
+    ].eq(True).all()
+    assert reloaded.loc[
+        reloaded["prediction_method_name"] == "nrdc-dibasic",
+        "apm_requires_activation",
+    ].eq(False).all()

@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.40.0"
+__version__ = "6.41.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -85,12 +85,16 @@ if TYPE_CHECKING:
         APM_EXPRESSION_SOURCES as APM_EXPRESSION_SOURCES,
         APM_HUMAN_ENSEMBL_IDS as APM_HUMAN_ENSEMBL_IDS,
         CONSTITUTIVE_PROTEASOME_GENES as CONSTITUTIVE_PROTEASOME_GENES,
+        CYTOSOLIC_PEPTIDASE_GENES as CYTOSOLIC_PEPTIDASE_GENES,
+        CYTOSOLIC_PEPTIDASE_MODEL_SPECS as CYTOSOLIC_PEPTIDASE_MODEL_SPECS,
+        CytosolicPeptidasePanelPlan as CytosolicPeptidasePanelPlan,
         ENDOLYSOSOMAL_ENZYME_GENES as ENDOLYSOSOMAL_ENZYME_GENES,
         ENDOLYSOSOMAL_MODEL_SPECS as ENDOLYSOSOMAL_MODEL_SPECS,
         ER_TRIMMING_GENES as ER_TRIMMING_GENES,
         ERTrimmingState as ERTrimmingState,
         EndolysosomalPanelPlan as EndolysosomalPanelPlan,
         IMMUNOPROTEASOME_GENES as IMMUNOPROTEASOME_GENES,
+        LGMN_PH_SCOPES as LGMN_PH_SCOPES,
         PEPSICKLE_CONSTITUTIVE_METHOD as PEPSICKLE_CONSTITUTIVE_METHOD,
         PEPSICKLE_IMMUNOPROTEASOME_METHOD as PEPSICKLE_IMMUNOPROTEASOME_METHOD,
         PEPSICKLE_PROTEASOME_BLEND_METHOD as PEPSICKLE_PROTEASOME_BLEND_METHOD,
@@ -102,6 +106,7 @@ if TYPE_CHECKING:
         infer_er_trimming_state as infer_er_trimming_state,
         infer_proteasome_state as infer_proteasome_state,
         proteasome_blend_expression as proteasome_blend_expression,
+        select_cytosolic_peptidase_panel as select_cytosolic_peptidase_panel,
         select_endolysosomal_panel as select_endolysosomal_panel,
     )
     from .class1_presentation import (
@@ -597,12 +602,16 @@ LAZY_EXPORTS = {
     'APM_EXPRESSION_SOURCES': ('.apm_conditioning', 'APM_EXPRESSION_SOURCES'),
     'APM_HUMAN_ENSEMBL_IDS': ('.apm_conditioning', 'APM_HUMAN_ENSEMBL_IDS'),
     'CONSTITUTIVE_PROTEASOME_GENES': ('.apm_conditioning', 'CONSTITUTIVE_PROTEASOME_GENES'),
+    'CYTOSOLIC_PEPTIDASE_GENES': ('.apm_conditioning', 'CYTOSOLIC_PEPTIDASE_GENES'),
+    'CYTOSOLIC_PEPTIDASE_MODEL_SPECS': ('.apm_conditioning', 'CYTOSOLIC_PEPTIDASE_MODEL_SPECS'),
+    'CytosolicPeptidasePanelPlan': ('.apm_conditioning', 'CytosolicPeptidasePanelPlan'),
     'ENDOLYSOSOMAL_ENZYME_GENES': ('.apm_conditioning', 'ENDOLYSOSOMAL_ENZYME_GENES'),
     'ENDOLYSOSOMAL_MODEL_SPECS': ('.apm_conditioning', 'ENDOLYSOSOMAL_MODEL_SPECS'),
     'ER_TRIMMING_GENES': ('.apm_conditioning', 'ER_TRIMMING_GENES'),
     'ERTrimmingState': ('.apm_conditioning', 'ERTrimmingState'),
     'EndolysosomalPanelPlan': ('.apm_conditioning', 'EndolysosomalPanelPlan'),
     'IMMUNOPROTEASOME_GENES': ('.apm_conditioning', 'IMMUNOPROTEASOME_GENES'),
+    'LGMN_PH_SCOPES': ('.apm_conditioning', 'LGMN_PH_SCOPES'),
     'PEPSICKLE_CONSTITUTIVE_METHOD': ('.apm_conditioning', 'PEPSICKLE_CONSTITUTIVE_METHOD'),
     'PEPSICKLE_IMMUNOPROTEASOME_METHOD': ('.apm_conditioning', 'PEPSICKLE_IMMUNOPROTEASOME_METHOD'),
     'PEPSICKLE_PROTEASOME_BLEND_METHOD': ('.apm_conditioning', 'PEPSICKLE_PROTEASOME_BLEND_METHOD'),
@@ -614,6 +623,7 @@ LAZY_EXPORTS = {
     'infer_er_trimming_state': ('.apm_conditioning', 'infer_er_trimming_state'),
     'infer_proteasome_state': ('.apm_conditioning', 'infer_proteasome_state'),
     'proteasome_blend_expression': ('.apm_conditioning', 'proteasome_blend_expression'),
+    'select_cytosolic_peptidase_panel': ('.apm_conditioning', 'select_cytosolic_peptidase_panel'),
     'select_endolysosomal_panel': ('.apm_conditioning', 'select_endolysosomal_panel'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
