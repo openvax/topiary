@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.41.0"
+__version__ = "6.42.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -84,7 +84,10 @@ if TYPE_CHECKING:
     from .apm_conditioning import (
         APM_EXPRESSION_SOURCES as APM_EXPRESSION_SOURCES,
         APM_HUMAN_ENSEMBL_IDS as APM_HUMAN_ENSEMBL_IDS,
+        APM_INHIBITOR_GENES as APM_INHIBITOR_GENES,
+        APM_RNA_ACTIVITY_RELIABILITY as APM_RNA_ACTIVITY_RELIABILITY,
         CONSTITUTIVE_PROTEASOME_GENES as CONSTITUTIVE_PROTEASOME_GENES,
+        CYSTATIN_INHIBITOR_GENES as CYSTATIN_INHIBITOR_GENES,
         CYTOSOLIC_PEPTIDASE_GENES as CYTOSOLIC_PEPTIDASE_GENES,
         CYTOSOLIC_PEPTIDASE_MODEL_SPECS as CYTOSOLIC_PEPTIDASE_MODEL_SPECS,
         CytosolicPeptidasePanelPlan as CytosolicPeptidasePanelPlan,
@@ -95,17 +98,21 @@ if TYPE_CHECKING:
         EndolysosomalPanelPlan as EndolysosomalPanelPlan,
         IMMUNOPROTEASOME_GENES as IMMUNOPROTEASOME_GENES,
         LGMN_PH_SCOPES as LGMN_PH_SCOPES,
+        NEUTROPHIL_GRANULE_PROTEASE_GENES as NEUTROPHIL_GRANULE_PROTEASE_GENES,
         PEPSICKLE_CONSTITUTIVE_METHOD as PEPSICKLE_CONSTITUTIVE_METHOD,
         PEPSICKLE_IMMUNOPROTEASOME_METHOD as PEPSICKLE_IMMUNOPROTEASOME_METHOD,
         PEPSICKLE_PROTEASOME_BLEND_METHOD as PEPSICKLE_PROTEASOME_BLEND_METHOD,
         PROTEASOME_REGIMES as PROTEASOME_REGIMES,
         ProteasomeState as ProteasomeState,
+        RNA_ACTIVITY_RELIABILITY_TIERS as RNA_ACTIVITY_RELIABILITY_TIERS,
+        SERPIN_INHIBITOR_GENES as SERPIN_INHIBITOR_GENES,
         SampleAPMProfile as SampleAPMProfile,
         THYMOPROTEASOME_GENE as THYMOPROTEASOME_GENE,
         build_sample_apm_profile as build_sample_apm_profile,
         infer_er_trimming_state as infer_er_trimming_state,
         infer_proteasome_state as infer_proteasome_state,
         proteasome_blend_expression as proteasome_blend_expression,
+        rna_activity_reliability as rna_activity_reliability,
         select_cytosolic_peptidase_panel as select_cytosolic_peptidase_panel,
         select_endolysosomal_panel as select_endolysosomal_panel,
     )
@@ -601,7 +608,10 @@ LAZY_EXPORTS = {
     'mouse_processing_weights': ('.mouse_class1_processing', 'mouse_processing_weights'),
     'APM_EXPRESSION_SOURCES': ('.apm_conditioning', 'APM_EXPRESSION_SOURCES'),
     'APM_HUMAN_ENSEMBL_IDS': ('.apm_conditioning', 'APM_HUMAN_ENSEMBL_IDS'),
+    'APM_INHIBITOR_GENES': ('.apm_conditioning', 'APM_INHIBITOR_GENES'),
+    'APM_RNA_ACTIVITY_RELIABILITY': ('.apm_conditioning', 'APM_RNA_ACTIVITY_RELIABILITY'),
     'CONSTITUTIVE_PROTEASOME_GENES': ('.apm_conditioning', 'CONSTITUTIVE_PROTEASOME_GENES'),
+    'CYSTATIN_INHIBITOR_GENES': ('.apm_conditioning', 'CYSTATIN_INHIBITOR_GENES'),
     'CYTOSOLIC_PEPTIDASE_GENES': ('.apm_conditioning', 'CYTOSOLIC_PEPTIDASE_GENES'),
     'CYTOSOLIC_PEPTIDASE_MODEL_SPECS': ('.apm_conditioning', 'CYTOSOLIC_PEPTIDASE_MODEL_SPECS'),
     'CytosolicPeptidasePanelPlan': ('.apm_conditioning', 'CytosolicPeptidasePanelPlan'),
@@ -612,17 +622,21 @@ LAZY_EXPORTS = {
     'EndolysosomalPanelPlan': ('.apm_conditioning', 'EndolysosomalPanelPlan'),
     'IMMUNOPROTEASOME_GENES': ('.apm_conditioning', 'IMMUNOPROTEASOME_GENES'),
     'LGMN_PH_SCOPES': ('.apm_conditioning', 'LGMN_PH_SCOPES'),
+    'NEUTROPHIL_GRANULE_PROTEASE_GENES': ('.apm_conditioning', 'NEUTROPHIL_GRANULE_PROTEASE_GENES'),
     'PEPSICKLE_CONSTITUTIVE_METHOD': ('.apm_conditioning', 'PEPSICKLE_CONSTITUTIVE_METHOD'),
     'PEPSICKLE_IMMUNOPROTEASOME_METHOD': ('.apm_conditioning', 'PEPSICKLE_IMMUNOPROTEASOME_METHOD'),
     'PEPSICKLE_PROTEASOME_BLEND_METHOD': ('.apm_conditioning', 'PEPSICKLE_PROTEASOME_BLEND_METHOD'),
     'PROTEASOME_REGIMES': ('.apm_conditioning', 'PROTEASOME_REGIMES'),
     'ProteasomeState': ('.apm_conditioning', 'ProteasomeState'),
+    'RNA_ACTIVITY_RELIABILITY_TIERS': ('.apm_conditioning', 'RNA_ACTIVITY_RELIABILITY_TIERS'),
+    'SERPIN_INHIBITOR_GENES': ('.apm_conditioning', 'SERPIN_INHIBITOR_GENES'),
     'SampleAPMProfile': ('.apm_conditioning', 'SampleAPMProfile'),
     'THYMOPROTEASOME_GENE': ('.apm_conditioning', 'THYMOPROTEASOME_GENE'),
     'build_sample_apm_profile': ('.apm_conditioning', 'build_sample_apm_profile'),
     'infer_er_trimming_state': ('.apm_conditioning', 'infer_er_trimming_state'),
     'infer_proteasome_state': ('.apm_conditioning', 'infer_proteasome_state'),
     'proteasome_blend_expression': ('.apm_conditioning', 'proteasome_blend_expression'),
+    'rna_activity_reliability': ('.apm_conditioning', 'rna_activity_reliability'),
     'select_cytosolic_peptidase_panel': ('.apm_conditioning', 'select_cytosolic_peptidase_panel'),
     'select_endolysosomal_panel': ('.apm_conditioning', 'select_endolysosomal_panel'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),

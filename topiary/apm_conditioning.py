@@ -1,4 +1,4 @@
-"""Sample RNA-conditioned antigen-processing blends and enzyme panels (#829).
+"""Sample RNA-conditioned antigen-processing blends and enzyme panels (#829, #841).
 
 Provides pure, provenance-preserving conditioning over stateless upstream
 processing models in ``mhctools``:
@@ -11,15 +11,20 @@ processing models in ``mhctools``:
    retaining ``PSMB11`` (thymoproteasome beta5t) as distinct state metadata.
 2. **ER trimming context (ERAP1 / ERAP2)**: annotate and gate ``ERAMER``
    (canonical human ERAP1 PWM) and ``erap2-basic`` (binary motif rule) using
-   sample ``ERAP1``/``ERAP2`` expression, optional ``ERAP2``-null status, and
-   species biology (mice lack ``Erap2``).
-3. **Endolysosomal / APC enzyme panel conditioning**: select, omit, and
-   annotate ``mhctools`` protease models across ``CTSS``, ``CTSL``, ``CTSB``,
-   ``CTSH``, ``LGMN``, ``ELANE``, ``CTSG``, and ``LNPEP`` with explicit
-   tracking of activation-gated motif rules (``ctsl-p2-aromatic``,
-   ``lgmn-ph6-asn``, ``lgmn-ph4-asn-asp``, ``elane-extended``,
-   ``ctsg-extended``), LGMN endosomal (pH ~6.0) vs. lysosomal (pH ~4.0)
-   scoping, exact-substrate reference catalogs, and quantitative model gaps.
+   sample ``ERAP1``/``ERAP2`` expression, optional ``ERAP2``-null status,
+   optional ``ERAP1`` coding allotype annotations (such as ``K528R`` or
+   ``Q730E``), and species biology (mice lack ``Erap2``).
+3. **Endolysosomal and inflammatory protease panel conditioning**: select,
+   omit, and annotate ``mhctools>=4.48.1`` protease models across ``CTSS``,
+   ``CTSL``, ``CTSB``, ``CTSH``, ``LGMN``, ``ELANE``, ``PRTN3``, ``CTSG``, and
+   ``LNPEP`` — including quantitative EMBL-EBI MEROPS P4-P4' PWMs
+   (``merops-ctsl-pwm``, ``merops-lgmn-pwm``), activation-gated motif rules
+   (``ctsl-p2-aromatic``, ``lgmn-ph6-asn``, ``lgmn-ph4-asn-asp``,
+   ``elane-extended``, ``prtn3-extended``, ``ctsg-extended``), LGMN endosomal
+   (pH ~6.0) vs. lysosomal (pH ~4.0) scoping, exact-substrate reference
+   catalogs, endogenous cystatin (``CST3``, ``CSTB``, ``CSTA``, ``CST7``) and
+   serpin (``SERPINB1``, ``SERPINB6``, ``SERPINB9``, ``SERPINA1``) inhibitor
+   co-expression tracking, and bone-marrow-packaged neutrophil granule caveats.
 4. **Cytosolic peptidase panel conditioning**: select, omit, and annotate the
    12 curated human cytosolic peptidases from ``mhctools>=4.46.0`` (``TPP2``,
    ``NPEPPS``, ``THOP1``, ``NLN``, ``NRDC``, ``IDE``, ``LAP3``, ``BLMH``,
@@ -32,13 +37,14 @@ Guardrails enforced throughout:
   used to fabricate blend weights.
 - Bulk tumor RNA admixture is flagged explicitly unless the caller states
   ``expression_source="deconvolved_tumor"`` or ``"cell_type_specific"``.
-- mRNA abundance is strictly conditioning and provenance metadata, never
-  evidence of active-site availability, zymogen activation, or compartment pH.
+- Every conditioned enzyme carries an explicit RNA-to-activity reliability tier
+  (:data:`APM_RNA_ACTIVITY_RELIABILITY`) so callers never mistake mRNA TPM for
+  catalytic rate, zymogen activation, active-site occupancy, or compartment pH.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import math
 from numbers import Real
@@ -59,6 +65,7 @@ CONSTITUTIVE_PROTEASOME_GENES: tuple[str, ...] = ("PSMB5", "PSMB6", "PSMB7")
 IMMUNOPROTEASOME_GENES: tuple[str, ...] = ("PSMB8", "PSMB9", "PSMB10")
 THYMOPROTEASOME_GENE: str = "PSMB11"
 ER_TRIMMING_GENES: tuple[str, ...] = ("ERAP1", "ERAP2")
+NEUTROPHIL_GRANULE_PROTEASE_GENES: tuple[str, ...] = ("ELANE", "PRTN3", "CTSG")
 ENDOLYSOSOMAL_ENZYME_GENES: tuple[str, ...] = (
     "CTSS",
     "CTSL",
@@ -66,6 +73,7 @@ ENDOLYSOSOMAL_ENZYME_GENES: tuple[str, ...] = (
     "CTSH",
     "LGMN",
     "ELANE",
+    "PRTN3",
     "CTSG",
     "LNPEP",
 )
@@ -83,9 +91,63 @@ CYTOSOLIC_PEPTIDASE_GENES: tuple[str, ...] = (
     "PREP",
     "XPNPEP1",
 )
+CYSTATIN_INHIBITOR_GENES: tuple[str, ...] = ("CST3", "CSTB", "CSTA", "CST7")
+SERPIN_INHIBITOR_GENES: tuple[str, ...] = (
+    "SERPINB1",
+    "SERPINB6",
+    "SERPINB9",
+    "SERPINA1",
+)
+APM_INHIBITOR_GENES: tuple[str, ...] = (
+    *CYSTATIN_INHIBITOR_GENES,
+    *SERPIN_INHIBITOR_GENES,
+)
 LGMN_PH_SCOPES: tuple[str, ...] = ("both", "endosomal_ph6", "lysosomal_ph4")
 
-#: Verified primary-assembly GRCh38 Ensembl gene IDs for canonical human APM genes.
+#: Enzyme-class RNA-to-catalytic-activity reliability tiers (#841).
+RNA_ACTIVITY_RELIABILITY_TIERS: tuple[str, ...] = (
+    "transcriptional_switch",
+    "expression_plus_genotype",
+    "weak_moderate_constitutive",
+    "zymogen_inhibitor_gated",
+    "granule_or_systemic_zymogen",
+)
+
+#: Mapping from canonical APM enzyme gene symbol to its RNA-to-activity reliability tier (#841).
+APM_RNA_ACTIVITY_RELIABILITY: Mapping[str, str] = MappingProxyType({
+    "PSMB5": "transcriptional_switch",
+    "PSMB6": "transcriptional_switch",
+    "PSMB7": "transcriptional_switch",
+    "PSMB8": "transcriptional_switch",
+    "PSMB9": "transcriptional_switch",
+    "PSMB10": "transcriptional_switch",
+    "PSMB11": "transcriptional_switch",
+    "ERAP1": "expression_plus_genotype",
+    "ERAP2": "expression_plus_genotype",
+    "TPP2": "weak_moderate_constitutive",
+    "NPEPPS": "weak_moderate_constitutive",
+    "THOP1": "weak_moderate_constitutive",
+    "NLN": "weak_moderate_constitutive",
+    "NRDC": "weak_moderate_constitutive",
+    "IDE": "weak_moderate_constitutive",
+    "LAP3": "weak_moderate_constitutive",
+    "BLMH": "weak_moderate_constitutive",
+    "DPP8": "weak_moderate_constitutive",
+    "DPP9": "weak_moderate_constitutive",
+    "PREP": "weak_moderate_constitutive",
+    "XPNPEP1": "weak_moderate_constitutive",
+    "LNPEP": "weak_moderate_constitutive",
+    "CTSS": "zymogen_inhibitor_gated",
+    "CTSL": "zymogen_inhibitor_gated",
+    "CTSB": "zymogen_inhibitor_gated",
+    "CTSH": "zymogen_inhibitor_gated",
+    "LGMN": "zymogen_inhibitor_gated",
+    "ELANE": "granule_or_systemic_zymogen",
+    "PRTN3": "granule_or_systemic_zymogen",
+    "CTSG": "granule_or_systemic_zymogen",
+})
+
+#: Verified primary-assembly GRCh38 Ensembl gene IDs for canonical human APM and inhibitor genes.
 APM_HUMAN_ENSEMBL_IDS: Mapping[str, str] = MappingProxyType({
     "PSMB5": "ENSG00000100804",
     "PSMB6": "ENSG00000142507",
@@ -102,6 +164,7 @@ APM_HUMAN_ENSEMBL_IDS: Mapping[str, str] = MappingProxyType({
     "CTSH": "ENSG00000103811",
     "LGMN": "ENSG00000100600",
     "ELANE": "ENSG00000197561",
+    "PRTN3": "ENSG00000196415",
     "CTSG": "ENSG00000100448",
     "LNPEP": "ENSG00000113441",
     "TPP2": "ENSG00000134900",
@@ -116,6 +179,14 @@ APM_HUMAN_ENSEMBL_IDS: Mapping[str, str] = MappingProxyType({
     "DPP9": "ENSG00000142002",
     "PREP": "ENSG00000085377",
     "XPNPEP1": "ENSG00000108039",
+    "CST3": "ENSG00000101439",
+    "CSTB": "ENSG00000160213",
+    "CSTA": "ENSG00000121552",
+    "CST7": "ENSG00000077984",
+    "SERPINB1": "ENSG00000021355",
+    "SERPINB6": "ENSG00000124570",
+    "SERPINB9": "ENSG00000170542",
+    "SERPINA1": "ENSG00000197249",
 })
 
 #: Named proteasome catalytic regimes mapped to immunoproteasome weight lambda in [0, 1].
@@ -158,7 +229,7 @@ _BULK_ADMIXTURE_PROTEASOME_CAVEAT = (
 
 _BULK_ADMIXTURE_ENDOLYSOSOMAL_CAVEAT = (
     "Bulk tumor RNA mixes malignant cells with infiltrating myeloid/APC/lymphoid "
-    "populations that strongly express CTSS, ELANE, and CTSG; supply "
+    "populations that strongly express CTSS, ELANE, PRTN3, and CTSG; supply "
     "deconvolved_tumor or cell_type_specific expression when profiling a specific "
     "antigen-presenting cell subset."
 )
@@ -172,6 +243,42 @@ _BULK_ADMIXTURE_CYTOSOLIC_CAVEAT = (
 )
 
 _EMPTY_STR_MAPPING: Mapping[str, str] = MappingProxyType({})
+_EMPTY_TPM_MAPPING: Mapping[str, float | None] = MappingProxyType({})
+_ENDOLYSOSOMAL_RELIABILITY_MAP: Mapping[str, str] = MappingProxyType({
+    gene: APM_RNA_ACTIVITY_RELIABILITY[gene] for gene in ENDOLYSOSOMAL_ENZYME_GENES
+})
+_CYTOSOLIC_RELIABILITY_MAP: Mapping[str, str] = MappingProxyType({
+    gene: APM_RNA_ACTIVITY_RELIABILITY[gene] for gene in CYTOSOLIC_PEPTIDASE_GENES
+})
+
+
+def rna_activity_reliability(gene: str) -> str:
+    """Return the RNA-to-catalytic-activity reliability tier for an APM enzyme gene.
+
+    Parameters
+    ----------
+    gene : str
+        Canonical human APM enzyme gene symbol (case-insensitive, e.g.
+        ``"PSMB8"``, ``"ERAP1"``, ``"CTSL"``, ``"ELANE"``, or ``"TPP2"``).
+
+    Returns
+    -------
+    str
+        One of :data:`RNA_ACTIVITY_RELIABILITY_TIERS`:
+        ``"transcriptional_switch"``, ``"expression_plus_genotype"``,
+        ``"weak_moderate_constitutive"``, ``"zymogen_inhibitor_gated"``, or
+        ``"granule_or_systemic_zymogen"``.
+    """
+    if not isinstance(gene, str) or not gene.strip():
+        raise ValueError(f"gene must be a nonempty string, got {gene!r}")
+    key = gene.strip().upper()
+    tier = APM_RNA_ACTIVITY_RELIABILITY.get(key)
+    if tier is None:
+        raise ValueError(
+            f"Unknown APM enzyme gene {gene!r}; known genes: "
+            f"{', '.join(sorted(APM_RNA_ACTIVITY_RELIABILITY))}."
+        )
+    return tier
 
 _ITCELL_VALID_MINUTES = (15, 60, 240)
 
@@ -217,30 +324,20 @@ ENDOLYSOSOMAL_MODEL_SPECS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
         "enzyme_name": "Cathepsin L",
         "compartment": "endosome",
         "compartments": ("endosome",),
-        "quantitative_template": None,
+        "quantitative_template": "merops-ctsl-pwm",
         "motif_models": ("ctsl-p2-aromatic",),
         "reference_models": ("ctsl-observed",),
-        "quantitative_unavailable_reason": (
-            "No quantitative Cathepsin L cleavage predictor is available in mhctools yet "
-            "(tracked in openvax/mhctools#470); activation-gated motif rule "
-            "(ctsl-p2-aromatic) and exact-substrate reference catalog "
-            "(ctsl-observed) are available."
-        ),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "LGMN": MappingProxyType({
         "enzyme_name": "Legumain (AEP)",
         "compartment": "endosome",
         "compartments": ("endosome",),
-        "quantitative_template": None,
+        "quantitative_template": "merops-lgmn-pwm",
         "motif_models": ("lgmn-ph6-asn", "lgmn-ph4-asn-asp"),
         "reference_models": ("lgmn-observed",),
-        "quantitative_unavailable_reason": (
-            "No quantitative legumain/AEP cleavage predictor is available in mhctools yet "
-            "(tracked in openvax/mhctools#470); pH-scoped activation-gated motif rules "
-            "(lgmn-ph6-asn, lgmn-ph4-asn-asp) and exact-substrate reference catalog "
-            "(lgmn-observed) are available."
-        ),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "ELANE": MappingProxyType({
@@ -251,6 +348,21 @@ ENDOLYSOSOMAL_MODEL_SPECS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
         "motif_models": ("elane-extended",),
         "reference_models": ("elane-observed",),
         "quantitative_unavailable_reason": None,
+        "unavailable_reason": None,
+    }),
+    "PRTN3": MappingProxyType({
+        "enzyme_name": "Proteinase 3 (PRTN3)",
+        "compartment": "extracellular",
+        "compartments": ("extracellular",),
+        "quantitative_template": None,
+        "motif_models": ("prtn3-extended",),
+        "reference_models": ("prtn3-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative proteinase 3 (PRTN3) cleavage predictor is available in "
+            "mhctools yet (tracked in openvax/mhctools#875); activation-gated motif "
+            "rule (prtn3-extended) and exact-substrate reference catalog "
+            "(prtn3-observed) are available."
+        ),
         "unavailable_reason": None,
     }),
     "CTSG": MappingProxyType({
@@ -454,8 +566,10 @@ _MODEL_TO_ENDOLYSOSOMAL_GENE: Mapping[str, str] = MappingProxyType({
     "itcell-cath-15": "CTSH",
     "itcell-cath-60": "CTSH",
     "itcell-cath-240": "CTSH",
+    "merops-ctsl-pwm": "CTSL",
     "ctsl-p2-aromatic": "CTSL",
     "ctsl-observed": "CTSL",
+    "merops-lgmn-pwm": "LGMN",
     "lgmn-ph6-asn": "LGMN",
     "lgmn-ph4-asn-asp": "LGMN",
     "lgmn-observed": "LGMN",
@@ -467,6 +581,8 @@ _MODEL_TO_ENDOLYSOSOMAL_GENE: Mapping[str, str] = MappingProxyType({
     "phagescout-elane-peptide-deseq2": "ELANE",
     "elane-extended": "ELANE",
     "elane-observed": "ELANE",
+    "prtn3-extended": "PRTN3",
+    "prtn3-observed": "PRTN3",
     "phagescout-ctsg-pwm-relaxed-aligned": "CTSG",
     "phagescout-ctsg-pwm-relaxed-unaligned": "CTSG",
     "phagescout-ctsg-pwm-deseq2": "CTSG",
@@ -488,8 +604,10 @@ _ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES: Mapping[str, str] = MappingProxyType({
     "itcell-cath-15": "quantitative_model",
     "itcell-cath-60": "quantitative_model",
     "itcell-cath-240": "quantitative_model",
+    "merops-ctsl-pwm": "quantitative_model",
     "ctsl-p2-aromatic": "motif_rule",
     "ctsl-observed": "substrate_reference",
+    "merops-lgmn-pwm": "quantitative_model",
     "lgmn-ph6-asn": "motif_rule",
     "lgmn-ph4-asn-asp": "motif_rule",
     "lgmn-observed": "substrate_reference",
@@ -501,6 +619,8 @@ _ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES: Mapping[str, str] = MappingProxyType({
     "phagescout-elane-peptide-deseq2": "quantitative_model",
     "elane-extended": "motif_rule",
     "elane-observed": "substrate_reference",
+    "prtn3-extended": "motif_rule",
+    "prtn3-observed": "substrate_reference",
     "phagescout-ctsg-pwm-relaxed-aligned": "quantitative_model",
     "phagescout-ctsg-pwm-relaxed-unaligned": "quantitative_model",
     "phagescout-ctsg-pwm-deseq2": "quantitative_model",
@@ -709,6 +829,7 @@ class ProteasomeState:
     psmb11_tpm: float | None
     thymoproteasome_detected: bool | None
     caveats: tuple[str, ...]
+    rna_activity_reliability: str = "transcriptional_switch"
 
     @property
     def constitutive_weight(self) -> float | None:
@@ -736,6 +857,7 @@ class ProteasomeState:
             "status": self.status,
             "expression_source": self.expression_source,
             "species": self.species,
+            "rna_activity_reliability": self.rna_activity_reliability,
             "constitutive_tpm": dict(self.constitutive_tpm),
             "immunoproteasome_tpm": dict(self.immunoproteasome_tpm),
             "psmb11_tpm": self.psmb11_tpm,
@@ -1005,13 +1127,43 @@ def proteasome_blend_expression(
     return (1.0 - lam) * c_node + lam * i_node
 
 
+def _normalize_erap1_allotypes(
+    allotypes: Iterable[str] | str | None,
+) -> tuple[str, ...]:
+    if allotypes is None:
+        return ()
+    if isinstance(allotypes, str):
+        items: Iterable[Any] = (allotypes,)
+    elif isinstance(allotypes, Iterable):
+        items = allotypes
+    else:
+        raise TypeError(
+            "erap1_allotypes must be a string, an iterable of strings, or None; "
+            f"got {type(allotypes).__name__}."
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(
+                f"Each erap1_allotypes entry must be a nonempty string, got {raw!r}"
+            )
+        cleaned = raw.strip()
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class ERTrimmingState:
     """Sample ER aminopeptidase trimming context (ERAP1 / ERAP2).
 
     Keeps ``ERAMER`` (canonical human ERAP1 PWM quantitative model, not
     allotype-specific) and ``erap2-basic`` (binary basic N-terminal motif rule)
-    semantically distinct in recommendations and metadata.
+    semantically distinct in recommendations and metadata, while recording
+    optional ``ERAP1`` coding allotype annotations (e.g. ``K528R``, ``Q730E``,
+    ``R725Q``, ``Hap10``) and enzyme-class RNA-to-activity reliability.
     """
 
     species: str
@@ -1026,14 +1178,18 @@ class ERTrimmingState:
     recommended_models: tuple[str, ...]
     model_semantics: Mapping[str, str]
     caveats: tuple[str, ...]
+    erap1_allotypes: tuple[str, ...] = ()
+    rna_activity_reliability: str = "expression_plus_genotype"
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of this ER trimming state."""
         return {
             "species": self.species,
             "expression_source": self.expression_source,
+            "rna_activity_reliability": self.rna_activity_reliability,
             "erap1_tpm": self.erap1_tpm,
             "erap2_tpm": self.erap2_tpm,
+            "erap1_allotypes": list(self.erap1_allotypes),
             "erap2_absent_in_species": self.erap2_absent_in_species,
             "erap2_null": self.erap2_null,
             "erap2_null_source": self.erap2_null_source,
@@ -1049,6 +1205,7 @@ def infer_er_trimming_state(
     expression=None,
     *,
     erap2_null: bool | None = None,
+    erap1_allotypes: Iterable[str] | str | None = None,
     min_expressed_tpm: float = 1.0,
     erap2_null_max_tpm: float = 0.25,
     expression_source: str | None = None,
@@ -1063,6 +1220,11 @@ def infer_er_trimming_state(
     erap2_null : bool, optional
         Explicit germline/sample ``ERAP2``-null status (homozygous loss-of-function
         occurs in ~25% of humans). Takes precedence over RNA abundance.
+    erap1_allotypes : str or iterable of str, optional
+        Optional germline/sample ``ERAP1`` coding allotype or variant annotations
+        (for example ``("K528R", "Q730E")`` or ``"Hap10"``). Retained as
+        provenance metadata because ``ERAMER`` uses a single canonical reference
+        PWM and does not model allotype-specific trimming kinetics.
     min_expressed_tpm : float, default 1.0
         Minimum TPM to consider ``ERAP1`` or ``ERAP2`` expressed.
     erap2_null_max_tpm : float, default 0.25
@@ -1083,6 +1245,7 @@ def infer_er_trimming_state(
     """
     if erap2_null is not None and not isinstance(erap2_null, bool):
         raise TypeError(f"erap2_null must be a bool or None, got {erap2_null!r}")
+    normalized_allotypes = _normalize_erap1_allotypes(erap1_allotypes)
     min_tpm = _validate_nonnegative_threshold("min_expressed_tpm", min_expressed_tpm)
     null_max = _validate_nonnegative_threshold("erap2_null_max_tpm", erap2_null_max_tpm)
     norm_species = _normalize_species(species)
@@ -1142,9 +1305,23 @@ def infer_er_trimming_state(
                 "quantitative_model (canonical human ERAP1 PWM; single reference specificity, "
                 "not allotype-specific)"
             )
+            if normalized_allotypes:
+                caveats.append(
+                    "Recorded ERAP1 coding allotype/variant annotation(s) "
+                    f"({', '.join(normalized_allotypes)}); ERAMER uses a single canonical "
+                    "human ERAP1 PWM and does not capture allotype-specific catalytic "
+                    "variation."
+                )
+            else:
+                caveats.append(
+                    "ERAMER uses a single canonical human ERAP1 PWM and does not capture "
+                    "allotype-specific ERAP1 catalytic variation."
+                )
+        elif normalized_allotypes:
             caveats.append(
-                "ERAMER uses a single canonical human ERAP1 PWM and does not capture "
-                "allotype-specific ERAP1 catalytic variation."
+                "Recorded ERAP1 coding allotype/variant annotation(s) "
+                f"({', '.join(normalized_allotypes)}) as provenance metadata; "
+                "ERAMER does not model allotype-specific trimming kinetics."
             )
         if erap2_active is True:
             recommended.append("erap2-basic")
@@ -1152,6 +1329,11 @@ def infer_er_trimming_state(
                 "motif_rule (binary human ERAP2 N-terminal basic-residue preference; "
                 "distinct from ERAMER quantitative scores)"
             )
+    elif normalized_allotypes:
+        caveats.append(
+            "Recorded ERAP1 coding allotype/variant annotation(s) "
+            f"({', '.join(normalized_allotypes)}) as provenance metadata."
+        )
 
     return ERTrimmingState(
         species=norm_species,
@@ -1166,6 +1348,7 @@ def infer_er_trimming_state(
         recommended_models=tuple(recommended),
         model_semantics=MappingProxyType(semantics),
         caveats=tuple(caveats),
+        erap1_allotypes=normalized_allotypes,
     )
 
 
@@ -1404,6 +1587,9 @@ def _annotate_panel_cleavage_table(
         if m is not None and m in model_to_gene
         else None
     )
+    out["apm_rna_activity_reliability"] = genes.map(
+        lambda g: APM_RNA_ACTIVITY_RELIABILITY.get(g) if g is not None else None
+    )
     return out
 
 
@@ -1426,6 +1612,15 @@ class EndolysosomalPanelPlan:
         default_factory=lambda: _EMPTY_STR_MAPPING
     )
     lgmn_ph_scope: str = "both"
+    rna_activity_reliability: Mapping[str, str] = field(
+        default_factory=lambda: _ENDOLYSOSOMAL_RELIABILITY_MAP
+    )
+    inhibitor_tpm: Mapping[str, float | None] = field(
+        default_factory=lambda: _EMPTY_TPM_MAPPING
+    )
+    inhibitor_status: Mapping[str, str] = field(
+        default_factory=lambda: _EMPTY_STR_MAPPING
+    )
 
     def build_cleavage_models(self) -> list[Any]:
         """Instantiate every selected cleavage model via ``mhctools.get_cleavage_model``."""
@@ -1486,7 +1681,8 @@ class EndolysosomalPanelPlan:
         pandas.DataFrame
             Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
             ``apm_gene_status``, ``apm_expression_source``,
-            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
+            ``apm_evidence_type``, ``apm_requires_activation``, and
+            ``apm_rna_activity_reliability`` columns.
         """
         return _annotate_panel_cleavage_table(
             sites,
@@ -1506,6 +1702,9 @@ class EndolysosomalPanelPlan:
             "lgmn_ph_scope": self.lgmn_ph_scope,
             "gene_tpm": dict(self.gene_tpm),
             "gene_status": dict(self.gene_status),
+            "rna_activity_reliability": dict(self.rna_activity_reliability),
+            "inhibitor_tpm": dict(self.inhibitor_tpm),
+            "inhibitor_status": dict(self.inhibitor_status),
             "selected_models": list(self.selected_models),
             "omitted_models": dict(self.omitted_models),
             "activation_required_models": list(self.activation_required_models),
@@ -1532,13 +1731,17 @@ def select_endolysosomal_panel(
     """Filter and annotate endolysosomal / APC enzyme models using sample RNA expression.
 
     Evaluates ``CTSS``, ``CTSL``, ``CTSB``, ``CTSH``, ``LGMN``, ``ELANE``,
-    ``CTSG``, and ``LNPEP`` against *min_expressed_tpm*, preserving missing vs.
-    measured zero distinctions, keeping quantitative models, activation-gated
+    ``PRTN3``, ``CTSG``, and ``LNPEP`` against *min_expressed_tpm*, alongside
+    endogenous cystatin (``CST3``, ``CSTB``, ``CSTA``, ``CST7``) and serpin
+    (``SERPINB1``, ``SERPINB6``, ``SERPINB9``, ``SERPINA1``) inhibitors.
+    Preserves missing vs. measured zero distinctions, keeps quantitative models
+    (``ITCellCleavage``, ``MEROPSCleavage``, ``PhageScout``), activation-gated
     motif rules (``ctsl-p2-aromatic``, ``lgmn-ph6-asn``, ``lgmn-ph4-asn-asp``,
-    ``elane-extended``, ``ctsg-extended``), and exact-substrate reference
-    catalogs (``ctsl-observed``, ``lgmn-observed``, ``lnpep-observed``,
-    ``elane-observed``, ``ctsg-observed``) semantically distinct, and surfacing
-    expressed genes that lack quantitative predictors in ``quantitative_gap_genes``.
+    ``elane-extended``, ``prtn3-extended``, ``ctsg-extended``), and
+    exact-substrate reference catalogs (``ctsl-observed``, ``lgmn-observed``,
+    ``lnpep-observed``, ``elane-observed``, ``prtn3-observed``,
+    ``ctsg-observed``) semantically distinct, and surfaces expressed genes that
+    lack quantitative predictors in ``quantitative_gap_genes``.
 
     Parameters
     ----------
@@ -1553,8 +1756,8 @@ def select_endolysosomal_panel(
     include_motif_and_reference : bool, default True
         Shorthand to include both ``motif_rule`` and ``substrate_reference``
         tracks alongside quantitative models (``ITCellCleavage``,
-        ``PhageScout``). Pass ``False`` to restrict strictly to quantitative
-        models.
+        ``MEROPSCleavage``, ``PhageScout``). Pass ``False`` to restrict strictly
+        to quantitative models.
     include_motif_rules : bool, optional
         Fine-grained override controlling ``motif_rule`` models independently
         of reference catalogs (cannot be combined with
@@ -1574,17 +1777,18 @@ def select_endolysosomal_panel(
         Origin of expression data (defaults to ``"bulk_tumor"`` /
         ``"cohort_proxy"`` / ``"unmeasured"``).
     species : str, default "human"
-        Host species name. Endolysosomal ``ITCellCleavage``, ``PhageScout``,
-        and human ``mhctools`` motif/reference panels are curated for human
-        proteases; non-human hosts record a species caveat and omit human-only
-        models.
+        Host species name. Endolysosomal ``ITCellCleavage``, ``MEROPSCleavage``,
+        ``PhageScout``, and human ``mhctools`` motif/reference panels are curated
+        for human proteases; non-human hosts record a species caveat and omit
+        human-only models.
 
     Returns
     -------
     EndolysosomalPanelPlan
         Selected models, omission reasons, activation-gated models, unmodeled
-        expressed genes, quantitative gap metadata, evidence types, and
-        biological caveats.
+        expressed genes, quantitative gap metadata, inhibitor co-expression
+        state, enzyme-class RNA-to-activity reliability tiers, evidence types,
+        and biological caveats.
     """
     if not isinstance(include_unmeasured, bool):
         raise TypeError(f"include_unmeasured must be a bool, got {include_unmeasured!r}")
@@ -1609,6 +1813,12 @@ def select_endolysosomal_panel(
 
     tpms = _extract_gene_tpm_map(expression, ENDOLYSOSOMAL_ENZYME_GENES, species=norm_species)
     gene_status = _classify_gene_statuses(tpms, min_expressed_tpm=min_tpm)
+    inhibitor_tpms = _extract_gene_tpm_map(
+        expression, APM_INHIBITOR_GENES, species=norm_species
+    )
+    inhibitor_status = _classify_gene_statuses(
+        inhibitor_tpms, min_expressed_tpm=min_tpm
+    )
     (
         selected,
         omitted,
@@ -1634,8 +1844,17 @@ def select_endolysosomal_panel(
         caveats.append(_BULK_ADMIXTURE_ENDOLYSOSOMAL_CAVEAT)
     if not is_human:
         caveats.append(
-            "Endolysosomal ITCellCleavage, PhageScout, CTSL, LGMN, and LNPEP models in "
-            f"mhctools are curated for human proteases; omitted for host species {norm_species!r}."
+            "Endolysosomal ITCellCleavage, MEROPSCleavage, PhageScout, CTSL, LGMN, "
+            "PRTN3, and LNPEP models in mhctools are curated for human proteases; "
+            f"omitted for host species {norm_species!r}."
+        )
+    if "merops-lgmn-pwm" in selected:
+        caveats.append(
+            "merops-lgmn-pwm scores P4-P4' enrichment from pooled acidic MEROPS "
+            "C13.004 conditions (~65% P1-Asn, ~30% P1-Asp from Vidmar et al. 2017 "
+            "DIPPS) and does not separate endosomal pH ~6.0 (Asn-selective) from "
+            "lysosomal pH ~4.0 (Asn/Asp) gating; use lgmn-ph6-asn or "
+            "lgmn-ph4-asn-asp when pH-specific cleavage gating is needed."
         )
     if activation_required:
         caveats.append(
@@ -1644,6 +1863,55 @@ def select_endolysosomal_panel(
             "mhctools.predict_cleavage() unless the caller explicitly supplies "
             "enzyme_states (for example {'CTSL': 'active', 'LGMN': 'active'}); "
             "mRNA expression never fabricates active enzyme state."
+        )
+    expressed_cystatins = [
+        g for g in CYSTATIN_INHIBITOR_GENES if inhibitor_status[g] == "expressed"
+    ]
+    if expressed_cystatins:
+        cystatin_summary = ", ".join(
+            f"{g}={inhibitor_tpms[g]:.2f} TPM"
+            for g in expressed_cystatins
+            if inhibitor_tpms[g] is not None
+        )
+        caveats.append(
+            f"Endogenous cystatin inhibitor(s) expressed ({cystatin_summary}); "
+            "cystatins inhibit cysteine cathepsins (CTSB/CTSL/CTSS/CTSH) and "
+            "legumain (LGMN) post-translationally so protease mRNA does not "
+            "reflect active-site occupancy."
+        )
+    expressed_serpins = [
+        g for g in SERPIN_INHIBITOR_GENES if inhibitor_status[g] == "expressed"
+    ]
+    if expressed_serpins:
+        serpin_summary = ", ".join(
+            f"{g}={inhibitor_tpms[g]:.2f} TPM"
+            for g in expressed_serpins
+            if inhibitor_tpms[g] is not None
+        )
+        caveats.append(
+            f"Endogenous serpin inhibitor(s) expressed ({serpin_summary}); "
+            "serpins neutralize neutrophil and inflammatory serine proteases "
+            "(ELANE/PRTN3/CTSG, granzyme B) independently of protease mRNA "
+            "abundance."
+        )
+    low_or_zero_granule = [
+        g
+        for g in NEUTROPHIL_GRANULE_PROTEASE_GENES
+        if gene_status[g] in ("measured_zero", "below_threshold")
+    ]
+    if low_or_zero_granule:
+        granule_summary = ", ".join(
+            f"{g}={tpms[g]:.2f} TPM"
+            for g in low_or_zero_granule
+            if tpms[g] is not None
+        )
+        caveats.append(
+            "Neutrophil granule serine protease(s) "
+            f"({', '.join(low_or_zero_granule)}) have low or zero mRNA "
+            f"({granule_summary}), but ELANE, PRTN3, and CTSG are pre-packaged "
+            "in azurophilic granules during bone-marrow maturation; low or zero "
+            "mature-cell or bulk RNA-seq mRNA does not rule out active neutrophil "
+            "protease presence."
         )
     if unmodeled:
         caveats.append(
@@ -1671,6 +1939,9 @@ def select_endolysosomal_panel(
         activation_required_models=activation_required,
         quantitative_gap_genes=MappingProxyType(quantitative_gaps),
         lgmn_ph_scope=lgmn_ph_scope,
+        rna_activity_reliability=_ENDOLYSOSOMAL_RELIABILITY_MAP,
+        inhibitor_tpm=MappingProxyType(inhibitor_tpms),
+        inhibitor_status=MappingProxyType(inhibitor_status),
     )
 
 
@@ -1691,6 +1962,9 @@ class CytosolicPeptidasePanelPlan:
     activation_required_models: tuple[str, ...] = ()
     quantitative_gap_genes: Mapping[str, str] = field(
         default_factory=lambda: _EMPTY_STR_MAPPING
+    )
+    rna_activity_reliability: Mapping[str, str] = field(
+        default_factory=lambda: _CYTOSOLIC_RELIABILITY_MAP
     )
 
     def build_cleavage_models(self) -> list[Any]:
@@ -1749,7 +2023,8 @@ class CytosolicPeptidasePanelPlan:
         pandas.DataFrame
             Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
             ``apm_gene_status``, ``apm_expression_source``,
-            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
+            ``apm_evidence_type``, ``apm_requires_activation``, and
+            ``apm_rna_activity_reliability`` columns.
         """
         return _annotate_panel_cleavage_table(
             sites,
@@ -1768,6 +2043,7 @@ class CytosolicPeptidasePanelPlan:
             "min_expressed_tpm": self.min_expressed_tpm,
             "gene_tpm": dict(self.gene_tpm),
             "gene_status": dict(self.gene_status),
+            "rna_activity_reliability": dict(self.rna_activity_reliability),
             "selected_models": list(self.selected_models),
             "omitted_models": dict(self.omitted_models),
             "activation_required_models": list(self.activation_required_models),
@@ -1934,7 +2210,8 @@ class SampleAPMProfile:
         pandas.DataFrame
             Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
             ``apm_gene_status``, ``apm_expression_source``,
-            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
+            ``apm_evidence_type``, ``apm_requires_activation``, and
+            ``apm_rna_activity_reliability`` columns.
         """
         model_to_gene = dict(_MODEL_TO_ENDOLYSOSOMAL_GENE)
         model_evidence = dict(_ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES)
@@ -1977,6 +2254,7 @@ def build_sample_apm_profile(
     immunoproteasome_weight: float | None = None,
     proteasome_regime: str | None = None,
     erap2_null: bool | None = None,
+    erap1_allotypes: Iterable[str] | str | None = None,
     min_expressed_tpm: float = 1.0,
     include_unmeasured_endolysosomal: bool = False,
     include_unmeasured_cytosolic: bool = False,
@@ -2000,6 +2278,9 @@ def build_sample_apm_profile(
         Optional explicit named proteasome regime.
     erap2_null : bool, optional
         Optional explicit ``ERAP2``-null status.
+    erap1_allotypes : str or iterable of str, optional
+        Optional ``ERAP1`` coding allotype or variant annotations (for example
+        ``("K528R", "Q730E")`` or ``"Hap10"``).
     min_expressed_tpm : float, default 1.0
         Minimum TPM threshold for enzyme expression calls.
     include_unmeasured_endolysosomal : bool, default False
@@ -2047,6 +2328,7 @@ def build_sample_apm_profile(
         er_trimming=infer_er_trimming_state(
             expression,
             erap2_null=erap2_null,
+            erap1_allotypes=erap1_allotypes,
             min_expressed_tpm=min_expressed_tpm,
             expression_source=expression_source,
             species=species,
