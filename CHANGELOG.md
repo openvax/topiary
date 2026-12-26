@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.41.0
+
+- Wire `mhctools>=4.44.0` human **CTSL** (`ctsl-p2-aromatic`, `ctsl-observed`) and **LGMN/AEP** (`lgmn-ph6-asn`, `lgmn-ph4-asn-asp`, `lgmn-observed`) cleavage tracks into `select_endolysosomal_panel()` / `EndolysosomalPanelPlan` (`topiary/apm_conditioning.py`, #838), keeping quantitative models, activation-gated motif rules, and exact-substrate reference catalogs semantically distinct, adding compartment pH scoping (`lgmn_ph_scope` in `LGMN_PH_SCOPES = ("both", "endosomal_ph6", "lysosomal_ph4")`), tracking `activation_required_models` via `mhctools.cleavage_model_requires_activation()` and `quantitative_gap_genes`, and exposing `plan.predict_cleavage()` without fabricating `enzyme_states` from mRNA abundance.
+- Wire `mhctools>=4.46.0`'s 12 curated human cytosolic peptidases (`TPP2`, `NPEPPS`, `THOP1`, `NLN`, `NRDC`, `IDE`, `LAP3`, `BLMH`, `DPP8`, `DPP9`, `PREP`, `XPNPEP1`) into `select_cytosolic_peptidase_panel()` / `CytosolicPeptidasePanelPlan` (`CYTOSOLIC_PEPTIDASE_GENES`, `CYTOSOLIC_PEPTIDASE_MODEL_SPECS`), verified GRCh38 Ensembl IDs in `APM_HUMAN_ENSEMBL_IDS`, `SampleAPMProfile.cytosolic`, and unified `SampleAPMProfile.annotate_cleavage_table()` attaching `apm_evidence_type` and `apm_requires_activation` alongside RNA provenance.
+- Raise minimum upstream `mhctools` floor to `mhctools>=4.46.0` in `pyproject.toml` and `tests/check_distributions.py`.
+
 ## 6.40.0
 
 - Refresh the living Technical Report live benchmark snapshot (`examples/technical-report/benchmark_results.json`), six single-panel SVG figures (`docs/assets/technical-report/figures/`), `docs/technical-report.md`, and `docs/assets/technical-report/topiary-technical-report.pdf` on Topiary 6.40.0, `mhctools 4.43.0`, `mhcflurry 2.5.45`, `NetMHCpan 4.2c`, `WEIRDO 2.9.7`, `varcode 15.21.1`, `isovar 2.34.3`, `pyensembl 2.48.0`, and the 12,107,483-unique-9-mer human AA21 OncoRef proteome bundle (`oncoref 1.67.38`).

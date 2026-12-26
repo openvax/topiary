@@ -271,23 +271,57 @@ any unconditioned default weights:
    while keeping quantitative canonical ERAP1 PWM scores semantically distinct
    from binary `erap2-basic` motif indicators.
 3. **Endolysosomal and APC enzyme panel (`select_endolysosomal_panel`, `EndolysosomalPanelPlan`)**:
-   filters and annotates `mhctools` cleavage models across `CTSS`, `CTSL`,
-   `CTSB`, `CTSH`, `LGMN`, `ELANE`, `CTSG`, and `LNPEP` (`ITCellCleavage`
-   CatS/B/H, `PhageScout` ELANE/CTSG, and `lnpep-observed`), surfacing
-   expressed genes without standalone predictors (`CTSL`, `LGMN`) in
-   `unmodeled_expressed_genes` and attaching sample provenance onto
-   `from_cleavage_results()` tables via `plan.annotate_cleavage_table()`.
+   filters and annotates `mhctools>=4.46.0` cleavage models across `CTSS`,
+   `CTSL`, `CTSB`, `CTSH`, `LGMN`, `ELANE`, `CTSG`, and `LNPEP`:
+   - Quantitative models: `ITCellCleavage` CatS/B/H and `PhageScout` ELANE/CTSG.
+   - Activation-gated motif rules: `ctsl-p2-aromatic`, `lgmn-ph6-asn` (endosomal
+     pH ~6.0, Asn-selective), `lgmn-ph4-asn-asp` (lysosomal pH ~4.0, Asn/Asp),
+     `elane-extended`, and `ctsg-extended`. Pass `lgmn_ph_scope` in
+     `{"both", "endosomal_ph6", "lysosomal_ph4"}` to select compartment-appropriate
+     legumain tracks. Every selected activation-gated model is listed in
+     `plan.activation_required_models` (via `mhctools.cleavage_model_requires_activation()`)
+     and stays unassessed in `plan.predict_cleavage()` until the caller explicitly
+     supplies `enzyme_states` (for example `{"CTSL": "active", "LGMN": "active"}`).
+   - Exact-substrate reference catalogs: `ctsl-observed`, `lgmn-observed`,
+     `lnpep-observed`, `elane-observed`, and `ctsg-observed`.
+   - Expressed genes lacking quantitative predictors (`CTSL`, `LGMN`, `LNPEP`)
+     are surfaced in `plan.quantitative_gap_genes` (and in
+     `plan.unmodeled_expressed_genes` when `include_motif_and_reference=False`).
+4. **Cytosolic peptidase panel (`select_cytosolic_peptidase_panel`, `CytosolicPeptidasePanelPlan`)**:
+   filters and annotates the 12 curated human cytosolic peptidases from
+   `mhctools>=4.46.0` (`TPP2`, `NPEPPS`, `THOP1`, `NLN`, `NRDC`, `IDE`, `LAP3`,
+   `BLMH`, `DPP8`, `DPP9`, `PREP`, `XPNPEP1`) across binary motif rules and
+   exact-substrate reference catalogs (`include_motif_rules`,
+   `include_reference_catalogs`), preserving structural-recognition gaps such as
+   reference-only `IDE` (`ide-observed`), `THOP1` (`thop1-observed`), and `NLN`
+   (`nln-observed`). Both `plan.annotate_cleavage_table()` and
+   `profile.annotate_cleavage_table()` attach `apm_gene`, `apm_gene_tpm`,
+   `apm_gene_status`, `apm_expression_source`, `apm_evidence_type`, and
+   `apm_requires_activation` onto `from_cleavage_results()` tables without
+   altering cleavage scores or bond coordinates.
 
 ```python
-from topiary import Class1Processing, build_sample_apm_profile
+from topiary import Class1Processing, build_sample_apm_profile, from_cleavage_results
 
 profile = build_sample_apm_profile(
     {"PSMB5": 20.0, "PSMB6": 18.0, "PSMB7": 22.0,
      "PSMB8": 140.0, "PSMB9": 120.0, "PSMB10": 100.0,
-     "ERAP1": 45.0, "ERAP2": 0.0, "CTSS": 80.0, "CTSL": 35.0},
+     "ERAP1": 45.0, "ERAP2": 0.0,
+     "CTSS": 80.0, "CTSL": 35.0, "LGMN": 40.0,
+     "TPP2": 30.0, "NRDC": 25.0, "IDE": 18.0},
+    lgmn_ph_scope="endosomal_ph6",
     expression_source="deconvolved_tumor",
 )
 model = Class1Processing(mode="mechanistic", proteasome_state=profile.proteasome)
+sites = profile.annotate_cleavage_table(
+    from_cleavage_results(
+        profile.endolysosomal.predict_cleavage(
+            "ENPVVHFFKNIVTPR",
+            enzyme_states={"CTSL": "active", "LGMN": "active"},
+        )
+        + profile.cytosolic.predict_cleavage("AKVTKSLFGRKKKSKNHAQER")
+    )
+)
 ```
 
 Guardrails applied across all APM helpers:

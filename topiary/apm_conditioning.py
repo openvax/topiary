@@ -16,7 +16,15 @@ processing models in ``mhctools``:
 3. **Endolysosomal / APC enzyme panel conditioning**: select, omit, and
    annotate ``mhctools`` protease models across ``CTSS``, ``CTSL``, ``CTSB``,
    ``CTSH``, ``LGMN``, ``ELANE``, ``CTSG``, and ``LNPEP`` with explicit
-   tracking of upstream model gaps (``CTSL``, ``LGMN``) and evidence types.
+   tracking of activation-gated motif rules (``ctsl-p2-aromatic``,
+   ``lgmn-ph6-asn``, ``lgmn-ph4-asn-asp``, ``elane-extended``,
+   ``ctsg-extended``), LGMN endosomal (pH ~6.0) vs. lysosomal (pH ~4.0)
+   scoping, exact-substrate reference catalogs, and quantitative model gaps.
+4. **Cytosolic peptidase panel conditioning**: select, omit, and annotate the
+   12 curated human cytosolic peptidases from ``mhctools>=4.46.0`` (``TPP2``,
+   ``NPEPPS``, ``THOP1``, ``NLN``, ``NRDC``, ``IDE``, ``LAP3``, ``BLMH``,
+   ``DPP8``, ``DPP9``, ``PREP``, ``XPNPEP1``), preserving motif-rule vs.
+   exact-substrate reference semantics and compartment caveats.
 
 Guardrails enforced throughout:
 
@@ -61,6 +69,21 @@ ENDOLYSOSOMAL_ENZYME_GENES: tuple[str, ...] = (
     "CTSG",
     "LNPEP",
 )
+CYTOSOLIC_PEPTIDASE_GENES: tuple[str, ...] = (
+    "TPP2",
+    "NPEPPS",
+    "THOP1",
+    "NLN",
+    "NRDC",
+    "IDE",
+    "LAP3",
+    "BLMH",
+    "DPP8",
+    "DPP9",
+    "PREP",
+    "XPNPEP1",
+)
+LGMN_PH_SCOPES: tuple[str, ...] = ("both", "endosomal_ph6", "lysosomal_ph4")
 
 #: Verified primary-assembly GRCh38 Ensembl gene IDs for canonical human APM genes.
 APM_HUMAN_ENSEMBL_IDS: Mapping[str, str] = MappingProxyType({
@@ -81,6 +104,18 @@ APM_HUMAN_ENSEMBL_IDS: Mapping[str, str] = MappingProxyType({
     "ELANE": "ENSG00000197561",
     "CTSG": "ENSG00000100448",
     "LNPEP": "ENSG00000113441",
+    "TPP2": "ENSG00000134900",
+    "NPEPPS": "ENSG00000141279",
+    "THOP1": "ENSG00000172009",
+    "NLN": "ENSG00000123213",
+    "NRDC": "ENSG00000078618",
+    "IDE": "ENSG00000119912",
+    "LAP3": "ENSG00000002549",
+    "BLMH": "ENSG00000108578",
+    "DPP8": "ENSG00000074603",
+    "DPP9": "ENSG00000142002",
+    "PREP": "ENSG00000085377",
+    "XPNPEP1": "ENSG00000108039",
 })
 
 #: Named proteasome catalytic regimes mapped to immunoproteasome weight lambda in [0, 1].
@@ -128,78 +163,281 @@ _BULK_ADMIXTURE_ENDOLYSOSOMAL_CAVEAT = (
     "antigen-presenting cell subset."
 )
 
+_BULK_ADMIXTURE_CYTOSOLIC_CAVEAT = (
+    "Bulk tumor RNA mixes malignant cells with infiltrating immune and stromal "
+    "populations whose cytosolic peptidase levels (such as IFN-gamma-inducible "
+    "LAP3 or immune-enriched DPP8/DPP9) can differ from tumor cells; supply "
+    "deconvolved_tumor or cell_type_specific expression when profiling a specific "
+    "cell population."
+)
+
 _ITCELL_VALID_MINUTES = (15, 60, 240)
 
-#: Mapping from enzyme gene symbol to available mhctools cleavage models and metadata.
+_LGMN_MOTIF_MODELS_BY_PH_SCOPE: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "both": ("lgmn-ph6-asn", "lgmn-ph4-asn-asp"),
+    "endosomal_ph6": ("lgmn-ph6-asn",),
+    "lysosomal_ph4": ("lgmn-ph4-asn-asp",),
+})
+
+#: Mapping from endolysosomal/APC enzyme gene symbol to mhctools cleavage models and metadata.
 ENDOLYSOSOMAL_MODEL_SPECS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
     "CTSS": MappingProxyType({
         "enzyme_name": "Cathepsin S",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": "itcell-cats-{minutes}",
         "motif_models": (),
         "reference_models": (),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "CTSB": MappingProxyType({
         "enzyme_name": "Cathepsin B",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": "itcell-catb-{minutes}",
         "motif_models": (),
         "reference_models": (),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "CTSH": MappingProxyType({
         "enzyme_name": "Cathepsin H",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": "itcell-cath-{minutes}",
         "motif_models": (),
         "reference_models": (),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "CTSL": MappingProxyType({
         "enzyme_name": "Cathepsin L",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": None,
-        "motif_models": (),
-        "reference_models": (),
-        "unavailable_reason": (
-            "No standalone Cathepsin L cleavage predictor is available in mhctools yet "
-            "(tracked in openvax/mhctools#470 and openvax/mhctools#514)."
+        "motif_models": ("ctsl-p2-aromatic",),
+        "reference_models": ("ctsl-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative Cathepsin L cleavage predictor is available in mhctools yet "
+            "(tracked in openvax/mhctools#470); activation-gated motif rule "
+            "(ctsl-p2-aromatic) and exact-substrate reference catalog "
+            "(ctsl-observed) are available."
         ),
+        "unavailable_reason": None,
     }),
     "LGMN": MappingProxyType({
         "enzyme_name": "Legumain (AEP)",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": None,
-        "motif_models": (),
-        "reference_models": (),
-        "unavailable_reason": (
-            "No standalone legumain/AEP cleavage predictor is available in mhctools yet "
-            "(tracked in openvax/mhctools#515)."
+        "motif_models": ("lgmn-ph6-asn", "lgmn-ph4-asn-asp"),
+        "reference_models": ("lgmn-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative legumain/AEP cleavage predictor is available in mhctools yet "
+            "(tracked in openvax/mhctools#470); pH-scoped activation-gated motif rules "
+            "(lgmn-ph6-asn, lgmn-ph4-asn-asp) and exact-substrate reference catalog "
+            "(lgmn-observed) are available."
         ),
+        "unavailable_reason": None,
     }),
     "ELANE": MappingProxyType({
         "enzyme_name": "Neutrophil elastase",
         "compartment": "extracellular",
+        "compartments": ("extracellular",),
         "quantitative_template": "phagescout-elane-pwm-relaxed-aligned",
         "motif_models": ("elane-extended",),
         "reference_models": ("elane-observed",),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "CTSG": MappingProxyType({
         "enzyme_name": "Cathepsin G",
         "compartment": "extracellular",
+        "compartments": ("extracellular",),
         "quantitative_template": "phagescout-ctsg-pwm-relaxed-aligned",
         "motif_models": ("ctsg-extended",),
         "reference_models": ("ctsg-observed",),
+        "quantitative_unavailable_reason": None,
         "unavailable_reason": None,
     }),
     "LNPEP": MappingProxyType({
         "enzyme_name": "IRAP (LNPEP)",
         "compartment": "endosome",
+        "compartments": ("endosome",),
         "quantitative_template": None,
         "motif_models": (),
         "reference_models": ("lnpep-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative IRAP (LNPEP) cleavage predictor is available in mhctools yet; "
+            "exact-substrate reference catalog (lnpep-observed) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+})
+
+#: Mapping from cytosolic peptidase gene symbol to curated mhctools>=4.46.0 cleavage models.
+CYTOSOLIC_PEPTIDASE_MODEL_SPECS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
+    "TPP2": MappingProxyType({
+        "enzyme_name": "Tripeptidyl-peptidase 2 (TPP2)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("tpp2-tripeptidyl",),
+        "reference_models": ("tpp2-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative TPP2 cleavage predictor is available in mhctools; "
+            "motif rule (tpp2-tripeptidyl) and exact-substrate reference catalog "
+            "(tpp2-observed) are available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "NPEPPS": MappingProxyType({
+        "enzyme_name": "Puromycin-sensitive aminopeptidase (PSA / NPEPPS)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("npepps-n-terminal",),
+        "reference_models": ("npepps-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative NPEPPS cleavage predictor is available in mhctools; "
+            "motif rule (npepps-n-terminal) and exact-substrate reference catalog "
+            "(npepps-observed) are available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "THOP1": MappingProxyType({
+        "enzyme_name": "Thimet oligopeptidase (THOP1 / TOP)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": (),
+        "reference_models": ("thop1-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative THOP1 cleavage predictor or linear motif rule is available "
+            "in mhctools; exact-substrate reference catalog (thop1-observed) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "NLN": MappingProxyType({
+        "enzyme_name": "Neurolysin (NLN)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": (),
+        "reference_models": ("nln-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative neurolysin (NLN) cleavage predictor or linear motif rule is "
+            "available in mhctools; exact-substrate reference catalog (nln-observed) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "NRDC": MappingProxyType({
+        "enzyme_name": "Nardilysin (NRDC)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol", "extracellular"),
+        "quantitative_template": None,
+        "motif_models": ("nrdc-dibasic",),
+        "reference_models": ("nrdc-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative nardilysin (NRDC) cleavage predictor is available in mhctools; "
+            "motif rule (nrdc-dibasic) and exact-substrate reference catalog "
+            "(nrdc-observed) are available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "IDE": MappingProxyType({
+        "enzyme_name": "Insulin-degrading enzyme (IDE)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol", "extracellular"),
+        "quantitative_template": None,
+        "motif_models": (),
+        "reference_models": ("ide-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative IDE cleavage predictor or linear motif rule is available in "
+            "mhctools (IDE recognizes substrates via a 3D catalytic crypt chamber rather "
+            "than a primary-sequence motif); exact-substrate reference catalog "
+            "(ide-observed) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "LAP3": MappingProxyType({
+        "enzyme_name": "Cytosol aminopeptidase (LAP3 / LAP)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("lap3-n-terminal",),
+        "reference_models": ("lap3-observed",),
+        "quantitative_unavailable_reason": (
+            "No quantitative LAP3 cleavage predictor is available in mhctools; "
+            "motif rule (lap3-n-terminal) and exact-substrate reference catalog "
+            "(lap3-observed) are available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "BLMH": MappingProxyType({
+        "enzyme_name": "Bleomycin hydrolase (BLMH / BH)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("blmh-n-terminal",),
+        "reference_models": (),
+        "quantitative_unavailable_reason": (
+            "No quantitative BLMH cleavage predictor is available in mhctools; "
+            "motif rule (blmh-n-terminal) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "DPP8": MappingProxyType({
+        "enzyme_name": "Dipeptidyl peptidase 8 (DPP8)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("dpp8-xp-xa",),
+        "reference_models": (),
+        "quantitative_unavailable_reason": (
+            "No quantitative DPP8 cleavage predictor is available in mhctools; "
+            "motif rule (dpp8-xp-xa) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "DPP9": MappingProxyType({
+        "enzyme_name": "Dipeptidyl peptidase 9 (DPP9)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("dpp9-xp-xa",),
+        "reference_models": (),
+        "quantitative_unavailable_reason": (
+            "No quantitative DPP9 cleavage predictor is available in mhctools; "
+            "motif rule (dpp9-xp-xa) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "PREP": MappingProxyType({
+        "enzyme_name": "Prolyl endopeptidase (PREP / POP)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol", "extracellular", "serum"),
+        "quantitative_template": None,
+        "motif_models": ("prep-pro",),
+        "reference_models": (),
+        "quantitative_unavailable_reason": (
+            "No quantitative PREP cleavage predictor is available in mhctools; "
+            "motif rule (prep-pro) is available."
+        ),
+        "unavailable_reason": None,
+    }),
+    "XPNPEP1": MappingProxyType({
+        "enzyme_name": "Xaa-Pro aminopeptidase 1 (APP1 / XPNPEP1)",
+        "compartment": "cytosol",
+        "compartments": ("cytosol",),
+        "quantitative_template": None,
+        "motif_models": ("app1-xp",),
+        "reference_models": (),
+        "quantitative_unavailable_reason": (
+            "No quantitative XPNPEP1/APP1 cleavage predictor is available in mhctools; "
+            "motif rule (app1-xp) is available."
+        ),
         "unavailable_reason": None,
     }),
 })
@@ -214,6 +452,11 @@ _MODEL_TO_ENDOLYSOSOMAL_GENE: Mapping[str, str] = MappingProxyType({
     "itcell-cath-15": "CTSH",
     "itcell-cath-60": "CTSH",
     "itcell-cath-240": "CTSH",
+    "ctsl-p2-aromatic": "CTSL",
+    "ctsl-observed": "CTSL",
+    "lgmn-ph6-asn": "LGMN",
+    "lgmn-ph4-asn-asp": "LGMN",
+    "lgmn-observed": "LGMN",
     "phagescout-elane-pwm-relaxed-aligned": "ELANE",
     "phagescout-elane-pwm-relaxed-unaligned": "ELANE",
     "phagescout-elane-pwm-deseq2": "ELANE",
@@ -231,6 +474,78 @@ _MODEL_TO_ENDOLYSOSOMAL_GENE: Mapping[str, str] = MappingProxyType({
     "ctsg-extended": "CTSG",
     "ctsg-observed": "CTSG",
     "lnpep-observed": "LNPEP",
+})
+
+_ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES: Mapping[str, str] = MappingProxyType({
+    "itcell-cats-15": "quantitative_model",
+    "itcell-cats-60": "quantitative_model",
+    "itcell-cats-240": "quantitative_model",
+    "itcell-catb-15": "quantitative_model",
+    "itcell-catb-60": "quantitative_model",
+    "itcell-catb-240": "quantitative_model",
+    "itcell-cath-15": "quantitative_model",
+    "itcell-cath-60": "quantitative_model",
+    "itcell-cath-240": "quantitative_model",
+    "ctsl-p2-aromatic": "motif_rule",
+    "ctsl-observed": "substrate_reference",
+    "lgmn-ph6-asn": "motif_rule",
+    "lgmn-ph4-asn-asp": "motif_rule",
+    "lgmn-observed": "substrate_reference",
+    "phagescout-elane-pwm-relaxed-aligned": "quantitative_model",
+    "phagescout-elane-pwm-relaxed-unaligned": "quantitative_model",
+    "phagescout-elane-pwm-deseq2": "quantitative_model",
+    "phagescout-elane-peptide-relaxed-aligned": "quantitative_model",
+    "phagescout-elane-peptide-relaxed-unaligned": "quantitative_model",
+    "phagescout-elane-peptide-deseq2": "quantitative_model",
+    "elane-extended": "motif_rule",
+    "elane-observed": "substrate_reference",
+    "phagescout-ctsg-pwm-relaxed-aligned": "quantitative_model",
+    "phagescout-ctsg-pwm-relaxed-unaligned": "quantitative_model",
+    "phagescout-ctsg-pwm-deseq2": "quantitative_model",
+    "phagescout-ctsg-peptide-relaxed-aligned": "quantitative_model",
+    "phagescout-ctsg-peptide-relaxed-unaligned": "quantitative_model",
+    "phagescout-ctsg-peptide-deseq2": "quantitative_model",
+    "ctsg-extended": "motif_rule",
+    "ctsg-observed": "substrate_reference",
+    "lnpep-observed": "substrate_reference",
+})
+
+_MODEL_TO_CYTOSOLIC_GENE: Mapping[str, str] = MappingProxyType({
+    "tpp2-tripeptidyl": "TPP2",
+    "tpp2-observed": "TPP2",
+    "npepps-n-terminal": "NPEPPS",
+    "npepps-observed": "NPEPPS",
+    "thop1-observed": "THOP1",
+    "nln-observed": "NLN",
+    "nrdc-dibasic": "NRDC",
+    "nrdc-observed": "NRDC",
+    "ide-observed": "IDE",
+    "lap3-n-terminal": "LAP3",
+    "lap3-observed": "LAP3",
+    "blmh-n-terminal": "BLMH",
+    "dpp8-xp-xa": "DPP8",
+    "dpp9-xp-xa": "DPP9",
+    "prep-pro": "PREP",
+    "app1-xp": "XPNPEP1",
+})
+
+_CYTOSOLIC_MODEL_EVIDENCE_TYPES: Mapping[str, str] = MappingProxyType({
+    "tpp2-tripeptidyl": "motif_rule",
+    "tpp2-observed": "substrate_reference",
+    "npepps-n-terminal": "motif_rule",
+    "npepps-observed": "substrate_reference",
+    "thop1-observed": "substrate_reference",
+    "nln-observed": "substrate_reference",
+    "nrdc-dibasic": "motif_rule",
+    "nrdc-observed": "substrate_reference",
+    "ide-observed": "substrate_reference",
+    "lap3-n-terminal": "motif_rule",
+    "lap3-observed": "substrate_reference",
+    "blmh-n-terminal": "motif_rule",
+    "dpp8-xp-xa": "motif_rule",
+    "dpp9-xp-xa": "motif_rule",
+    "prep-pro": "motif_rule",
+    "app1-xp": "motif_rule",
 })
 
 
@@ -852,6 +1167,244 @@ def infer_er_trimming_state(
     )
 
 
+def _classify_gene_statuses(
+    tpms: Mapping[str, float | None],
+    *,
+    min_expressed_tpm: float,
+) -> dict[str, str]:
+    gene_status: dict[str, str] = {}
+    for gene, tpm in tpms.items():
+        if tpm is None:
+            gene_status[gene] = "unmeasured"
+        elif tpm == 0.0:
+            gene_status[gene] = "measured_zero"
+        elif tpm < min_expressed_tpm:
+            gene_status[gene] = "below_threshold"
+        else:
+            gene_status[gene] = "expressed"
+    return gene_status
+
+
+def _resolve_motif_and_reference_flags(
+    *,
+    include_motif_and_reference: bool,
+    include_motif_rules: bool | None,
+    include_reference_catalogs: bool | None,
+) -> tuple[bool, bool]:
+    if not isinstance(include_motif_and_reference, bool):
+        raise TypeError(
+            "include_motif_and_reference must be a bool, "
+            f"got {include_motif_and_reference!r}"
+        )
+    if include_motif_rules is not None and not isinstance(include_motif_rules, bool):
+        raise TypeError(
+            f"include_motif_rules must be a bool or None, got {include_motif_rules!r}"
+        )
+    if include_reference_catalogs is not None and not isinstance(
+        include_reference_catalogs, bool
+    ):
+        raise TypeError(
+            "include_reference_catalogs must be a bool or None, "
+            f"got {include_reference_catalogs!r}"
+        )
+    if include_motif_and_reference is False and (
+        include_motif_rules is not None or include_reference_catalogs is not None
+    ):
+        raise ValueError(
+            "Pass either include_motif_and_reference=False or explicit "
+            "include_motif_rules / include_reference_catalogs flags, not both."
+        )
+    resolved_motif = (
+        include_motif_and_reference
+        if include_motif_rules is None
+        else include_motif_rules
+    )
+    resolved_ref = (
+        include_motif_and_reference
+        if include_reference_catalogs is None
+        else include_reference_catalogs
+    )
+    return resolved_motif, resolved_ref
+
+
+def _select_cleavage_panel_models(
+    *,
+    genes: tuple[str, ...],
+    specs: Mapping[str, Mapping[str, Any]],
+    gene_status: Mapping[str, str],
+    norm_species: str,
+    include_unmeasured: bool,
+    include_motif_rules: bool,
+    include_reference_catalogs: bool,
+    itcell_minutes: int | None = None,
+    lgmn_ph_scope: str | None = None,
+) -> tuple[
+    tuple[str, ...],
+    dict[str, str],
+    dict[str, str],
+    dict[str, str],
+    tuple[str, ...],
+    dict[str, str],
+]:
+    """Select cleavage models across *genes* using shared expression and activation rules."""
+    from mhctools import cleavage_model_requires_activation
+
+    selected: list[str] = []
+    omitted: dict[str, str] = {}
+    unmodeled: dict[str, str] = {}
+    evidence_types: dict[str, str] = {}
+    activation_required: list[str] = []
+    quantitative_gaps: dict[str, str] = {}
+
+    is_human = norm_species == "homo_sapiens"
+    allowed_lgmn_motifs = (
+        _LGMN_MOTIF_MODELS_BY_PH_SCOPE[lgmn_ph_scope]
+        if lgmn_ph_scope is not None
+        else None
+    )
+
+    for gene in genes:
+        spec = specs[gene]
+        status = gene_status[gene]
+        if spec["unavailable_reason"] is not None:
+            if status == "expressed":
+                unmodeled[gene] = spec["unavailable_reason"]
+            continue
+
+        quant_template = spec["quantitative_template"]
+        if quant_template is None and status == "expressed":
+            gap_reason = spec.get("quantitative_unavailable_reason")
+            if gap_reason:
+                quantitative_gaps[gene] = gap_reason
+
+        candidate_models: list[tuple[str, str]] = []
+        scope_excluded_motifs: list[str] = []
+        if quant_template is not None:
+            model_name = (
+                quant_template.format(minutes=itcell_minutes)
+                if itcell_minutes is not None
+                else quant_template
+            )
+            candidate_models.append((model_name, "quantitative_model"))
+        if include_motif_rules:
+            for model_name in spec["motif_models"]:
+                if (
+                    gene == "LGMN"
+                    and allowed_lgmn_motifs is not None
+                    and model_name not in allowed_lgmn_motifs
+                ):
+                    scope_excluded_motifs.append(model_name)
+                else:
+                    candidate_models.append((model_name, "motif_rule"))
+        if include_reference_catalogs:
+            for model_name in spec["reference_models"]:
+                candidate_models.append((model_name, "substrate_reference"))
+
+        eligible = is_human and (
+            status == "expressed" or (status == "unmeasured" and include_unmeasured)
+        )
+
+        for model_name in scope_excluded_motifs:
+            evidence_types[model_name] = "motif_rule"
+            if not is_human:
+                omitted[model_name] = f"non_human_host ({norm_species})"
+            elif eligible:
+                omitted[model_name] = f"excluded_by_lgmn_ph_scope ({lgmn_ph_scope})"
+            else:
+                omitted[model_name] = status
+
+        if not candidate_models:
+            if status == "expressed":
+                if not include_motif_rules and not include_reference_catalogs:
+                    unmodeled[gene] = spec.get("quantitative_unavailable_reason") or (
+                        f"No quantitative cleavage predictor is available for {gene}."
+                    )
+                elif not include_reference_catalogs and spec["reference_models"]:
+                    unmodeled[gene] = (
+                        f"Available {gene} models are substrate_reference catalogs "
+                        f"({', '.join(spec['reference_models'])}), omitted because "
+                        "include_reference_catalogs=False."
+                    )
+                elif not include_motif_rules and spec["motif_models"]:
+                    unmodeled[gene] = (
+                        f"Available {gene} models are motif_rule models "
+                        f"({', '.join(spec['motif_models'])}), omitted because "
+                        "include_motif_rules=False."
+                    )
+            continue
+
+        for model_name, ev_type in candidate_models:
+            evidence_types[model_name] = ev_type
+            if not is_human:
+                omitted[model_name] = f"non_human_host ({norm_species})"
+            elif eligible:
+                selected.append(model_name)
+                if cleavage_model_requires_activation(model_name):
+                    activation_required.append(model_name)
+            else:
+                omitted[model_name] = status
+
+    return (
+        tuple(selected),
+        omitted,
+        unmodeled,
+        evidence_types,
+        tuple(activation_required),
+        quantitative_gaps,
+    )
+
+
+def _annotate_panel_cleavage_table(
+    sites: pd.DataFrame,
+    *,
+    model_to_gene: Mapping[str, str],
+    model_evidence_types: Mapping[str, str],
+    gene_tpm: Mapping[str, float | None],
+    gene_status: Mapping[str, str],
+    expression_source: str,
+    model_expression_source: Mapping[str, str] | None = None,
+) -> pd.DataFrame:
+    """Attach sample protease RNA provenance and activation metadata to a cleavage table."""
+    from mhctools import cleavage_model_requires_activation
+
+    if not isinstance(sites, pd.DataFrame) or "prediction_method_name" not in sites.columns:
+        raise ValueError(
+            "Expected a cleavage site table containing 'prediction_method_name' "
+            "(from from_cleavage_results)."
+        )
+    out = sites.copy()
+    norm_methods = out["prediction_method_name"].map(
+        lambda m: str(m).strip().lower() if isinstance(m, str) else None
+    )
+    genes = norm_methods.map(
+        lambda m: model_to_gene.get(m) if m is not None else None
+    )
+    out["apm_gene"] = genes
+    out["apm_gene_tpm"] = genes.map(
+        lambda g: gene_tpm.get(g) if g is not None else None
+    )
+    out["apm_gene_status"] = genes.map(
+        lambda g: gene_status.get(g) if g is not None else None
+    )
+    if model_expression_source is None:
+        out["apm_expression_source"] = expression_source
+    else:
+        out["apm_expression_source"] = norm_methods.map(
+            lambda m: model_expression_source.get(m, expression_source)
+            if m is not None
+            else expression_source
+        )
+    out["apm_evidence_type"] = norm_methods.map(
+        lambda m: model_evidence_types.get(m) if m is not None else None
+    )
+    out["apm_requires_activation"] = norm_methods.map(
+        lambda m: bool(cleavage_model_requires_activation(m))
+        if m is not None and m in model_to_gene
+        else None
+    )
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class EndolysosomalPanelPlan:
     """Expression-conditioned selection and provenance for endolysosomal/APC proteases."""
@@ -866,12 +1419,53 @@ class EndolysosomalPanelPlan:
     unmodeled_expressed_genes: Mapping[str, str]
     evidence_types: Mapping[str, str]
     caveats: tuple[str, ...]
+    activation_required_models: tuple[str, ...] = ()
+    quantitative_gap_genes: Mapping[str, str] = MappingProxyType({})
+    lgmn_ph_scope: str = "both"
 
     def build_cleavage_models(self) -> list[Any]:
         """Instantiate every selected cleavage model via ``mhctools.get_cleavage_model``."""
         from mhctools import get_cleavage_model
 
         return [get_cleavage_model(name) for name in self.selected_models]
+
+    def predict_cleavage(
+        self,
+        peptide,
+        *,
+        enzyme_states: Mapping[str, str] | None = None,
+        compartment: str | None = None,
+    ) -> list[Any]:
+        """Run ``mhctools.predict_cleavage`` across ``self.selected_models``.
+
+        Never fabricates ``enzyme_states`` from mRNA abundance. Activation-gated
+        motif rules listed in :attr:`activation_required_models` remain
+        unassessed unless the caller explicitly supplies ``enzyme_states``
+        (for example ``{"CTSL": "active", "LGMN": "active"}``).
+
+        Parameters
+        ----------
+        peptide : str or mhctools.PeptideInput
+            Peptide or protein precursor sequence to evaluate.
+        enzyme_states : mapping of str to str, optional
+            Explicit enzyme activation states passed straight through to
+            ``mhctools.predict_cleavage``.
+        compartment : str, optional
+            Optional compartment filter forwarded to ``mhctools.predict_cleavage``.
+
+        Returns
+        -------
+        list of mhctools.CleavageResult
+            Distinct per-model cleavage results for ``self.selected_models``.
+        """
+        from mhctools import predict_cleavage
+
+        return predict_cleavage(
+            peptide,
+            models=self.selected_models,
+            compartment=compartment,
+            enzyme_states=enzyme_states,
+        )
 
     def annotate_cleavage_table(self, sites: pd.DataFrame) -> pd.DataFrame:
         """Attach sample protease RNA expression provenance to a ``from_cleavage_results`` table.
@@ -887,28 +1481,17 @@ class EndolysosomalPanelPlan:
         -------
         pandas.DataFrame
             Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
-            ``apm_gene_status``, and ``apm_expression_source`` columns.
+            ``apm_gene_status``, ``apm_expression_source``,
+            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
         """
-        if not isinstance(sites, pd.DataFrame) or "prediction_method_name" not in sites.columns:
-            raise ValueError(
-                "Expected a cleavage site table containing 'prediction_method_name' "
-                "(from from_cleavage_results)."
-            )
-        out = sites.copy()
-        genes = out["prediction_method_name"].map(
-            lambda m: _MODEL_TO_ENDOLYSOSOMAL_GENE.get(str(m).strip().lower())
-            if isinstance(m, str)
-            else None
+        return _annotate_panel_cleavage_table(
+            sites,
+            model_to_gene=_MODEL_TO_ENDOLYSOSOMAL_GENE,
+            model_evidence_types=_ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES,
+            gene_tpm=self.gene_tpm,
+            gene_status=self.gene_status,
+            expression_source=self.expression_source,
         )
-        out["apm_gene"] = genes
-        out["apm_gene_tpm"] = genes.map(
-            lambda g: self.gene_tpm.get(g) if g is not None else None
-        )
-        out["apm_gene_status"] = genes.map(
-            lambda g: self.gene_status.get(g) if g is not None else None
-        )
-        out["apm_expression_source"] = self.expression_source
-        return out
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of this enzyme panel plan."""
@@ -916,11 +1499,14 @@ class EndolysosomalPanelPlan:
             "species": self.species,
             "expression_source": self.expression_source,
             "min_expressed_tpm": self.min_expressed_tpm,
+            "lgmn_ph_scope": self.lgmn_ph_scope,
             "gene_tpm": dict(self.gene_tpm),
             "gene_status": dict(self.gene_status),
             "selected_models": list(self.selected_models),
             "omitted_models": dict(self.omitted_models),
+            "activation_required_models": list(self.activation_required_models),
             "unmodeled_expressed_genes": dict(self.unmodeled_expressed_genes),
+            "quantitative_gap_genes": dict(self.quantitative_gap_genes),
             "evidence_types": dict(self.evidence_types),
             "caveats": list(self.caveats),
         }
@@ -932,7 +1518,10 @@ def select_endolysosomal_panel(
     min_expressed_tpm: float = 1.0,
     include_unmeasured: bool = False,
     include_motif_and_reference: bool = True,
+    include_motif_rules: bool | None = None,
+    include_reference_catalogs: bool | None = None,
     itcell_minutes: int = 240,
+    lgmn_ph_scope: str = "both",
     expression_source: str | None = None,
     species: str = "human",
 ) -> EndolysosomalPanelPlan:
@@ -940,8 +1529,12 @@ def select_endolysosomal_panel(
 
     Evaluates ``CTSS``, ``CTSL``, ``CTSB``, ``CTSH``, ``LGMN``, ``ELANE``,
     ``CTSG``, and ``LNPEP`` against *min_expressed_tpm*, preserving missing vs.
-    measured zero distinctions and surfacing expressed genes that do not yet
-    have standalone ``mhctools`` models (``CTSL`` and ``LGMN``).
+    measured zero distinctions, keeping quantitative models, activation-gated
+    motif rules (``ctsl-p2-aromatic``, ``lgmn-ph6-asn``, ``lgmn-ph4-asn-asp``,
+    ``elane-extended``, ``ctsg-extended``), and exact-substrate reference
+    catalogs (``ctsl-observed``, ``lgmn-observed``, ``lnpep-observed``,
+    ``elane-observed``, ``ctsg-observed``) semantically distinct, and surfacing
+    expressed genes that lack quantitative predictors in ``quantitative_gap_genes``.
 
     Parameters
     ----------
@@ -954,13 +1547,25 @@ def select_endolysosomal_panel(
         from *expression* (still omitting genes measured below threshold or at
         ``0.0`` TPM). Defaults to ``False`` (explicit inclusion only).
     include_motif_and_reference : bool, default True
-        When ``True``, also include ``motif_rule`` (``elane-extended``,
-        ``ctsg-extended``) and ``substrate_reference`` (``lnpep-observed``,
-        ``elane-observed``, ``ctsg-observed``) models alongside quantitative
-        models (``ITCellCleavage``, ``PhageScout``), recording each model's
-        ``evidence_type`` explicitly.
+        Shorthand to include both ``motif_rule`` and ``substrate_reference``
+        tracks alongside quantitative models (``ITCellCleavage``,
+        ``PhageScout``). Pass ``False`` to restrict strictly to quantitative
+        models.
+    include_motif_rules : bool, optional
+        Fine-grained override controlling ``motif_rule`` models independently
+        of reference catalogs (cannot be combined with
+        ``include_motif_and_reference=False``).
+    include_reference_catalogs : bool, optional
+        Fine-grained override controlling ``substrate_reference`` catalogs
+        independently of motif rules (cannot be combined with
+        ``include_motif_and_reference=False``).
     itcell_minutes : {15, 60, 240}, default 240
         Digestion timepoint for ``ITCellCleavage`` models (Cathepsin S, B, H).
+    lgmn_ph_scope : {"both", "endosomal_ph6", "lysosomal_ph4"}, default "both"
+        Compartment pH scope for legumain (``LGMN``) motif rules:
+        ``"endosomal_ph6"`` selects ``lgmn-ph6-asn`` (Asn-selective endosomal
+        pH ~6.0), ``"lysosomal_ph4"`` selects ``lgmn-ph4-asn-asp`` (Asn/Asp
+        acidic lysosomal pH ~4.0), and ``"both"`` selects both tracks.
     expression_source : str, optional
         Origin of expression data (defaults to ``"bulk_tumor"`` /
         ``"cohort_proxy"`` / ``"unmeasured"``).
@@ -968,23 +1573,29 @@ def select_endolysosomal_panel(
         Host species name. Endolysosomal ``ITCellCleavage``, ``PhageScout``,
         and human ``mhctools`` motif/reference panels are curated for human
         proteases; non-human hosts record a species caveat and omit human-only
-        models unless explicitly inspected.
+        models.
 
     Returns
     -------
     EndolysosomalPanelPlan
-        Selected models, omission reasons, unmodeled expressed genes, evidence
-        types, and biological caveats.
+        Selected models, omission reasons, activation-gated models, unmodeled
+        expressed genes, quantitative gap metadata, evidence types, and
+        biological caveats.
     """
     if not isinstance(include_unmeasured, bool):
         raise TypeError(f"include_unmeasured must be a bool, got {include_unmeasured!r}")
-    if not isinstance(include_motif_and_reference, bool):
-        raise TypeError(
-            f"include_motif_and_reference must be a bool, got {include_motif_and_reference!r}"
-        )
+    resolved_motif, resolved_ref = _resolve_motif_and_reference_flags(
+        include_motif_and_reference=include_motif_and_reference,
+        include_motif_rules=include_motif_rules,
+        include_reference_catalogs=include_reference_catalogs,
+    )
     if isinstance(itcell_minutes, bool) or itcell_minutes not in _ITCELL_VALID_MINUTES:
         raise ValueError(
             f"itcell_minutes must be one of {_ITCELL_VALID_MINUTES}, got {itcell_minutes!r}"
+        )
+    if not isinstance(lgmn_ph_scope, str) or lgmn_ph_scope not in LGMN_PH_SCOPES:
+        raise ValueError(
+            f"lgmn_ph_scope must be one of {LGMN_PH_SCOPES}, got {lgmn_ph_scope!r}"
         )
     min_tpm = _validate_nonnegative_threshold("min_expressed_tpm", min_expressed_tpm)
     norm_species = _normalize_species(species)
@@ -993,62 +1604,53 @@ def select_endolysosomal_panel(
     )
 
     tpms = _extract_gene_tpm_map(expression, ENDOLYSOSOMAL_ENZYME_GENES, species=norm_species)
-    gene_status: dict[str, str] = {}
-    for gene, tpm in tpms.items():
-        if tpm is None:
-            gene_status[gene] = "unmeasured"
-        elif tpm == 0.0:
-            gene_status[gene] = "measured_zero"
-        elif tpm < min_tpm:
-            gene_status[gene] = "below_threshold"
-        else:
-            gene_status[gene] = "expressed"
-
-    selected: list[str] = []
-    omitted: dict[str, str] = {}
-    unmodeled: dict[str, str] = {}
-    evidence_types: dict[str, str] = {}
+    gene_status = _classify_gene_statuses(tpms, min_expressed_tpm=min_tpm)
+    (
+        selected,
+        omitted,
+        unmodeled,
+        evidence_types,
+        activation_required,
+        quantitative_gaps,
+    ) = _select_cleavage_panel_models(
+        genes=ENDOLYSOSOMAL_ENZYME_GENES,
+        specs=ENDOLYSOSOMAL_MODEL_SPECS,
+        gene_status=gene_status,
+        norm_species=norm_species,
+        include_unmeasured=include_unmeasured,
+        include_motif_rules=resolved_motif,
+        include_reference_catalogs=resolved_ref,
+        itcell_minutes=itcell_minutes,
+        lgmn_ph_scope=lgmn_ph_scope,
+    )
 
     is_human = norm_species == "homo_sapiens"
-    for gene in ENDOLYSOSOMAL_ENZYME_GENES:
-        spec = ENDOLYSOSOMAL_MODEL_SPECS[gene]
-        status = gene_status[gene]
-        if spec["unavailable_reason"] is not None:
-            if status == "expressed":
-                unmodeled[gene] = spec["unavailable_reason"]
-            continue
-
-        candidate_models: list[tuple[str, str]] = []
-        if spec["quantitative_template"] is not None:
-            model_name = spec["quantitative_template"].format(minutes=itcell_minutes)
-            candidate_models.append((model_name, "quantitative_model"))
-        if include_motif_and_reference:
-            for model_name in spec["motif_models"]:
-                candidate_models.append((model_name, "motif_rule"))
-            for model_name in spec["reference_models"]:
-                candidate_models.append((model_name, "substrate_reference"))
-
-        for model_name, ev_type in candidate_models:
-            evidence_types[model_name] = ev_type
-            if not is_human:
-                omitted[model_name] = f"non_human_host ({norm_species})"
-            elif status == "expressed" or (status == "unmeasured" and include_unmeasured):
-                selected.append(model_name)
-            else:
-                omitted[model_name] = status
-
     caveats: list[str] = [_MRNA_ACTIVATION_CAVEAT]
     if resolved_source in ("bulk_tumor", "cohort_proxy"):
         caveats.append(_BULK_ADMIXTURE_ENDOLYSOSOMAL_CAVEAT)
     if not is_human:
         caveats.append(
-            f"Endolysosomal ITCellCleavage, PhageScout, and LNPEP models in mhctools are "
-            f"curated for human proteases; omitted for host species {norm_species!r}."
+            "Endolysosomal ITCellCleavage, PhageScout, CTSL, LGMN, and LNPEP models in "
+            f"mhctools are curated for human proteases; omitted for host species {norm_species!r}."
+        )
+    if activation_required:
+        caveats.append(
+            "Selected activation-gated motif rule(s) "
+            f"({', '.join(activation_required)}) remain unassessed in "
+            "mhctools.predict_cleavage() unless the caller explicitly supplies "
+            "enzyme_states (for example {'CTSL': 'active', 'LGMN': 'active'}); "
+            "mRNA expression never fabricates active enzyme state."
         )
     if unmodeled:
         caveats.append(
-            f"Expressed endolysosomal gene(s) without standalone mhctools predictors: "
-            f"{', '.join(sorted(unmodeled))}."
+            "Expressed endolysosomal gene(s) with no selected mhctools models under "
+            f"current panel settings: {', '.join(sorted(unmodeled))}."
+        )
+    if quantitative_gaps:
+        caveats.append(
+            "Expressed endolysosomal gene(s) without quantitative mhctools predictors "
+            f"(covered only by motif/reference tracks when enabled): "
+            f"{', '.join(sorted(quantitative_gaps))}."
         )
 
     return EndolysosomalPanelPlan(
@@ -1057,11 +1659,250 @@ def select_endolysosomal_panel(
         min_expressed_tpm=min_tpm,
         gene_tpm=MappingProxyType(tpms),
         gene_status=MappingProxyType(gene_status),
-        selected_models=tuple(selected),
+        selected_models=selected,
         omitted_models=MappingProxyType(omitted),
         unmodeled_expressed_genes=MappingProxyType(unmodeled),
         evidence_types=MappingProxyType(evidence_types),
         caveats=tuple(caveats),
+        activation_required_models=activation_required,
+        quantitative_gap_genes=MappingProxyType(quantitative_gaps),
+        lgmn_ph_scope=lgmn_ph_scope,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CytosolicPeptidasePanelPlan:
+    """Expression-conditioned selection and provenance for cytosolic peptidases."""
+
+    species: str
+    expression_source: str
+    min_expressed_tpm: float
+    gene_tpm: Mapping[str, float | None]
+    gene_status: Mapping[str, str]
+    selected_models: tuple[str, ...]
+    omitted_models: Mapping[str, str]
+    unmodeled_expressed_genes: Mapping[str, str]
+    evidence_types: Mapping[str, str]
+    caveats: tuple[str, ...]
+    activation_required_models: tuple[str, ...] = ()
+    quantitative_gap_genes: Mapping[str, str] = MappingProxyType({})
+
+    def build_cleavage_models(self) -> list[Any]:
+        """Instantiate every selected cleavage model via ``mhctools.get_cleavage_model``."""
+        from mhctools import get_cleavage_model
+
+        return [get_cleavage_model(name) for name in self.selected_models]
+
+    def predict_cleavage(
+        self,
+        peptide,
+        *,
+        enzyme_states: Mapping[str, str] | None = None,
+        compartment: str | None = None,
+    ) -> list[Any]:
+        """Run ``mhctools.predict_cleavage`` across ``self.selected_models``.
+
+        Never fabricates ``enzyme_states`` from mRNA abundance.
+
+        Parameters
+        ----------
+        peptide : str or mhctools.PeptideInput
+            Peptide or precursor sequence to evaluate.
+        enzyme_states : mapping of str to str, optional
+            Optional explicit enzyme activation states passed to
+            ``mhctools.predict_cleavage``.
+        compartment : str, optional
+            Optional compartment filter forwarded to ``mhctools.predict_cleavage``.
+
+        Returns
+        -------
+        list of mhctools.CleavageResult
+            Distinct per-model cleavage results for ``self.selected_models``.
+        """
+        from mhctools import predict_cleavage
+
+        return predict_cleavage(
+            peptide,
+            models=self.selected_models,
+            compartment=compartment,
+            enzyme_states=enzyme_states,
+        )
+
+    def annotate_cleavage_table(self, sites: pd.DataFrame) -> pd.DataFrame:
+        """Attach sample cytosolic peptidase RNA provenance to a ``from_cleavage_results`` table.
+
+        Leaves cleavage scores, bond coordinates, and missing values untouched.
+
+        Parameters
+        ----------
+        sites : pandas.DataFrame
+            Site table returned by :func:`topiary.from_cleavage_results`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
+            ``apm_gene_status``, ``apm_expression_source``,
+            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
+        """
+        return _annotate_panel_cleavage_table(
+            sites,
+            model_to_gene=_MODEL_TO_CYTOSOLIC_GENE,
+            model_evidence_types=_CYTOSOLIC_MODEL_EVIDENCE_TYPES,
+            gene_tpm=self.gene_tpm,
+            gene_status=self.gene_status,
+            expression_source=self.expression_source,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of this cytosolic peptidase plan."""
+        return {
+            "species": self.species,
+            "expression_source": self.expression_source,
+            "min_expressed_tpm": self.min_expressed_tpm,
+            "gene_tpm": dict(self.gene_tpm),
+            "gene_status": dict(self.gene_status),
+            "selected_models": list(self.selected_models),
+            "omitted_models": dict(self.omitted_models),
+            "activation_required_models": list(self.activation_required_models),
+            "unmodeled_expressed_genes": dict(self.unmodeled_expressed_genes),
+            "quantitative_gap_genes": dict(self.quantitative_gap_genes),
+            "evidence_types": dict(self.evidence_types),
+            "caveats": list(self.caveats),
+        }
+
+
+def select_cytosolic_peptidase_panel(
+    expression=None,
+    *,
+    min_expressed_tpm: float = 1.0,
+    include_unmeasured: bool = False,
+    include_motif_rules: bool = True,
+    include_reference_catalogs: bool = True,
+    expression_source: str | None = None,
+    species: str = "human",
+) -> CytosolicPeptidasePanelPlan:
+    """Filter and annotate curated cytosolic peptidase models using sample RNA expression.
+
+    Evaluates the 12 curated human cytosolic peptidases from ``mhctools>=4.46.0``
+    (``TPP2``, ``NPEPPS``, ``THOP1``, ``NLN``, ``NRDC``, ``IDE``, ``LAP3``,
+    ``BLMH``, ``DPP8``, ``DPP9``, ``PREP``, and ``XPNPEP1``) against
+    *min_expressed_tpm*, keeping binary motif rules and exact-substrate
+    reference catalogs semantically distinct and surfacing enzymes whose only
+    available track is omitted (such as ``IDE``, ``THOP1``, and ``NLN`` when
+    ``include_reference_catalogs=False``).
+
+    Parameters
+    ----------
+    expression : mapping, BulkGeneExpressionLookup, CohortProxyExpressionLookup, or GeneExpressionTable, optional
+        Sample or cell-type gene expression in linear TPM.
+    min_expressed_tpm : float, default 1.0
+        Minimum TPM required to include a peptidase's models in the panel.
+    include_unmeasured : bool, default False
+        When ``True``, retain models whose enzyme gene was absent/unmeasured
+        from *expression* (still omitting genes measured below threshold or at
+        ``0.0`` TPM). Defaults to ``False`` (explicit inclusion only).
+    include_motif_rules : bool, default True
+        Whether to include binary ``motif_rule`` models (``tpp2-tripeptidyl``,
+        ``npepps-n-terminal``, ``nrdc-dibasic``, ``lap3-n-terminal``,
+        ``blmh-n-terminal``, ``dpp8-xp-xa``, ``dpp9-xp-xa``, ``prep-pro``,
+        ``app1-xp``).
+    include_reference_catalogs : bool, default True
+        Whether to include exact-substrate ``substrate_reference`` catalogs
+        (``tpp2-observed``, ``npepps-observed``, ``thop1-observed``,
+        ``nln-observed``, ``nrdc-observed``, ``ide-observed``,
+        ``lap3-observed``).
+    expression_source : str, optional
+        Origin of expression data (defaults to ``"bulk_tumor"`` /
+        ``"cohort_proxy"`` / ``"unmeasured"``).
+    species : str, default "human"
+        Host species name. Curated cytosolic peptidase models in ``mhctools``
+        are human-curated; non-human hosts record a species caveat and omit
+        human-only models.
+
+    Returns
+    -------
+    CytosolicPeptidasePanelPlan
+        Selected models, omission reasons, unmodeled expressed genes,
+        quantitative gap metadata, evidence types, and biological caveats.
+    """
+    if not isinstance(include_unmeasured, bool):
+        raise TypeError(f"include_unmeasured must be a bool, got {include_unmeasured!r}")
+    if not isinstance(include_motif_rules, bool):
+        raise TypeError(
+            f"include_motif_rules must be a bool, got {include_motif_rules!r}"
+        )
+    if not isinstance(include_reference_catalogs, bool):
+        raise TypeError(
+            "include_reference_catalogs must be a bool, "
+            f"got {include_reference_catalogs!r}"
+        )
+    min_tpm = _validate_nonnegative_threshold("min_expressed_tpm", min_expressed_tpm)
+    norm_species = _normalize_species(species)
+    resolved_source = _validate_expression_source(
+        expression_source, default=_infer_default_expression_source(expression)
+    )
+
+    tpms = _extract_gene_tpm_map(expression, CYTOSOLIC_PEPTIDASE_GENES, species=norm_species)
+    gene_status = _classify_gene_statuses(tpms, min_expressed_tpm=min_tpm)
+    (
+        selected,
+        omitted,
+        unmodeled,
+        evidence_types,
+        activation_required,
+        quantitative_gaps,
+    ) = _select_cleavage_panel_models(
+        genes=CYTOSOLIC_PEPTIDASE_GENES,
+        specs=CYTOSOLIC_PEPTIDASE_MODEL_SPECS,
+        gene_status=gene_status,
+        norm_species=norm_species,
+        include_unmeasured=include_unmeasured,
+        include_motif_rules=include_motif_rules,
+        include_reference_catalogs=include_reference_catalogs,
+    )
+
+    is_human = norm_species == "homo_sapiens"
+    caveats: list[str] = [_MRNA_ACTIVATION_CAVEAT]
+    if resolved_source in ("bulk_tumor", "cohort_proxy"):
+        caveats.append(_BULK_ADMIXTURE_CYTOSOLIC_CAVEAT)
+    if not is_human:
+        caveats.append(
+            "Curated cytosolic peptidase models in mhctools are human-curated; "
+            f"omitted for host species {norm_species!r}."
+        )
+    if activation_required:
+        caveats.append(
+            "Selected activation-gated motif rule(s) "
+            f"({', '.join(activation_required)}) remain unassessed in "
+            "mhctools.predict_cleavage() unless the caller explicitly supplies "
+            "enzyme_states; mRNA expression never fabricates active enzyme state."
+        )
+    if unmodeled:
+        caveats.append(
+            "Expressed cytosolic peptidase gene(s) with no selected mhctools models "
+            f"under current panel settings: {', '.join(sorted(unmodeled))}."
+        )
+    if quantitative_gaps:
+        caveats.append(
+            "Curated cytosolic peptidase models in mhctools currently provide binary "
+            "motif rules and/or exact-substrate reference catalogs rather than "
+            "quantitative cleavage rates."
+        )
+
+    return CytosolicPeptidasePanelPlan(
+        species=norm_species,
+        expression_source=resolved_source,
+        min_expressed_tpm=min_tpm,
+        gene_tpm=MappingProxyType(tpms),
+        gene_status=MappingProxyType(gene_status),
+        selected_models=selected,
+        omitted_models=MappingProxyType(omitted),
+        unmodeled_expressed_genes=MappingProxyType(unmodeled),
+        evidence_types=MappingProxyType(evidence_types),
+        caveats=tuple(caveats),
+        activation_required_models=activation_required,
+        quantitative_gap_genes=MappingProxyType(quantitative_gaps),
     )
 
 
@@ -1072,13 +1913,55 @@ class SampleAPMProfile:
     proteasome: ProteasomeState
     er_trimming: ERTrimmingState
     endolysosomal: EndolysosomalPanelPlan
+    cytosolic: CytosolicPeptidasePanelPlan | None = None
+
+    def annotate_cleavage_table(self, sites: pd.DataFrame) -> pd.DataFrame:
+        """Attach sample RNA provenance across both endolysosomal and cytosolic panels.
+
+        Parameters
+        ----------
+        sites : pandas.DataFrame
+            Site table returned by :func:`topiary.from_cleavage_results`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Copy of *sites* with ``apm_gene``, ``apm_gene_tpm``,
+            ``apm_gene_status``, ``apm_expression_source``,
+            ``apm_evidence_type``, and ``apm_requires_activation`` columns.
+        """
+        model_to_gene = dict(_MODEL_TO_ENDOLYSOSOMAL_GENE)
+        model_evidence = dict(_ENDOLYSOSOMAL_MODEL_EVIDENCE_TYPES)
+        gene_tpm = dict(self.endolysosomal.gene_tpm)
+        gene_status = dict(self.endolysosomal.gene_status)
+        model_sources: dict[str, str] = {
+            m: self.endolysosomal.expression_source
+            for m in _MODEL_TO_ENDOLYSOSOMAL_GENE
+        }
+        if self.cytosolic is not None:
+            model_to_gene.update(_MODEL_TO_CYTOSOLIC_GENE)
+            model_evidence.update(_CYTOSOLIC_MODEL_EVIDENCE_TYPES)
+            gene_tpm.update(self.cytosolic.gene_tpm)
+            gene_status.update(self.cytosolic.gene_status)
+            for m in _MODEL_TO_CYTOSOLIC_GENE:
+                model_sources[m] = self.cytosolic.expression_source
+        return _annotate_panel_cleavage_table(
+            sites,
+            model_to_gene=model_to_gene,
+            model_evidence_types=model_evidence,
+            gene_tpm=gene_tpm,
+            gene_status=gene_status,
+            expression_source=self.endolysosomal.expression_source,
+            model_expression_source=model_sources,
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable summary across proteasome, ER, and endolysosomal stages."""
+        """Return a JSON-serializable summary across proteasome, ER, endolysosomal, and cytosolic stages."""
         return {
             "proteasome": self.proteasome.to_dict(),
             "er_trimming": self.er_trimming.to_dict(),
             "endolysosomal": self.endolysosomal.to_dict(),
+            "cytosolic": None if self.cytosolic is None else self.cytosolic.to_dict(),
         }
 
 
@@ -1090,12 +1973,16 @@ def build_sample_apm_profile(
     erap2_null: bool | None = None,
     min_expressed_tpm: float = 1.0,
     include_unmeasured_endolysosomal: bool = False,
+    include_unmeasured_cytosolic: bool = False,
     include_motif_and_reference: bool = True,
+    include_motif_rules: bool | None = None,
+    include_reference_catalogs: bool | None = None,
     itcell_minutes: int = 240,
+    lgmn_ph_scope: str = "both",
     expression_source: str | None = None,
     species: str = "human",
 ) -> SampleAPMProfile:
-    """Build a unified :class:`SampleAPMProfile` across proteasome, ERAP, and endolysosomal enzymes.
+    """Build a unified :class:`SampleAPMProfile` across proteasome, ERAP, endolysosomal, and cytosolic enzymes.
 
     Parameters
     ----------
@@ -1111,10 +1998,20 @@ def build_sample_apm_profile(
         Minimum TPM threshold for enzyme expression calls.
     include_unmeasured_endolysosomal : bool, default False
         Whether to keep endolysosomal models whose gene is unmeasured.
+    include_unmeasured_cytosolic : bool, default False
+        Whether to keep cytosolic peptidase models whose gene is unmeasured.
     include_motif_and_reference : bool, default True
         Whether to include motif/reference models alongside quantitative models.
+    include_motif_rules : bool, optional
+        Fine-grained override controlling ``motif_rule`` models across both
+        endolysosomal and cytosolic panels.
+    include_reference_catalogs : bool, optional
+        Fine-grained override controlling ``substrate_reference`` catalogs
+        across both endolysosomal and cytosolic panels.
     itcell_minutes : {15, 60, 240}, default 240
         Digestion timepoint for ``ITCellCleavage`` models.
+    lgmn_ph_scope : {"both", "endosomal_ph6", "lysosomal_ph4"}, default "both"
+        Compartment pH scope for legumain (``LGMN``) motif rules.
     expression_source : str, optional
         Provenance label (``"bulk_tumor"``, ``"deconvolved_tumor"``,
         ``"cell_type_specific"``, etc.).
@@ -1124,8 +2021,14 @@ def build_sample_apm_profile(
     Returns
     -------
     SampleAPMProfile
-        Combined proteasome, ER trimming, and endolysosomal conditioning profile.
+        Combined proteasome, ER trimming, endolysosomal, and cytosolic
+        peptidase conditioning profile.
     """
+    resolved_motif, resolved_ref = _resolve_motif_and_reference_flags(
+        include_motif_and_reference=include_motif_and_reference,
+        include_motif_rules=include_motif_rules,
+        include_reference_catalogs=include_reference_catalogs,
+    )
     return SampleAPMProfile(
         proteasome=infer_proteasome_state(
             expression,
@@ -1146,8 +2049,19 @@ def build_sample_apm_profile(
             expression,
             min_expressed_tpm=min_expressed_tpm,
             include_unmeasured=include_unmeasured_endolysosomal,
-            include_motif_and_reference=include_motif_and_reference,
+            include_motif_rules=resolved_motif,
+            include_reference_catalogs=resolved_ref,
             itcell_minutes=itcell_minutes,
+            lgmn_ph_scope=lgmn_ph_scope,
+            expression_source=expression_source,
+            species=species,
+        ),
+        cytosolic=select_cytosolic_peptidase_panel(
+            expression,
+            min_expressed_tpm=min_expressed_tpm,
+            include_unmeasured=include_unmeasured_cytosolic,
+            include_motif_rules=resolved_motif,
+            include_reference_catalogs=resolved_ref,
             expression_source=expression_source,
             species=species,
         ),

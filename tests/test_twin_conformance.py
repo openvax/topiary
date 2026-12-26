@@ -905,3 +905,97 @@ def test_mouse_class1_processing_predictor_and_dsl_expression_agree():
         for pep in peptides:
             got = direct_scores[df["peptide"] == pep].iloc[0]
             assert got == pytest.approx(expected[pep]), f"mismatch for {label} on {pep}"
+
+
+def test_endolysosomal_and_cytosolic_panel_doors_agree():
+    """select_endolysosomal_panel and select_cytosolic_peptidase_panel enforce identical provenance, missing/zero, species, and annotation contracts (#838)."""
+    import mhctools
+    from topiary import (
+        APM_HUMAN_ENSEMBL_IDS,
+        CYTOSOLIC_PEPTIDASE_GENES,
+        ENDOLYSOSOMAL_ENZYME_GENES,
+        select_cytosolic_peptidase_panel,
+        select_endolysosomal_panel,
+    )
+
+    known_upstream = {m.name for m in mhctools.cleavage_models(include_optional=True)}
+    doors = [
+        ("endolysosomal", select_endolysosomal_panel, ENDOLYSOSOMAL_ENZYME_GENES),
+        ("cytosolic", select_cytosolic_peptidase_panel, CYTOSOLIC_PEPTIDASE_GENES),
+    ]
+
+    for label, selector, genes in doors:
+        # 1. expression=None: include_unmeasured=False selects nothing; True selects every candidate.
+        none_strict = selector(None)
+        none_all = selector(None, include_unmeasured=True)
+        assert none_strict.selected_models == (), label
+        assert all(status == "unmeasured" for status in none_strict.gene_status.values()), label
+        assert len(none_all.selected_models) > 0, label
+        assert set(none_all.selected_models) <= known_upstream, label
+        expected_act = tuple(
+            m for m in none_all.selected_models if mhctools.cleavage_model_requires_activation(m)
+        )
+        assert none_all.activation_required_models == expected_act, label
+        assert len(none_all.build_cleavage_models()) == len(none_all.selected_models), label
+
+        # 2. Missing vs. measured zero vs. below threshold vs. expressed + Ensembl ID parity.
+        expr_sym = {
+            genes[0]: 25.0,
+            genes[1]: 0.0,
+            genes[2]: 0.5,
+        }
+        expr_ens = {f"{APM_HUMAN_ENSEMBL_IDS[g]}.9": v for g, v in expr_sym.items()}
+        p_sym = selector(expr_sym, min_expressed_tpm=1.0, expression_source="bulk_tumor")
+        p_ens = selector(expr_ens, min_expressed_tpm=1.0, expression_source="bulk_tumor")
+        assert p_sym.selected_models == p_ens.selected_models, label
+        assert dict(p_sym.gene_status) == dict(p_ens.gene_status), label
+        assert p_sym.gene_status[genes[0]] == "expressed", label
+        assert p_sym.gene_status[genes[1]] == "measured_zero", label
+        assert p_sym.gene_status[genes[2]] == "below_threshold", label
+        assert p_sym.gene_status[genes[3]] == "unmeasured", label
+        assert p_sym.gene_tpm[genes[1]] == 0.0, label
+        assert p_sym.gene_tpm[genes[3]] is None, label
+
+        # 3. Bulk admixture caveat emitted for bulk_tumor, omitted for deconvolved_tumor.
+        p_deconv = selector(expr_sym, expression_source="deconvolved_tumor")
+        assert any("Bulk tumor RNA" in c for c in p_sym.caveats), label
+        assert not any("Bulk tumor RNA" in c for c in p_deconv.caveats), label
+
+        # 4. Non-human host omits every human-curated model consistently.
+        p_mouse = selector(expr_sym, species="mouse")
+        assert p_mouse.selected_models == (), label
+        assert p_mouse.activation_required_models == (), label
+        assert all(
+            reason == "non_human_host (mus_musculus)"
+            for reason in p_mouse.omitted_models.values()
+        ), label
+
+        # 5. annotate_cleavage_table contract on empty, known, unknown, and malformed inputs.
+        with pytest.raises(ValueError, match="prediction_method_name"):
+            p_sym.annotate_cleavage_table(pd.DataFrame({"bond": [1]}))
+
+        empty_ann = p_sym.annotate_cleavage_table(
+            pd.DataFrame(columns=["prediction_method_name", "bond", "score"])
+        )
+        expected_cols = {
+            "apm_gene",
+            "apm_gene_tpm",
+            "apm_gene_status",
+            "apm_expression_source",
+            "apm_evidence_type",
+            "apm_requires_activation",
+        }
+        assert expected_cols <= set(empty_ann.columns), label
+        assert empty_ann.empty, label
+
+        probe = pd.DataFrame({
+            "prediction_method_name": [p_sym.selected_models[0], "unknown-foreign-model"],
+            "bond": [3, 4],
+            "score": [0.42, None],
+        })
+        probe_ann = p_sym.annotate_cleavage_table(probe)
+        assert probe_ann["apm_gene"].iloc[0] == genes[0], label
+        assert probe_ann["apm_gene_tpm"].iloc[0] == 25.0, label
+        assert pd.isna(probe_ann["apm_gene"].iloc[1]), label
+        assert pd.isna(probe_ann["apm_requires_activation"].iloc[1]), label
+        assert probe_ann["score"].iloc[0] == pytest.approx(0.42), label
