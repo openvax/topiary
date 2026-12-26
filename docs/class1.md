@@ -266,26 +266,35 @@ any unconditioned default weights:
    `--apm-expression-source deconvolved_tumor|cell_type_specific`).
 2. **ER trimming context (`infer_er_trimming_state`, `ERTrimmingState`)**:
    uses `ERAP1`/`ERAP2` expression, optional explicit `erap2_null` genotype
-   status (homozygous loss-of-function occurs in ~25% of humans), and host
-   species biology (mice lack `ERAP2`) to gate `ERAMER` and `erap2-basic`
-   while keeping quantitative canonical ERAP1 PWM scores semantically distinct
-   from binary `erap2-basic` motif indicators.
-3. **Endolysosomal and APC enzyme panel (`select_endolysosomal_panel`, `EndolysosomalPanelPlan`)**:
-   filters and annotates `mhctools>=4.46.0` cleavage models across `CTSS`,
-   `CTSL`, `CTSB`, `CTSH`, `LGMN`, `ELANE`, `CTSG`, and `LNPEP`:
-   - Quantitative models: `ITCellCleavage` CatS/B/H and `PhageScout` ELANE/CTSG.
+   status (homozygous loss-of-function occurs in ~25% of humans), optional
+   `erap1_allotypes` coding variant annotations (such as `K528R`, `Q730E`,
+   `R725Q`, or `Hap10`), and host species biology (mice lack `ERAP2`) to gate
+   `ERAMER` and `erap2-basic` while keeping quantitative canonical ERAP1 PWM
+   scores semantically distinct from binary `erap2-basic` motif indicators.
+3. **Endolysosomal and inflammatory protease panel (`select_endolysosomal_panel`, `EndolysosomalPanelPlan`)**:
+   filters and annotates `mhctools>=4.48.1` cleavage models across `CTSS`,
+   `CTSL`, `CTSB`, `CTSH`, `LGMN`, `ELANE`, `PRTN3`, `CTSG`, and `LNPEP`,
+   while tracking endogenous cystatin (`CST3`, `CSTB`, `CSTA`, `CST7`) and
+   serpin (`SERPINB1`, `SERPINB6`, `SERPINB9`, `SERPINA1`) inhibitor
+   co-expression in `plan.inhibitor_tpm` and `plan.inhibitor_status`:
+   - Quantitative models: `ITCellCleavage` CatS/B/H, EMBL-EBI MEROPS P4-P4'
+     PWMs (`merops-ctsl-pwm` for `CTSL`, `merops-lgmn-pwm` for `LGMN`), and
+     `PhageScout` ELANE/CTSG. Because `merops-lgmn-pwm` pools acidic MEROPS
+     conditions (~65% P1-Asn, ~30% P1-Asp), use `lgmn-ph6-asn` or
+     `lgmn-ph4-asn-asp` when compartment-specific pH gating is required.
    - Activation-gated motif rules: `ctsl-p2-aromatic`, `lgmn-ph6-asn` (endosomal
      pH ~6.0, Asn-selective), `lgmn-ph4-asn-asp` (lysosomal pH ~4.0, Asn/Asp),
-     `elane-extended`, and `ctsg-extended`. Pass `lgmn_ph_scope` in
-     `{"both", "endosomal_ph6", "lysosomal_ph4"}` to select compartment-appropriate
-     legumain tracks. Every selected activation-gated model is listed in
-     `plan.activation_required_models` (via `mhctools.cleavage_model_requires_activation()`)
-     and stays unassessed in `plan.predict_cleavage()` until the caller explicitly
-     supplies `enzyme_states` (for example `{"CTSL": "active", "LGMN": "active"}`).
+     `elane-extended`, `prtn3-extended`, and `ctsg-extended`. Pass
+     `lgmn_ph_scope` in `{"both", "endosomal_ph6", "lysosomal_ph4"}` to select
+     compartment-appropriate legumain tracks. Every selected activation-gated
+     model is listed in `plan.activation_required_models` (via
+     `mhctools.cleavage_model_requires_activation()`) and stays unassessed in
+     `plan.predict_cleavage()` until the caller explicitly supplies
+     `enzyme_states` (for example `{"CTSL": "active", "LGMN": "active"}`).
    - Exact-substrate reference catalogs: `ctsl-observed`, `lgmn-observed`,
-     `lnpep-observed`, `elane-observed`, and `ctsg-observed`.
-   - Expressed genes lacking quantitative predictors (`CTSL`, `LGMN`, `LNPEP`)
-     are surfaced in `plan.quantitative_gap_genes` (and in
+     `lnpep-observed`, `elane-observed`, `prtn3-observed`, and `ctsg-observed`.
+   - Expressed genes lacking quantitative predictors (`PRTN3`, `LNPEP`) are
+     surfaced in `plan.quantitative_gap_genes` (and in
      `plan.unmodeled_expressed_genes` when `include_motif_and_reference=False`).
 4. **Cytosolic peptidase panel (`select_cytosolic_peptidase_panel`, `CytosolicPeptidasePanelPlan`)**:
    filters and annotates the 12 curated human cytosolic peptidases from
@@ -296,9 +305,10 @@ any unconditioned default weights:
    reference-only `IDE` (`ide-observed`), `THOP1` (`thop1-observed`), and `NLN`
    (`nln-observed`). Both `plan.annotate_cleavage_table()` and
    `profile.annotate_cleavage_table()` attach `apm_gene`, `apm_gene_tpm`,
-   `apm_gene_status`, `apm_expression_source`, `apm_evidence_type`, and
-   `apm_requires_activation` onto `from_cleavage_results()` tables without
-   altering cleavage scores or bond coordinates.
+   `apm_gene_status`, `apm_expression_source`, `apm_evidence_type`,
+   `apm_requires_activation`, and `apm_rna_activity_reliability` onto
+   `from_cleavage_results()` tables without altering cleavage scores or bond
+   coordinates.
 
 ```python
 from topiary import Class1Processing, build_sample_apm_profile, from_cleavage_results
@@ -307,8 +317,9 @@ profile = build_sample_apm_profile(
     {"PSMB5": 20.0, "PSMB6": 18.0, "PSMB7": 22.0,
      "PSMB8": 140.0, "PSMB9": 120.0, "PSMB10": 100.0,
      "ERAP1": 45.0, "ERAP2": 0.0,
-     "CTSS": 80.0, "CTSL": 35.0, "LGMN": 40.0,
+     "CTSS": 80.0, "CTSL": 35.0, "LGMN": 40.0, "CST3": 120.0,
      "TPP2": 30.0, "NRDC": 25.0, "IDE": 18.0},
+    erap1_allotypes=("K528R", "Q730E"),
     lgmn_ph_scope="endosomal_ph6",
     expression_source="deconvolved_tumor",
 )
@@ -324,6 +335,18 @@ sites = profile.annotate_cleavage_table(
 )
 ```
 
+Every conditioned enzyme carries an explicit RNA-to-activity reliability tier
+(`APM_RNA_ACTIVITY_RELIABILITY`, `rna_activity_reliability()`) reflecting how
+weakly mRNA abundance scales with catalytic activity across enzyme classes:
+
+| Tier | Enzymes | Biological caveat |
+|---|---|---|
+| `transcriptional_switch` | `PSMB5`–`PSMB11` | IFN-gamma switches subunit incorporation, though bulk RNA mixes tumor and infiltrate |
+| `expression_plus_genotype` | `ERAP1`, `ERAP2` | `ERAP2` has a common NMD-null haplotype; `ERAP1` coding allotypes alter trimming kinetics |
+| `weak_moderate_constitutive` | Cytosolic peptidases, `LNPEP` | No zymogen gate, but localization, metal cofactors, and redundancy decouple rates |
+| `zymogen_inhibitor_gated` | `CTSS`, `CTSL`, `CTSB`, `CTSH`, `LGMN` | Inactive zymogens neutralized by cystatins (`CST3`/`CSTB`/`CSTA`/`CST7`) and gated by pH |
+| `granule_or_systemic_zymogen` | `ELANE`, `PRTN3`, `CTSG` | Pre-packaged in bone-marrow granules and inhibited by serpins; low mature-cell mRNA does not exclude active enzyme |
+
 Guardrails applied across all APM helpers:
 
 - **Missing vs. measured zero**: unmeasured genes remain `None` and never
@@ -331,13 +354,14 @@ Guardrails applied across all APM helpers:
   (`immunoproteasome_weight=None`) falls back to the unconditioned Pepsickle
   recipe rather than inventing `0.5`.
 - **Bulk tumor admixture**: bulk tumor RNA mixes malignant cells with
-  immune infiltrates that strongly express `PSMB8/9/10`, `CTSS`, `ELANE`, and
-  `CTSG`. Bulk-derived states carry an explicit admixture caveat unless the
-  caller provides `expression_source="deconvolved_tumor"` or
+  immune infiltrates that strongly express `PSMB8/9/10`, `CTSS`, `ELANE`,
+  `PRTN3`, and `CTSG`. Bulk-derived states carry an explicit admixture caveat
+  unless the caller provides `expression_source="deconvolved_tumor"` or
   `"cell_type_specific"`.
 - **mRNA is provenance, not activation**: mRNA abundance never establishes
-  proenzyme cleavage, active-site availability, ERAP1 allotype kinetics, or
-  compartment pH.
+  proenzyme cleavage, active-site availability, inhibitor balance, ERAP1
+  allotype kinetics, or compartment pH; low or zero `ELANE`/`PRTN3`/`CTSG`
+  mRNA emits an explicit bone-marrow-packaged granule caveat.
 
 ## Murine (H2) class I processing and policies
 

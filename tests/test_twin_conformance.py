@@ -912,6 +912,7 @@ def test_endolysosomal_and_cytosolic_panel_doors_agree():
     import mhctools
     from topiary import (
         APM_HUMAN_ENSEMBL_IDS,
+        APM_RNA_ACTIVITY_RELIABILITY,
         CYTOSOLIC_PEPTIDASE_GENES,
         ENDOLYSOSOMAL_ENZYME_GENES,
         select_cytosolic_peptidase_panel,
@@ -984,6 +985,7 @@ def test_endolysosomal_and_cytosolic_panel_doors_agree():
             "apm_expression_source",
             "apm_evidence_type",
             "apm_requires_activation",
+            "apm_rna_activity_reliability",
         }
         assert expected_cols <= set(empty_ann.columns), label
         assert empty_ann.empty, label
@@ -996,6 +998,11 @@ def test_endolysosomal_and_cytosolic_panel_doors_agree():
         probe_ann = p_sym.annotate_cleavage_table(probe)
         assert probe_ann["apm_gene"].iloc[0] == genes[0], label
         assert probe_ann["apm_gene_tpm"].iloc[0] == 25.0, label
+        assert (
+            probe_ann["apm_rna_activity_reliability"].iloc[0]
+            == APM_RNA_ACTIVITY_RELIABILITY[genes[0]]
+        ), label
         assert pd.isna(probe_ann["apm_gene"].iloc[1]), label
         assert pd.isna(probe_ann["apm_requires_activation"].iloc[1]), label
+        assert pd.isna(probe_ann["apm_rna_activity_reliability"].iloc[1]), label
         assert probe_ann["score"].iloc[0] == pytest.approx(0.42), label

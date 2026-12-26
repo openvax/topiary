@@ -8361,13 +8361,13 @@ def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
         "gene_symbol": [
             "PSMB5", "PSMB6", "PSMB7", "PSMB8", "PSMB9", "PSMB10",
             "ERAP1", "ERAP2",
-            "CTSS", "CTSL", "LGMN", "ELANE",
+            "CTSS", "CTSL", "LGMN", "ELANE", "CST3",
             "TPP2", "NRDC", "IDE", "THOP1",
         ],
         "tpm": [
             25.0, 22.0, 28.0, 140.0, 125.0, 110.0,
             45.0, 18.0,
-            95.0, 60.0, 50.0, 0.0,
+            95.0, 60.0, 50.0, 0.0, 150.0,
             40.0, 32.0, 24.0, 0.0,
         ],
     }).to_csv(expr_path, sep="\t", index=False)
@@ -8375,6 +8375,7 @@ def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
     table = load_gene_expression(expr_path)
     profile_ph6 = build_sample_apm_profile(
         table,
+        erap1_allotypes=("K528R", "Q730E"),
         lgmn_ph_scope="endosomal_ph6",
         expression_source="cell_type_specific",
     )
@@ -8384,6 +8385,12 @@ def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
         expression_source="cell_type_specific",
     )
 
+    assert profile_ph6.er_trimming.erap1_allotypes == ("K528R", "Q730E")
+    assert profile_ph6.endolysosomal.inhibitor_status["CST3"] == "expressed"
+    assert any("CST3=150.00 TPM" in c for c in profile_ph6.endolysosomal.caveats)
+    assert any("bone-marrow" in c and "ELANE" in c for c in profile_ph6.endolysosomal.caveats)
+    assert "merops-ctsl-pwm" in profile_ph6.endolysosomal.selected_models
+    assert "merops-lgmn-pwm" in profile_ph6.endolysosomal.selected_models
     assert profile_ph6.endolysosomal.activation_required_models == (
         "ctsl-p2-aromatic",
         "lgmn-ph6-asn",
@@ -8459,6 +8466,22 @@ def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
         "apm_requires_activation",
     ].eq(True).all()
     assert reloaded.loc[
+        reloaded["prediction_method_name"] == "merops-ctsl-pwm",
+        "apm_evidence_type",
+    ].eq("quantitative_model").all()
+    assert reloaded.loc[
+        reloaded["prediction_method_name"] == "merops-ctsl-pwm",
+        "apm_rna_activity_reliability",
+    ].eq("zymogen_inhibitor_gated").all()
+    assert reloaded.loc[
+        reloaded["prediction_method_name"] == "merops-lgmn-pwm",
+        "apm_requires_activation",
+    ].eq(False).all()
+    assert reloaded.loc[
         reloaded["prediction_method_name"] == "nrdc-dibasic",
         "apm_requires_activation",
     ].eq(False).all()
+    assert reloaded.loc[
+        reloaded["prediction_method_name"] == "nrdc-dibasic",
+        "apm_rna_activity_reliability",
+    ].eq("weak_moderate_constitutive").all()

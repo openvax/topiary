@@ -39,7 +39,7 @@ def check_runtime_metadata(metadata):
     assert any(value in ("pyensembl>=2.48.0,<3.0.0", "pyensembl<3.0.0,>=2.48.0")
                for value in requirements)
     assert "pyarrow>=18" in requirements
-    assert "mhctools>=4.46.0" in requirements
+    assert "mhctools>=4.48.1" in requirements
     assert "oncoref>=1.67.38" in requirements
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo", "serializable"):
         assert any(value.startswith(name + ">=") or value.startswith(name + "<")

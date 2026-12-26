@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.42.0
+
+- Wire `mhctools>=4.48.1` continuous EMBL-EBI MEROPS P4-P4' subsite PWMs (`merops-ctsl-pwm` for `CTSL`, `merops-lgmn-pwm` for `LGMN`) and neutrophil proteinase 3 (`PRTN3`, `ENSG00000196415`, `prtn3-extended` and `prtn3-observed`) into `select_endolysosomal_panel()` / `EndolysosomalPanelPlan`, emitting an explicit caveat noting that `merops-lgmn-pwm` pools acidic Vidmar et al. 2017 DIPPS conditions rather than separating endosomal pH ~6.0 vs. lysosomal pH ~4.0 gating (#841).
+- Add enzyme-class RNA-to-activity reliability metadata (`RNA_ACTIVITY_RELIABILITY_TIERS`, `APM_RNA_ACTIVITY_RELIABILITY`, `rna_activity_reliability()`, `apm_rna_activity_reliability` cleavage-table column), endogenous cystatin (`CST3`, `CSTB`, `CSTA`, `CST7`) and serpin (`SERPINB1`, `SERPINB6`, `SERPINB9`, `SERPINA1`) inhibitor co-expression tracking (`CYSTATIN_INHIBITOR_GENES`, `SERPIN_INHIBITOR_GENES`, `APM_INHIBITOR_GENES`, `inhibitor_tpm`, `inhibitor_status`, verified GRCh38 Ensembl IDs in `APM_HUMAN_ENSEMBL_IDS`), optional `ERAP1` coding allotype annotations (`erap1_allotypes`) on `ERTrimmingState`, and explicit bone-marrow-packaged neutrophil granule caveats for low or zero `ELANE`/`PRTN3`/`CTSG` mRNA (#841).
+- Raise minimum upstream `mhctools` floor to `mhctools>=4.48.1` in `pyproject.toml` and `tests/check_distributions.py`.
+
 ## 6.41.0
 
 - Wire `mhctools>=4.44.0` human **CTSL** (`ctsl-p2-aromatic`, `ctsl-observed`) and **LGMN/AEP** (`lgmn-ph6-asn`, `lgmn-ph4-asn-asp`, `lgmn-observed`) cleavage tracks into `select_endolysosomal_panel()` / `EndolysosomalPanelPlan` (`topiary/apm_conditioning.py`, #838), keeping quantitative models, activation-gated motif rules, and exact-substrate reference catalogs semantically distinct, adding compartment pH scoping (`lgmn_ph_scope` in `LGMN_PH_SCOPES = ("both", "endosomal_ph6", "lysosomal_ph4")`), tracking `activation_required_models` via `mhctools.cleavage_model_requires_activation()` and `quantitative_gap_genes`, and exposing `plan.predict_cleavage()` without fabricating `enzyme_states` from mRNA abundance.
