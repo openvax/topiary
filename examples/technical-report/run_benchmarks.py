@@ -2,14 +2,14 @@
 """Reproducible benchmark suite and vector SVG figure generator for the
 Topiary Living Technical Report and bioRxiv Snapshot Preprint.
 
-Runs five reproducible evaluation modules on Topiary (v5.129.0):
+Runs five reproducible evaluation modules on Topiary:
 
-1. Multi-predictor & multi-species immunogenicity scoring (MHCflurry 2.5 +
-   NetMHCpan 4.2 + WEIRDO foreignness) across human (HLA), mouse (H2), and
+1. Multi-predictor & multi-species immunogenicity scoring (MHCflurry +
+   NetMHCpan + WEIRDO foreignness) across human (HLA), mouse (H2), and
    canine (DLA) viral, somatic neoepitope (with paired WT contrast), and
    CTA targets, verifying Python vs string DSL parity.
 2. Variant consequence modeling, cis-MNV collapse (COLO829 PTBP3 and KATNA1
-   via varcode 14.7.0 collapse_cis=True), somatic driver hotspots, and
+   via Varcode collapse_cis=True), somatic driver hotspots, and
    opt-in noncanonical complete-CDS coding (annotate_noncanonical_coding=True).
 3. Cross-pipeline unification (pVACseq, LENS, Exacto, native Topiary),
    declarative SelectionPolicy evaluation & replay (SHA-256 policy digests,
@@ -219,15 +219,17 @@ def run_module_1_multipredictor_multispecies(offline_smoke: bool) -> dict[str, A
     weirdo_scores: dict[str, float] = {}
     if not offline_smoke:
         try:
-            from weirdo import ForeignnessPredictor
+            from mhctools import WEIRDO
 
-            wp = ForeignnessPredictor()
+            wp = WEIRDO()
             wdf = TopiaryPredictor(models=[wp], only_novel_epitopes=False).predict_from_named_peptides(
                 {name: pep for name, _, _, pep, _ in human_cases}
             )
             for row in wdf.itertuples():
                 if row.kind == Kind.foreignness:
                     weirdo_scores[str(row.peptide)] = float(row.score)
+            if weirdo_scores:
+                predictor_labels.append("WEIRDO")
         except Exception:
             weirdo_scores = {}
 
@@ -638,6 +640,8 @@ def run_module_3_pipelines_policies_and_io() -> dict[str, Any]:
         ("CYCWEAKCP", "HLA-A*02:01", 18.0, 0.09, 0.20, 1.90, 0.08, 0.05, 3, 12),
         ("LOWRNAPEP", "HLA-A*02:01", 14.5, 0.08, 0.82, 0.21, 0.40, 0.80, 0, 1),
     ]
+    mhcflurry_ver = _pkg_version("mhcflurry") or "2.5.45"
+    weirdo_ver = _pkg_version("weirdo") or "2.9.7"
     long_rows = []
     for idx, (pep, allele, aff_nm, aff_rk, pres_sc, pres_rk, proc_sc, for_sc, _cys, rna_alt) in enumerate(rows):
         base = {
@@ -669,7 +673,7 @@ def run_module_3_pipelines_policies_and_io() -> dict[str, Any]:
                 "score": pres_sc,
                 "percentile_rank": pres_rk,
                 "prediction_method_name": "mhcflurry",
-                "predictor_version": "2.5.38",
+                "predictor_version": mhcflurry_ver,
             }
         )
         long_rows.append(
@@ -681,7 +685,7 @@ def run_module_3_pipelines_policies_and_io() -> dict[str, Any]:
                 "score": proc_sc,
                 "percentile_rank": float("nan"),
                 "prediction_method_name": "mhcflurry",
-                "predictor_version": "2.5.38",
+                "predictor_version": mhcflurry_ver,
             }
         )
         long_rows.append(
@@ -693,7 +697,7 @@ def run_module_3_pipelines_policies_and_io() -> dict[str, Any]:
                 "score": for_sc,
                 "percentile_rank": float("nan"),
                 "prediction_method_name": "weirdo",
-                "predictor_version": "2.9.5",
+                "predictor_version": weirdo_ver,
             }
         )
     df = add_peptide_properties(pd.DataFrame(long_rows), groups=["manufacturability"])
@@ -1406,14 +1410,14 @@ def make_fig3_mutant_vs_wt(m1: dict[str, Any], out_path: Path) -> None:
 
     ax.axvline(500, color=AMBER, linestyle=":", lw=1.0, alpha=0.85, zorder=1)
     ax.set_xscale("log")
-    ax.set_xlim(10, 350000)
+    ax.set_xlim(10, 900000)
     ax.set_ylim(rows[-1][0] + 0.7, -0.95)
     ax.text(500, -0.62, "500 nM", fontsize=7.3, color=AMBER, ha="center", va="bottom")
 
     for sp_label, y_start, y_end in group_spans:
         y_mid = (y_start + y_end) / 2.0
-        ax.plot([230000, 230000], [y_start - 0.22, y_end + 0.22], color="#94A3B8", lw=1.1)
-        ax.text(255000, y_mid, sp_label, va="center", ha="left", fontsize=8.0, fontweight="bold", color="#334155")
+        ax.plot([600000, 600000], [y_start - 0.22, y_end + 0.22], color="#94A3B8", lw=1.1)
+        ax.text(680000, y_mid, sp_label, va="center", ha="left", fontsize=8.0, fontweight="bold", color="#334155")
 
     def _clean_pair_label(r: dict[str, Any]) -> str:
         name = r["name"].replace(" (A11)", "").replace(" (C08)", "")
@@ -1653,7 +1657,7 @@ def main() -> None:
     m1 = run_module_1_multipredictor_multispecies(args.offline_smoke)
     print("  [1/5] Multi-predictor & multi-species scoring complete")
     m2 = run_module_2_variants_phasing_and_varcode147(args.offline_smoke)
-    print("  [2/5] Variant phasing & varcode 14.7 complete")
+    print("  [2/5] Variant phasing & noncanonical coding complete")
     m3 = run_module_3_pipelines_policies_and_io()
     print("  [3/5] Cross-pipeline unification, policies & IO complete")
     m4 = run_module_4_oncoref_self_proteome(args.offline_smoke)
@@ -1677,6 +1681,7 @@ def main() -> None:
                 "weirdo",
                 "pirlygenes",
                 "pyensembl",
+                "orfdata",
                 "osteosarc",
                 "pandas",
                 "numpy",

@@ -1,25 +1,27 @@
 {
-  "generated_at_utc": "2026-12-10T20:55:28.098038+00:00",
+  "generated_at_utc": "2026-12-25T23:21:31.450877+00:00",
   "offline_smoke": false,
   "versions": {
-    "topiary": "5.129.1",
-    "mhctools": "4.15.1",
-    "mhcflurry": "2.5.38",
-    "mhcgnomes": "3.103.6",
-    "varcode": "14.7.0",
-    "isovar": "1.107.9",
-    "oncoref": "1.65.0",
-    "weirdo": "2.9.5",
-    "pirlygenes": "6.4.5",
-    "pyensembl": "2.44.7",
-    "osteosarc": "0.15.15",
+    "topiary": "6.40.0",
+    "mhctools": "4.43.0",
+    "mhcflurry": "2.5.45",
+    "mhcgnomes": "3.106.0",
+    "varcode": "15.21.1",
+    "isovar": "2.34.3",
+    "oncoref": "1.67.38",
+    "weirdo": "2.9.7",
+    "pirlygenes": "6.4.11",
+    "pyensembl": "2.48.0",
+    "orfdata": "0.77.0",
+    "osteosarc": "0.15.18",
     "pandas": "3.1.2",
     "numpy": "2.5.5"
   },
   "module_1_multipredictor_multispecies": {
     "predictors": [
       "MHCflurry",
-      "NetMHCpan"
+      "NetMHCpan",
+      "WEIRDO"
     ],
     "species_evaluated": [
       "Homo sapiens (HLA)",
@@ -43,14 +45,14 @@
           "score": 0.6994,
           "percentile_rank": 0.1309,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.85,
           "percentile_rank": 0.1935,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 10.68,
@@ -68,7 +70,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.917,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -83,14 +85,14 @@
           "score": 0.7533,
           "percentile_rank": 0.0039,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.9418,
           "percentile_rank": 0.0624,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 4.74,
@@ -108,7 +110,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.9346,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -123,14 +125,14 @@
           "score": 0.67,
           "percentile_rank": 0.1612,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.9659,
           "percentile_rank": 0.0285,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 38.55,
@@ -148,7 +150,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.887,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -163,14 +165,14 @@
           "score": 0.5523,
           "percentile_rank": 0.5055,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.6651,
           "percentile_rank": 0.4651,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 426.56,
@@ -198,9 +200,9 @@
           "score": 0.6113,
           "percentile_rank": 0.311,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
-        "foreignness_score": null,
+        "foreignness_score": 0.9626,
         "wt_to_mut_ic50_ratio": 0.6
       },
       {
@@ -215,14 +217,14 @@
           "score": 0.5666,
           "percentile_rank": 0.2822,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.5018,
           "percentile_rank": 0.7469,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 5398.34,
@@ -246,13 +248,13 @@
           "version": "4.2c"
         },
         "wt_mhcflurry_affinity": {
-          "value": 3672.088,
+          "value": 3672.087,
           "score": 0.2413,
           "percentile_rank": 2.735,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
-        "foreignness_score": null,
+        "foreignness_score": 0.9466,
         "wt_to_mut_ic50_ratio": 5.89
       },
       {
@@ -267,14 +269,14 @@
           "score": 0.6435,
           "percentile_rank": 0.143,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.8828,
           "percentile_rank": 0.1469,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 133.99,
@@ -302,9 +304,9 @@
           "score": 0.6665,
           "percentile_rank": 0.0886,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
-        "foreignness_score": null,
+        "foreignness_score": 0.9421,
         "wt_to_mut_ic50_ratio": 0.79
       },
       {
@@ -319,14 +321,14 @@
           "score": 0.7061,
           "percentile_rank": 0.0184,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.9153,
           "percentile_rank": 0.1004,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 82.47,
@@ -354,9 +356,9 @@
           "score": 0.5737,
           "percentile_rank": 0.2161,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
-        "foreignness_score": null,
+        "foreignness_score": 0.9399,
         "wt_to_mut_ic50_ratio": 10.45
       },
       {
@@ -371,14 +373,14 @@
           "score": 0.7627,
           "percentile_rank": 0.046,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.8888,
           "percentile_rank": 0.138,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 6.66,
@@ -396,7 +398,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.871,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -411,14 +413,14 @@
           "score": 0.7533,
           "percentile_rank": 0.0557,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.989,
           "percentile_rank": 0.0045,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 13.34,
@@ -436,7 +438,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.9328,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -451,14 +453,14 @@
           "score": 0.4521,
           "percentile_rank": 1.2016,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "mhcflurry_presentation": {
           "value": null,
           "score": 0.2207,
           "percentile_rank": 1.64,
           "method": "mhcflurry",
-          "version": "2.5.38+release-2.3.0"
+          "version": "2.5.45+release-2.3.0"
         },
         "netmhcpan_affinity": {
           "value": 4321.97,
@@ -476,7 +478,7 @@
         },
         "wt_netmhcpan_affinity": null,
         "wt_mhcflurry_affinity": null,
-        "foreignness_score": null,
+        "foreignness_score": 0.8574,
         "wt_to_mut_ic50_ratio": null
       },
       {
@@ -655,7 +657,7 @@
       {
         "label": "BRAF p.V600E",
         "n_fragments": 1,
-        "effect": "p.V640E",
+        "effect": "p.V600E",
         "n_all_9mers": 9,
         "n_novel_9mers": 9,
         "n_binders_le_500nm": 0,
@@ -822,9 +824,9 @@
     "wide_structured_roundtrip_verified": true
   },
   "module_4_oncoref_self_proteome": {
-    "bundle_source": "oncoref_bundle-human-openvax:reference:v1:sha256:ba6f6186a301a3ef9217ea0199ec3b851f9da2eb43558b7ba7e0d6fcd9cd85e9+include-all+bundle-938da7bdfa39+sha256:c8030674bc6c",
-    "load_seconds": 539.39,
-    "n_unique_9mers": 12107129,
+    "bundle_source": "oncoref_bundle-human-openvax:reference:v1:sha256:ba6f6186a301a3ef9217ea0199ec3b851f9da2eb43558b7ba7e0d6fcd9cd85e9+include-all+bundle-fe124bbb6d56+sha256:4f63c5e2addb",
+    "load_seconds": 131.16,
+    "n_unique_9mers": 12107483,
     "policy_results": {
       "precautionary_default": [
         {
@@ -1256,23 +1258,23 @@
       "model": "MHCflurry",
       "n_windows": 20,
       "n_prediction_rows": 1760,
-      "cold_seconds": 1.1078,
-      "warm_seconds": 0.1587,
-      "speedup": 6.98,
+      "cold_seconds": 0.4109,
+      "warm_seconds": 0.1226,
+      "speedup": 3.35,
       "conflict_rows_caught": 2
     },
     "peptide_properties": {
       "n_peptides": 1000,
       "n_total_properties": 18,
       "n_manufacturability_properties": 15,
-      "scalar_mfg_total_ms": 15.32,
-      "scalar_mfg_per_peptide_us": 15.32,
-      "single_row_df_mfg_total_ms": 4463.61,
-      "single_row_df_mfg_per_peptide_us": 4463.61,
-      "batched_df_mfg_total_ms": 11.1,
-      "batched_df_mfg_per_peptide_us": 11.1,
-      "scalar_vs_1row_df_speedup": 291.4,
-      "scalar_all18_per_peptide_us": 9.65,
+      "scalar_mfg_total_ms": 10.25,
+      "scalar_mfg_per_peptide_us": 10.25,
+      "single_row_df_mfg_total_ms": 2570.33,
+      "single_row_df_mfg_per_peptide_us": 2570.33,
+      "batched_df_mfg_total_ms": 11.04,
+      "batched_df_mfg_per_peptide_us": 11.04,
+      "scalar_vs_1row_df_speedup": 250.9,
+      "scalar_all18_per_peptide_us": 9.66,
       "parity_verified_peptides": 50
     }
   }
