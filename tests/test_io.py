@@ -1307,3 +1307,101 @@ def test_metadata_models_invalid_keys_fail_before_touching_output(tmp_path, bad_
         with pytest.raises(ValueError, match="Metadata.models key"):
             writer(df, path, metadata=Metadata(models={bad_model: "1.0"}))
         assert not path.exists()
+
+
+def test_delimited_json_memoization_isolates_mutations_and_scalar_types(tmp_path):
+    """Memoized JSON encoding/decoding preserves scalar type distinctions and never shares mutable containers (#854)."""
+    flat_dict = {"status": "measured", "n_flank_used": 15}
+    nested_dict = {"outer": {"items": [1, 2]}, "flag": True}
+    flat_list = ["a", "b"]
+    df = pd.DataFrame({
+        "peptide": ["SIINFEKL", "SLLQHLIGL", "ELAGIGILT", "GILGFVFTL", "NA", "<NA>", "\\x"],
+        "n_flank": ["", "<NA>", "\\<NA>", None, "AAA", "BBB", "CCC"],
+        "ctx": [
+            flat_dict,
+            {"status": "measured", "n_flank_used": 15},  # equal flat dict, different id
+            {"status": "measured", "n_flank_used": True},  # bool vs int must NOT collide
+            {"status": "measured", "n_flank_used": 1.0},  # float vs int must NOT collide
+            {"status": "measured", "n_flank_used": -0.0},
+            {"status": "measured", "n_flank_used": 0.0},
+            None,
+        ],
+        "nested": [nested_dict, {"outer": {"items": [1, 2]}, "flag": True}, flat_list, ["a", "b"], 1, True, None],
+        "nullable_int": pd.Series([1, 2, pd.NA, 4, 5, 6, 7], dtype="Int64"),
+        "nullable_bool": pd.Series([True, False, pd.NA, True, False, True, False], dtype="boolean"),
+        "cat_text": pd.Categorical(["TP53", "BRAF", None, "<NA>", "\\esc", "NA", "001"]),
+        "score": [0.1, 0.2, float("nan"), 0.4, 0.5, 0.6, 0.7],
+    })
+    orig_snapshot = df.copy(deep=True)
+
+    for suffix in ("tsv", "tsv.gz", "csv"):
+        path = tmp_path / f"memo.{suffix}"
+        if suffix == "csv":
+            to_csv(df, path)
+            restored = read_csv(path).df
+        else:
+            to_tsv(df, path)
+            restored = read_tsv(path).df
+
+        # Writing must not mutate caller DataFrame.
+        assert list(df["n_flank"].iloc[:2]) == ["", "<NA>"]
+        assert orig_snapshot["peptide"].tolist() == df["peptide"].tolist()
+
+        # Scalar types inside equal-looking flat dicts stayed distinct.
+        assert restored["ctx"].iloc[0] == {"status": "measured", "n_flank_used": 15}
+        assert type(restored["ctx"].iloc[0]["n_flank_used"]) is int
+        assert restored["ctx"].iloc[2]["n_flank_used"] is True
+        assert type(restored["ctx"].iloc[2]["n_flank_used"]) is bool
+        assert type(restored["ctx"].iloc[3]["n_flank_used"]) is float
+        assert restored["ctx"].iloc[6] is None
+
+        # Decoded flat dicts, flat lists, and nested dicts are mutation-isolated across rows.
+        assert restored["ctx"].iloc[0] is not restored["ctx"].iloc[1]
+        restored["ctx"].iloc[0]["status"] = "mutated"
+        assert restored["ctx"].iloc[1]["status"] == "measured"
+
+        assert restored["nested"].iloc[0] is not restored["nested"].iloc[1]
+        restored["nested"].iloc[0]["outer"]["items"].append(99)
+        assert restored["nested"].iloc[1]["outer"]["items"] == [1, 2]
+
+        assert restored["nested"].iloc[2] is not restored["nested"].iloc[3]
+        restored["nested"].iloc[2].append("z")
+        assert restored["nested"].iloc[3] == ["a", "b"]
+
+        # Mixed scalars and nullable discrete columns preserve exact Python types.
+        assert restored["nested"].iloc[4] == 1 and type(restored["nested"].iloc[4]) is int
+        assert restored["nested"].iloc[5] is True and type(restored["nested"].iloc[5]) is bool
+        assert restored["nullable_int"].iloc[0] == 1 and type(restored["nullable_int"].iloc[0]) is int
+        assert restored["nullable_int"].iloc[2] is None
+        assert restored["nullable_bool"].iloc[0] is True and restored["nullable_bool"].iloc[2] is None
+
+        # Escaped text, literal NA, leading zeros, and categorical text round-trip identically.
+        assert restored["peptide"].iloc[4] == "NA"
+        assert restored["peptide"].iloc[5] == "<NA>"
+        assert restored["peptide"].iloc[6] == "\\x"
+        assert restored["n_flank"].iloc[0] == ""
+        assert restored["n_flank"].iloc[1] == "<NA>"
+        assert restored["n_flank"].iloc[2] == "\\<NA>"
+        assert pd.isna(restored["n_flank"].iloc[3])
+        assert restored["cat_text"].iloc[3] == "<NA>"
+        assert restored["cat_text"].iloc[4] == "\\esc"
+        assert restored["cat_text"].iloc[5] == "NA"
+        assert restored["cat_text"].iloc[6] == "001"
+        assert pd.isna(restored["cat_text"].iloc[2])
+        assert pd.isna(restored["score"].iloc[2])
+
+
+def test_read_delimited_streams_magic_gzip_and_comment_only_files(tmp_path):
+    """Streaming reader handles magic-byte gzip without .gz suffix, blank lines after comments, and comment-only files (#854)."""
+    df = pd.DataFrame({"peptide": ["SIINFEKL"], "score": [0.9]})
+    gz_path = tmp_path / "compressed.tsv.gz"
+    to_tsv(df, gz_path)
+    disguised = tmp_path / "compressed_no_ext.tsv"
+    disguised.write_bytes(gz_path.read_bytes())
+    assert read_tsv(disguised).df["peptide"].tolist() == ["SIINFEKL"]
+
+    comment_only = tmp_path / "comments_only.tsv"
+    comment_only.write_text("#topiary_version=6.44.0\n#form=long\n\n  \n")
+    empty_res = read_tsv(comment_only)
+    assert empty_res.df.empty
+    assert empty_res.metadata.topiary_version == "6.44.0"

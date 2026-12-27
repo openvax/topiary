@@ -292,9 +292,26 @@ def _plain_record(value: dict[str, Any]) -> Any:
     """Keep type identity as data, without Serializable's reconstruction tags."""
     cls = value.pop("__class__", None)
     if cls is not None:
-        if cls["__module__"] == "builtins" and cls["__name__"] in ("tuple", "set"):
+        module = cls.get("__module__")
+        name = cls.get("__name__")
+        if module == "builtins" and name in ("tuple", "set", "frozenset"):
             return value["__value__"]
-        value["record_type"] = cls["__module__"] + "." + cls["__name__"]
+        if (module == "builtins" and name == "dict") or (
+            module == "collections" and name == "OrderedDict"
+        ):
+            pairs = value.get("__value__")
+            if (
+                set(value) == {"__value__"}
+                and isinstance(pairs, list)
+                and all(
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and not isinstance(pair[0], (list, dict))
+                    for pair in pairs
+                )
+            ):
+                return {k: v for k, v in pairs}
+        value["record_type"] = f"{module}.{name}"
     if isinstance(value.get("genomic_positions"), list):
         positions = value.pop("genomic_positions")
         count, sha256 = _compact_genomic_positions(positions)

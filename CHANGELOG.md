@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.44.0
+
+- Adopt `serializable>=2.0.0,<3.0.0` alongside `pyensembl>=2.48.2,<3.0.0`, `mhctools>=4.50.1`, `varcode>=15.21.4,<16`, and `orfdata>=0.81.1,<1` so Topiary co-installs cleanly across the migrated OpenVax stack, and unwrap `serializable 2.0.0` `frozenset` and escaped `dict`/`OrderedDict` wrappers in `topiary/varcode_evidence.py` (#854).
+- Eliminate O(N) per-cell Python overhead in `topiary/io.py` (`_write_delimited`, `_read_delimited`, `_json_columns`): classify columns in a single dtype-aware pass, vectorize nullable text/flank encoding and decoding, memoize repeated JSON cells with mutation-safe shallow copies on read, stream comment headers without double-buffering the file body or boxing every cell through Python `converters`, and use `compresslevel=1` for `.gz` outputs while keeping the wire format and round-trip semantics identical (#854).
+- Vectorize `TopiaryPredictor._build_fragment_rows()` fragment-attribute gathering, `overlaps_target`, `contains_mutant_residues`, `wt_peptide`, and `wt_peptide_length` without per-row `df.apply(..., axis=1)` or repeated `records.map(lambda ...)` passes (#854).
+
 ## 6.43.0
 
 - Preserve sample, RNA counts and field provenance in both fragment factories. Newly generated variant fragment IDs include the target mask, source type, gene ID and comparison sequences. Changing the representative transcript for an identical window preserves the ID. Archived IDs stay unchanged (#845, #846).

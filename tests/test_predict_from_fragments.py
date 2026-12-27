@@ -773,3 +773,66 @@ class TestEdgeCases:
         df = _predictor().predict_from_fragments([f])
         # Index should be clean 0..N-1
         assert list(df.index) == list(range(len(df)))
+
+
+def test_vectorized_build_fragment_rows_mixed_targets_baselines_and_annotations():
+    """Vectorized _build_fragment_rows preserves exact overlaps, WT slices, and list/dict annotations across mixed fragment types (#854)."""
+    f_snv = ProteinFragment(
+        fragment_id="snv_single",
+        sequence="MAAVTDVGMAV",
+        reference_sequence="MAAVTDVGMAE",
+        source_type="variant:snv",
+        target_intervals=[(10, 11)],
+        gene="TP53",
+        gene_expression=42.5,
+        annotations={"tags": ["a", "b"], "meta": {"tier": 1}},
+    )
+    f_multi = ProteinFragment(
+        fragment_id="snv_multi",
+        sequence="MAAVTDVGMAVQ",
+        reference_sequence="MAAVTDVGMAVE",
+        source_type="variant:mnv",
+        target_intervals=[(1, 2), (10, 12)],
+        gene="BRAF",
+        annotations={"tags": ["c", "d"], "meta": {"tier": 2}},
+    )
+    f_fs = ProteinFragment(
+        fragment_id="fs_unequal",
+        sequence="MAAVTDVGMAVKK",
+        reference_sequence="MAAVTDVG",
+        source_type="variant:frameshift",
+        target_intervals=[(8, 13)],
+        gene="KRAS",
+    )
+    f_cta = ProteinFragment(
+        fragment_id="cta_no_target",
+        sequence="SLLQHLIGLAA",
+        source_type="cta",
+        target_intervals=None,
+        gene="PRAME",
+    )
+
+    df = _predictor(lengths=[9]).predict_from_fragments([f_snv, f_multi, f_fs, f_cta])
+
+    snv_rows = df.loc[df["fragment_id"] == "snv_single"].sort_values("peptide_offset")
+    assert snv_rows["overlaps_target"].tolist() == [False, False, True]
+    assert snv_rows["contains_mutant_residues"].tolist() == [False, False, True]
+    assert snv_rows["wt_peptide"].tolist() == ["MAAVTDVGM", "AAVTDVGMA", "AVTDVGMAE"]
+    assert snv_rows["wt_peptide_length"].tolist() == [9, 9, 9]
+    assert snv_rows["tags"].iloc[0] == ["a", "b"]
+    assert snv_rows["meta"].iloc[0] == {"tier": 1}
+
+    multi_rows = df.loc[df["fragment_id"] == "snv_multi"].sort_values("peptide_offset")
+    # Offsets 0, 1 hit (1, 2); offsets 2, 3 hit (10, 12)
+    assert multi_rows["overlaps_target"].tolist() == [True, True, True, True]
+    assert multi_rows["wt_peptide"].iloc[-1] == "VTDVGMAVE"
+
+    fs_rows = df.loc[df["fragment_id"] == "fs_unequal"]
+    assert fs_rows["wt_peptide"].isna().all()
+    assert fs_rows["wt_peptide_length"].isna().all()
+    assert fs_rows["wt_peptide_length"].dtype == "Int64"
+
+    cta_rows = df.loc[df["fragment_id"] == "cta_no_target"]
+    assert cta_rows["overlaps_target"].isna().all()
+    assert cta_rows["contains_mutant_residues"].isna().all()
+    assert cta_rows["wt_peptide"].isna().all()

@@ -216,3 +216,24 @@ def test_fragment_json_text_preserves_mixed_key_sorting_semantics():
     cyclic["self"] = cyclic
     with pytest.raises(ValueError, match="Circular reference"):
         _json_text(cyclic)
+
+
+def test_varcode_plain_record_unwraps_serializable_v2_containers():
+    """_plain_record unwraps serializable 2.0 frozenset and escaped dict/OrderedDict wrappers (#854)."""
+    from collections import OrderedDict
+    from serializable.helpers import to_json
+    from topiary.varcode_evidence import _plain_record
+
+    payload = {
+        "tuple_vals": (1, 2),
+        "set_vals": {3, 4},
+        "frozenset_vals": frozenset([5]),
+        "colliding_dict": {"__name__": "int", "__module__": "builtins"},
+        "colliding_ordered": OrderedDict([("__class__", "sentinel"), ("key", 42)]),
+    }
+    decoded = json.loads(to_json(payload), object_hook=_plain_record)
+    assert decoded["tuple_vals"] == [1, 2]
+    assert sorted(decoded["set_vals"]) == [3, 4]
+    assert decoded["frozenset_vals"] == [5]
+    assert decoded["colliding_dict"] == {"__name__": "int", "__module__": "builtins"}
+    assert decoded["colliding_ordered"] == {"__class__": "sentinel", "key": 42}

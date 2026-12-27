@@ -1466,10 +1466,23 @@ class TopiaryPredictor:
             "fragment_id": [f.fragment_id for f in fragments],
             _RECORD_COLUMN: range(len(fragments)),
         }), on="fragment_id", how="left")
-        records = df[_RECORD_COLUMN].map(fragments.__getitem__)
+        rec_idx = df[_RECORD_COLUMN].to_numpy(dtype=np.intp, copy=False)
+        n_rows = len(df)
+        present_idx = np.unique(rec_idx) if n_rows > 0 else np.empty(0, dtype=np.intp)
 
-        def _map_attr(attr):
-            return records.map(lambda f, a=attr: getattr(f, a, None))
+        def _gather_fragment_values(values_per_fragment, *, only_if_stated=False):
+            if n_rows == 0:
+                if only_if_stated:
+                    return None
+                return pd.Series([], index=df.index, dtype=object)
+            if only_if_stated:
+                present_series = pd.Series([values_per_fragment[i] for i in present_idx])
+                if not bool(present_series.notna().any()):
+                    return None
+            # Build via a small per-fragment Series so list/dict/tuple values
+            # never trigger NumPy 2D coercion and scalar dtypes stay native.
+            frag_series = pd.Series(values_per_fragment)
+            return frag_series.take(rec_idx).set_axis(df.index)
 
         # Identity and provenance: always written, because downstream
         # code below indexes them and because "which variant is this"
@@ -1478,7 +1491,7 @@ class TopiaryPredictor:
             "source_type", "variant", "effect", "effect_type",
             "gene", "gene_id", "transcript_id", "transcript_name",
         ):
-            df[attr] = _map_attr(attr)
+            df[attr] = _gather_fragment_values([getattr(f, attr, None) for f in fragments])
 
         # Expression, for the same reason the read counts below are
         # here: a consumer filtering or weighting on it reads the
@@ -1489,11 +1502,17 @@ class TopiaryPredictor:
         # that makes `gene_expression > 1` a filter that silently empties
         # the frame instead of raising.
         for attr in ("gene_expression", "transcript_expression"):
-            values = _map_attr(attr)
-            if values.notna().any():
+            values = _gather_fragment_values(
+                [getattr(f, attr, None) for f in fragments],
+                only_if_stated=True,
+            )
+            if values is not None:
                 df[attr] = values
-            prov_values = records.map(lambda f, a=attr: f.provenance_of(a))
-            if prov_values.notna().any():
+            prov_values = _gather_fragment_values(
+                [f.provenance_of(attr) for f in fragments],
+                only_if_stated=True,
+            )
+            if prov_values is not None:
                 df[f"{attr}_provenance"] = prov_values
 
         # RNA evidence, in whichever units the source reported. Each
@@ -1509,58 +1528,110 @@ class TopiaryPredictor:
             "n_rna_other_fragments",
             "n_rna_alt_fragments_supporting_protein_sequence",
         ):
-            values = _map_attr(attr)
-            if values.notna().any():
+            values = _gather_fragment_values(
+                [getattr(f, attr, None) for f in fragments],
+                only_if_stated=True,
+            )
+            if values is not None:
                 df[attr] = values
         df = attach_rna_evidence_columns(df)
 
-        def _overlaps(row):
-            f = fragments[row[_RECORD_COLUMN]]
-            if f.target_intervals is None:
-                return None
-            return f.peptide_overlaps_target(
-                int(row["peptide_offset"]), int(row["peptide_length"])
+        if n_rows == 0:
+            df["overlaps_target"] = pd.Series([], index=df.index, dtype=object)
+            df["contains_mutant_residues"] = pd.Series([], index=df.index, dtype=object)
+            df["wt_peptide"] = pd.Series([], index=df.index, dtype=object)
+            df["wt_peptide_length"] = pd.array([], dtype="Int64")
+            df[_WT_OFFSET_COLUMN] = pd.Series([], index=df.index, dtype=object)
+        else:
+            offsets = df["peptide_offset"].to_numpy(dtype=np.int64, copy=False)
+            lengths = df["peptide_length"].to_numpy(dtype=np.int64, copy=False)
+            ends_minus_1 = offsets + lengths - 1
+
+            frag_intervals = [f.target_intervals for f in fragments]
+            max_intervals = max((len(ivs) for ivs in frag_intervals if ivs is not None), default=0)
+            if all(ivs is None for ivs in frag_intervals):
+                df["overlaps_target"] = pd.Series([None] * n_rows, index=df.index, dtype=object)
+            elif max_intervals <= 1:
+                has_target = np.array([ivs is not None for ivs in frag_intervals], dtype=bool)
+                has_nonempty = np.array([bool(ivs) for ivs in frag_intervals], dtype=bool)
+                iv_start = np.array(
+                    [ivs[0][0] if ivs else 0 for ivs in frag_intervals], dtype=np.int64,
+                )
+                iv_end = np.array(
+                    [ivs[0][1] if ivs else 0 for ivs in frag_intervals], dtype=np.int64,
+                )
+                row_has_target = has_target[rec_idx]
+                row_hits = (
+                    has_nonempty[rec_idx]
+                    & (offsets < iv_end[rec_idx])
+                    & (ends_minus_1 >= iv_start[rec_idx])
+                )
+                if bool(row_has_target.all()):
+                    df["overlaps_target"] = row_hits
+                else:
+                    overlaps_obj = row_hits.astype(object)
+                    overlaps_obj[~row_has_target] = None
+                    df["overlaps_target"] = overlaps_obj
+            else:
+                overlaps_list = [
+                    None
+                    if (ivs := frag_intervals[i]) is None
+                    else any(off < end and end_m1 >= start for start, end in ivs)
+                    for i, off, end_m1 in zip(
+                        rec_idx.tolist(), offsets.tolist(), ends_minus_1.tolist()
+                    )
+                ]
+                df["overlaps_target"] = pd.Series(overlaps_list, index=df.index)
+
+            # contains_mutant_residues is a narrowed view of overlaps_target:
+            # True/False only for variant-derived fragments, None otherwise.
+            frag_is_variant = np.array(
+                [str(f.source_type or "").startswith("variant") for f in fragments],
+                dtype=bool,
+            )
+            df["contains_mutant_residues"] = df["overlaps_target"].where(
+                frag_is_variant[rec_idx], other=None,
             )
 
-        df["overlaps_target"] = df.apply(_overlaps, axis=1, result_type="reduce")
-
-        # contains_mutant_residues is a narrowed view of overlaps_target:
-        # True/False only for variant-derived fragments, None otherwise.
-        is_variant = df["source_type"].astype("str").str.startswith("variant", na=False)
-        df["contains_mutant_residues"] = df["overlaps_target"].where(
-            is_variant, other=None,
-        )
-
-        def _wt_peptide(row):
-            base = fragments[row[_RECORD_COLUMN]].effective_baseline
-            if base is None:
-                return None
-            # A direct WT counterpart requires 1:1 mutant/baseline
-            # coordinates. Length-changing edits deliberately have no WT;
-            # nearest-self comparison is represented separately.
-            if len(base) != len(fragments[row[_RECORD_COLUMN]].sequence):
-                return None
-            start = int(row["peptide_offset"])
-            end = start + int(row["peptide_length"])
-            if end > len(base):
-                return None
-            return base[start:end]
-
-        df["wt_peptide"] = df.apply(_wt_peptide, axis=1, result_type="reduce")
-        # Int64, not float64: a frameshift row has no WT peptide, and one
-        # missing value used to turn every length into 9.0 (#326).
-        df["wt_peptide_length"] = pd.array(
-            [len(p) if isinstance(p, str) else None for p in df["wt_peptide"]],
-            dtype="Int64",
-        )
-        df[_WT_OFFSET_COLUMN] = df["peptide_offset"].where(
-            df["wt_peptide"].notna(), other=None,
-        )
+            # A direct WT counterpart requires 1:1 mutant/baseline coordinates.
+            # Length-changing edits deliberately have no WT; nearest-self
+            # comparison is represented separately.
+            frag_baselines = [
+                f.effective_baseline
+                if f.effective_baseline is not None and len(f.effective_baseline) == len(f.sequence)
+                else None
+                for f in fragments
+            ]
+            if all(b is None for b in frag_baselines):
+                df["wt_peptide"] = pd.Series([None] * n_rows, index=df.index, dtype=object)
+                df["wt_peptide_length"] = pd.array([None] * n_rows, dtype="Int64")
+            else:
+                frag_base_lens = [len(b) if b is not None else -1 for b in frag_baselines]
+                wt_peptides: list[str | None] = []
+                wt_lengths: list[int | None] = []
+                append_pep = wt_peptides.append
+                append_len = wt_lengths.append
+                for i, off, ln in zip(rec_idx.tolist(), offsets.tolist(), lengths.tolist()):
+                    base = frag_baselines[i]
+                    if base is not None and off + ln <= frag_base_lens[i]:
+                        pep = base[off : off + ln]
+                        append_pep(pep)
+                        append_len(len(pep))
+                    else:
+                        append_pep(None)
+                        append_len(None)
+                df["wt_peptide"] = pd.Series(wt_peptides, index=df.index)
+                # Int64, not float64: a frameshift row has no WT peptide, and one
+                # missing value used to turn every length into 9.0 (#326).
+                df["wt_peptide_length"] = pd.array(wt_lengths, dtype="Int64")
+            df[_WT_OFFSET_COLUMN] = df["peptide_offset"].where(
+                df["wt_peptide"].notna(), other=None,
+            )
 
         # The fragment says which observation a row is; a model's own
         # sample_name (a cache built from another run's output has one)
         # must never label it. Unlabelled stays mhctools' blank.
-        df["sample_name"] = records.map(lambda f: f.sample_name or "")
+        df["sample_name"] = _gather_fragment_values([f.sample_name or "" for f in fragments])
 
         all_annotation_keys = set()
         for f in fragments:
@@ -1574,7 +1645,7 @@ class TopiaryPredictor:
                 continue
             if key in df.columns:
                 continue
-            df[key] = records.map(lambda f, k=key: f.annotations.get(k))
+            df[key] = _gather_fragment_values([f.annotations.get(key) for f in fragments])
 
         df = df.drop(columns=[_RECORD_COLUMN])
         return self._strip_internal_columns(df) if df.empty else df
