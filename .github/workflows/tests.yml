@@ -47,8 +47,16 @@ jobs:
       - name: Install the coordinated downstream consumer
         run: |
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.140,<4'
-          python -m pip check
+          # Bootstrap while vaxrank still pins serializable<2.0.0 (openvax/vaxrank#1347):
+          # prefer direct co-resolution + pip check, falling back to installing vaxrank
+          # without its stale serializable<2.0.0 pin over Topiary + serializable 2.0.
+          if bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.140,<4'; then
+            python -m pip check
+          else
+            echo "::warning::Direct pip resolution with vaxrank failed (pending openvax/vaxrank#1347); exercising vaxrank over Topiary + serializable 2.0"
+            bash scripts/pip_install.sh pytest -e . 'hitlist<3,>=2.151.0' 'jinja2>=3.1' 'openpyxl' 'msgspec<1.0.0,>=0.18.6' 'dnachisel<4.0.0,>=3.2.0' 'pyahocorasick<3,>=2.0' 'biotite<3.0,>=1.0' 'tqdm>=4.60.0' 'platformdirs' 'weasyprint>=62.0' 'pdfkit' 'xvfbwrapper>=0.2.34'
+            bash scripts/pip_install.sh --no-deps 'vaxrank>=3.140,<4'
+          fi
           python scripts/check_cpu_torch.py
       - name: Verify table features through DSL scoring and vaccine construction
         run: python -m pytest scripts/check_vaxrank_candidates.py -q
@@ -73,8 +81,8 @@ jobs:
           # Test the pandas, ORFdata and Varcode floors with the full reference data.
           - python-version: "3.11"
             pandas: "pandas==3.0.0"
-            varcode: "varcode==15.21.2"
-            orfdata: "orfdata==0.77.0"
+            varcode: "varcode==15.21.4"
+            orfdata: "orfdata==0.81.1"
           - python-version: "3.11"
             pandas: "pandas>=3,<4"
           - python-version: "3.12"
@@ -260,7 +268,7 @@ jobs:
         # Check both ends of the supported matched-normal API range.
         include:
           - isovar: "isovar==2.34.3"
-            varcode: "varcode==15.21.2"
+            varcode: "varcode==15.21.4"
           - isovar: "isovar<3"
             varcode: "varcode<16"
     steps:

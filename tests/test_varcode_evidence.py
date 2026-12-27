@@ -32,6 +32,31 @@ def test_plain_record_compacts_genomic_positions_and_preserves_exon_runs():
     assert evidence["exon_runs"] == [[100000, 110000], [115000, 120000]]
 
 
+def test_plain_record_unwraps_serializable_2_dicts_frozensets_and_enums():
+    from collections import OrderedDict
+    from serializable.helpers import to_json
+    from varcode import ProteinCompleteness
+    from varcode.genotype import Zygosity
+
+    payload = {
+        "tags": frozenset(["a"]),
+        "completeness": ProteinCompleteness.START_TO_STOP,
+        "zygosity": Zygosity.HETEROZYGOUS,
+        "meta": {"__name__": "int", "__module__": "builtins"},
+        "ordered": OrderedDict([("__class__", "custom")]),
+        "tuple_keyed": {(1, 2): "x", "__class__": "y"},
+    }
+    plain = json.loads(to_json(payload), object_hook=_plain_record)
+    assert plain == {
+        "tags": ["a"],
+        "completeness": "START_TO_STOP",
+        "zygosity": "HETEROZYGOUS",
+        "meta": {"__name__": "int", "__module__": "builtins"},
+        "ordered": {"__class__": "custom"},
+        "tuple_keyed": [[[1, 2], "x"], ["__class__", "y"]],
+    }
+
+
 def test_ensembl_release_reaches_variant_loading_when_genome_omitted(monkeypatch):
     from topiary.cli import args as cli_args
 

@@ -44,9 +44,9 @@ from __future__ import annotations
 import ast
 import gzip
 import json
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field as dataclass_field, replace
-from io import StringIO
 from pathlib import Path
 from os import PathLike
 from typing import Any, TYPE_CHECKING, TextIO, cast
@@ -54,6 +54,7 @@ from typing import Any, TYPE_CHECKING, TextIO, cast
 if TYPE_CHECKING:
     from .result import TopiaryResult
 
+import numpy as np
 import pandas as pd
 
 from .prediction_columns import MODEL_IDENTITY_COLUMNS
@@ -70,6 +71,13 @@ _JSON_ENCODING = "json-v1"
 _MIXED_JSON_ENCODING = "json-v2"
 _FLANK_COLUMNS = ("n_flank", "c_flank")
 _MISSING_TEXT = "<NA>"
+_PANDAS_DEFAULT_NA_VALUES: frozenset[str] = frozenset((
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan",
+    "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None",
+    "n/a", "nan", "null",
+))
+_JSON_PRIMITIVE_TYPES = (str, int, bool, float, type(None))
+_FLAT_DICT_EXACT_TYPES = (str, int, bool, type(None))
 
 
 def _float_precision_kwargs():
@@ -442,17 +450,97 @@ def _is_gzip_file(path: Path) -> bool:
         return f.read(2) == _GZIP_MAGIC
 
 
+def _decode_text_column(series: pd.Series, *, label: str = "text") -> pd.Series:
+    """Vectorized decoder for explicitly marked nullable text/flank columns."""
+    if series.empty:
+        return pd.Series([], index=series.index, dtype="str")
+    bs_mask = series.str.startswith("\\", na=False)
+    if bool(bs_mask.any()):
+        for candidate in series[bs_mask].unique():
+            if candidate != "\\" + _MISSING_TEXT and not candidate.startswith("\\\\"):
+                raise ValueError(f"Invalid escaped {label} cell: {candidate!r}")
+        decoded = series.mask(series.eq(_MISSING_TEXT))
+        return decoded.where(~bs_mask, series.str.slice(1))
+    return series.mask(series.eq(_MISSING_TEXT))
+
+
+def _decode_json_column(series: pd.Series, *, allow_scalar: bool = False) -> pd.Series:
+    """Memoized, mutation-safe decoder for declared JSON columns."""
+    if series.empty:
+        return pd.Series([], index=series.index, dtype=object)
+    arr = series.to_numpy(copy=False)
+    # Cache maps raw JSON text -> (kind, decoded) where:
+    #   0: immutable scalar -> return decoded directly
+    #   1: flat dict of immutable scalars -> return decoded.copy()
+    #   2: flat list of immutable scalars -> return decoded.copy()
+    #   3: nested dict/list -> re-parse via C json.loads for mutation isolation
+    cache: dict[str, tuple[int, Any]] = {}
+    out: list[Any] = []
+    append = out.append
+    loads = json.loads
+    prim_types = _JSON_PRIMITIVE_TYPES
+    missing = _MISSING_TEXT
+
+    for raw in arr:
+        if raw == missing:
+            append(None)
+            continue
+        entry = cache.get(raw)
+        if entry is not None:
+            kind, val = entry
+            if kind == 0:
+                append(val)
+            elif kind == 1 or kind == 2:
+                append(val.copy())
+            else:
+                append(loads(raw))
+            continue
+        decoded = _decode_json(raw, allow_scalar=allow_scalar)
+        t = type(decoded)
+        if t is dict:
+            if all(type(v) in prim_types for v in decoded.values()):
+                cache[raw] = (1, decoded)
+                append(decoded.copy())
+            else:
+                cache[raw] = (3, None)
+                append(decoded)
+        elif t is list:
+            if all(type(v) in prim_types for v in decoded):
+                cache[raw] = (2, decoded)
+                append(decoded.copy())
+            else:
+                cache[raw] = (3, None)
+                append(decoded)
+        else:
+            cache[raw] = (0, decoded)
+            append(decoded)
+    return pd.Series(out, index=series.index, dtype=object)
+
+
 def _read_delimited(path: str | PathLike[str], sep: str, tag: str | None = None) -> TopiaryResult:
     from .result import TopiaryResult
     from .wide import _parse_wide_column
 
     path = Path(path)
     is_gzip = _is_gzip_file(path)
-    opener = gzip.open if is_gzip else open
-    with opener(path, "rt" if is_gzip else "r") as f:
-        all_lines = cast(TextIO, f).readlines()
+    comment_lines: list[str] = []
+    has_data = False
+    with (gzip.open(path, "rt") if is_gzip else open(path, "r")) as raw_f:
+        f = cast(TextIO, raw_f)
+        for line in f:
+            if line.strip().startswith("#"):
+                comment_lines.append(line)
+            else:
+                if line.strip():
+                    has_data = True
+                    break
+                for rest in f:
+                    if rest.strip():
+                        has_data = True
+                        break
+                break
 
-    meta, n_comment = _parse_comment_block(all_lines)
+    meta, n_comment = _parse_comment_block(comment_lines)
     if meta.topiary_flank_encoding not in (None, _TEXT_ENCODING):
         raise ValueError(f"Unsupported flank encoding: {meta.topiary_flank_encoding!r}")
     text_columns = _declared_columns(
@@ -464,50 +552,75 @@ def _read_delimited(path: str | PathLike[str], sep: str, tag: str | None = None)
     if set(text_columns) & set(json_columns):
         raise ValueError("Text and JSON encodings both name the same column")
 
-    data_text = "".join(all_lines[n_comment:])
-    if not data_text.strip():
+    if not has_data:
         df = pd.DataFrame()
     else:
+        compression = "gzip" if is_gzip else None
         # Versions are opaque labels: inference would turn "01" into 1 or
         # "1.10" into 1.1 before the wide decoder can match model identities.
         # Keep measurement and annotation columns under normal numeric inference.
-        columns = pd.read_csv(StringIO(data_text), sep=sep, nrows=0).columns
+        columns = pd.read_csv(
+            path, sep=sep, skiprows=n_comment, nrows=0, compression=compression,
+        ).columns
         if set(text_columns) - set(columns):
             raise ValueError("Text encoding names columns absent from the file")
         if set(json_columns) - set(columns):
             raise ValueError("JSON encoding names columns absent from the file")
-        version_types = {}
+
+        flank_cols = (
+            [column for column in _FLANK_COLUMNS if column in columns]
+            if meta.topiary_flank_encoding
+            else []
+        )
+        encoded_text_cols = [*text_columns, *flank_cols]
+        encoded_set = set(encoded_text_cols) | set(json_columns)
+
+        dtype_map: dict[Any, Any] = {}
         for column in columns:
+            if column in encoded_set:
+                continue
             parsed = _parse_wide_column(column)
             if (column in ("prediction_method_name", "predictor_version", *MODEL_IDENTITY_COLUMNS)
                     or column.endswith("_predictor_version")
                     or (parsed is not None and parsed[2] in ("wt_version", *MODEL_IDENTITY_COLUMNS))):
-                version_types[column] = str
-        # Pandas 3.1 applies NA inference even to converter results. Box each
-        # explicitly encoded cell until after parsing so its missing sentinel,
-        # literal "NA", empty string, and malformed JSON stay distinct.
-        converters = {column: lambda value: (value,)
-                      for column in (*text_columns, *json_columns)}
-        if meta.topiary_flank_encoding:
-            converters.update({column: lambda value: (value,)
-                               for column in _FLANK_COLUMNS if column in columns})
-        version_types = {key: value for key, value in version_types.items() if key not in converters}
-        df = pd.read_csv(StringIO(data_text), sep=sep, dtype=version_types,
-                         converters=converters, **_float_precision_kwargs())
-        for column in text_columns:
-            df[column] = pd.Series([_decode_text(value[0]) for value in df[column]],
-                                   index=df.index, dtype="str")
-        if meta.topiary_flank_encoding:
-            for column in _FLANK_COLUMNS:
-                if column in df:
-                    df[column] = pd.Series(
-                        [_decode_text(value[0], label="flank") for value in df[column]],
-                        index=df.index, dtype="str")
-        # Decode after pandas inference. A converter returning int/None can
-        # itself be inferred as floats, losing the declared scalar cell types.
+                dtype_map[column] = str
+        for column in encoded_text_cols:
+            dtype_map[column] = "str"
         for column in json_columns:
-            df[column] = pd.Series([_decode_json(value[0], allow_scalar=mixed_json)
-                                    for value in df[column]], index=df.index, dtype=object)
+            dtype_map[column] = object
+
+        # Keep C-engine parsing on encoded columns without Python converters:
+        # disable default NA inference globally and attach standard pandas NA
+        # tokens only to unencoded columns so missing sentinels, literal "NA",
+        # empty strings, and malformed JSON stay exact raw strings until decoded.
+        if encoded_set:
+            na_values: Any = {
+                column: _PANDAS_DEFAULT_NA_VALUES
+                for column in columns
+                if column not in encoded_set
+            }
+            keep_default_na = False
+        else:
+            na_values = None
+            keep_default_na = True
+
+        df = pd.read_csv(
+            path,
+            sep=sep,
+            skiprows=n_comment,
+            compression=compression,
+            dtype=dtype_map,
+            keep_default_na=keep_default_na,
+            na_values=na_values,
+            low_memory=False,
+            **_float_precision_kwargs(),
+        )
+        for column in text_columns:
+            df[column] = _decode_text_column(df[column], label="text")
+        for column in flank_cols:
+            df[column] = _decode_text_column(df[column], label="flank")
+        for column in json_columns:
+            df[column] = _decode_json_column(df[column], allow_scalar=mixed_json)
 
     # Record source (tag overrides filename).
     source_label = tag if tag is not None else path.name
@@ -580,24 +693,272 @@ def _encode_text(value, *, label="Text"):
     raise TypeError(f"{label} cells must be strings or missing, got {value!r}")
 
 
+def _classify_delimited_columns(
+    df: pd.DataFrame,
+    *,
+    exclude=(),
+) -> tuple[list[str], list[str], bool]:
+    """Classify columns into text, JSON, and mixed-JSON in one dtype-aware pass."""
+    excluded = set(exclude)
+    text_columns: list[str] = []
+    json_columns: list[str] = []
+    mixed_json = False
+
+    for column in df.columns:
+        if not isinstance(column, str) or column in excluded:
+            continue
+        series = df[column]
+        dtype = series.dtype
+
+        if isinstance(dtype, pd.StringDtype):
+            if bool(series.notna().any()):
+                text_columns.append(column)
+            continue
+
+        if isinstance(dtype, pd.CategoricalDtype):
+            codes = series.cat.codes.to_numpy(copy=False)
+            valid_codes = codes[codes >= 0]
+            if valid_codes.size == 0:
+                continue
+            used_vals = series.cat.categories[np.unique(valid_codes)].tolist()
+            if all(isinstance(v, str) for v in used_vals):
+                text_columns.append(column)
+            elif any(isinstance(v, (dict, list)) for v in used_vals):
+                json_columns.append(column)
+                if not all(isinstance(v, (dict, list)) for v in used_vals):
+                    mixed_json = True
+            continue
+
+        if pd.api.types.is_integer_dtype(dtype) or pd.api.types.is_bool_dtype(dtype):
+            if (
+                isinstance(dtype, pd.api.extensions.ExtensionDtype)
+                and bool(series.isna().any())
+                and bool(series.notna().any())
+            ):
+                json_columns.append(column)
+                mixed_json = True
+            continue
+
+        if not pd.api.types.is_object_dtype(dtype):
+            continue
+
+        # Single Python pass over object columns only, short-circuiting as soon
+        # as mixed JSON status is established.
+        arr = series.to_numpy(copy=False)
+        has_stated = False
+        all_str = True
+        has_structured = False
+        all_structured = True
+        has_typed_scalar = False
+        for value in arr:
+            if value is None:
+                continue
+            t = type(value)
+            if t is str:
+                has_stated = True
+                all_structured = False
+                if has_structured or has_typed_scalar:
+                    break
+                continue
+            if t is dict or t is list:
+                has_stated = True
+                all_str = False
+                has_structured = True
+                if not all_structured:
+                    break
+                continue
+            if t is float:
+                if value != value:
+                    continue
+                has_stated = True
+                all_str = False
+                all_structured = False
+                if has_structured or has_typed_scalar:
+                    break
+                continue
+            if t is int or t is bool:
+                has_stated = True
+                all_str = False
+                all_structured = False
+                has_typed_scalar = True
+                break
+            if isinstance(value, (dict, list)):
+                has_stated = True
+                all_str = False
+                has_structured = True
+                if not all_structured:
+                    break
+                continue
+            if pd.api.types.is_scalar(value) and pd.isna(value):
+                continue
+            has_stated = True
+            if isinstance(value, str):
+                all_structured = False
+                if has_structured or has_typed_scalar:
+                    break
+            else:
+                all_str = False
+                all_structured = False
+                if isinstance(normalize_python_types(value), (int, bool)):
+                    has_typed_scalar = True
+                    break
+                if has_structured:
+                    break
+
+        if not has_stated:
+            continue
+        if all_str:
+            text_columns.append(column)
+        elif has_structured or has_typed_scalar:
+            json_columns.append(column)
+            if not all_structured:
+                mixed_json = True
+
+    return text_columns, json_columns, mixed_json
+
+
 def _json_columns(df, exclude=()):
     """Columns containing structured cells, including mixed source types."""
-    columns = []
-    for column in df.columns:
-        if isinstance(column, str) and column not in exclude:
-            stated = df[column].dropna()
-            if stated.empty:
+    return _classify_delimited_columns(df, exclude=exclude)[1]
+
+
+def _encode_text_column(series: pd.Series, *, label: str = "Text") -> pd.Series:
+    """Vectorized encoder for nullable text/flank columns."""
+    if series.empty:
+        return pd.Series([], index=series.index, dtype="str")
+    dtype = series.dtype
+    if isinstance(dtype, pd.StringDtype):
+        needs = series.eq(_MISSING_TEXT).fillna(False) | series.str.startswith("\\", na=False)
+        if bool(needs.any()):
+            return series.where(~needs, "\\" + series).fillna(_MISSING_TEXT)
+        return series.fillna(_MISSING_TEXT)
+    if isinstance(dtype, pd.CategoricalDtype):
+        codes = series.cat.codes.to_numpy(copy=False)
+        encoded_cats = np.array(
+            [_encode_text(cat, label=label) for cat in series.cat.categories],
+            dtype=object,
+        )
+        out = np.full(len(series), _MISSING_TEXT, dtype=object)
+        valid = codes >= 0
+        if bool(valid.any()):
+            out[valid] = encoded_cats[codes[valid]]
+        return pd.Series(out, index=series.index, dtype="str")
+    if pd.api.types.is_float_dtype(dtype):
+        if bool(series.isna().all()):
+            return pd.Series(_MISSING_TEXT, index=series.index, dtype="str")
+        first_valid = series.dropna().iloc[0]
+        _encode_text(first_valid, label=label)
+    arr = series.to_numpy(copy=False)
+    missing = _MISSING_TEXT
+    out_list: list[str] = []
+    append = out_list.append
+    for value in arr:
+        if value is None:
+            append(missing)
+        elif type(value) is str:
+            append("\\" + value if value == missing or value.startswith("\\") else value)
+        else:
+            append(_encode_text(value, label=label))
+    return pd.Series(out_list, index=series.index, dtype="str")
+
+
+def _flat_dict_cache_key(value: dict[Any, Any]) -> tuple[Any, ...] | None:
+    """Return a type-preserving hashable key for small flat string-keyed dicts."""
+    if len(value) > 32:
+        return None
+    exact_types = _FLAT_DICT_EXACT_TYPES
+    parts: list[Any] = []
+    for k, v in value.items():
+        if type(k) is not str:
+            return None
+        tv = type(v)
+        if tv in exact_types:
+            parts.append((k, tv, v))
+        elif tv is float and math.isfinite(v):
+            parts.append((k, float, v, math.copysign(1.0, v)))
+        else:
+            return None
+    return tuple(parts)
+
+
+def _encode_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -> pd.Series:
+    """Memoized encoder for declared JSON columns."""
+    if series.empty:
+        return pd.Series([], index=series.index, dtype=object)
+    dtype = series.dtype
+    if allow_scalar and pd.api.types.is_bool_dtype(dtype):
+        return series.map({True: "true", False: "false"}, na_action="ignore").fillna(_MISSING_TEXT)
+    if allow_scalar and pd.api.types.is_integer_dtype(dtype):
+        return series.astype("str").fillna(_MISSING_TEXT)
+
+    arr = series.to_numpy(copy=False)
+    by_id: dict[int, str] = {}
+    by_flat_dict: dict[tuple[Any, ...], str] = {}
+    by_scalar: dict[tuple[Any, ...], str] = {}
+    out: list[str] = []
+    append = out.append
+    missing = _MISSING_TEXT
+
+    for value in arr:
+        if value is None:
+            append(missing)
+            continue
+        obj_id = id(value)
+        cached = by_id.get(obj_id)
+        if cached is not None:
+            append(cached)
+            continue
+        t = type(value)
+        if t is dict:
+            flat_key = _flat_dict_cache_key(value)
+            if flat_key is not None:
+                cached = by_flat_dict.get(flat_key)
+                if cached is None:
+                    cached = _encode_json(value, column=column, allow_scalar=allow_scalar)
+                    by_flat_dict[flat_key] = cached
+                by_id[obj_id] = cached
+                append(cached)
                 continue
-            structured = stated.map(lambda value: isinstance(value, (dict, list))).any()
-            typed_scalar = (pd.api.types.is_object_dtype(df[column].dtype)
-                            and stated.map(lambda value: isinstance(
-                                normalize_python_types(value), (int, bool))).any())
-            nullable_discrete = ((pd.api.types.is_integer_dtype(df[column].dtype)
-                                  or pd.api.types.is_bool_dtype(df[column].dtype))
-                                 and df[column].isna().any())
-            if structured or typed_scalar or nullable_discrete:
-                columns.append(column)
-    return columns
+            encoded = _encode_json(value, column=column, allow_scalar=allow_scalar)
+            by_id[obj_id] = encoded
+            append(encoded)
+            continue
+        if t is list:
+            encoded = _encode_json(value, column=column, allow_scalar=allow_scalar)
+            by_id[obj_id] = encoded
+            append(encoded)
+            continue
+        if t is float:
+            if value != value:
+                append(missing)
+                continue
+            if not allow_scalar:
+                append(missing)
+                continue
+            s_key: tuple[Any, ...] = (float, value, math.copysign(1.0, value))
+            cached = by_scalar.get(s_key)
+            if cached is None:
+                cached = _encode_json(value, column=column, allow_scalar=allow_scalar)
+                by_scalar[s_key] = cached
+            by_id[obj_id] = cached
+            append(cached)
+            continue
+        if t is int or t is bool or t is str:
+            if not allow_scalar:
+                append(missing)
+                continue
+            s_key = (t, value)
+            cached = by_scalar.get(s_key)
+            if cached is None:
+                cached = _encode_json(value, column=column, allow_scalar=allow_scalar)
+                by_scalar[s_key] = cached
+            by_id[obj_id] = cached
+            append(cached)
+            continue
+        encoded = _encode_json(value, column=column, allow_scalar=allow_scalar)
+        append(encoded)
+
+    return pd.Series(out, index=series.index, dtype=object)
 
 
 def _encode_json(value, *, column, allow_scalar=False):
@@ -653,28 +1014,21 @@ def _write_delimited(df, path, sep, metadata, index):
         metadata.extra["topiary_model_keys"] = normalize_python_types(model_keys)
 
     flank_columns = [column for column in _FLANK_COLUMNS if column in df.columns]
-    text_columns = []
-    for column in df.columns:
-        if isinstance(column, str) and column not in flank_columns:
-            stated = df[column].dropna()
-            if len(stated) and stated.map(lambda value: isinstance(value, str)).all():
-                text_columns.append(column)
-    json_columns = _json_columns(df, exclude=flank_columns)
-    mixed_json = any(not df[column].dropna().map(lambda value: isinstance(value, (dict, list))).all()
-                     for column in json_columns)
+    text_columns, json_columns, mixed_json = _classify_delimited_columns(
+        df, exclude=flank_columns,
+    )
     if flank_columns or text_columns or json_columns:
-        df = df.copy()
+        df = df.copy(deep=False)
         for column in flank_columns:
             # Encode every cell, including missing categorical values, rather
             # than relying on an extension array's category-level mapping.
-            df[column] = df[column].astype(object).map(lambda value: _encode_text(value, label="Flank"))
+            df[column] = _encode_text_column(df[column], label="Flank")
         for column in text_columns:
-            df[column] = df[column].astype(object).map(_encode_text)
+            df[column] = _encode_text_column(df[column], label="Text")
         for column in json_columns:
             # Nullable integer map() can coerce to floats before invoking the
-            # mapper. Iterate the original cells to encode their actual types.
-            df[column] = pd.Series([_encode_json(value, column=column, allow_scalar=mixed_json)
-                                    for value in df[column]], index=df.index, dtype=object)
+            # mapper. Encode each column with exact scalar/structured types.
+            df[column] = _encode_json_column(df[column], column=column, allow_scalar=mixed_json)
     # The flag describes this particular file, not the source result. Derive
     # it anew on every write, including after columns/rows have been removed.
     file_metadata = replace(
@@ -684,11 +1038,16 @@ def _write_delimited(df, path, sep, metadata, index):
                                   columns=json_columns) if json_columns else None)
     comment_block = _format_comment_block(file_metadata)
 
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "wt" if path.suffix == ".gz" else "w") as f:
-        if comment_block:
-            f.write(comment_block + "\n")
-        df.to_csv(f, sep=sep, index=index)
+    if path.suffix == ".gz":
+        with gzip.open(path, "wt", compresslevel=1) as f:
+            if comment_block:
+                f.write(comment_block + "\n")
+            df.to_csv(f, sep=sep, index=index)
+    else:
+        with open(path, "w") as f:
+            if comment_block:
+                f.write(comment_block + "\n")
+            df.to_csv(f, sep=sep, index=index)
 
 
 def to_tsv(df: pd.DataFrame | TopiaryResult, path: str | PathLike[str],
