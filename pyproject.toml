@@ -30,17 +30,17 @@ dependencies = [
     # Parquet I/O. The only pandas engine that keeps DataFrame.attrs, which
     # historical Parquet tables use; floor matches gtfparse's.
     "pyarrow>=18",
-    "mhctools>=4.48.1",
+    "mhctools>=4.50.1",
     "weirdo>=2.4.0,<3",
     "isovar>=2.34.3,<3",
     "pirlygenes>=6.4.10",
     "oncoref>=1.67.38",
     "orfdata>=0.77.0,<1",
-    "varcode>=15.21.2,<16",
-    "serializable>=1.1.0,<2",
+    "varcode>=15.21.4,<16",
+    "serializable>=2.0.0,<3",
     "gtfparse>=3.4.4,<4.0.0",
     "mhcgnomes>=3.104.1",
-    "pyensembl>=2.48.0,<3.0.0",
+    "pyensembl>=2.48.2,<3.0.0",
     "datacache>=1.38.0,<3.0.0",
     # PEP 440 versions and validated package names for release preflight
     "packaging>=23.2",
