@@ -612,3 +612,21 @@ class TestUtilities:
                             annotations={"y": 3, "z": 4}),
         ]
         assert collect_annotations(frags) == {"x", "y", "z"}
+
+
+def test_variant_id_includes_canonical_target_mask_and_preserves_archived_ids():
+    def create(intervals):
+        return ProteinFragment.from_variant(
+            sequence="ACDEFGHIK", mutation_start=1, mutation_end=2, variant="v",
+            inframe=True, target_intervals=intervals,
+        )
+
+    first, last, point, disjoint = [create(mask) for mask in (
+        [(1, 2)], [(7, 8)], [(1, 1)], [(1, 2), (7, 8)],
+    )]
+    assert len({first, last, point, disjoint}) == 4
+    assert first.peptide_overlaps_target(0, 4) and not last.peptide_overlaps_target(0, 4)
+    assert disjoint == create([[7, 8], [1, 2], [7, 8]])
+    assert first == create(None)
+    old = first.to_dict() | {"fragment_id": "v__925f5e5e"}
+    assert ProteinFragment.from_dict(old).fragment_id == old["fragment_id"]

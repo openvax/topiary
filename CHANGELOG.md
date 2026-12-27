@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.43.0
+
+- Preserve sample, RNA counts and field provenance in both fragment factories. Newly generated variant fragment IDs include the target mask and source identifiers. Archived IDs stay unchanged (#845, #846).
+- Apply Isovar sample and source checks to live and saved candidates alike. Validate counts and flags, keep filter failure reasons consistent with the recorded outcome, and resolve expression only for unambiguous identifiers (#848, #849, #851, #852).
+- Resolve transcript aliases per row when combining reader tables (#850).
+- Keep peptide and allele evidence separate across search batches. Bound temporary storage in nearest-reference searches and preserve first-hit tie breaking (#844, #847).
+
 ## 6.42.0
 
 - Wire `mhctools>=4.48.1` continuous EMBL-EBI MEROPS P4-P4' subsite PWMs (`merops-ctsl-pwm` for `CTSL`, `merops-lgmn-pwm` for `LGMN`) and neutrophil proteinase 3 (`PRTN3`, `ENSG00000196415`, `prtn3-extended` and `prtn3-observed`) into `select_endolysosomal_panel()` / `EndolysosomalPanelPlan`, emitting an explicit caveat noting that `merops-lgmn-pwm` pools acidic Vidmar et al. 2017 DIPPS conditions rather than separating endosomal pH ~6.0 vs. lysosomal pH ~4.0 gating (#841).

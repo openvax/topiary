@@ -1006,3 +1006,21 @@ def test_endolysosomal_and_cytosolic_panel_doors_agree():
         assert pd.isna(probe_ann["apm_requires_activation"].iloc[1]), label
         assert pd.isna(probe_ann["apm_rna_activity_reliability"].iloc[1]), label
         assert probe_ann["score"].iloc[0] == pytest.approx(0.42), label
+
+
+@pytest.mark.parametrize("factory, geometry", [
+    (ProteinFragment.from_variant, dict(mutation_start=10, mutation_end=10, inframe=True)),
+    (ProteinFragment.from_junction, dict(junction_position=10, novel_downstream=False)),
+])
+def test_fragment_factories_preserve_observations_and_reject_typos(factory, geometry):
+    fields = dict(sequence=SEQUENCE, n_rna_alt_reads=0,
+                  n_rna_alt_fragments_supporting_protein_sequence=4,
+                  field_provenance={"n_rna_alt_reads": "measured"}, annotations={"run": "A"})
+    a, b = [factory(**fields, **geometry, sample_name=sample) for sample in ("T1", "T2")]
+    assert a.fragment_id == b.fragment_id and len({a, b}) == 2
+    direct = ProteinFragment(fragment_id=a.fragment_id, source_type=a.source_type,
+                             target_intervals=[(10, 10)], sample_name="T1", **fields)
+    assert a.to_dict() == direct.to_dict() == ProteinFragment.from_dict(a.to_dict()).to_dict()
+    assert a.n_rna_ref_reads is None
+    with pytest.raises(TypeError, match="sample_nmae"):
+        factory(**fields, **geometry, sample_nmae="typo")

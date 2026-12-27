@@ -542,3 +542,15 @@ def test_one_samples_evidence_is_never_relabelled_as_anothers():
 
     with pytest.raises(ValueError, match="already labelled with sample 'T1'"):
         fragments_for_sample(labelled, "T2")
+
+
+def test_transcript_aliases_resolve_per_row_before_fragment_identity():
+    a = pd.DataFrame([dict(sample_name="A", peptide="ACDEFGHIK", transcript_id="txA")])
+    b = pd.DataFrame([dict(sample_name="B", peptide="KLMNPQRST", transcript="txB")])
+    expected = [fragments_from_dataframe(frame)[0].to_dict() for frame in (a, b)]
+    for frames in [(a, b), (b, a)]:
+        mixed = fragments_from_dataframe(pd.concat(frames))
+        assert [f.to_dict() for f in mixed] == (expected if frames[0] is a else expected[::-1])
+    assert fragments_from_dataframe(a.assign(transcript="txA"))[0].to_dict() == expected[0]
+    with pytest.raises(ValueError, match="Conflicting transcript"):
+        fragments_from_dataframe(a.assign(transcript="txB"))

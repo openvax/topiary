@@ -69,6 +69,11 @@ from .amino_acids import (
 )
 
 
+# Cap the comparison tensor and its int64 reduction together, independent
+# of the number of reference sequences. The index itself stays resident.
+_NEAREST_WORK_BYTES = 32 * 1024 * 1024
+
+
 # ---------------------------------------------------------------------------
 # Scope resolution
 # ---------------------------------------------------------------------------
@@ -334,9 +339,10 @@ class SelfProteome:
         hash-set lookup.  The **first** indel hit found (deletions
         checked before insertions, in position order) is returned —
         not necessarily the best among all indel candidates.  This is
-        fast (~200 lookups per 9-mer) but not exhaustive. ``match_candidates``
-        exposes all candidates within a same-length Hamming radius; it does
-        not enumerate indels.
+        fast (~200 lookups per 9-mer) but not exhaustive. Use
+        ``match_candidates(max_edits=...)`` for a bounded edit search.
+        Query and reference blocks limit temporary storage while preserving
+        the original insertion order for ties.
         """
         if metric not in ("blosum62", "hamming"):
             raise ValueError(
@@ -462,44 +468,37 @@ class SelfProteome:
         items: List[Tuple[int, str]],
         results: List[Optional[dict]],
         metric: str = "blosum62",
-        chunk_size: int = 1000,
     ) -> None:
         ref_arr = self._reference_arrays[L]
         ref_peps = self._reference_peptides[L]
-        query_peps = [pep for _, pep in items]
-        query_arr = encode_amino_acids(query_peps, L)
-
         use_blosum = metric == "blosum62"
-        blosum_distances = blosum62_distance_matrix() if use_blosum else None
+        costs = blosum62_distance_matrix() if use_blosum else None
+        item_size = costs.itemsize if costs is not None else np.dtype(bool).itemsize
+        max_pairs = max(1, _NEAREST_WORK_BYTES // (L * item_size + np.dtype(np.int64).itemsize))
+        chunk_size = min(1000, max_pairs)
 
-        for start in range(0, len(query_arr), chunk_size):
-            end = min(start + chunk_size, len(query_arr))
-            q_chunk = query_arr[start:end]
+        for start in range(0, len(items), chunk_size):
+            end = min(start + chunk_size, len(items))
+            q_chunk = encode_amino_acids([pep for _, pep in items[start:end]], L)
+            rows = np.arange(len(q_chunk))
+            ref_step = max(1, max_pairs // len(q_chunk))
+            best_dist = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
+            best_idx = np.zeros(len(q_chunk), dtype=np.intp)
+            for offset in range(0, len(ref_arr), ref_step):
+                reference = ref_arr[offset:offset + ref_step]
+                if costs is None:
+                    distances = (q_chunk[:, None, :] != reference[None, :, :]).sum(axis=2, dtype=np.int64)
+                else:
+                    distances = costs[q_chunk[:, None, :], reference[None, :, :]].sum(axis=2, dtype=np.int64)
+                local_idx = distances.argmin(axis=1)
+                local_dist = distances[rows, local_idx]
+                del distances
+                # Strict improvement preserves the first reference on ties.
+                improved = local_dist < best_dist
+                best_dist[improved] = local_dist[improved]
+                best_idx[improved] = offset + local_idx[improved]
 
-            if blosum_distances is not None:
-                # Sum explicit per-position distances. Canonical pairs retain
-                # historical behavior; ambiguous/unknown pairs are symmetric.
-                dists = blosum_distances[
-                    q_chunk[:, None, :], ref_arr[None, :, :]
-                ].sum(axis=2)
-            else:
-                # Hamming: count mismatched positions.
-                dists = (
-                    q_chunk[:, None, :] != ref_arr[None, :, :]
-                ).sum(axis=2)
-
-            best_idx = dists.argmin(axis=1)
-            best_dist = dists[np.arange(len(q_chunk)), best_idx]
-
-            # Also compute Hamming for the edit_distance column
-            # regardless of metric (it's always useful).
-            if use_blosum:
-                hamming = (
-                    q_chunk[:, None, :] != ref_arr[None, :, :]
-                ).sum(axis=2)
-                best_hamming = hamming[np.arange(len(q_chunk)), best_idx]
-            else:
-                best_hamming = best_dist
+            best_hamming = (q_chunk != ref_arr[best_idx]).sum(axis=1) if use_blosum else best_dist
 
             for k, (orig_idx, orig_pep) in enumerate(items[start:end]):
                 ref_pep = ref_peps[int(best_idx[k])]

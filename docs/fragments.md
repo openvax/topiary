@@ -287,6 +287,28 @@ representative view from saved exports, pass
 `fragments_from_isovar(..., require_passing_filters=True, only_representatives=True)`
 in Python or `--isovar-passing-only --isovar-representatives-only` at the CLI.
 
+### Read live or archived candidates
+
+Use the same call for an Isovar candidate set, its dictionary, or a JSON or
+JSON.gz path. The sample and source come from Isovar. Optional `sample_name`
+and `source_label` must match the recorded `sample_id` and `source`.
+
+```python
+from topiary import fragments_from_isovar
+
+fragments = fragments_from_isovar("rna/candidates.json", require_passing_filters=True)
+```
+
+Use Python booleans for the selection options. A failed filter is visible
+in both `isovar_passes_all_filters` and `isovar_reasons`. Measured counts must
+be nonnegative integers. Missing counts stay unknown.
+
+Both `fragment_from_rna_candidate` and `fragments_from_isovar` accept
+expression mappings keyed by gene or transcript ID. A multi-gene record
+retains the complete identifier lists in its annotations. Its gene and
+transcript fields stay unset because the lists can have different orders.
+A single gene with several transcripts can still receive gene expression.
+
 In each `rna_outcomes` entry, compare `retained_protein_count` and
 `representative_protein_count` with `passes_all_filters` and
 `selected_fragment_ids`. The latter records selection during RNA processing.
@@ -599,6 +621,13 @@ __4f9c2a8e                  # no metadata → hash-only fallback
 
 Prefix is sanitized to `[A-Za-z0-9._:-]`; runs of other characters collapse to `_`. Hash is 8 hex chars of SHA-1 over `sequence`, the optional `variant` and any `qualifiers` — the other values a producer groups records by, such as a reported peptide. Without qualifiers the id is unchanged from earlier releases.
 
+Starting in 6.43, `ProteinFragment.from_variant` includes the source type,
+gene ID, transcript ID and sorted unique target intervals in generated IDs.
+The junction factory uses the same qualifiers for its single interval.
+Both factories accept the usual observation fields, including `sample_name`,
+RNA counts and `field_provenance`. Reading an archive preserves its stored
+IDs. Regenerate dependent tables together before joining on newly computed IDs.
+
 ## Identity and RNA outcomes
 
 A record is one observation of a candidate: the pair `(sample_name,
@@ -610,7 +639,8 @@ intervals, reference and germline sequences).
 
 - `fragments_from_dataframe` derives the ID from everything it groups rows by:
   source, variant, transcript (`transcript_id` or pVACseq's `transcript`),
-  reported peptide and sequence. A frame's `sample_name` column fills the
+  reported peptide and sequence. Each row can use either transcript column.
+  If both are populated they must agree. A frame's `sample_name` column fills the
   field. A LENS context reported for several peptides becomes one fragment
   per peptide, each with that peptide's evidence and
   `annotations["reported_peptide"]`. Rows describing the same fragment that
