@@ -330,7 +330,65 @@ def validate_target_space_args(args) -> None:
             )
 
 
-def _attach_cli_hybrid_expression(fragments: list, args) -> list:
+def resolve_cli_host_species(
+    args,
+    *,
+    variants: Any = None,
+    protein_change_effects: Any = None,
+    fragments: list | None = None,
+    host_species_inputs: list[Any] | None = None,
+) -> list[str]:
+    """Resolve host species names from CLI flags, loaded variants/effects/fragments, or ``--genome`` (#879).
+
+    Returns a deduplicated list of species names (falling back to ``["human"]``
+    only when no host species or genome is specified anywhere).
+    """
+    from .protein_changes import genome_from_args
+
+    raw_species: list[Any] = []
+    if host_species_inputs:
+        raw_species.extend(host_species_inputs)
+    if getattr(args, "species", None) is not None:
+        raw_species.append(args.species)
+    if variants is not None:
+        for variant in variants:
+            sp = getattr(getattr(variant, "genome", None), "species", None)
+            if sp is not None:
+                raw_species.append(sp)
+    if protein_change_effects is not None:
+        for effect in protein_change_effects:
+            sp = getattr(getattr(getattr(effect, "transcript", None), "genome", None), "species", None)
+            if sp is not None:
+                raw_species.append(sp)
+    if fragments:
+        for frag in fragments:
+            if str(getattr(frag, "source_type", "") or "").startswith("viral"):
+                continue
+            sp = getattr(frag, "annotations", {}).get("species")
+            if sp is not None:
+                raw_species.append(sp)
+    if not raw_species and getattr(args, "genome", None):
+        sp = getattr(genome_from_args(args), "species", None)
+        if sp is not None:
+            raw_species.append(sp)
+
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw_species:
+        name = getattr(item, "latin_name", None) or str(item)
+        cleaned = name.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            names.append(cleaned)
+    return names or ["human"]
+
+
+def _attach_cli_hybrid_expression(
+    fragments: list,
+    args,
+    *,
+    host_species: list[str] | None = None,
+) -> list:
     """Attach optional --gene-expression (measured) and --cancer-type (approximated)."""
     from ..rna.expression_loader import parse_expression_spec
     from ..rna.proxy_expression import (
@@ -350,10 +408,13 @@ def _attach_cli_hybrid_expression(fragments: list, args) -> list:
 
     cancer_type = getattr(args, "cancer_type", None)
     if cancer_type:
-        species = getattr(args, "species", None) or "human"
-        cohort_lookup = load_cohort_proxy_expression(cancer_type, species=species)
+        species_list = host_species or resolve_cli_host_species(args, fragments=fragments)
+        cohort_lookup = None
+        for sp in species_list:
+            cohort_lookup = load_cohort_proxy_expression(cancer_type, species=sp)
         # Preserve any already-attached measured patient bulk expression (overwrite=False).
-        fragments = attach_expression_to_fragments(fragments, cohort_lookup, overwrite=False)
+        if cohort_lookup is not None:
+            fragments = attach_expression_to_fragments(fragments, cohort_lookup, overwrite=False)
 
     return fragments
 
@@ -419,10 +480,13 @@ def run_unified_target_pipeline(
     variant_ctx: dict[str, Any] | None = None,
     direct_input: dict[str, str] | None = None,
     is_peptides: bool | None = None,
+    expression_data: dict[str, list] | None = None,
+    host_species_inputs: list[Any] | None = None,
 ) -> pd.DataFrame:
     """Execute unified fragment-based CLI modes (Isovar, DNA, hybrid expression, external)."""
     import pandas as pd
 
+    from .._predictor_frames import _attach_expression_data, _transcript_expression_dict_from_data
     from ..external_sources import ExternalSource, evaluate_external_source, load_external_source
     from ..io_isovar import (
         DEFAULT_CLASS1_EPITOPE_LENGTHS, fragments_from_effects, fragments_from_isovar,
@@ -430,12 +494,28 @@ def run_unified_target_pipeline(
     )
     from ..ranking import apply_filter, apply_sort
     from ..sources import cta_fragments, fragments_from_named_sequences
+    from .args import CommandLineError
     from .references import (
         cta_filter_options,
         require_cta_species,
         require_release,
         source_options,
     )
+
+    non_gene_expr = None
+    transcript_expr_dict = None
+    if expression_data:
+        tx_entries = expression_data.get("transcript", [])
+        var_entries = expression_data.get("variant", [])
+        if predictor is None and var_entries:
+            raise CommandLineError(
+                "--variant-expression requires an MHC predictor (no prediction table is "
+                "produced in fragments-only mode)."
+            )
+        if tx_entries:
+            transcript_expr_dict = _transcript_expression_dict_from_data(expression_data)
+        if tx_entries or var_entries:
+            non_gene_expr = {"gene": [], "transcript": tx_entries, "variant": var_entries}
 
     sample_name = getattr(args, "sample_name", None)
     external_paths = getattr(args, "external_input", None) or []
@@ -452,7 +532,14 @@ def run_unified_target_pipeline(
                 external_path,
                 sample_name=sample_name,
             )
-            updated_fragments = _attach_cli_hybrid_expression(ext_src.fragments, args)
+            resolved_species = resolve_cli_host_species(
+                args,
+                fragments=ext_src.fragments,
+                host_species_inputs=host_species_inputs,
+            )
+            updated_fragments = _attach_cli_hybrid_expression(
+                ext_src.fragments, args, host_species=resolved_species,
+            )
             all_updated_fragments.extend(updated_fragments)
             if updated_fragments != ext_src.fragments:
                 ext_src = ExternalSource(
@@ -472,6 +559,8 @@ def run_unified_target_pipeline(
                 result_frames.append(synced)
         _maybe_write_fragments(all_updated_fragments, args)
         df = concat_frames(result_frames) if result_frames else pd.DataFrame()
+        if non_gene_expr and not df.empty:
+            df = _attach_expression_data(df, non_gene_expr)
         if filter_by is not None and not df.empty:
             df = apply_filter(df, filter_by)
         if sort_by and not df.empty:
@@ -530,6 +619,7 @@ def run_unified_target_pipeline(
             effect_frags = fragments_from_effects(
                 protein_change_effects,
                 padding_around_mutation=int(padding) if padding is not None else max(lengths) - 1,
+                transcript_expression=transcript_expr_dict,
                 all_isoforms=bool(getattr(args, "all_isoforms", False)),
             )
             if sample_name is not None:
@@ -574,6 +664,7 @@ def run_unified_target_pipeline(
                     epitope_lengths=lengths,
                     padding_around_mutation=padding,
                     sample_name=sample_name,
+                    transcript_expression=transcript_expr_dict,
                     nc_orf_catalog=nc_catalog,
                     include_nc_orf_candidates=bool(nc_catalog),
                     reference_fallback=getattr(args, "reference_fallback", None) or DEFAULT_REFERENCE_FALLBACK,
@@ -601,9 +692,16 @@ def run_unified_target_pipeline(
                 )
             )
 
-    fragments = _attach_cli_hybrid_expression(fragments, args)
+    resolved_species = resolve_cli_host_species(
+        args,
+        variants=variants,
+        protein_change_effects=protein_change_effects,
+        fragments=fragments,
+        host_species_inputs=host_species_inputs,
+    )
+    fragments = _attach_cli_hybrid_expression(fragments, args, host_species=resolved_species)
     _maybe_write_fragments(fragments, args)
 
     if predictor is None:
         return pd.DataFrame()
-    return predictor.predict_from_fragments(fragments)
+    return predictor.predict_from_fragments(fragments, expression_data=non_gene_expr)

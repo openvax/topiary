@@ -59,7 +59,7 @@ def protein_change_effects_from_args(args):
     substitution_regex = re.compile("([A-Z]+)([0-9]+)([A-Z]+)")
     effects = []
     for gene_name, protein_change_string in args.protein_change:
-        match_obj = substitution_regex.match(protein_change_string)
+        match_obj = substitution_regex.fullmatch(protein_change_string.strip())
         if match_obj is None:
             logging.warning(
                 "Unable to parse protein modification: '%s'" % protein_change_string
@@ -69,6 +69,12 @@ def protein_change_effects_from_args(args):
         ref, base1_pos, alt = match_obj.groups()
 
         base1_pos = int(base1_pos)
+        if base1_pos < 1:
+            logging.warning(
+                "Invalid 1-based position in protein modification: '%s'"
+                % protein_change_string
+            )
+            continue
 
         if gene_name not in valid_gene_names:
             logging.warning(

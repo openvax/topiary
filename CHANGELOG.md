@@ -6,6 +6,15 @@
 - Reuse real tissue and CFTR references within test modules, release sequence caches after use, and bound concurrent cold imports (#939).
 - Build and validate one distribution per CI run. Test that wheel on Python 3.11–3.14, run the offline installed-wheel checks on the Python 3.12 runner that prepares the references, and keep both Isovar versions and the Vaxrank consumer workflow (#940).
 
+## 6.47.1
+
+- Add shared preflight output-vs-input and output-vs-output path-collision validator (`validate_output_paths` / `PlannedOutput` in `topiary/path_safety.py`) wired into both the CLI (`topiary/cli/script.py`, protecting `--output-csv`, `--output-html`, `--output-provenance`, `--output-fragments`, `--output-variants`, `--output-variant-exons`, `--output-effects-json`, `--output-isovar-dir`, and `--cache-miss-report`, plus `spec:path` expression inputs and BAM/CRAM index sidecars) and `fragments_from_variants()` (`topiary/io_isovar.py`, protecting `alignment_file`, `normal_bam`, CRAM references, germline/phase inputs, and catalogs against `output_effects_json` / `output_varcode_effects` / `output_phase_refined_effects` / `output_isovar_dir`) so no planned write can overwrite an input BAM or other input file (#937).
+- Unify explicit CLI ranking checks (`has_explicit_ranking(args)`) across `_ordered_rows`, `_with_output_row`, and `default_output_columns` so `--selection-policy` output preserves policy rank order and includes `output_row` (#878).
+- Resolve CLI host species (`resolve_cli_host_species`) from loaded variants, protein changes, fragments, and `--genome` before `--cancer-type` cohort proxy expression lookup so human TCGA expression is never attached to mouse or canine variants (#879).
+- Unify CLI target-pipeline input loading and wire `--transcript-expression` / `--variant-expression` into `run_unified_target_pipeline()` and `TopiaryPredictor.predict_from_fragments()`, keeping `--protein-change` active alongside `--fusions` and rejecting `--variant-expression` in fragments-only mode (#880).
+- Use `regex.fullmatch()` and require 1-based position `>= 1` for `--protein-change` so frameshift, nonsense, and compound strings are not silently parsed as missense substitutions (#881).
+- Fix `args.input_external` typo to `args.external_input` in `topiary/cli/script.py` (#882).
+
 ## 6.47.0
 
 - Add standalone `odds(expr, max_p=0.9999)` DSL function exported from `topiary` and `topiary.ranking` and supported by `topiary.ranking.parse()` (positional or `max_p=` keyword) for parity with `inv_rank()` (#866).
