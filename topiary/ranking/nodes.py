@@ -118,6 +118,10 @@ from .context import (
     prediction_mhc_scope as prediction_mhc_scope,
 )
 from .base import (
+    AlleleClass as AlleleClass,
+    AlleleGene as AlleleGene,
+    AlleleMetadata as AlleleMetadata,
+    AlleleSpecies as AlleleSpecies,
     Column as Column,
     Const as Const,
     Count as Count,
@@ -128,6 +132,9 @@ from .base import (
     PeptideProperty as PeptideProperty,
     _as_node as _as_node,
     _fmt_num as _fmt_num,
+    mhc_class as mhc_class,
+    mhc_gene as mhc_gene,
+    mhc_species as mhc_species,
 )
 from .fields import (
     BestAlleleField as BestAlleleField,
@@ -147,11 +154,17 @@ from .ops import (
     BoolOp as BoolOp,
     ClipExpr as ClipExpr,
     Comparison as Comparison,
+    DEFAULT_INV_RANK_FLOOR as DEFAULT_INV_RANK_FLOOR,
+    DEFAULT_ODDS_MAX_P as DEFAULT_ODDS_MAX_P,
+    InvRankAgg as InvRankAgg,
+    InvRankExpr as InvRankExpr,
     LogisticExpr as LogisticExpr,
     LogisticNormalizedExpr as LogisticNormalizedExpr,
     NormExpr as NormExpr,
+    OddsExpr as OddsExpr,
     SurvivalExpr as SurvivalExpr,
     UnaryOp as UnaryOp,
+    WhereExpr as WhereExpr,
     _AGG_OPS as _AGG_OPS,
     _BOOL_SYMBOLS as _BOOL_SYMBOLS,
     _CMP_SYMBOLS as _CMP_SYMBOLS,
@@ -167,10 +180,14 @@ from .ops import (
     _gauss_cdf_vec as _gauss_cdf_vec,
     _op_prec as _op_prec,
     geomean as geomean,
+    inv_rank as inv_rank,
+    inv_rank_geomean as inv_rank_geomean,
+    inv_rank_mean as inv_rank_mean,
     maximum as maximum,
     mean as mean,
     median as median,
     minimum as minimum,
+    where as where,
 )
 from .accessors import (
     Affinity as Affinity,
@@ -203,11 +220,4 @@ from .accessors import (
     self_strongest_nearby as self_strongest_nearby,
     shuffled as shuffled,
     wt as wt,
-)
-from .translation import (
-    InverseRankExpr as InverseRankExpr,
-    LocusWeight as LocusWeight,
-    OddsExpr as OddsExpr,
-    TranslatedFlux as TranslatedFlux,
-    TranslationEfficiency as TranslationEfficiency,
 )

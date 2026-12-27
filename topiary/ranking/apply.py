@@ -83,14 +83,10 @@ def _collect_column_names(node):
         n = stack.pop()
         if n is None:
             continue
-        if isinstance(n, FillMissing) and hasattr(n.inner, 'col_name'):
-            # fillna explicitly permits an absent numeric Column (or
-            # TranslationEfficiency column). Its eval still checks
-            # contradictions when evidence is present.
-            from .translation import TranslationEfficiency
-
-            if isinstance(n.inner, (Column, TranslationEfficiency)):
-                continue
+        if isinstance(n, FillMissing) and isinstance(n.inner, Column):
+            # fillna explicitly permits an absent numeric Column. Its eval
+            # still checks contradictions when evidence is present.
+            continue
         col_name = getattr(n, "col_name", None)
         if isinstance(col_name, str):
             names.add(col_name)

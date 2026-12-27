@@ -179,7 +179,22 @@ Readers that import another pipeline's report bring their own expression and
 read-support columns under canonical names; see the
 [consumer guide](consumer-guide.md#rna-and-dna-evidence) for that vocabulary.
 
-## Peptide-level coding-transcript TPM and translated flux
+## Standardized 4-quantity abundance vocabulary and protein synthesis
+
+Steady-state proteomics combines protein synthesis with protein half-life and
+turnover, whereas HLA class I presentation supply is driven primarily by
+nascent protein production per unit time. Topiary aligns its columns and
+[ranking expressions](ranking.md#protein-synthesis-odds-space-and-multi-rank-scoring)
+around four distinct abundance quantities shared across
+[ORFdata](https://github.com/openvax/orfdata), `tsamerge`, Topiary, and
+[Vaxrank](https://github.com/openvax/vaxrank):
+
+| Canonical columns | Biophysical quantity | Notes and missingness |
+|---|---|---|
+| `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | mRNA abundance in linear TPM | `gene_tpm` is gene-level, `transcript_tpm` is single-transcript, `alt_tpm` is mutant allele-specific, and `peptide_tpm = sum_{t: p in ORF(t)} TPM(t)` sums across coding isoforms and paralogs (excluding retained-intron, NMD, and non-coding biotypes). |
+| `translation_rate` (linear) and `predicted_te` (log2) | Proteins translated per mRNA (turnover-free) | `translation_rate(t) = 2^(alpha * TE(t))` from predicted TE (for example RiboNN or Orthrus in ORFdata) or experimental Ribo-seq `RPF / RNA`. Missing values (such as unannotated canine 5' UTRs shorter than 15 nt) remain `NaN` in tables and opt into neutrality with `.fillna(1.0)` in expressions. |
+| `protein_synthesis`, `alt_protein_synthesis` | Nascent protein production per unit time (turnover-free) | `protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * translation_rate(t)`. Stays `NaN` in DNA-only tables without mRNA TPM rather than being conflated with dimensionless `translation_rate`. |
+| `protein_abundance` | Steady-state protein mass or copies per cell (includes turnover) | Direct mass-spectrometry proteomics (`protein_synthesis * protein_half_life`). Missing non-detections remain `NaN` and are distinct from `0.0`. |
 
 Gene-level TPM and single-transcript maximum TPM miss two common sources of
 peptide abundance error: retained-intron and nonsense-mediated-decay (NMD)
@@ -187,19 +202,19 @@ transcripts inflate gene TPM without producing protein, while peptides shared
 across multiple expressed isoforms or paralogs (such as `MAGEA1/2/3/4/6`) have
 their peptide supply under-counted by single-transcript `max`.
 
-`compute_peptide_translated_flux()` and `attach_translated_flux()` sum
+`compute_protein_synthesis()` and `attach_protein_synthesis()` sum
 transcript-level linear TPM across all encoding coding transcripts and
-optionally weight each transcript by predicted log2 translation efficiency
-(`TE = log2(RPF / mRNA)`):
+optionally weight each transcript by log2 translation efficiency (`transcript_te`,
+via `2^(alpha * TE)`) or directly supplied linear `transcript_translation_rate`:
 
 ```python
 from topiary import (
-    attach_translated_flux,
-    odds_flux_expression,
+    attach_protein_synthesis,
     evaluate_scores,
+    odds_synthesis_expression,
 )
 
-enriched = attach_translated_flux(
+enriched = attach_protein_synthesis(
     result,
     peptide_transcripts,        # DataFrame or {peptide: [transcript_ids]}
     transcript_tpm=salmon_df,   # linear TPM (or None for DNA-only mode)
@@ -207,35 +222,37 @@ enriched = attach_translated_flux(
     alpha=1.0,
     ensembl_release=115,
 )
-scores = evaluate_scores(enriched.df, odds_flux_expression())
+scores = evaluate_scores(enriched.df, odds_synthesis_expression())
 ```
 
 Key behaviors:
 
-- **Coding-only summing:** By default (`exclude_noncoding=True`), transcripts
-  annotated with `is_coding=False` or a non-coding / retained-intron / NMD
+- Coding-only summing: by default (`exclude_noncoding=True`), transcripts
+  annotated with `is_coding=False` or a non-coding, retained-intron, or NMD
   biotype (`NONCODING_TRANSCRIPT_BIOTYPES`) are excluded while GENCODE `_PAR_Y`
   suffixes are preserved via `normalize_transcript_id()`.
-- **Per-transcript TE weighting:** Computes
-  `coding_tx_tpm_sum = sum_{t: p in ORF(t)} TPM(t)` and
-  `translated_flux = sum_{t: p in ORF(t)} TPM(t) * 2^(alpha * TE_eff(t))`.
-- **Missing TE and DNA-only mode:** In RNA+TE mode, missing or `NaN` TE (such
-  as unannotated canine 5' UTRs or novel transcripts) is treated neutrally as
-  `0.0` (`2^0 = 1.0`) so expressed candidates are not dropped, while the
-  `translation_efficiency` column preserves explicit `NaN`. When
-  `transcript_tpm=None` (DNA-only mode), `coding_tx_tpm_sum` remains `NaN` and
-  `translated_flux` equals `2^(alpha * TE)`.
-- **Ensembl release checks:** With `require_release_match=True` (default),
+- Per-transcript weighting: computes
+  `peptide_tpm = sum_{t: p in ORF(t)} TPM(t)` and
+  `protein_synthesis = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)` alongside
+  per-peptide `translation_rate` and `predicted_te`.
+- Missing translation rate and DNA-only mode: in RNA mode, a transcript with
+  missing or `NaN` TE or translation rate acts neutrally (`rate_eff(t) = 1.0`)
+  inside `protein_synthesis` so expressed candidates are not dropped, while
+  `translation_rate` and `predicted_te` keep explicit `NaN` when no encoding
+  transcript has an estimate. When `transcript_tpm=None` (DNA-only mode), both
+  `peptide_tpm` and `protein_synthesis` remain `NaN`, and `translation_rate`
+  carries the TE-only multiplier for `Column("translation_rate").fillna(1.0)`.
+- Ensembl release checks: with `require_release_match=True` (default),
   mismatched `ensembl_release` metadata or zero transcript-ID overlap between
-  `peptide_transcripts` and `transcript_tpm`/`transcript_te` raises
-  `ValueError` instead of silently zeroing expression.
-- **Zero GPU runtime dependencies:** Topiary does not depend on PyTorch,
-  RiboNN, or ViennaRNA. Precomputed Ensembl transcript TE tables from
-  [orfdata](https://github.com/openvax/orfdata) (tracked in
-  `openvax/orfdata#282`) can be loaded via
-  `load_orfdata_translation_efficiency()` once installed, or supplied directly
-  as any DataFrame or mapping.
+  `peptide_transcripts` and `transcript_tpm`, `transcript_te`, or
+  `transcript_translation_rate` raises `ValueError` instead of silently zeroing
+  expression.
+- Zero GPU runtime dependencies: Topiary does not depend on PyTorch, RiboNN,
+  or ViennaRNA. Precomputed Ensembl transcript tables from
+  [ORFdata](https://github.com/openvax/orfdata) (`openvax/orfdata#282`) can be
+  loaded via `load_orfdata_translation_rate()` once installed, or supplied
+  directly as any DataFrame or mapping.
 
-See [ranking expressions](ranking.md#translated-flux-and-odds-space-scoring)
-for the matching `TranslatedFlux`, `TranslationEfficiency`, `LocusWeight`,
-`.odds()`, and `.inverse_rank()` DSL helpers.
+See [ranking expressions](ranking.md#protein-synthesis-odds-space-and-multi-rank-scoring)
+for `mhc_gene`, `where()`, `.odds()`, `.inv_rank()`, weighted `geomean()` and
+`mean()`, `inv_rank_geomean()`, and `inv_rank_mean()`.

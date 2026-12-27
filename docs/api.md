@@ -700,7 +700,12 @@ Every DSL expression is a `DSLNode`. The tree is composed of:
 |------|----------|
 | `Const(v)` | Constant scalar |
 | `Column(name)` | Per-group first-row of that column |
-| `IsIn(name, values, negate=False)` | Per-group boolean membership test against scalar values (no float cast); reachable via `Column.eq` / `Column.ne` / `Column.isin` |
+| `IsIn(target, values, negate=False)` | Per-group boolean membership test against scalar values (no float cast) over a column name or categorical `AlleleMetadata` node (`mhc_gene`, `mhc_species`, `mhc_class`); reachable via `.eq` / `.ne` / `.isin` |
+| `AlleleGene` / `mhc_gene`, `AlleleSpecies` / `mhc_species`, `AlleleClass` / `mhc_class` | `mhcgnomes`-backed allele gene, species prefix, and class accessors |
+| `WhereExpr(cond, true_expr, false_expr)` / `where(...)` | Vectorized conditional over scalar or `DSLNode` branches (`NaN` condition selects `false_expr`) |
+| `OddsExpr(inner, max_p=0.9999)` / `.odds()` | Uncompressed odds `p / (1 - p)` with `p = inner.clip(0.0, max_p)` |
+| `InvRankExpr(inner, floor=0.01)` / `.inv_rank()` / `inv_rank(...)` | Uncompressed inverse percentile rank `1 / (max(rank, 0) + floor)` |
+| `InvRankAgg` / `inv_rank_geomean(...)` / `inv_rank_mean(...)` | Multi-rank Soft-AND (`geomean`) and Soft-OR (`mean`) inverse-rank consensus with NaN-skipping weight renormalization |
 | `Field(kind, field, method=None, version=None, scope="")` | Per-group first-row of `{scope}{field}` for rows matching `kind` (and `method` / `version` if given) |
 | `Len(scope="")` | Peptide length |
 | `Count(chars, scope="")` | Amino-acid character count |
@@ -967,6 +972,8 @@ Mixing `|` and `&` follows standard precedence (`&` binds tighter than `|`); use
 | `melt_pvacseq_algorithms(result)` | Loaded pVACseq `all_epitopes` result | `TopiaryResult` with one row per (peptide, allele, algorithm) |
 | `parse_prediction_metric(model_name, metric_name)` | External predictor and metric labels | `PredictionMetric(method, kind, field, sequence)` or `None` when ambiguous |
 | `derive_mhc_class(allele_series)` | Allele Series (mhcgnomes-normalized or raw) | Series of `"I"` / `"II"` / `pd.NA` |
+| `derive_mhc_gene(allele_series)` / `allele_gene_name(value)` | Allele Series or scalar allele string | Parsed MHC gene name (`"A"`, `"C"`, `"K"`, `"88"`, `"DQA1/DQB1"`) or `pd.NA` / `None` |
+| `derive_mhc_species(allele_series)` / `allele_species_prefix(value)` | Allele Series or scalar allele string | Parsed MHC species prefix (`"HLA"`, `"H2"`, `"DLA"`, `"Mamu"`) or `pd.NA` / `None` |
 | `parse_allele(allele, species=None)` | One allele in any mhcgnomes spelling | The mhcgnomes `Allele`, class II `Pair` or `AlleleWithoutGene`; raises `AlleleError` for a missing value, a non-string, an unparseable string, a serotype, gene, haplotype or other non-allele, an allele group (`HLA-A*02`, as mhcgnomes' `is_allele_group` marks it), a G/P typing group, a null allele (`N`) or a pair without concrete alpha/beta alleles of the same species |
 | `canonical_allele_name(allele, species=None)` | One allele in any mhcgnomes spelling | Canonical name of `parse_allele(allele)`; raises `AlleleError` (a `ValueError`) on the same inputs |
 | `canonical_allele_names_or_raw(values, species=None)` | Iterable of allele values | List of canonical names; values that are not one allele are kept as given with one logged warning per distinct value; missing and non-string values pass through silently |

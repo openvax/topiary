@@ -145,6 +145,8 @@ class KindAccessor:
     def log1p(self): return self.value.log1p()
     def exp(self): return self.value.exp()
     def sqrt(self): return self.value.sqrt()
+    def odds(self, max_p=0.9999): return self.value.odds(max_p)
+    def inv_rank(self, floor=0.01): return self.value.inv_rank(floor)
 
     def __neg__(self): return -self.value
     def __abs__(self): return abs(self.value)

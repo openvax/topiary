@@ -1,4 +1,16 @@
-"""RNA expression loaders for Salmon, Kallisto, RSEM, StringTie GTF, Cufflinks, and TSV/CSV."""
+"""RNA expression loaders for Salmon, Kallisto, RSEM, StringTie GTF, Cufflinks, and TSV/CSV.
+
+Distinct mRNA quantification levels in Topiary's abundance vocabulary:
+
+- ``gene_tpm`` / ``tpm``: bulk gene-level mRNA abundance in linear TPM (see
+  :func:`load_gene_expression` and :func:`rollup_transcript_tpm_to_gene`).
+- ``transcript_tpm``: single-transcript mRNA abundance in linear TPM.
+- ``peptide_tpm``: peptide-level coding-transcript sum
+  ``sum_{t: p in ORF(t)} TPM(t)`` across expressed encoding coding isoforms and
+  paralogs (excluding retained-intron, NMD, and non-coding biotypes; see
+  :func:`topiary.compute_protein_synthesis`).
+- ``alt_tpm``: mutant allele-specific mRNA abundance in linear TPM.
+"""
 
 from .cufflinks import (
     filter_cufflinks_status,

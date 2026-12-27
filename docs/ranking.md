@@ -464,10 +464,10 @@ Everything below works in Python and in string form (`--filter-by`,
 `--sort-by`):
 
 - Arithmetic: `0.5 * affinity.score + 0.5 * presentation.score`
-- Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inverse_rank()`
-- Aggregations: `mean()`, `geomean()`, `minimum()`, `maximum()`, `median()`
-- Translation flux & locus weights: `translated_flux()`, `translation_efficiency()`, `locus_weight()`
-- `column(x)` in arithmetic, filters, and ranking
+- Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inv_rank()`, `.fillna()`
+- Aggregations and consensus: `mean()`, `geomean()` (both supporting `weights=[...]`), `inv_rank()`, `inv_rank_geomean()`, `inv_rank_mean()`, `minimum()`, `maximum()`, `median()`
+- Allele metadata and conditionals: `mhc_gene`, `mhc_species`, `mhc_class`, `where(cond, true_expr, false_expr)`
+- `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `predicted_te`, `protein_synthesis`, `alt_protein_synthesis`, `protein_abundance`) in arithmetic, filters, and ranking
 - Scope prefixes: `wt.affinity.score`, `wt.len`, `wt.count('C')`
 
 `--sort-direction` controls whether lower or higher values rank first. The
@@ -812,52 +812,97 @@ Best-allele DSL accessors such as `Affinity["netmhcpan"].best_value_allele` and
 `Presentation["netmhcpan"].best_score_allele` work across the combined grid;
 read allele-free processing quantities directly with `peptide_view(...)`.
 
-## Translated flux and odds-space scoring
+## Protein synthesis, odds-space, and multi-rank scoring
 
 Multiplying raw sigmoid presentation probabilities (`p` near `1.0`) by RNA
 abundance compresses differences among top binders: an elite `p = 0.995`
-binder has 100x higher odds than a `p = 0.65` binder, yet their raw
+binder has roughly 100x higher odds than a `p = 0.65` binder, yet their raw
 probabilities differ by less than 1.6x, allowing an abundant mediocre peptide
 to outrank a genuine binder.
 
-Topiary provides zero-fitting, batch-invariant (no cohort z-scoring) DSL nodes
-and builders that combine uncompressed presentation scores with
-[coding-transcript translated flux](expression.md#peptide-level-coding-transcript-tpm-and-translated-flux)
-and MHC locus surface-expression weights:
+Topiary provides species-general, zero-fitting, batch-invariant (no cohort
+z-scoring) DSL primitives for uncompressed probability and rank scoring,
+weighted multi-predictor consensus, and MHC locus weighting over the
+[standardized 4-quantity abundance vocabulary](expression.md#standardized-4-quantity-abundance-vocabulary-and-protein-synthesis):
 
 | Python API | String DSL | Formula / behavior |
 |---|---|---|
-| `expr.odds(0.9999)` / `OddsExpr` | `(expr).odds(0.9999)` | `p / (1 - min(p, max_prob))` for `p >= 0` |
-| `expr.inverse_rank(0.01)` / `InverseRankExpr` | `(expr).inverse_rank(0.01)` | `1 / (max(rank, 0) + eps)` |
-| `LocusWeight(0.35)` | `locus_weight(0.35)` | `0.35` for human `HLA-C` (classified via `mhcgnomes`), `1.0` for `HLA-A`/`HLA-B`/mouse/dog/allele-free |
-| `TranslationEfficiency()` | `translation_efficiency()` | Auto-resolves `translation_efficiency`, `ribonn_te`, `predicted_te`, or `te`, preserving `NaN` |
-| `TranslatedFlux(alpha=1.0)` | `translated_flux(1)` | Reads precomputed `translated_flux` when compatible; else `abundance * 2^(alpha * TE)` (neutral `0.0` for missing TE), or `2^(alpha * TE)` in DNA-only tables |
+| `mhc_gene` / `AlleleGene` | `mhc_gene == 'C'`, `mhc_gene.eq('C')` | Parsed MHC gene via [mhcgnomes](https://github.com/openvax/mhcgnomes) (`"A"`, `"B"`, `"C"`, `"K"`, `"D"`, `"L"`, `"88"`, `"DQA1/DQB1"`); `pd.NA` for missing or unparseable alleles |
+| `mhc_species` / `AlleleSpecies` | `mhc_species == 'HLA'` | Parsed MHC species prefix via mhcgnomes (`"HLA"`, `"H2"`, `"DLA"`, `"Mamu"`) |
+| `mhc_class` / `AlleleClass` | `mhc_class == 'I'` | Reads explicit `mhc_class` column when present, otherwise derives `"I"` / `"II"` from `allele` via `derive_mhc_class()` |
+| `where(cond, x, y)` | `where(mhc_gene == 'C', 0.35, 1.0)` | Vectorized conditional over scalar or `DSLNode` branches; missing/`NaN` conditions select `y` |
+| `expr.odds(0.9999)` | `(expr).odds(0.9999)` | `p / (1 - p)` with `p = expr.clip(0.0, max_p)` |
+| `expr.inv_rank(0.01)` / `inv_rank(expr, 0.01)` | `inv_rank(expr, 0.01)` | `1 / (max(rank, 0) + floor)` for percentile ranks on `0..100` |
+| `geomean(..., weights=[...])` / `mean(..., weights=[...])` | `geomean(e1, e2, weights=[0.4, 0.6])` | Row-wise NaN-skipping weighted geometric or arithmetic mean with per-row weight renormalization (non-positive values also skipped in `geomean`) |
+| `inv_rank_geomean(*ranks, floor=0.01, weights=None)` | `inv_rank_geomean(r1, r2, weights=[0.4, 0.6])` | Soft-AND consensus `geomean(1 / (r_i + floor)) == 1 / geomean(r_i + floor)` with per-row NaN-safe weight renormalization |
+| `inv_rank_mean(*ranks, floor=0.01, weights=None)` | `inv_rank_mean(r1, r2, weights=[0.4, 0.6])` | Soft-OR rescue `mean(1 / (r_i + floor))` with per-row NaN-safe weight renormalization |
 
-Bare `translated_flux` and `translation_efficiency` without parentheses continue
-to parse as plain `Column(...)` references.
+In Python, `mhc_gene`, `mhc_species`, and `mhc_class` follow the same
+categorical contract as `Column` (`.eq()`, `.ne()`, `.isin()` rather than
+overriding Python `==`, so nodes remain hashable). Passing a Python `bool` to
+`where()` raises a `TypeError` pointing to `.eq()`.
 
-Two composable expression builders wire these pieces together and serialize
-through `parse(repr(expr))` and `SelectionPolicy`:
+All four canonical abundance column families (`peptide_tpm`, `alt_tpm`,
+`translation_rate`, `predicted_te`, `protein_synthesis`,
+`alt_protein_synthesis`, `protein_abundance`) work as bare identifiers and
+`Column(...)` nodes in both Python and `parse()`:
 
 ```python
 from topiary import (
+    Affinity,
+    Column,
+    Presentation,
     SelectionPolicy,
-    inverse_rank_flux_expression,
-    odds_flux_expression,
+    inv_rank_geomean,
+    inv_rank_synthesis_expression,
+    mhc_gene,
+    odds_synthesis_expression,
+    where,
 )
 
-# RNA + TE odds-space score:
-# locus_weight(0.35) * Presentation["mhcflurry"].score.odds(0.9999) * log2(1 + translated_flux())
-rna_expr = odds_flux_expression()
+# Precomputed peptide-level nascent protein synthesis with Soft-AND consensus:
+expr = (
+    where(mhc_gene.eq("C"), 0.35, 1.0)
+    * inv_rank_geomean(
+        Presentation["mhcflurry"].rank,
+        Presentation["mhcprime"].rank,
+    )
+    * (1 + Column("protein_synthesis")).log2()
+)
 
-# Model-agnostic inverse-%rank score:
-# locus_weight(0.35) * Presentation.rank.inverse_rank(0.01) * log2(1 + translated_flux())
-inv_expr = inverse_rank_flux_expression()
+# Weighted EL + BA consensus with inline alt_tpm * translation_rate fallback:
+inline_expr = (
+    where(mhc_gene.eq("C"), 0.35, 1.0)
+    * inv_rank_geomean(
+        Presentation["mhcflurry"].rank,
+        Presentation["netmhcpan"].rank,
+        Affinity["mhcflurry"].rank,
+        Affinity["netmhcpan"].rank,
+        weights=[0.4, 0.4, 0.1, 0.1],
+    )
+    * (1 + Column("alt_tpm") * Column("translation_rate").fillna(1.0)).log2()
+)
 
-# DNA-only mode (strictly ignores RNA columns; missing TE -> neutral 1.0x):
-dna_expr = odds_flux_expression(dna_only=True, alpha=1.0)
+# DNA-only mode (uses translation_rate alone; missing 5' UTR stays neutral 1.0):
+dna_expr = (
+    where(mhc_gene.eq("C"), 0.35, 1.0)
+    * Presentation["mhcflurry"].rank.inv_rank()
+    * Column("translation_rate").fillna(1.0)
+)
 
-policy = SelectionPolicy("odds-flux-v1", repr(rna_expr))
+# Steady-state MS proteomics mode (distinct from turnover-free protein_synthesis):
+ms_expr = (
+    where(mhc_gene.eq("C"), 0.35, 1.0)
+    * Presentation["mhcflurry"].rank.inv_rank()
+    * (1 + Column("protein_abundance")).log2()
+)
+
+# Shorthand builders for standard odds and inverse-rank synthesis policies:
+odds_policy = SelectionPolicy("odds-synthesis-v1", repr(odds_synthesis_expression()))
+consensus_policy = SelectionPolicy(
+    "consensus-synthesis-v1",
+    repr(inv_rank_synthesis_expression(presentation_methods=("mhcflurry", "mhcprime"))),
+)
 ```
 
 ## WEIRDO foreignness

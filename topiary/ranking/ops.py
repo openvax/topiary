@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from numbers import Real
 import operator
 
 import numpy as np
@@ -12,6 +13,46 @@ from .base import DSLNode, _as_node, _fmt_num
 from .context import EvalContext
 from .fields import Field
 from .kinds import kind_value
+
+DEFAULT_ODDS_MAX_P = 0.9999
+DEFAULT_INV_RANK_FLOOR = 0.01
+
+
+def _validate_finite_float(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return num
+
+
+def _validate_weights(weights, n_exprs: int) -> "tuple[float, ...] | None":
+    if weights is None:
+        return None
+    if isinstance(weights, (str, bytes)):
+        raise ValueError(f"weights must be a sequence of numbers, got {type(weights).__name__}")
+    try:
+        items = list(weights)
+    except TypeError as exc:
+        raise ValueError(
+            f"weights must be a sequence of numbers, got {type(weights).__name__}"
+        ) from exc
+    if n_exprs == 0:
+        raise ValueError("weights requires at least one expression")
+    if len(items) != n_exprs:
+        raise ValueError(
+            f"weights length ({len(items)}) must match number of expressions ({n_exprs})"
+        )
+    parsed: list[float] = []
+    for raw in items:
+        w = _validate_finite_float("weight", raw)
+        if w < 0.0:
+            raise ValueError(f"weights must be non-negative, got {raw!r}")
+        parsed.append(w)
+    if not any(w > 0.0 for w in parsed):
+        raise ValueError("weights must contain at least one strictly positive value")
+    return tuple(parsed)
 
 
 # =============================================================================
@@ -365,6 +406,178 @@ class ClipExpr(DSLNode):
         )
 
 
+class OddsExpr(DSLNode):
+    """Uncompressed odds ``p / (1 - p)`` with ``p = expr.clip(0.0, max_p)`` (#861).
+
+    Prevents sigmoid saturation near ``1.0`` from compressing odds gaps when
+    multiplying presentation probability by abundance.
+    """
+
+    __slots__ = ("inner", "max_p")
+
+    def __init__(self, inner: DSLNode, max_p: float = DEFAULT_ODDS_MAX_P):
+        mp = _validate_finite_float("max_p", max_p)
+        if not (0.0 < mp < 1.0):
+            raise ValueError(f"max_p must be strictly between 0 and 1, got {max_p!r}")
+        self.inner = _as_node(inner)
+        self.max_p = mp
+
+    def child_nodes(self):
+        return [self.inner]
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        vals = self.inner.eval(ctx).astype(float)
+        clipped = vals.clip(lower=0.0, upper=self.max_p)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return clipped / (1.0 - clipped)
+
+    def __repr__(self):
+        return f"({self.inner!r}).odds({_fmt_num(self.max_p)})"
+
+    def to_ast_string(self):
+        return f"Odds({self.inner.to_ast_string()}, max_p={_fmt_num(self.max_p)})"
+
+
+class InvRankExpr(DSLNode):
+    """Uncompressed inverse percentile-rank ``1 / (max(rank, 0) + floor)`` (#861).
+
+    Assumes percentile ranks on ``0..100`` (default ``floor=0.01`` corresponds
+    to top 0.01%). Composes identically with ``geomean`` (Soft-AND) and
+    ``mean`` (Soft-OR).
+    """
+
+    __slots__ = ("inner", "floor")
+
+    def __init__(self, inner: DSLNode, floor: float = DEFAULT_INV_RANK_FLOOR):
+        fl = _validate_finite_float("floor", floor)
+        if fl <= 0.0:
+            raise ValueError(f"floor must be strictly positive, got {floor!r}")
+        self.inner = _as_node(inner)
+        self.floor = fl
+
+    def child_nodes(self):
+        return [self.inner]
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        vals = self.inner.eval(ctx).astype(float)
+        floored = vals.clip(lower=0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return 1.0 / (floored + self.floor)
+
+    def __repr__(self):
+        return f"({self.inner!r}).inv_rank({_fmt_num(self.floor)})"
+
+    def to_ast_string(self):
+        return f"InvRank({self.inner.to_ast_string()}, floor={_fmt_num(self.floor)})"
+
+
+def inv_rank(expr, floor: float = DEFAULT_INV_RANK_FLOOR) -> InvRankExpr:
+    """Standalone inverse percentile-rank transform ``1 / (max(r, 0) + floor)``.
+
+    Parameters
+    ----------
+    expr : DSLNode or KindAccessor or number
+        Percentile-rank expression (e.g. ``Presentation["mhcflurry"].rank``).
+    floor : float, default 0.01
+        Strictly positive stabilizing floor added to ``max(r, 0)``.
+
+    Returns
+    -------
+    InvRankExpr
+        Inverse-rank DSL node identical to ``expr.inv_rank(floor)``.
+    """
+    return InvRankExpr(expr, floor=floor)
+
+
+class WhereExpr(DSLNode):
+    """Vectorized conditional selection ``where(cond, true_expr, false_expr)`` (#860).
+
+    Selects ``true_expr`` where *cond* evaluates to ``True`` (or ``1``) and
+    ``false_expr`` where *cond* evaluates to ``False``, ``0``, or missing
+    (``NaN`` / ``pd.NA``, including under ``preserve_unknown=True``).
+    """
+
+    __slots__ = ("cond", "true_expr", "false_expr")
+
+    def __init__(self, cond, true_expr, false_expr):
+        if isinstance(cond, (bool, np.bool_)):
+            raise TypeError(
+                f"where() condition must be a DSL boolean expression, got bool {cond!r}. "
+                "DSLNode keeps Python equality; use .eq(), .ne(), or .isin() in Python "
+                "(e.g. mhc_gene.eq('C')) or string DSL 'where(mhc_gene == \"C\", ...)'."
+            )
+        self.cond = _as_node(cond)
+        self.true_expr = _as_node(true_expr)
+        self.false_expr = _as_node(false_expr)
+
+    def child_nodes(self):
+        return [self.cond, self.true_expr, self.false_expr]
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        if len(ctx.group_index) == 0:
+            return ctx.empty_series()
+        cond_vals = self.cond.eval(ctx).reindex(ctx.group_index)
+        if pd.api.types.is_bool_dtype(cond_vals.dtype):
+            mask = cond_vals.fillna(False).to_numpy(dtype=bool)
+        else:
+            try:
+                arr = cond_vals.to_numpy(dtype=float, na_value=np.nan)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"where() condition produced non-boolean values ({exc})."
+                ) from exc
+            finite = arr[~np.isnan(arr)]
+            bad = finite[(finite != 0.0) & (finite != 1.0)]
+            if len(bad) > 0:
+                raise ValueError(
+                    f"where() condition produced non-boolean value {bad[0]!r}; "
+                    "pass a boolean comparison or .eq()/.ne()/.isin() predicate."
+                )
+            mask = arr == 1.0
+
+        t_vals = self.true_expr.eval(ctx).reindex(ctx.group_index)
+        f_vals = self.false_expr.eval(ctx).reindex(ctx.group_index)
+        if pd.api.types.is_bool_dtype(t_vals.dtype) and pd.api.types.is_bool_dtype(f_vals.dtype):
+            t_bool = t_vals.fillna(False).to_numpy(dtype=bool)
+            f_bool = f_vals.fillna(False).to_numpy(dtype=bool)
+            return pd.Series(np.where(mask, t_bool, f_bool), index=ctx.group_index, dtype=bool)
+        t_arr = t_vals.to_numpy(dtype=float, na_value=np.nan)
+        f_arr = f_vals.to_numpy(dtype=float, na_value=np.nan)
+        return pd.Series(np.where(mask, t_arr, f_arr), index=ctx.group_index, dtype=float)
+
+    def __repr__(self):
+        return f"where({self.cond!r}, {self.true_expr!r}, {self.false_expr!r})"
+
+    def to_ast_string(self):
+        return (
+            f"Where({self.cond.to_ast_string()}, "
+            f"{self.true_expr.to_ast_string()}, "
+            f"{self.false_expr.to_ast_string()})"
+        )
+
+
+def where(cond, true_expr, false_expr) -> WhereExpr:
+    """Vectorized conditional ``where(cond, true_expr, false_expr)``.
+
+    Parameters
+    ----------
+    cond : DSLNode
+        Boolean-valued condition (e.g. ``mhc_gene.eq("C")`` or
+        ``Affinity.value <= 500``). Missing/``NaN`` condition entries select
+        *false_expr*.
+    true_expr : DSLNode or scalar
+        Value selected where *cond* is true.
+    false_expr : DSLNode or scalar
+        Value selected where *cond* is false or missing.
+
+    Returns
+    -------
+    WhereExpr
+        Conditional DSL node round-tripping through :func:`topiary.ranking.parse`.
+    """
+    return WhereExpr(cond, true_expr, false_expr)
+
+
 # =============================================================================
 # AggExpr — vectorized row-wise aggregation over multiple expressions
 # =============================================================================
@@ -378,15 +591,21 @@ class AggExpr(DSLNode):
     reduced along axis=1 with NaN-skipping semantics.
 
     Supported names: ``mean``, ``geomean``, ``minimum``, ``maximum``,
-    ``median``.  All reducers are vectorized via pandas / numpy;
-    ``geomean`` additionally treats non-positive values as missing.
+    ``median``.  ``mean`` and ``geomean`` accept optional non-negative
+    *weights* (at least one strictly positive); per row, weights are
+    renormalized over the valid (finite, and strictly positive for
+    ``geomean``) entries so missing predictors (e.g. 15-mer MHCPrime or
+    unsupported alleles) never drop rows or skew scale.
     """
 
-    __slots__ = ("exprs", "name")
+    __slots__ = ("exprs", "name", "weights")
 
-    def __init__(self, exprs, name):
+    def __init__(self, exprs, name, weights=None):
         self.exprs = list(exprs)
         self.name = name
+        if weights is not None and name not in ("mean", "geomean"):
+            raise ValueError(f"weights is only supported for mean and geomean, not {name!r}")
+        self.weights = _validate_weights(weights, len(self.exprs))
 
     def child_nodes(self):
         return list(self.exprs)
@@ -396,9 +615,22 @@ class AggExpr(DSLNode):
             return ctx.empty_series()
         columns = {str(i): e.eval(ctx) for i, e in enumerate(self.exprs)}
         df_vals = pd.DataFrame(columns, index=ctx.group_index)
+        arr = df_vals.to_numpy(dtype=float, na_value=np.nan)
 
         if self.name == "mean":
-            return df_vals.mean(axis=1, skipna=True)
+            if self.weights is None:
+                valid = np.isfinite(arr)
+                counts = valid.sum(axis=1)
+                total = np.where(valid, arr, 0.0).sum(axis=1)
+                out = np.where(counts > 0, total / np.where(counts > 0, counts, 1), np.nan)
+                return pd.Series(out, index=df_vals.index, dtype=float)
+            w = np.asarray(self.weights, dtype=float)
+            valid = np.isfinite(arr) & (w[None, :] > 0.0)
+            w_sum = np.where(valid, w[None, :], 0.0).sum(axis=1)
+            weighted = np.where(valid, w[None, :] * np.where(valid, arr, 0.0), 0.0).sum(axis=1)
+            out = np.where(w_sum > 0.0, weighted / np.where(w_sum > 0.0, w_sum, 1.0), np.nan)
+            return pd.Series(out, index=df_vals.index, dtype=float)
+
         if self.name == "minimum":
             return df_vals.min(axis=1, skipna=True)
         if self.name == "maximum":
@@ -406,32 +638,56 @@ class AggExpr(DSLNode):
         if self.name == "median":
             return df_vals.median(axis=1, skipna=True)
         if self.name == "geomean":
-            arr = df_vals.to_numpy(dtype=float)
-            # Treat non-positive values as missing so log() is well-defined.
-            positive = np.where(arr > 0, arr, np.nan)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                log_mean = np.nanmean(np.log(positive), axis=1)
-            return pd.Series(np.exp(log_mean), index=df_vals.index)
+            if self.weights is None:
+                valid = np.isfinite(arr) & (arr > 0.0)
+                counts = valid.sum(axis=1)
+                safe_log = np.log(np.where(valid, arr, 1.0))
+                log_sum = np.where(valid, safe_log, 0.0).sum(axis=1)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    out = np.where(
+                        counts > 0,
+                        np.exp(log_sum / np.where(counts > 0, counts, 1)),
+                        np.nan,
+                    )
+                return pd.Series(out, index=df_vals.index, dtype=float)
+            w = np.asarray(self.weights, dtype=float)
+            valid = np.isfinite(arr) & (arr > 0.0) & (w[None, :] > 0.0)
+            w_sum = np.where(valid, w[None, :], 0.0).sum(axis=1)
+            safe_log = np.log(np.where(valid, arr, 1.0))
+            log_weighted = np.where(valid, w[None, :] * safe_log, 0.0).sum(axis=1)
+            with np.errstate(over="ignore", invalid="ignore"):
+                out = np.where(
+                    w_sum > 0.0,
+                    np.exp(log_weighted / np.where(w_sum > 0.0, w_sum, 1.0)),
+                    np.nan,
+                )
+            return pd.Series(out, index=df_vals.index, dtype=float)
 
         raise ValueError(f"Unknown aggregator {self.name!r}")
 
     def __repr__(self):
         args = ", ".join(repr(e) for e in self.exprs)
+        if self.weights is not None:
+            w_str = ", ".join(_fmt_num(w) for w in self.weights)
+            return f"{self.name}({args}, weights=[{w_str}])"
         return f"{self.name}({args})"
 
     def to_ast_string(self):
         args = ", ".join(e.to_ast_string() for e in self.exprs)
+        if self.weights is not None:
+            w_str = ", ".join(_fmt_num(w) for w in self.weights)
+            return f"Agg({self.name!r}, {args}, weights=[{w_str}])"
         return f"Agg({self.name!r}, {args})"
 
 
-def mean(*exprs):
-    """Arithmetic mean of expressions. NaN values are skipped."""
-    return AggExpr([_as_node(e) for e in exprs], "mean")
+def mean(*exprs, weights=None):
+    """Arithmetic mean of expressions with NaN-skipping weight renormalization."""
+    return AggExpr([_as_node(e) for e in exprs], "mean", weights=weights)
 
 
-def geomean(*exprs):
-    """Geometric mean. NaN and non-positive values are skipped."""
-    return AggExpr([_as_node(e) for e in exprs], "geomean")
+def geomean(*exprs, weights=None):
+    """Geometric mean with NaN/non-positive skipping and weight renormalization."""
+    return AggExpr([_as_node(e) for e in exprs], "geomean", weights=weights)
 
 
 def minimum(*exprs):
@@ -447,6 +703,109 @@ def maximum(*exprs):
 def median(*exprs):
     """Median of expressions. NaN values are skipped."""
     return AggExpr([_as_node(e) for e in exprs], "median")
+
+
+class InvRankAgg(DSLNode):
+    """Multi-rank inverse-percentile-rank consensus (``inv_rank_geomean`` / ``inv_rank_mean``).
+
+    Evaluates ``AggExpr([InvRankExpr(r, floor) for r in ranks], reducer, weights=weights)``
+    so Soft-AND (``geomean(1 / (r_i + floor)) == 1 / geomean(r_i + floor)``) and
+    Soft-OR (``mean(1 / (r_i + floor))``) share one exact vectorized NaN-safe
+    weighted reducer while serializing concisely in ``SelectionPolicy`` strings.
+    """
+
+    __slots__ = ("exprs", "reducer", "floor", "weights")
+
+    def __init__(
+        self,
+        exprs,
+        reducer: str,
+        *,
+        floor: float = DEFAULT_INV_RANK_FLOOR,
+        weights=None,
+    ):
+        if reducer not in ("geomean", "mean"):
+            raise ValueError(f"reducer must be 'geomean' or 'mean', got {reducer!r}")
+        nodes = [_as_node(e) for e in exprs]
+        if not nodes:
+            raise ValueError(f"inv_rank_{reducer}() requires at least one rank expression")
+        fl = _validate_finite_float("floor", floor)
+        if fl <= 0.0:
+            raise ValueError(f"floor must be strictly positive, got {floor!r}")
+        self.exprs = nodes
+        self.reducer = reducer
+        self.floor = fl
+        self.weights = _validate_weights(weights, len(nodes))
+
+    def child_nodes(self):
+        return list(self.exprs)
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        inv_nodes = [InvRankExpr(e, floor=self.floor) for e in self.exprs]
+        return AggExpr(inv_nodes, self.reducer, weights=self.weights).eval(ctx)
+
+    def __repr__(self):
+        parts = [repr(e) for e in self.exprs]
+        if not math.isclose(self.floor, DEFAULT_INV_RANK_FLOOR, rel_tol=0.0, abs_tol=1e-12):
+            parts.append(f"floor={_fmt_num(self.floor)}")
+        if self.weights is not None:
+            w_str = ", ".join(_fmt_num(w) for w in self.weights)
+            parts.append(f"weights=[{w_str}]")
+        return f"inv_rank_{self.reducer}({', '.join(parts)})"
+
+    def to_ast_string(self):
+        name = "InvRankGeomean" if self.reducer == "geomean" else "InvRankMean"
+        parts = [e.to_ast_string() for e in self.exprs]
+        parts.append(f"floor={_fmt_num(self.floor)}")
+        if self.weights is not None:
+            w_str = ", ".join(_fmt_num(w) for w in self.weights)
+            parts.append(f"weights=[{w_str}]")
+        return f"{name}({', '.join(parts)})"
+
+
+def inv_rank_geomean(*ranks, floor: float = DEFAULT_INV_RANK_FLOOR, weights=None) -> InvRankAgg:
+    """Soft-AND multi-rank consensus ``geomean(1 / (max(r_i, 0) + floor))``.
+
+    Algebraically identical to ``1 / geomean(max(r_i, 0) + floor)`` with
+    per-row NaN-skipping weight renormalization.
+
+    Parameters
+    ----------
+    *ranks : DSLNode or KindAccessor
+        One or more percentile-rank expressions on ``0..100``.
+    floor : float, default 0.01
+        Strictly positive stabilizing floor.
+    weights : sequence of float, optional
+        Optional non-negative per-expression weights (renormalized per row over
+        non-missing models).
+
+    Returns
+    -------
+    InvRankAgg
+        Consensus DSL node.
+    """
+    return InvRankAgg(ranks, "geomean", floor=floor, weights=weights)
+
+
+def inv_rank_mean(*ranks, floor: float = DEFAULT_INV_RANK_FLOOR, weights=None) -> InvRankAgg:
+    """Soft-OR multi-rank rescue ``mean(1 / (max(r_i, 0) + floor))``.
+
+    Parameters
+    ----------
+    *ranks : DSLNode or KindAccessor
+        One or more percentile-rank expressions on ``0..100``.
+    floor : float, default 0.01
+        Strictly positive stabilizing floor.
+    weights : sequence of float, optional
+        Optional non-negative per-expression weights (renormalized per row over
+        non-missing models).
+
+    Returns
+    -------
+    InvRankAgg
+        Rescue consensus DSL node.
+    """
+    return InvRankAgg(ranks, "mean", floor=floor, weights=weights)
 
 # =============================================================================
 # Comparison — returns a boolean Series
@@ -699,6 +1058,8 @@ def _as_bool_series(s: pd.Series) -> pd.Series:
     """
     if s.dtype == bool:
         return s
+    if pd.api.types.is_bool_dtype(s.dtype):
+        return s.fillna(False).astype(bool)
     if s.dtype.kind == "f":
         arr = s.to_numpy()
         return pd.Series((arr != 0) & ~np.isnan(arr), index=s.index)
