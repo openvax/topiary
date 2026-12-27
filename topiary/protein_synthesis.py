@@ -1,21 +1,28 @@
-"""Peptide-level coding-transcript summed TPM and translation-efficiency flux (#855).
+"""Standardized 4-quantity peptide abundance & nascent protein synthesis helpers (#862).
 
-Provides lightweight, zero-GPU helpers for combining transcript-level RNA
-abundance with transcript-level predicted translation efficiency (for example
-from ``orfdata`` precomputed RiboNN/Orthrus tables or user-supplied TE tables)
-into peptide-level abundance features without adding PyTorch, RiboNN, or
-ViennaRNA runtime dependencies to Topiary:
+Implements lightweight, zero-GPU helpers aligned with the cross-repo OpenVax /
+PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``tsamerge``,
+``topiary``, ``vaxrank``, ``oncoref``, ``tsarun``):
 
-- ``coding_tx_tpm_sum``: ``sum_{t: p in ORF(t)} TPM(t)`` over expressed coding
-  transcripts (excluding retained-intron, NMD, and non-coding biotypes, and
-  summing across expressed encoding isoforms and paralogs).
-- ``translated_flux``: ``sum_{t: p in ORF(t)} TPM(t) * 2^(alpha * TE_eff(t))``
-  where missing/NaN ``TE(t)`` (such as unannotated canine 5' UTRs or novel
-  transcripts) is treated neutrally as ``0.0`` (multiplier ``1.0``) in RNA+TE
-  mode so missing 5' UTRs never drop candidates, while preserving explicit
-  ``NaN`` in ``translation_efficiency`` and DNA-only mode.
-- Ensembl release provenance checks so transcript-ID churn across releases
-  fails loudly rather than silently zeroing abundance.
+1. ``tpm`` / ``peptide_tpm`` / ``alt_tpm`` — mRNA abundance in linear TPM
+   (``peptide_tpm = sum_{t: p in ORF(t)} TPM(t)`` over encoding coding
+   transcripts, excluding retained-intron, NMD, and non-coding biotypes, with
+   Ensembl release provenance checks).
+2. ``translation_rate`` — linear proteins translated per mRNA (turnover-free),
+   derived from log2 ``predicted_te`` via ``2^(alpha * TE)`` or supplied
+   directly from paired Ribo-seq ``RPF / RNA`` or precomputed ``orfdata``
+   tables. Preserves explicit ``NaN`` when missing (e.g. unannotated canine
+   5' UTRs ``< 15 nt``); expressions opt into neutrality explicitly via
+   ``Column("translation_rate").fillna(1.0)``.
+3. ``protein_synthesis`` (and ``alt_protein_synthesis`` for mutant alleles) —
+   nascent protein production per unit time driving steady-state HLA-I supply
+   (turnover-free): ``sum_{t: p in ORF(t)} TPM(t) * translation_rate(t)``.
+   Remains ``NaN`` in DNA-only mode (``transcript_tpm is None``) so
+   dimensionless ``translation_rate`` is never conflated with mRNA-scaled
+   nascent synthesis.
+4. ``protein_abundance`` — reserved strictly for steady-state MS proteomics
+   mass / copies per cell (``protein_synthesis * protein_half_life``,
+   including turnover), where missing ``NaN`` is never conflated with ``0.0``.
 """
 
 from __future__ import annotations
@@ -29,32 +36,31 @@ import numpy as np
 import pandas as pd
 from pyensembl import normalize_ensembl_id, normalize_species_name
 
-CODING_TX_TPM_SUM_COLUMN = "coding_tx_tpm_sum"
-TRANSLATED_FLUX_COLUMN = "translated_flux"
-TRANSLATION_EFFICIENCY_COLUMN = "translation_efficiency"
+from .ranking.ops import DEFAULT_INV_RANK_FLOOR, DEFAULT_ODDS_MAX_P
+
+PEPTIDE_TPM_COLUMN = "peptide_tpm"
+TRANSLATION_RATE_COLUMN = "translation_rate"
+PREDICTED_TE_COLUMN = "predicted_te"
+PROTEIN_SYNTHESIS_COLUMN = "protein_synthesis"
+ALT_PROTEIN_SYNTHESIS_COLUMN = "alt_protein_synthesis"
+PROTEIN_ABUNDANCE_COLUMN = "protein_abundance"
+
+#: All canonical abundance columns across the 4-quantity vocabulary.
+ABUNDANCE_VOCABULARY_COLUMNS: tuple[str, ...] = (
+    "tpm",
+    "gene_tpm",
+    "transcript_tpm",
+    PEPTIDE_TPM_COLUMN,
+    "alt_tpm",
+    TRANSLATION_RATE_COLUMN,
+    PREDICTED_TE_COLUMN,
+    PROTEIN_SYNTHESIS_COLUMN,
+    ALT_PROTEIN_SYNTHESIS_COLUMN,
+    PROTEIN_ABUNDANCE_COLUMN,
+)
 
 DEFAULT_TE_ALPHA = 1.0
-DEFAULT_ODDS_MAX_PROB = 0.9999
-DEFAULT_RANK_EPS = 0.01
 DEFAULT_HLA_C_WEIGHT = 0.35
-
-#: Canonical column resolution order when auto-selecting abundance in TranslatedFlux.
-ABUNDANCE_COLUMN_PRIORITY: tuple[str, ...] = (
-    CODING_TX_TPM_SUM_COLUMN,
-    "alt_tpm",
-    "transcript_expression",
-    "transcript_tpm",
-    "gene_expression",
-    "gene_tpm",
-)
-
-#: Canonical column resolution order when auto-selecting translation efficiency.
-TE_COLUMN_PRIORITY: tuple[str, ...] = (
-    TRANSLATION_EFFICIENCY_COLUMN,
-    "ribonn_te",
-    "predicted_te",
-    "te",
-)
 
 #: Transcript biotypes excluded when ``exclude_noncoding=True``.
 NONCODING_TRANSCRIPT_BIOTYPES: frozenset[str] = frozenset({
@@ -98,13 +104,18 @@ _TRANSCRIPT_ID_CANDIDATES = (
 )
 _TPM_COLUMN_CANDIDATES = ("tpm", "TPM", "fl_tpm", "FL_TPM", "transcript_tpm", "value")
 _TE_COLUMN_CANDIDATES = (
+    "predicted_te",
     "translation_efficiency",
     "mean_predicted_te",
     "ribonn_mean_te",
     "ribonn_te",
-    "predicted_te",
     "te",
     "TE",
+)
+_TRANSLATION_RATE_COLUMN_CANDIDATES = (
+    "translation_rate",
+    "ribo_seq_rate",
+    "rpf_per_rna",
 )
 _BIOTYPE_COLUMN_CANDIDATES = ("transcript_biotype", "biotype", "tx_biotype")
 
@@ -136,12 +147,12 @@ def normalize_transcript_id(transcript_id: Any) -> str:
     return text
 
 
-def _validate_alpha(alpha: float) -> float:
-    if isinstance(alpha, bool) or not isinstance(alpha, Real):
-        raise ValueError(f"alpha must be a finite number, got {alpha!r}")
-    val = float(alpha)
+def _validate_finite_number(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    val = float(value)
     if not math.isfinite(val):
-        raise ValueError(f"alpha must be a finite number, got {alpha!r}")
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
     return val
 
 
@@ -167,7 +178,13 @@ def _extract_ensembl_release(obj: Any, *, label: str) -> int | None:
     return next(iter(found)) if found else None
 
 
-def _pick_column(df: pd.DataFrame, explicit: str | None, candidates: tuple[str, ...], *, label: str) -> str:
+def _pick_column(
+    df: pd.DataFrame,
+    explicit: str | None,
+    candidates: tuple[str, ...],
+    *,
+    label: str,
+) -> str:
     if explicit is not None:
         if explicit not in df.columns:
             raise ValueError(
@@ -203,7 +220,10 @@ def _coerce_transcript_scalar_map(
     if isinstance(source, Mapping):
         items = source.items()
     elif isinstance(source, pd.DataFrame):
-        id_col = _pick_column(source, explicit_id_col, _TRANSCRIPT_ID_CANDIDATES, label=f"{label} transcript_id")
+        id_col = _pick_column(
+            source, explicit_id_col, _TRANSCRIPT_ID_CANDIDATES,
+            label=f"{label} transcript_id",
+        )
         val_col = _pick_column(source, explicit_val_col, value_candidates, label=label)
         items = zip(source[id_col].tolist(), source[val_col].tolist())
     else:
@@ -356,12 +376,13 @@ def _normalize_peptide_transcript_rows(
     return peptide_order, by_peptide, release
 
 
-def compute_peptide_translated_flux(
+def compute_protein_synthesis(
     peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
     transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
     transcript_te: Mapping[str, Any] | pd.DataFrame | None = None,
     *,
-    alpha: float = DEFAULT_TE_ALPHA,
+    transcript_translation_rate: Mapping[str, Any] | pd.DataFrame | None = None,
+    alpha: float | None = None,
     ensembl_release: int | None = None,
     require_release_match: bool = True,
     exclude_noncoding: bool = True,
@@ -369,27 +390,32 @@ def compute_peptide_translated_flux(
     transcript_id_column: str | None = None,
     tpm_column: str | None = None,
     te_column: str | None = None,
+    translation_rate_column: str | None = None,
     biotype_column: str | None = None,
 ) -> pd.DataFrame:
-    """Compute per-peptide coding-transcript summed TPM and TE-scaled translated flux.
+    """Compute per-peptide ``peptide_tpm``, ``translation_rate``, and ``protein_synthesis``.
 
-    Sums abundance across all encoding coding transcripts (isoforms and
-    paralogs) for each peptide::
+    Sums mRNA abundance and nascent protein synthesis across all encoding
+    coding transcripts (isoforms and paralogs) for each peptide::
 
-        coding_tx_tpm_sum(p) = sum_{t: p in ORF(t)} TPM(t)
-        translated_flux(p)   = sum_{t: p in ORF(t)} TPM(t) * 2^(alpha * TE_eff(t))
+        peptide_tpm(p)       = sum_{t: p in ORF(t)} TPM(t)
+        translation_rate(t)  = 2^(alpha * TE(t))          (or supplied linear rate)
+        protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)
 
-    In RNA+TE mode (``transcript_tpm is not None``), a missing or ``NaN``
-    transcript ``TE(t)`` (such as an unannotated canine 5' UTR or novel
-    transcript) is treated neutrally as ``0.0`` (multiplier ``1.0``) so missing
-    5' UTR annotations never drop expressed candidates.
+    Missingness and biophysical-unit rules:
 
-    In DNA-only mode (``transcript_tpm is None``), ``coding_tx_tpm_sum`` stays
-    ``NaN`` (never fabricated as zero), ``translation_efficiency`` is the mean
-    finite ``TE(t)`` across encoding coding transcripts (remaining ``NaN`` when
-    all encoding transcripts lack TE), and ``translated_flux`` is
-    ``2^(alpha * translation_efficiency)`` (remaining ``NaN`` when TE is
-    missing).
+    - **RNA mode** (``transcript_tpm is not None``): a transcript lacking a
+      finite ``translation_rate`` / ``TE`` (such as an unannotated canine
+      5' UTR ``< 15 nt`` or novel isoform) contributes neutral ``rate_eff(t) =
+      1.0`` inside ``protein_synthesis`` so expressed candidates are never
+      dropped, while ``translation_rate`` and ``predicted_te`` stay explicitly
+      ``NaN`` when no encoding transcript has a finite estimate.
+    - **DNA-only mode** (``transcript_tpm is None``): ``peptide_tpm`` and
+      ``protein_synthesis`` both stay ``NaN`` (never fabricated as zero or
+      conflated with dimensionless ``translation_rate``). ``translation_rate``
+      (and ``predicted_te`` when log2 TE is supplied) carry the per-peptide
+      TE-only summary, preserving explicit ``NaN`` for unannotated 5' UTRs so
+      expressions apply ``Column("translation_rate").fillna(1.0)`` explicitly.
 
     Parameters
     ----------
@@ -402,11 +428,16 @@ def compute_peptide_translated_flux(
         PacBio Kinnex/Pigeon, or a dict). ``None`` selects DNA-only mode.
     transcript_te : mapping or pandas.DataFrame, optional
         Transcript-level log2 translation efficiency ``TE = log2(RPF / mRNA)``
-        (for example from ``orfdata`` precomputed RiboNN tables or custom
-        predictors). ``None`` leaves TE neutral (``translated_flux ==
-        coding_tx_tpm_sum`` in RNA mode, or ``NaN`` in DNA-only mode).
-    alpha : float, default 1.0
-        Exponent scaling factor in ``2^(alpha * TE)``.
+        (for example from ``orfdata`` precomputed RiboNN/Orthrus tables).
+        Mutually exclusive with *transcript_translation_rate*.
+    transcript_translation_rate : mapping or pandas.DataFrame, optional
+        Transcript-level linear ``translation_rate`` (non-negative proteins
+        translated per mRNA, e.g. paired Ribo-seq ``RPF / RNA`` or precomputed
+        linear ``orfdata`` column). Mutually exclusive with *transcript_te*.
+    alpha : float, optional
+        Exponent scaling factor in ``2^(alpha * TE)`` (defaults to ``1.0``
+        when using *transcript_te*). Cannot be passed alongside
+        *transcript_translation_rate*.
     ensembl_release : int, optional
         Expected Ensembl release for all transcript-keyed inputs. Any stated
         release mismatch raises ``ValueError`` when ``require_release_match=True``.
@@ -425,19 +456,31 @@ def compute_peptide_translated_flux(
     tpm_column : str, optional
         Explicit TPM column name override in *transcript_tpm*.
     te_column : str, optional
-        Explicit TE column name override in *transcript_te*.
+        Explicit log2 TE column name override in *transcript_te*.
+    translation_rate_column : str, optional
+        Explicit linear rate column name override in *transcript_translation_rate*.
     biotype_column : str, optional
         Explicit biotype column name override in *peptide_transcripts*.
 
     Returns
     -------
     pandas.DataFrame
-        One row per peptide with columns ``peptide``, ``coding_tx_tpm_sum``,
-        ``translated_flux``, ``translation_efficiency``,
+        One row per peptide with columns ``peptide``, ``peptide_tpm``,
+        ``translation_rate``, ``predicted_te``, ``protein_synthesis``,
         ``n_encoding_coding_transcripts``, ``n_expressed_coding_transcripts``,
-        ``n_te_matched_transcripts``, and ``n_te_missing_transcripts``.
+        ``n_translation_rate_matched_transcripts``, and
+        ``n_translation_rate_missing_transcripts``.
     """
-    alpha_val = _validate_alpha(alpha)
+    if transcript_te is not None and transcript_translation_rate is not None:
+        raise ValueError(
+            "Pass either transcript_te (log2) or transcript_translation_rate (linear), not both."
+        )
+    if transcript_translation_rate is not None and alpha is not None:
+        raise ValueError(
+            "alpha applies only to log2 transcript_te (2^(alpha * TE)), not already-linear "
+            "transcript_translation_rate."
+        )
+    alpha_val = DEFAULT_TE_ALPHA if alpha is None else _validate_finite_number("alpha", alpha)
     if ensembl_release is not None and (isinstance(ensembl_release, bool) or not isinstance(ensembl_release, int)):
         raise ValueError(f"ensembl_release must be an integer or None, got {ensembl_release!r}")
 
@@ -463,6 +506,9 @@ def compute_peptide_translated_flux(
 
     te_map: dict[str, float | None] | None = None
     te_release: int | None = None
+    rate_map: dict[str, float | None] | None = None
+    rate_release: int | None = None
+
     if transcript_te is not None:
         te_map, te_release = _coerce_transcript_scalar_map(
             transcript_te,
@@ -472,6 +518,19 @@ def compute_peptide_translated_flux(
             explicit_val_col=te_column,
             nonnegative=False,
         )
+        rate_map = {
+            tid: (None if val is None else 2.0 ** (alpha_val * val))
+            for tid, val in te_map.items()
+        }
+    elif transcript_translation_rate is not None:
+        rate_map, rate_release = _coerce_transcript_scalar_map(
+            transcript_translation_rate,
+            label="transcript_translation_rate",
+            value_candidates=_TRANSLATION_RATE_COLUMN_CANDIDATES,
+            explicit_id_col=transcript_id_column,
+            explicit_val_col=translation_rate_column,
+            nonnegative=True,
+        )
 
     stated_releases = {
         label: rel
@@ -480,6 +539,7 @@ def compute_peptide_translated_flux(
             ("peptide_transcripts", pt_release),
             ("transcript_tpm", tpm_release),
             ("transcript_te", te_release),
+            ("transcript_translation_rate", rate_release),
         )
         if rel is not None
     }
@@ -503,26 +563,43 @@ def compute_peptide_translated_flux(
                 "Zero transcript ID overlap between peptide_transcripts and transcript_te; "
                 "check Ensembl release / transcript ID format (pass require_release_match=False to override)."
             )
+        if (
+            transcript_translation_rate is not None
+            and rate_map is not None
+            and len(rate_map) > 0
+            and not (all_coding_tids & set(rate_map))
+        ):
+            raise ValueError(
+                "Zero transcript ID overlap between peptide_transcripts and transcript_translation_rate; "
+                "check Ensembl release / transcript ID format (pass require_release_match=False to override)."
+            )
 
     rows: list[dict[str, Any]] = []
     for pep in peptide_order:
         tids = by_peptide[pep]
         n_coding = len(tids)
 
-        te_matched = 0
-        te_missing = 0
+        rate_matched = 0
+        rate_missing = 0
+        finite_rates: list[float] = []
         finite_tes: list[float] = []
         for tid in tids:
-            te_val = None if te_map is None else te_map.get(tid)
-            if te_val is None:
-                te_missing += 1
+            r_val = None if rate_map is None else rate_map.get(tid)
+            if r_val is None:
+                rate_missing += 1
             else:
-                te_matched += 1
-                finite_tes.append(te_val)
+                rate_matched += 1
+                finite_rates.append(r_val)
+            if te_map is not None:
+                t_val = te_map.get(tid)
+                if t_val is not None:
+                    finite_tes.append(t_val)
 
         if tpm_map is not None:
             tpm_sum = 0.0
-            flux_sum = 0.0
+            synthesis_sum = 0.0
+            weighted_rate_num = 0.0
+            weighted_rate_den = 0.0
             weighted_te_num = 0.0
             weighted_te_den = 0.0
             n_expressed = 0
@@ -532,71 +609,101 @@ def compute_peptide_translated_flux(
                 if tpm > 0.0:
                     n_expressed += 1
                 tpm_sum += tpm
-                te_val = None if te_map is None else te_map.get(tid)
-                # Missing/NaN TE is treated neutrally as 0.0 (2^0 == 1.0) in RNA+TE mode.
-                te_eff = 0.0 if te_val is None else te_val
-                flux_sum += tpm * (2.0 ** (alpha_val * te_eff))
-                if te_val is not None and tpm > 0.0:
-                    weighted_te_num += tpm * te_val
-                    weighted_te_den += tpm
-            if weighted_te_den > 0.0:
+                r_val = None if rate_map is None else rate_map.get(tid)
+                # Missing/NaN translation_rate acts neutrally (1.0x) inside RNA synthesis summing.
+                rate_eff = 1.0 if r_val is None else r_val
+                synthesis_sum += tpm * rate_eff
+                if r_val is not None and tpm > 0.0:
+                    weighted_rate_num += tpm * r_val
+                    weighted_rate_den += tpm
+                if te_map is not None:
+                    t_val = te_map.get(tid)
+                    if t_val is not None and tpm > 0.0:
+                        weighted_te_num += tpm * t_val
+                        weighted_te_den += tpm
+
+            if weighted_rate_den > 0.0:
+                eff_rate = weighted_rate_num / weighted_rate_den
+            elif finite_rates:
+                eff_rate = sum(finite_rates) / len(finite_rates)
+            else:
+                eff_rate = float("nan")
+
+            if te_map is None:
+                eff_te = float("nan")
+            elif weighted_te_den > 0.0:
                 eff_te = weighted_te_num / weighted_te_den
             elif finite_tes:
                 eff_te = sum(finite_tes) / len(finite_tes)
             else:
                 eff_te = float("nan")
+
             rows.append({
                 peptide_column: pep,
-                CODING_TX_TPM_SUM_COLUMN: tpm_sum,
-                TRANSLATED_FLUX_COLUMN: flux_sum,
-                TRANSLATION_EFFICIENCY_COLUMN: eff_te,
+                PEPTIDE_TPM_COLUMN: tpm_sum,
+                TRANSLATION_RATE_COLUMN: eff_rate,
+                PREDICTED_TE_COLUMN: eff_te,
+                PROTEIN_SYNTHESIS_COLUMN: synthesis_sum,
                 "n_encoding_coding_transcripts": n_coding,
                 "n_expressed_coding_transcripts": n_expressed,
-                "n_te_matched_transcripts": te_matched,
-                "n_te_missing_transcripts": te_missing,
+                "n_translation_rate_matched_transcripts": rate_matched,
+                "n_translation_rate_missing_transcripts": rate_missing,
             })
         else:
-            if finite_tes:
-                mean_te = sum(finite_tes) / len(finite_tes)
-                dna_flux = 2.0 ** (alpha_val * mean_te)
+            # DNA-only mode: peptide_tpm and protein_synthesis stay NaN (no RNA measured).
+            if te_map is not None:
+                if finite_tes:
+                    mean_te = sum(finite_tes) / len(finite_tes)
+                    dna_rate = 2.0 ** (alpha_val * mean_te)
+                else:
+                    mean_te = float("nan")
+                    dna_rate = float("nan")
             else:
                 mean_te = float("nan")
-                dna_flux = float("nan")
+                dna_rate = (
+                    sum(finite_rates) / len(finite_rates)
+                    if finite_rates
+                    else float("nan")
+                )
             rows.append({
                 peptide_column: pep,
-                CODING_TX_TPM_SUM_COLUMN: float("nan"),
-                TRANSLATED_FLUX_COLUMN: dna_flux,
-                TRANSLATION_EFFICIENCY_COLUMN: mean_te,
+                PEPTIDE_TPM_COLUMN: float("nan"),
+                TRANSLATION_RATE_COLUMN: dna_rate,
+                PREDICTED_TE_COLUMN: mean_te,
+                PROTEIN_SYNTHESIS_COLUMN: float("nan"),
                 "n_encoding_coding_transcripts": n_coding,
                 "n_expressed_coding_transcripts": 0,
-                "n_te_matched_transcripts": te_matched,
-                "n_te_missing_transcripts": te_missing,
+                "n_translation_rate_matched_transcripts": rate_matched,
+                "n_translation_rate_missing_transcripts": rate_missing,
             })
 
     cols = [
         peptide_column,
-        CODING_TX_TPM_SUM_COLUMN,
-        TRANSLATED_FLUX_COLUMN,
-        TRANSLATION_EFFICIENCY_COLUMN,
+        PEPTIDE_TPM_COLUMN,
+        TRANSLATION_RATE_COLUMN,
+        PREDICTED_TE_COLUMN,
+        PROTEIN_SYNTHESIS_COLUMN,
         "n_encoding_coding_transcripts",
         "n_expressed_coding_transcripts",
-        "n_te_matched_transcripts",
-        "n_te_missing_transcripts",
+        "n_translation_rate_matched_transcripts",
+        "n_translation_rate_missing_transcripts",
     ]
     result = pd.DataFrame(rows, columns=cols)
-    result.attrs["topiary_translated_flux_alpha"] = alpha_val
+    if transcript_te is not None:
+        result.attrs["topiary_te_alpha"] = alpha_val
     if resolved_release is not None:
         result.attrs["ensembl_release"] = resolved_release
     return result
 
 
-def attach_translated_flux(
+def attach_protein_synthesis(
     predictions: pd.DataFrame | Any,
     peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
     transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
     transcript_te: Mapping[str, Any] | pd.DataFrame | None = None,
     *,
-    alpha: float = DEFAULT_TE_ALPHA,
+    transcript_translation_rate: Mapping[str, Any] | pd.DataFrame | None = None,
+    alpha: float | None = None,
     ensembl_release: int | None = None,
     require_release_match: bool = True,
     exclude_noncoding: bool = True,
@@ -604,10 +711,11 @@ def attach_translated_flux(
     transcript_id_column: str | None = None,
     tpm_column: str | None = None,
     te_column: str | None = None,
+    translation_rate_column: str | None = None,
     biotype_column: str | None = None,
     include_counts: bool = False,
 ):
-    """Attach peptide-level coding-transcript summed TPM and translated flux to a prediction table.
+    """Attach ``peptide_tpm``, ``translation_rate``, ``predicted_te``, and ``protein_synthesis``.
 
     Accepts either a :class:`pandas.DataFrame` or a :class:`~topiary.TopiaryResult`
     and returns the same container type without mutating the input in place.
@@ -625,10 +733,11 @@ def attach_translated_flux(
             f"peptide_column {peptide_column!r} not found in predictions DataFrame."
         )
 
-    flux_df = compute_peptide_translated_flux(
+    synth_df = compute_protein_synthesis(
         peptide_transcripts,
         transcript_tpm=transcript_tpm,
         transcript_te=transcript_te,
+        transcript_translation_rate=transcript_translation_rate,
         alpha=alpha,
         ensembl_release=ensembl_release,
         require_release_match=require_release_match,
@@ -637,47 +746,51 @@ def attach_translated_flux(
         transcript_id_column=transcript_id_column,
         tpm_column=tpm_column,
         te_column=te_column,
+        translation_rate_column=translation_rate_column,
         biotype_column=biotype_column,
     )
     attach_cols = [
-        CODING_TX_TPM_SUM_COLUMN,
-        TRANSLATED_FLUX_COLUMN,
-        TRANSLATION_EFFICIENCY_COLUMN,
+        PEPTIDE_TPM_COLUMN,
+        TRANSLATION_RATE_COLUMN,
+        PREDICTED_TE_COLUMN,
+        PROTEIN_SYNTHESIS_COLUMN,
     ]
     if include_counts:
         attach_cols.extend([
             "n_encoding_coding_transcripts",
             "n_expressed_coding_transcripts",
-            "n_te_matched_transcripts",
-            "n_te_missing_transcripts",
+            "n_translation_rate_matched_transcripts",
+            "n_translation_rate_missing_transcripts",
         ])
 
-    indexed_flux = flux_df.set_index(peptide_column)
+    indexed_synth = synth_df.set_index(peptide_column)
     out = df.copy()
     pep_series = out[peptide_column]
     for col in attach_cols:
-        out[col] = pep_series.map(indexed_flux[col])
+        out[col] = pep_series.map(indexed_synth[col])
     out.attrs = dict(df.attrs)
-    out.attrs["topiary_translated_flux_alpha"] = float(alpha)
-    if "ensembl_release" in flux_df.attrs:
-        out.attrs["ensembl_release"] = flux_df.attrs["ensembl_release"]
+    if "topiary_te_alpha" in synth_df.attrs:
+        out.attrs["topiary_te_alpha"] = synth_df.attrs["topiary_te_alpha"]
+    if "ensembl_release" in synth_df.attrs:
+        out.attrs["ensembl_release"] = synth_df.attrs["ensembl_release"]
 
     if isinstance(predictions, TopiaryResult):
         return TopiaryResult(out, predictions.metadata)
     return out
 
 
-def load_orfdata_translation_efficiency(
+def load_orfdata_translation_rate(
     species: str = "human",
     *,
     ensembl_release: int | None = None,
     cell_type: str | None = None,
+    alpha: float = DEFAULT_TE_ALPHA,
 ) -> pd.DataFrame:
-    """Load precomputed transcript-level translation efficiency from ``orfdata`` when available.
+    """Load precomputed transcript-level ``translation_rate`` from ``orfdata`` when available.
 
     Keeps Topiary free of PyTorch/RiboNN/ViennaRNA runtime dependencies by
-    delegating precomputed Ensembl transcript TE tables to ``orfdata``
-    (tracked in ``openvax/orfdata#282``).
+    delegating precomputed Ensembl transcript TE / translation-rate tables to
+    ``orfdata`` (tracked in ``openvax/orfdata#282``).
 
     Parameters
     ----------
@@ -687,32 +800,40 @@ def load_orfdata_translation_efficiency(
     ensembl_release : int, optional
         Optional Ensembl release to request / verify against the loaded table.
     cell_type : str, optional
-        Optional cell-type or cancer-lineage TE column when provided by ``orfdata``.
+        Optional cell-type or cancer-lineage column when provided by ``orfdata``.
+    alpha : float, default 1.0
+        Scaling exponent used when deriving linear ``translation_rate =
+        2^(alpha * predicted_te)`` from an ``orfdata`` log2 TE table that does
+        not already carry ``translation_rate``.
 
     Returns
     -------
     pandas.DataFrame
-        Transcript-level TE table with ``transcript_id`` and
-        ``translation_efficiency`` columns (preserving explicit ``NaN`` for
-        unannotated 5' UTRs) and ``attrs["ensembl_release"]`` when reported.
+        Transcript-level table with ``transcript_id`` and ``translation_rate``
+        (plus ``predicted_te`` when supplied), preserving explicit ``NaN`` for
+        unannotated 5' UTRs and ``attrs["ensembl_release"]`` when reported.
 
     Raises
     ------
     NotImplementedError
         If the installed ``orfdata`` release does not yet expose
-        ``load_translation_efficiency`` (pending ``openvax/orfdata#282``).
+        ``load_translation_rate`` or ``load_translation_efficiency`` (pending
+        ``openvax/orfdata#282``).
     """
     import orfdata
 
+    alpha_val = _validate_finite_number("alpha", alpha)
     norm_species = normalize_species_name(species)
-    loader = getattr(orfdata, "load_translation_efficiency", None)
+    loader = getattr(orfdata, "load_translation_rate", None) or getattr(
+        orfdata, "load_translation_efficiency", None
+    )
     if loader is None:
         raise NotImplementedError(
             f"Installed orfdata {getattr(orfdata, '__version__', 'unknown')} does not yet "
-            "expose load_translation_efficiency() (tracked in openvax/orfdata#282). "
-            "Supply a transcript TE DataFrame or mapping directly to "
-            "compute_peptide_translated_flux() / attach_translated_flux() or pass a "
-            "'translation_efficiency' / 'te' column on your prediction table."
+            "expose load_translation_rate() / load_translation_efficiency() (tracked in "
+            "openvax/orfdata#282). Supply a transcript_te or transcript_translation_rate "
+            "DataFrame or mapping directly to compute_protein_synthesis() / "
+            "attach_protein_synthesis()."
         )
     kwargs: dict[str, Any] = {"species": norm_species}
     if ensembl_release is not None:
@@ -722,124 +843,189 @@ def load_orfdata_translation_efficiency(
     table = loader(**kwargs)
     if not isinstance(table, pd.DataFrame):
         raise TypeError(
-            f"orfdata.load_translation_efficiency returned {type(table).__name__}, expected DataFrame."
+            f"orfdata translation loader returned {type(table).__name__}, expected DataFrame."
         )
-    id_col = _pick_column(table, None, _TRANSCRIPT_ID_CANDIDATES, label="orfdata TE transcript_id")
-    te_col = _pick_column(table, cell_type, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+    id_col = _pick_column(table, None, _TRANSCRIPT_ID_CANDIDATES, label="orfdata transcript_id")
     out = table.copy()
     if id_col != "transcript_id":
         out["transcript_id"] = out[id_col]
-    if te_col != TRANSLATION_EFFICIENCY_COLUMN:
-        out[TRANSLATION_EFFICIENCY_COLUMN] = out[te_col]
     out["transcript_id"] = out["transcript_id"].map(normalize_transcript_id)
+
+    has_linear = cell_type is None and any(
+        c in out.columns for c in _TRANSLATION_RATE_COLUMN_CANDIDATES
+    )
+    if has_linear:
+        rate_col = _pick_column(
+            out, None, _TRANSLATION_RATE_COLUMN_CANDIDATES, label="orfdata translation_rate"
+        )
+        if rate_col != TRANSLATION_RATE_COLUMN:
+            out[TRANSLATION_RATE_COLUMN] = out[rate_col]
+    else:
+        te_col = _pick_column(out, cell_type, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+        out[PREDICTED_TE_COLUMN] = pd.to_numeric(out[te_col], errors="coerce")
+        out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * out[PREDICTED_TE_COLUMN])
+
     if ensembl_release is not None:
-        stated = _extract_ensembl_release(out, label="orfdata TE")
+        stated = _extract_ensembl_release(out, label="orfdata translation table")
         if stated is not None and stated != ensembl_release:
             raise ValueError(
-                f"orfdata TE table Ensembl release {stated} does not match requested release {ensembl_release}."
+                f"orfdata translation table Ensembl release {stated} does not match "
+                f"requested release {ensembl_release}."
             )
     return out
 
 
-def _dna_only_te_multiplier(te, alpha: float | None):
-    """Build ``2 ** (alpha * te.fillna(0.0))`` ignoring any RNA abundance columns."""
-    from .ranking.base import Column, Const, _as_node
-    from .ranking.translation import TranslationEfficiency
+def hla_c_locus_weight(c_weight: float = DEFAULT_HLA_C_WEIGHT):
+    """Build the canonical MHC locus weight ``where(mhc_gene.eq("C"), c_weight, 1.0)``.
 
-    eff_alpha = DEFAULT_TE_ALPHA if alpha is None else _validate_alpha(alpha)
-    if te is None:
-        te_node = TranslationEfficiency()
-    elif isinstance(te, str):
-        te_node = Column(te)
-    else:
-        te_node = _as_node(te)
-    te_neutral = te_node.fillna(0.0)
-    if math.isclose(eff_alpha, 1.0, rel_tol=0.0, abs_tol=1e-12):
-        return Const(2.0) ** te_neutral
-    return Const(2.0) ** (Const(eff_alpha) * te_neutral)
+    Parameters
+    ----------
+    c_weight : float, default 0.35
+        Multiplicative weight applied to gene ``"C"`` (HLA-C) rows; all other
+        loci and missing/unparseable alleles receive ``1.0``.
+
+    Returns
+    -------
+    WhereExpr
+        Standard conditional DSL expression round-tripping through
+        :func:`topiary.ranking.parse`.
+    """
+    from .ranking.base import mhc_gene
+    from .ranking.ops import where
+
+    w = _validate_finite_number("c_weight", c_weight)
+    if w < 0.0:
+        raise ValueError(f"c_weight must be non-negative, got {c_weight!r}")
+    return where(mhc_gene.eq("C"), w, 1.0)
 
 
-def odds_flux_expression(
+def odds_synthesis_expression(
     *,
     presentation_method: str | None = "mhcflurry",
     locus_c_weight: float = DEFAULT_HLA_C_WEIGHT,
-    max_prob: float = DEFAULT_ODDS_MAX_PROB,
-    alpha: float | None = None,
-    abundance=None,
-    te=None,
+    max_p: float = DEFAULT_ODDS_MAX_P,
+    abundance_column: str | None = None,
     dna_only: bool = False,
 ):
-    """Build the uncompressed odds-space presentation × translated-flux DSL expression (#855).
+    """Build the uncompressed odds-space presentation × nascent-synthesis DSL expression.
 
-    Multiplies in uncompressed odds space rather than raw sigmoid probability::
+    RNA mode (default)::
 
-        locus_weight(c_weight) * Presentation[method].score.odds(max_prob) * log2(1 + translated_flux)
+        where(mhc_gene.eq("C"), c_weight, 1.0) * Presentation[method].score.odds(max_p) * (1 + Column(abundance_column)).log2()
 
-    In ``dna_only=True`` mode (no patient RNA-seq), strictly ignores RNA
-    abundance columns and scales uncompressed odds by the TE multiplier
-    ``2^(alpha * translation_efficiency().fillna(0.0))`` (neutral ``1.0`` where
-    TE is missing or absent, such as unannotated canine 5' UTRs). Zero-fitting,
-    batch-invariant (no cohort z-scoring), strictly non-negative, and
-    serializable through ``parse(repr(expr))``.
+    DNA-only mode (``dna_only=True``)::
+
+        where(mhc_gene.eq("C"), c_weight, 1.0) * Presentation[method].score.odds(max_p) * Column("translation_rate").fillna(1.0)
+
+    Parameters
+    ----------
+    presentation_method : str or None, default "mhcflurry"
+        Presentation predictor name, or ``None`` for unqualified ``Presentation.score``.
+    locus_c_weight : float, default 0.35
+        Multiplicative weight for gene ``"C"`` (HLA-C) rows.
+    max_p : float, default 0.9999
+        Upper probability clip in ``.odds(max_p)``.
+    abundance_column : str, optional
+        Abundance column to log2(1 + x)-scale in RNA mode (defaults to
+        ``"protein_synthesis"``; may also be ``"alt_protein_synthesis"``,
+        ``"peptide_tpm"``, ``"alt_tpm"``, or ``"protein_abundance"``).
+        Cannot be combined with ``dna_only=True``.
+    dna_only : bool, default False
+        When ``True``, multiply by ``Column("translation_rate").fillna(1.0)``
+        instead of an RNA/synthesis abundance column.
+
+    Returns
+    -------
+    DSLNode
+        Standard composable DSL expression serializable via ``parse(repr(expr))``.
     """
     from .ranking.accessors import Presentation
-    from .ranking.translation import LocusWeight, TranslatedFlux
+    from .ranking.base import Column
 
+    if dna_only and abundance_column is not None:
+        raise ValueError("abundance_column cannot be specified when dna_only=True")
     pres = Presentation[presentation_method].score if presentation_method else Presentation.score
-    odds = pres.odds(max_prob)
-    locus = LocusWeight(c_weight=locus_c_weight)
+    odds = pres.odds(max_p)
+    locus = hla_c_locus_weight(locus_c_weight)
     if dna_only:
-        if abundance is not None:
-            raise ValueError("abundance cannot be specified when dna_only=True")
-        return locus * odds * _dna_only_te_multiplier(te, alpha)
-    flux = TranslatedFlux(
-        abundance=abundance,
-        te=te,
-        alpha=alpha,
-        neutral_missing_te=True,
-    )
-    return locus * odds * (1.0 + flux).log2()
+        return locus * odds * Column(TRANSLATION_RATE_COLUMN).fillna(1.0)
+    col = PROTEIN_SYNTHESIS_COLUMN if abundance_column is None else abundance_column
+    return locus * odds * (1.0 + Column(col)).log2()
 
 
-def inverse_rank_flux_expression(
+def inv_rank_synthesis_expression(
     *,
-    presentation_method: str | None = None,
+    presentation_methods: str | Iterable[str] | None = None,
     locus_c_weight: float = DEFAULT_HLA_C_WEIGHT,
-    rank_eps: float = DEFAULT_RANK_EPS,
-    alpha: float | None = None,
-    abundance=None,
-    te=None,
+    floor: float = DEFAULT_INV_RANK_FLOOR,
+    weights: Iterable[float] | None = None,
+    consensus: str = "geomean",
+    abundance_column: str | None = None,
     dna_only: bool = False,
 ):
-    """Build the uncompressed inverse-%rank × translated-flux DSL expression (#855).
+    """Build the inverse-%rank (single-model or consensus) × nascent-synthesis DSL expression.
 
-    Evaluates::
+    Parameters
+    ----------
+    presentation_methods : str, iterable of str, or None, optional
+        Single method name (e.g. ``"mhcflurry"``), multiple method names for
+        multi-model consensus (e.g. ``("mhcflurry", "mhcprime")``), or ``None``
+        for unqualified ``Presentation.rank``.
+    locus_c_weight : float, default 0.35
+        Multiplicative weight for gene ``"C"`` (HLA-C) rows.
+    floor : float, default 0.01
+        Stabilizing floor in ``1 / (max(rank, 0) + floor)``.
+    weights : iterable of float, optional
+        Optional per-method weights when *presentation_methods* lists multiple
+        methods (NaN-skipping per-row weight renormalization).
+    consensus : {'geomean', 'mean'}, default 'geomean'
+        Multi-method consensus mode: ``'geomean'`` (Soft-AND via
+        :func:`~topiary.ranking.inv_rank_geomean`) or ``'mean'`` (Soft-OR via
+        :func:`~topiary.ranking.inv_rank_mean`).
+    abundance_column : str, optional
+        Abundance column to ``log2(1 + x)``-scale in RNA mode (defaults to
+        ``"protein_synthesis"``). Cannot be combined with ``dna_only=True``.
+    dna_only : bool, default False
+        When ``True``, multiply by ``Column("translation_rate").fillna(1.0)``
+        instead of an RNA/synthesis abundance column.
 
-        locus_weight(c_weight) * Presentation[method].rank.inverse_rank(rank_eps) * log2(1 + translated_flux)
-
-    In ``dna_only=True`` mode, strictly ignores RNA abundance columns and uses
-    ``2^(alpha * translation_efficiency().fillna(0.0))``. Zero-fitting,
-    batch-invariant, strictly non-negative, and serializable through
-    ``parse(repr(expr))``.
+    Returns
+    -------
+    DSLNode
+        Standard composable DSL expression serializable via ``parse(repr(expr))``.
     """
     from .ranking.accessors import Presentation
-    from .ranking.translation import LocusWeight, TranslatedFlux
+    from .ranking.base import Column
+    from .ranking.ops import inv_rank_geomean, inv_rank_mean
 
-    rank_node = (
-        Presentation[presentation_method].rank
-        if presentation_method
-        else Presentation.rank
-    )
-    inv_rank = rank_node.inverse_rank(rank_eps)
-    locus = LocusWeight(c_weight=locus_c_weight)
+    if dna_only and abundance_column is not None:
+        raise ValueError("abundance_column cannot be specified when dna_only=True")
+    if consensus not in ("geomean", "mean"):
+        raise ValueError(f"consensus must be 'geomean' or 'mean', got {consensus!r}")
+
+    if presentation_methods is None:
+        if weights is not None:
+            raise ValueError("weights requires multiple presentation_methods")
+        rank_score = Presentation.rank.inv_rank(floor)
+    elif isinstance(presentation_methods, str):
+        if weights is not None:
+            raise ValueError("weights requires multiple presentation_methods")
+        rank_score = Presentation[presentation_methods].rank.inv_rank(floor)
+    else:
+        methods = list(presentation_methods)
+        if not methods:
+            raise ValueError("presentation_methods cannot be empty")
+        if len(methods) == 1:
+            if weights is not None:
+                raise ValueError("weights requires multiple presentation_methods")
+            rank_score = Presentation[methods[0]].rank.inv_rank(floor)
+        else:
+            rank_nodes = [Presentation[m].rank for m in methods]
+            fn = inv_rank_geomean if consensus == "geomean" else inv_rank_mean
+            rank_score = fn(*rank_nodes, floor=floor, weights=weights)
+
+    locus = hla_c_locus_weight(locus_c_weight)
     if dna_only:
-        if abundance is not None:
-            raise ValueError("abundance cannot be specified when dna_only=True")
-        return locus * inv_rank * _dna_only_te_multiplier(te, alpha)
-    flux = TranslatedFlux(
-        abundance=abundance,
-        te=te,
-        alpha=alpha,
-        neutral_missing_te=True,
-    )
-    return locus * inv_rank * (1.0 + flux).log2()
+        return locus * rank_score * Column(TRANSLATION_RATE_COLUMN).fillna(1.0)
+    col = PROTEIN_SYNTHESIS_COLUMN if abundance_column is None else abundance_column
+    return locus * rank_score * (1.0 + Column(col)).log2()

@@ -255,15 +255,15 @@ class DSLNode:
         from .ops import UnaryOp
         return UnaryOp(self, math.sqrt)
 
-    def odds(self, max_prob=0.9999):
-        """Uncompressed odds ``p / (1 - min(p, max_prob))`` for probabilities."""
-        from .translation import OddsExpr
-        return OddsExpr(self, max_prob)
+    def odds(self, max_p=0.9999):
+        """Uncompressed odds ``p / (1 - p)`` with ``p = expr.clip(0.0, max_p)``."""
+        from .ops import OddsExpr
+        return OddsExpr(self, max_p)
 
-    def inverse_rank(self, eps=0.01):
-        """Uncompressed inverse percentile rank ``1 / (max(rank, 0) + eps)``."""
-        from .translation import InverseRankExpr
-        return InverseRankExpr(self, eps)
+    def inv_rank(self, floor=0.01):
+        """Uncompressed inverse percentile rank ``1 / (max(rank, 0) + floor)``."""
+        from .ops import InvRankExpr
+        return InvRankExpr(self, floor)
 
     def zscore(self, by=None):
         """Standardize finite values, optionally within a best allele or column."""
@@ -325,7 +325,7 @@ class Const(DSLNode):
 
     def __repr__(self):
         v = self.val
-        if v == int(v):
+        if math.isfinite(v) and v == int(v):
             return str(int(v))
         return repr(v)
 
@@ -337,7 +337,7 @@ def _fmt_num(v):
     """Format a number for repr: 500.0 → '500', 0.5 → '0.5'."""
     if v is None:
         return "None"
-    if isinstance(v, float) and v == int(v):
+    if isinstance(v, float) and math.isfinite(v) and v == int(v):
         return str(int(v))
     return repr(v)
 
@@ -479,19 +479,25 @@ class IsIn(DSLNode):
     """Categorical membership test against scalar values.
 
     Unlike :class:`Comparison`, which routes through :class:`Column`'s
-    numeric-cast eval path, ``IsIn`` reads the column's raw Series and
-    uses pandas ``.isin()`` directly — so it works for string columns
-    (``mhc_class``, ``source``, ``gene``, ...), boolean columns, or any
-    mix of dtypes.
+    numeric-cast eval path, ``IsIn`` reads the raw Series directly — either
+    from a named DataFrame column (``str``) or from a categorical
+    :class:`DSLNode` such as :data:`mhc_gene`, :data:`mhc_species`, or
+    :data:`mhc_class` — and applies pandas ``.isin()`` so string, boolean,
+    or mixed dtypes work cleanly.
 
-    Construct directly or via :meth:`Column.eq` / :meth:`Column.ne` /
-    :meth:`Column.isin`.  Negation through ``~`` or the ``negate=True``
-    constructor kwarg.
+    Construct directly or via ``.eq()`` / ``.ne()`` / ``.isin()`` on
+    :class:`Column` or :class:`AlleleMetadata`.  Negation through ``~`` or
+    the ``negate=True`` constructor kwarg.
     """
 
-    __slots__ = ("col_name", "values", "negate")
+    __slots__ = ("target", "values", "negate")
 
-    def __init__(self, col_name: str, values, negate: bool = False):
+    def __init__(self, target: "str | DSLNode", values, negate: bool = False):
+        if not isinstance(target, (str, DSLNode)):
+            raise TypeError(
+                f"IsIn target must be a column name or DSLNode, got "
+                f"{type(target).__name__}"
+            )
         if isinstance(values, (str, int, float, bool, type(None))):
             # Scalar — wrap so .isin gets a singleton.  float covers NaN
             # too (NaN is a float in Python's type system).
@@ -504,12 +510,17 @@ class IsIn(DSLNode):
                     f"IsIn values must be a scalar or iterable, got "
                     f"{type(values).__name__}"
                 ) from exc
-        self.col_name = col_name
+        self.target = target
         self.values = values
         self.negate = negate
 
+    @property
+    def col_name(self) -> "str | None":
+        """Referenced column name when targeting a DataFrame column, else None."""
+        return self.target if isinstance(self.target, str) else None
+
     def child_nodes(self):
-        return []
+        return [] if isinstance(self.target, str) else [self.target]
 
     def eval(self, ctx: EvalContext) -> pd.Series:
         df = ctx.df
@@ -518,12 +529,15 @@ class IsIn(DSLNode):
             # ctx.group_index regardless of whether the context happens
             # to carry a stale non-empty index.
             return ctx.empty_series().astype("boolean")
-        if self.col_name not in df.columns:
-            raise _missing_column_error(self.col_name, df.columns)
-        vals = df.groupby(
-            ctx.group_keys, sort=False, dropna=False
-        )[self.col_name].first()
-        vals = vals.reindex(ctx.group_index)
+        if isinstance(self.target, str):
+            if self.target not in df.columns:
+                raise _missing_column_error(self.target, df.columns)
+            vals = df.groupby(
+                ctx.group_keys, sort=False, dropna=False
+            )[self.target].first()
+            vals = vals.reindex(ctx.group_index)
+        else:
+            vals = self.target.eval(ctx).reindex(ctx.group_index)
         mask = vals.isin(self.values)
         if self.negate:
             mask = ~mask
@@ -532,7 +546,7 @@ class IsIn(DSLNode):
         return mask
 
     def __invert__(self):
-        return IsIn(self.col_name, self.values, negate=not self.negate)
+        return IsIn(self.target, self.values, negate=not self.negate)
 
     def __repr__(self):
         # Single-value: render as .eq(v) / .ne(v).  Multi-value: render
@@ -541,15 +555,154 @@ class IsIn(DSLNode):
         # categorical grammar accepts literals, not Python function calls.
         scalar_types = (np.bool_, np.integer, np.floating, np.str_)
         values = [value.item() if isinstance(value, scalar_types) else value for value in self.values]
+        target_repr = (
+            repr(Column(self.target))
+            if isinstance(self.target, str)
+            else repr(self.target)
+        )
         if len(values) == 1:
             method = "ne" if self.negate else "eq"
-            return f"{Column(self.col_name)!r}.{method}({values[0]!r})"
+            return f"{target_repr}.{method}({values[0]!r})"
         prefix = "~" if self.negate else ""
-        return f"{prefix}{Column(self.col_name)!r}.isin({values!r})"
+        return f"{prefix}{target_repr}.isin({values!r})"
 
     def to_ast_string(self):
         name = "NotIn" if self.negate else "In"
-        return f"{name}({self.col_name!r}, {list(self.values)!r})"
+        target_ast = (
+            repr(self.target)
+            if isinstance(self.target, str)
+            else self.target.to_ast_string()
+        )
+        return f"{name}({target_ast}, {list(self.values)!r})"
+
+
+class AlleleMetadata(DSLNode):
+    """Base class for ``mhcgnomes``-backed MHC allele metadata DSL accessors.
+
+    Evaluates to a categorical string Series indexed by ``ctx.group_index``
+    (with ``pd.NA`` for missing, unparseable, or allele-free rows). Follows
+    the same categorical contract as :class:`Column`: use ``.eq()``, ``.ne()``,
+    and ``.isin()`` in Python (preserving ``DSLNode`` hashability) and either
+    those methods or ``==`` / ``!=`` in :func:`topiary.ranking.parse`.
+    """
+
+    __slots__ = ()
+    _dsl_name: str = ""
+    _ast_name: str = ""
+
+    def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
+        raise NotImplementedError
+
+    def _eval_from_alleles(self, ctx: EvalContext) -> pd.Series:
+        if len(ctx.group_index) == 0:
+            return pd.Series([], index=ctx.group_index, dtype=object)
+        if "allele" in ctx.group_keys:
+            raw_alleles = pd.Series(
+                ctx.group_index.get_level_values("allele"),
+                index=ctx.group_index,
+                dtype=object,
+            )
+            return self._derive_from_alleles(raw_alleles)
+        if "allele" not in ctx.df.columns:
+            return pd.Series(pd.NA, index=ctx.group_index, dtype=object)
+        derived = self._derive_from_alleles(ctx.df["allele"])
+        codes = ctx.row_group_codes()
+        grouped = derived.groupby(codes, sort=False)
+        nunique = grouped.nunique(dropna=True)
+        if (nunique > 1).any():
+            raise ValueError(
+                f"Conflicting {self._dsl_name} values within a single group; "
+                "include 'allele' in group_keys to keep alleles separate."
+            )
+        first = grouped.first()
+        return first.reindex(range(len(ctx.group_index))).set_axis(
+            ctx.group_index
+        )
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        return self._eval_from_alleles(ctx)
+
+    def eq(self, value) -> IsIn:
+        """Categorical equality: ``mhc_gene.eq("C")``."""
+        return IsIn(self, [value])
+
+    def ne(self, value) -> IsIn:
+        """Categorical inequality: ``mhc_gene.ne("C")``."""
+        return IsIn(self, [value], negate=True)
+
+    def isin(self, values) -> IsIn:
+        """Categorical membership: ``mhc_gene.isin(["A", "B"])``."""
+        return IsIn(self, values)
+
+    def __repr__(self):
+        return self._dsl_name
+
+    def to_ast_string(self):
+        return f"{self._ast_name}()"
+
+
+class AlleleGene(AlleleMetadata):
+    """``mhcgnomes``-parsed MHC gene / locus name (e.g. ``"A"``, ``"C"``, ``"K"``, ``"88"``)."""
+
+    __slots__ = ()
+    _dsl_name = "mhc_gene"
+    _ast_name = "AlleleGene"
+
+    def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
+        from ..alleles import derive_mhc_gene
+
+        return derive_mhc_gene(alleles)
+
+
+class AlleleSpecies(AlleleMetadata):
+    """``mhcgnomes``-parsed MHC species prefix (e.g. ``"HLA"``, ``"H2"``, ``"DLA"``, ``"Mamu"``)."""
+
+    __slots__ = ()
+    _dsl_name = "mhc_species"
+    _ast_name = "AlleleSpecies"
+
+    def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
+        from ..alleles import derive_mhc_species
+
+        return derive_mhc_species(alleles)
+
+
+class AlleleClass(AlleleMetadata):
+    """MHC class accessor (``"I"`` / ``"II"``), column-first with ``mhcgnomes`` fallback.
+
+    Reads an explicit ``mhc_class`` column when present (matching existing
+    pVACseq and annotated tables) and derives via :func:`topiary.derive_mhc_class`
+    from ``allele`` when no ``mhc_class`` column is present.
+    """
+
+    __slots__ = ()
+    _dsl_name = "mhc_class"
+    _ast_name = "AlleleClass"
+
+    def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
+        from ..alleles import derive_mhc_class
+
+        return derive_mhc_class(alleles)
+
+    def eval(self, ctx: EvalContext) -> pd.Series:
+        if len(ctx.group_index) == 0:
+            return pd.Series([], index=ctx.group_index, dtype=object)
+        if "mhc_class" in ctx.df.columns:
+            vals = ctx.df.groupby(
+                ctx.group_keys, sort=False, dropna=False
+            )["mhc_class"].first()
+            return vals.reindex(ctx.group_index)
+        return self._eval_from_alleles(ctx)
+
+
+#: ``mhcgnomes``-backed MHC gene accessor (e.g. ``where(mhc_gene.eq("C"), 0.35, 1.0)``).
+mhc_gene = AlleleGene()
+
+#: ``mhcgnomes``-backed MHC species prefix accessor (e.g. ``mhc_species.eq("HLA")``).
+mhc_species = AlleleSpecies()
+
+#: MHC class accessor (``"I"`` / ``"II"``), column-first with ``mhcgnomes`` fallback.
+mhc_class = AlleleClass()
 
 class Len(DSLNode):
     """Peptide length, read from a precomputed ``peptide_length`` column."""

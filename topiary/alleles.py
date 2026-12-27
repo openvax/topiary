@@ -757,6 +757,97 @@ def non_human_alleles(alleles):
     return alleles_incompatible_with_species(alleles, "Homo sapiens")
 
 
+@functools.lru_cache(maxsize=4096)
+def _parse_allele_metadata(text: str) -> tuple[str | None, str | None, str | None]:
+    """Parse ``(gene_name, species_prefix, mhc_class)`` once per distinct allele string.
+
+    Uses ``mhcgnomes.parse(..., infer_class2_pairing=False, raise_on_error=False)``
+    so two-field, four-field, non-human (``H2``, ``DLA``, ``Mamu``, ``BoLA``,
+    ``SLA``), class II pairs, and unparseable strings never raise.
+    """
+    try:
+        parsed = mhcgnomes.parse(
+            text,
+            infer_class2_pairing=False,
+            raise_on_error=False,
+        )
+    except Exception:  # noqa: BLE001 — mhcgnomes raises many types
+        return (None, None, None)
+    if parsed is None:
+        return (None, None, None)
+
+    raw_gene = getattr(parsed, "gene_name", None)
+    gene_name = raw_gene if isinstance(raw_gene, str) and raw_gene.strip() else None
+
+    species = getattr(parsed, "species", None)
+    raw_prefix = getattr(species, "prefix", None) if species is not None else None
+    species_prefix = raw_prefix if isinstance(raw_prefix, str) and raw_prefix.strip() else None
+
+    mhc_class: str | None = None
+    if getattr(parsed, "has_mhc_class", False):
+        if parsed.is_class1:
+            mhc_class = "I"
+        elif parsed.is_class2:
+            mhc_class = "II"
+
+    return (gene_name, species_prefix, mhc_class)
+
+
+def allele_gene_name(value) -> str | None:
+    """Return the ``mhcgnomes``-parsed MHC gene name of an allele string, or ``None``.
+
+    Parses *value* through ``mhcgnomes`` without string-prefix heuristics.
+    Works across human (``HLA-A*01:01`` -> ``"A"``, ``HLA-C*03:04`` -> ``"C"``,
+    ``HLA-DQA1*01:01/DQB1*06:02`` -> ``"DQA1/DQB1"``), mouse (``H-2-Kb`` ->
+    ``"K"``, ``H-2-Db`` -> ``"D"``, ``H2-Ld`` -> ``"L"``), dog (``DLA-88*508:01``
+    -> ``"88"``), and non-human primate alleles (``Mamu-A1*001:01`` -> ``"A1"``).
+    Missing, non-string, unparseable, and gene-free inputs (such as bare species
+    or ``BoLA-T2c``) return ``None`` without raising.
+
+    Parameters
+    ----------
+    value : object
+        Allele name (mhcgnomes-normalized or raw).
+
+    Returns
+    -------
+    str or None
+        Parsed gene name, or ``None`` when unavailable.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return _parse_allele_metadata(text)[0]
+
+
+def allele_species_prefix(value) -> str | None:
+    """Return the ``mhcgnomes`` MHC species prefix of an allele string, or ``None``.
+
+    Parses *value* through ``mhcgnomes`` without string-prefix heuristics.
+    Returns canonical MHC prefixes such as ``"HLA"`` (human), ``"H2"`` (mouse),
+    ``"DLA"`` (dog), ``"Mamu"`` (rhesus macaque), and ``"BoLA"`` (cattle).
+    Missing, non-string, and unparseable inputs return ``None`` without raising.
+
+    Parameters
+    ----------
+    value : object
+        Allele name (mhcgnomes-normalized or raw).
+
+    Returns
+    -------
+    str or None
+        Canonical MHC species prefix, or ``None`` when unavailable.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return _parse_allele_metadata(text)[1]
+
+
 def _class_of_allele(allele):
     """Return ``"I"`` / ``"II"`` for an allele string, else ``pd.NA``.
 
@@ -775,21 +866,64 @@ def _class_of_allele(allele):
     to ``I`` / ``II`` by string prefix would be the same kind of guess
     this function exists to stop making — one layer up.
     """
-    if not isinstance(allele, str) or not allele.strip():
+    if not isinstance(allele, str):
         return pd.NA
-    try:
-        parsed = mhcgnomes.parse(allele)
-    except Exception:  # noqa: BLE001 — mhcgnomes raises many types
+    text = allele.strip()
+    if not text:
         return pd.NA
-    if parsed is None or not getattr(parsed, "has_mhc_class", False):
-        # Parsed as something without a class of its own — a bare
-        # species, say.
-        return pd.NA
-    if parsed.is_class1:
-        return "I"
-    if parsed.is_class2:
-        return "II"
-    return pd.NA
+    mhc_class = _parse_allele_metadata(text)[2]
+    return pd.NA if mhc_class is None else mhc_class
+
+
+def _derive_allele_series(allele_series: pd.Series, mapper) -> pd.Series:
+    """Map an allele Series once per unique non-null spelling, preserving index."""
+    if allele_series.empty:
+        return allele_series.map(mapper)
+    unique = pd.Series(allele_series.dropna().unique())
+    resolved = dict(zip(unique, unique.map(mapper)))
+    return allele_series.map(lambda a: resolved.get(a, pd.NA))
+
+
+def derive_mhc_gene(allele_series: pd.Series) -> pd.Series:
+    """Map an allele Series to its ``mhcgnomes``-parsed MHC gene name or ``pd.NA``.
+
+    Parameters
+    ----------
+    allele_series : pandas.Series
+        Allele strings (mhcgnomes-normalized or raw).
+
+    Returns
+    -------
+    pandas.Series
+        Same index as the input. Gene names such as ``"A"``, ``"B"``, ``"C"``,
+        ``"K"``, ``"D"``, ``"L"``, ``"88"``, ``"DQA1/DQB1"``, or ``pd.NA`` when
+        missing, unparseable, or gene-free.
+    """
+    return _derive_allele_series(
+        allele_series,
+        lambda a: pd.NA if (g := allele_gene_name(a)) is None else g,
+    )
+
+
+def derive_mhc_species(allele_series: pd.Series) -> pd.Series:
+    """Map an allele Series to its ``mhcgnomes`` MHC species prefix or ``pd.NA``.
+
+    Parameters
+    ----------
+    allele_series : pandas.Series
+        Allele strings (mhcgnomes-normalized or raw).
+
+    Returns
+    -------
+    pandas.Series
+        Same index as the input. Canonical MHC species prefixes such as
+        ``"HLA"``, ``"H2"``, ``"DLA"``, ``"Mamu"``, or ``pd.NA`` when missing
+        or unparseable.
+    """
+    return _derive_allele_series(
+        allele_series,
+        lambda a: pd.NA if (sp := allele_species_prefix(a)) is None else sp,
+    )
 
 
 def derive_mhc_class(allele_series: pd.Series) -> pd.Series:
@@ -812,9 +946,4 @@ def derive_mhc_class(allele_series: pd.Series) -> pd.Series:
         ``HLA-E`` / ``-F`` / ``-G`` and non-human MHC) → ``"I"``; class
         II → ``"II"``; anything mhcgnomes can't place → ``pd.NA``.
     """
-    if allele_series.empty:
-        return allele_series.map(_class_of_allele)
-    # Alleles repeat heavily; parse each distinct one once.
-    unique = pd.Series(allele_series.dropna().unique())
-    resolved = dict(zip(unique, unique.map(_class_of_allele)))
-    return allele_series.map(lambda a: resolved.get(a, pd.NA))
+    return _derive_allele_series(allele_series, _class_of_allele)

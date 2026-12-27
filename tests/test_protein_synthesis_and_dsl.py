@@ -1,0 +1,727 @@
+"""Tests for #860 (mhc_gene/mhc_species/mhc_class + where), #861 (inv_rank/odds/weighted), #862 (4-quantity vocabulary)."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from topiary import (
+    ABUNDANCE_VOCABULARY_COLUMNS,
+    DEFAULT_HLA_C_WEIGHT,
+    DEFAULT_INV_RANK_FLOOR,
+    DEFAULT_ODDS_MAX_P,
+    PEPTIDE_TPM_COLUMN,
+    PREDICTED_TE_COLUMN,
+    PROTEIN_ABUNDANCE_COLUMN,
+    PROTEIN_SYNTHESIS_COLUMN,
+    TRANSLATION_RATE_COLUMN,
+    Affinity,
+    AlleleClass,
+    AlleleGene,
+    AlleleSpecies,
+    Column,
+    EvalContext,
+    InvRankAgg,
+    InvRankExpr,
+    IsIn,
+    OddsExpr,
+    Presentation,
+    TopiaryResult,
+    WhereExpr,
+    allele_gene_name,
+    allele_species_prefix,
+    apply_filter,
+    attach_protein_synthesis,
+    compute_protein_synthesis,
+    derive_mhc_class,
+    derive_mhc_gene,
+    derive_mhc_species,
+    evaluate_scores,
+    geomean,
+    hla_c_locus_weight,
+    inv_rank,
+    inv_rank_geomean,
+    inv_rank_mean,
+    inv_rank_synthesis_expression,
+    load_orfdata_translation_rate,
+    mean,
+    mhc_class,
+    mhc_gene,
+    mhc_species,
+    normalize_transcript_id,
+    odds_synthesis_expression,
+    where,
+)
+from topiary.ranking import parse
+
+
+def _make_pred_df(rows: list[dict]) -> pd.DataFrame:
+    defaults = {
+        "kind": "pMHC_presentation",
+        "prediction_method_name": "mhcflurry",
+        "predictor_version": "2.5.0",
+        "source_sequence_name": "src",
+        "peptide_offset": 0,
+        "peptide_length": 9,
+    }
+    records = [{**defaults, **r} for r in rows]
+    df = pd.DataFrame(records)
+    if "peptide" in df.columns and not df.empty:
+        df["peptide_length"] = df["peptide"].str.len()
+    return df
+
+
+# ---------------------------------------------------------------------------
+# #860: mhcgnomes-backed allele metadata accessors and where()
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "allele,expected_gene,expected_species,expected_class",
+    [
+        ("HLA-A*01:01", "A", "HLA", "I"),
+        ("HLA-A*02:01:01:01", "A", "HLA", "I"),
+        ("HLA-B*07:02", "B", "HLA", "I"),
+        ("HLA-C*03:04", "C", "HLA", "I"),
+        ("HLA-E*01:01", "E", "HLA", "I"),
+        ("HLA-C*03", "C", "HLA", "I"),
+        ("HLA-C*04:09N", "C", "HLA", "I"),
+        ("HLA-DRB1*04:05", "DRB1", "HLA", "II"),
+        ("HLA-DQA1*01:01/DQB1*06:02", "DQA1/DQB1", "HLA", "II"),
+        ("H-2-Kb", "K", "H2", "I"),
+        ("H-2-Db", "D", "H2", "I"),
+        ("H2-Ld", "L", "H2", "I"),
+        ("H2-IAb", "AA/AB", "H2", "II"),
+        ("DLA-88*508:01", "88", "DLA", "I"),
+        ("DLA-12*001:01", "12", "DLA", "I"),
+        ("DLA-64*001:01", "64", "DLA", "I"),
+        ("Mamu-A1*001:01", "A1", "Mamu", "I"),
+        ("BoLA-T2c", None, "BoLA", "I"),
+        ("Patr-C*03:01", "C", "Patr", "I"),
+    ],
+)
+def test_allele_metadata_helpers_cover_human_mouse_dog_and_pairs(
+    allele, expected_gene, expected_species, expected_class
+):
+    assert allele_gene_name(allele) == expected_gene
+    assert allele_species_prefix(allele) == expected_species
+    s = pd.Series([allele])
+    gene_val = derive_mhc_gene(s).iloc[0]
+    species_val = derive_mhc_species(s).iloc[0]
+    class_val = derive_mhc_class(s).iloc[0]
+    if expected_gene is None:
+        assert pd.isna(gene_val)
+    else:
+        assert gene_val == expected_gene
+    assert species_val == expected_species
+    assert class_val == expected_class
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), "", "   ", "not-an-allele", 42])
+def test_allele_metadata_helpers_handle_missing_and_unparseable_safely(bad):
+    assert allele_gene_name(bad) is None
+    assert allele_species_prefix(bad) is None
+    s = pd.Series([bad], dtype=object)
+    assert pd.isna(derive_mhc_gene(s).iloc[0])
+    assert pd.isna(derive_mhc_species(s).iloc[0])
+    assert pd.isna(derive_mhc_class(s).iloc[0])
+
+
+def test_dsl_allele_accessors_and_where_across_species_and_missing():
+    df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-A*01:01", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S2", "peptide": "BBBBBBBBB", "allele": "HLA-C*03:04", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S3", "peptide": "CCCCCCCCC", "allele": "H-2-Kb", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S4", "peptide": "DDDDDDDDD", "allele": "H-2-Db", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S5", "peptide": "EEEEEEEEE", "allele": "DLA-88*508:01", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S6", "peptide": "FFFFFFFFF", "allele": "Patr-C*03:01", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S7", "peptide": "GGGGGGGGG", "allele": "not-an-allele", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S8", "peptide": "HHHHHHHHH", "allele": None, "score": 0.9, "percentile_rank": 0.1},
+    ])
+
+    # General gene weighting: HLA-C and Patr-C have gene "C"
+    w_gene = where(mhc_gene.eq("C"), 0.35, 1.0)
+    assert evaluate_scores(df, w_gene).tolist() == [1.0, 0.35, 1.0, 1.0, 1.0, 0.35, 1.0, 1.0]
+
+    # Species-qualified HLA-C only excludes Patr-C
+    w_human_c = where(mhc_species.eq("HLA") & mhc_gene.eq("C"), 0.35, 1.0)
+    assert evaluate_scores(df, w_human_c).tolist() == [1.0, 0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+    # Mouse H-2-K/D filtering via mhc_gene.isin and mhc_species
+    mouse_kd = apply_filter(df, mhc_species.eq("H2") & mhc_gene.isin(["K", "D"]))
+    assert mouse_kd["allele"].tolist() == ["H-2-Kb", "H-2-Db"]
+
+    # Dog DLA-88 via parsed string DSL
+    dog_88 = apply_filter(df, parse("mhc_species == 'DLA' & mhc_gene == '88'"))
+    assert dog_88["allele"].tolist() == ["DLA-88*508:01"]
+
+    # mhc_class derives from allele when no mhc_class column exists
+    class_i_rows = apply_filter(df, parse("mhc_class == 'I'"))
+    assert len(class_i_rows) == 6  # excludes not-an-allele and None
+
+    # mhc_class respects explicit mhc_class column when present
+    df_explicit = df.copy()
+    df_explicit["mhc_class"] = ["II", "I", "I", "I", "I", "I", "II", None]
+    explicit_ii = apply_filter(df_explicit, parse("mhc_class == 'II'"))
+    assert explicit_ii["source_sequence_name"].tolist() == ["S1", "S7"]
+
+    # String DSL round-trip for where() with arbitrary DSLNode branches
+    df_with_alleles = df.dropna(subset=["allele"]).reset_index(drop=True)
+    branch_expr = where(
+        mhc_gene.eq("C"),
+        0.35 * Presentation["mhcflurry"].score,
+        Presentation["mhcflurry"].score + 0.1,
+    )
+    reparsed = parse(branch_expr.to_expr_string())
+    assert repr(reparsed) == repr(branch_expr)
+    pd.testing.assert_series_equal(
+        evaluate_scores(df_with_alleles, branch_expr),
+        evaluate_scores(df_with_alleles, reparsed),
+        check_names=False,
+    )
+    assert evaluate_scores(df_with_alleles, branch_expr).iloc[0] == pytest.approx(1.0)
+    assert evaluate_scores(df_with_alleles, branch_expr).iloc[1] == pytest.approx(0.315)
+
+    # preserve_unknown=True still maps missing/unparseable allele to false branch in where()
+    ctx_unknown = EvalContext(df, preserve_unknown=True)
+    vals_unknown = w_gene.eval(ctx_unknown).tolist()
+    assert vals_unknown == [1.0, 0.35, 1.0, 1.0, 1.0, 0.35, 1.0, 1.0]
+
+
+def test_where_validation_boolean_branches_and_edge_cases():
+    df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-A*01:01", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S2", "peptide": "BBBBBBBBB", "allele": "HLA-C*03:04", "score": 0.4, "percentile_rank": 2.0},
+    ])
+
+    # Accidental Python `mhc_gene == "C"` evaluates to False and must fail loudly
+    with pytest.raises(TypeError, match=r"\.eq\(\)"):
+        where(mhc_gene == "C", 0.35, 1.0)
+
+    # Non-boolean numeric condition fails loudly
+    with pytest.raises(ValueError, match="non-boolean"):
+        evaluate_scores(df, where(Presentation.score, 1.0, 0.0))
+
+    # Wrong arg count in string parser fails loudly
+    with pytest.raises(ValueError, match="exactly 3 arguments"):
+        parse("where(mhc_gene == 'C', 0.35)")
+
+    # Boolean branches work inside apply_filter
+    cond_filter = where(
+        mhc_gene.eq("C"),
+        Presentation.rank <= 3.0,
+        Presentation.rank <= 0.5,
+    )
+    assert len(apply_filter(df, cond_filter)) == 2
+
+    # NaN branch serializes cleanly without crashing Const.__repr__
+    nan_branch = where(mhc_gene.eq("C"), float("nan"), 1.0)
+    assert "nan" in repr(nan_branch)
+    res = evaluate_scores(df, nan_branch)
+    assert res.iloc[0] == 1.0 and math.isnan(res.iloc[1])
+
+    # Conflicting alleles inside a non-allele-keyed group raise loudly
+    conflict_df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-A*01:01", "score": 0.9, "percentile_rank": 0.1},
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-C*03:04", "score": 0.8, "percentile_rank": 0.2},
+    ])
+    with pytest.raises(ValueError, match="Conflicting mhc_gene"):
+        evaluate_scores(conflict_df, where(mhc_gene.eq("C"), 0.35, 1.0), group_keys=["peptide"])
+
+    # Allele-free frame evaluates safely without raising
+    allele_free = df.drop(columns=["allele"])
+    assert evaluate_scores(
+        allele_free, where(mhc_gene.eq("C"), 0.35, 1.0), group_keys=["peptide"]
+    ).tolist() == [1.0, 1.0]
+
+    # zscore(by=mhc_gene) groups cleanly by parsed gene
+    z_df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-A*01:01", "score": 0.2, "percentile_rank": 1.0},
+        {"source_sequence_name": "S2", "peptide": "BBBBBBBBB", "allele": "HLA-A*02:01", "score": 0.8, "percentile_rank": 0.2},
+        {"source_sequence_name": "S3", "peptide": "CCCCCCCCC", "allele": "HLA-C*03:04", "score": 0.5, "percentile_rank": 0.5},
+    ])
+    z = evaluate_scores(z_df, Presentation.score.zscore(by=mhc_gene))
+    assert z.tolist() == pytest.approx([-1.0, 1.0, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# #861: .odds(), .inv_rank(), inv_rank(), weighted geomean/mean, consensus
+# ---------------------------------------------------------------------------
+
+
+def test_odds_and_inv_rank_edge_cases_and_kind_accessor_parity():
+    df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "P11111111", "allele": "HLA-A*02:01", "value": 1.0, "score": 1.0, "percentile_rank": 0.0},
+        {"source_sequence_name": "S2", "peptide": "P22222222", "allele": "HLA-A*02:01", "value": 0.5, "score": 0.5, "percentile_rank": 0.99},
+        {"source_sequence_name": "S3", "peptide": "P33333333", "allele": "HLA-A*02:01", "value": -0.2, "score": -0.2, "percentile_rank": -0.5},
+        {"source_sequence_name": "S4", "peptide": "P44444444", "allele": "HLA-A*02:01", "value": 1.5, "score": 1.5, "percentile_rank": float("nan")},
+        {"source_sequence_name": "S5", "peptide": "P55555555", "allele": "HLA-A*02:01", "value": float("nan"), "score": float("nan"), "percentile_rank": 1.99},
+    ])
+
+    # .odds(max_p=0.9999): p = clip(0.0, 0.9999) -> p / (1 - p) == 9999.0 at p >= 1.0
+    odds_vals = evaluate_scores(df, Presentation.score.odds())
+    assert odds_vals.iloc[0] == pytest.approx(0.9999 / 0.0001)  # 9999.0
+    assert odds_vals.iloc[1] == pytest.approx(1.0)
+    assert odds_vals.iloc[2] == pytest.approx(0.0)
+    assert odds_vals.iloc[3] == pytest.approx(9999.0)
+    assert math.isnan(odds_vals.iloc[4])
+
+    # KindAccessor delegates .odds() and .inv_rank() identically to parser
+    pd.testing.assert_series_equal(
+        evaluate_scores(df, Presentation.odds()),
+        evaluate_scores(df, parse("presentation.odds()")),
+        check_names=False,
+    )
+    pd.testing.assert_series_equal(
+        evaluate_scores(df, Presentation.inv_rank(0.05)),
+        evaluate_scores(df, parse("presentation.inv_rank(floor=0.05)")),
+        check_names=False,
+    )
+
+    # .inv_rank(floor=0.01) and standalone inv_rank()
+    ir_method = evaluate_scores(df, Presentation.rank.inv_rank())
+    ir_fn = evaluate_scores(df, inv_rank(Presentation.rank))
+    pd.testing.assert_series_equal(ir_method, ir_fn, check_names=False)
+    assert ir_method.iloc[0] == pytest.approx(100.0)   # r = 0 -> 1 / 0.01
+    assert ir_method.iloc[1] == pytest.approx(1.0)     # r = 0.99 -> 1 / 1.0
+    assert ir_method.iloc[2] == pytest.approx(100.0)   # negative r clipped to 0
+    assert math.isnan(ir_method.iloc[3])
+    assert ir_method.iloc[4] == pytest.approx(0.5)     # r = 1.99 -> 1 / 2.0
+
+    # Keyword syntax in string DSL
+    assert repr(parse("presentation.score.odds(max_p=0.99)")) == repr(Presentation.score.odds(0.99))
+    assert repr(parse("inv_rank(presentation.rank, floor=0.05)")) == repr(Presentation.rank.inv_rank(0.05))
+
+    with pytest.raises(ValueError, match="strictly between 0 and 1"):
+        OddsExpr(Presentation.score, max_p=1.0)
+    with pytest.raises(ValueError, match="strictly positive"):
+        InvRankExpr(Presentation.rank, floor=0.0)
+
+
+def test_weighted_geomean_mean_and_inv_rank_consensus_nan_renormalization():
+    """Exact algebraic equivalence + 15-mer MHCPrime missingness weight renormalization (#861)."""
+    df = pd.DataFrame([
+        # Row 0 (9-mer): all 4 models present (2 EL + 2 BA)
+        {"source_sequence_name": "S1", "peptide": "SIINFEKLA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcflurry", "percentile_rank": 0.1, "score": 0.98},
+        {"source_sequence_name": "S1", "peptide": "SIINFEKLA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcprime", "percentile_rank": 0.4, "score": 0.92},
+        {"source_sequence_name": "S1", "peptide": "SIINFEKLA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_affinity", "prediction_method_name": "mhcflurry", "percentile_rank": 0.2, "score": 0.95},
+        {"source_sequence_name": "S1", "peptide": "SIINFEKLA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_affinity", "prediction_method_name": "netmhcpan", "percentile_rank": 0.5, "score": 0.90},
+        # Row 1 (15-mer): mhcprime missing (NaN) -> remaining weights [0.4, 0.1, 0.1] renormalize to [2/3, 1/6, 1/6]
+        {"source_sequence_name": "S2", "peptide": "AAAAAAAAAAAAAAA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcflurry", "percentile_rank": 0.1, "score": 0.98},
+        {"source_sequence_name": "S2", "peptide": "AAAAAAAAAAAAAAA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_affinity", "prediction_method_name": "mhcflurry", "percentile_rank": 0.2, "score": 0.95},
+        {"source_sequence_name": "S2", "peptide": "AAAAAAAAAAAAAAA", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_affinity", "prediction_method_name": "netmhcpan", "percentile_rank": 0.5, "score": 0.90},
+        # Row 2: discordant models (0.01 vs 50.0) to contrast Soft-AND vs Soft-OR
+        {"source_sequence_name": "S3", "peptide": "DDDDDDDDD", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcflurry", "percentile_rank": 0.01, "score": 0.99},
+        {"source_sequence_name": "S3", "peptide": "DDDDDDDDD", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcprime", "percentile_rank": 50.0, "score": 0.05},
+        # Row 3: balanced consensus (0.5 vs 0.5)
+        {"source_sequence_name": "S4", "peptide": "EEEEEEEEE", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcflurry", "percentile_rank": 0.5, "score": 0.90},
+        {"source_sequence_name": "S4", "peptide": "EEEEEEEEE", "peptide_offset": 0, "allele": "HLA-A*02:01",
+         "kind": "pMHC_presentation", "prediction_method_name": "mhcprime", "percentile_rank": 0.5, "score": 0.90},
+    ])
+
+    r_mf_el = Presentation["mhcflurry"].rank
+    r_mp_el = Presentation["mhcprime"].rank
+    r_mf_ba = Affinity["mhcflurry"].rank
+    r_nmp_ba = Affinity["netmhcpan"].rank
+
+    # 1. Exact algebraic equivalence:
+    #    1 / geomean(r1 + eps, r2 + eps) == geomean(r1.inv_rank(eps), r2.inv_rank(eps)) == inv_rank_geomean(r1, r2, floor=eps)
+    eps = 0.01
+    lhs = 1.0 / geomean(r_mf_el.clip(0.0, None) + eps, r_mp_el.clip(0.0, None) + eps)
+    mid = geomean(r_mf_el.inv_rank(eps), r_mp_el.inv_rank(eps))
+    rhs = inv_rank_geomean(r_mf_el, r_mp_el, floor=eps)
+    pd.testing.assert_series_equal(evaluate_scores(df, lhs), evaluate_scores(df, mid), check_names=False)
+    pd.testing.assert_series_equal(evaluate_scores(df, mid), evaluate_scores(df, rhs), check_names=False)
+
+    # 2. Weighted 4-model EL+BA mix with 15-mer MHCPrime missingness renormalization
+    weights = [0.4, 0.4, 0.1, 0.1]
+    expr_geo = inv_rank_geomean(r_mf_el, r_mp_el, r_mf_ba, r_nmp_ba, weights=weights)
+    scores_geo = evaluate_scores(df, expr_geo)
+    by_pep = pd.Series(scores_geo.to_numpy(), index=df["peptide"]).groupby(level=0).first()
+
+    # Exact manual check for 15-mer (mhcprime missing -> weights [0.4, 0.1, 0.1] / 0.6)
+    expected_15mer_geo = math.exp(
+        (0.4 * math.log(1.0 / 0.11) + 0.1 * math.log(1.0 / 0.21) + 0.1 * math.log(1.0 / 0.51))
+        / 0.6
+    )
+    assert by_pep["AAAAAAAAAAAAAAA"] == pytest.approx(expected_15mer_geo)
+
+    # Same check for weighted Soft-OR mean
+    expr_mean = inv_rank_mean(r_mf_el, r_mp_el, r_mf_ba, r_nmp_ba, weights=weights)
+    scores_mean = evaluate_scores(df, expr_mean)
+    by_pep_mean = pd.Series(scores_mean.to_numpy(), index=df["peptide"]).groupby(level=0).first()
+    expected_15mer_mean = (
+        0.4 * (1.0 / 0.11) + 0.1 * (1.0 / 0.21) + 0.1 * (1.0 / 0.51)
+    ) / 0.6
+    assert by_pep_mean["AAAAAAAAAAAAAAA"] == pytest.approx(expected_15mer_mean)
+
+    # 3. Soft-AND vs Soft-OR on discordant (0.01, 50.0) vs consensus (0.5, 0.5)
+    soft_and = pd.Series(
+        evaluate_scores(df, inv_rank_geomean(r_mf_el, r_mp_el)).to_numpy(),
+        index=df["peptide"],
+    ).groupby(level=0).first()
+    soft_or = pd.Series(
+        evaluate_scores(df, inv_rank_mean(r_mf_el, r_mp_el)).to_numpy(),
+        index=df["peptide"],
+    ).groupby(level=0).first()
+    assert soft_and["EEEEEEEEE"] > soft_and["DDDDDDDDD"]
+    assert soft_or["DDDDDDDDD"] > soft_or["EEEEEEEEE"]
+
+    # 4. Unnormalized weights [4, 4, 1, 1] agree with [0.4, 0.4, 0.1, 0.1]
+    pd.testing.assert_series_equal(
+        evaluate_scores(df, inv_rank_geomean(r_mf_el, r_mp_el, r_mf_ba, r_nmp_ba, weights=[4, 4, 1, 1])),
+        scores_geo,
+        check_names=False,
+    )
+
+    # 5. Parser round-trip with keyword weights and floor
+    parsed_geo = parse(
+        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
+        "affinity['mhcflurry'].rank, affinity['netmhcpan'].rank, weights=[0.4, 0.4, 0.1, 0.1])"
+    )
+    assert repr(parsed_geo) == repr(expr_geo)
+    pd.testing.assert_series_equal(evaluate_scores(df, parsed_geo), scores_geo, check_names=False)
+
+
+def test_weighted_aggregators_edge_cases_and_validation():
+    df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "P11111111", "allele": "HLA-A*02:01", "a": 4.0, "b": 0.0, "c": float("nan")},
+        {"source_sequence_name": "S2", "peptide": "P22222222", "allele": "HLA-A*02:01", "a": -1.0, "b": float("nan"), "c": 0.0},
+        {"source_sequence_name": "S3", "peptide": "P33333333", "allele": "HLA-A*02:01", "a": 2.0, "b": 8.0, "c": -5.0},
+    ])
+
+    # geomean skips non-positive and NaN and renormalizes; all non-positive -> NaN
+    g = evaluate_scores(df, geomean(Column("a"), Column("b"), Column("c"), weights=[0.5, 0.3, 0.2]))
+    assert g.iloc[0] == pytest.approx(4.0)
+    assert math.isnan(g.iloc[1])
+    assert g.iloc[2] == pytest.approx(math.exp((0.5 * math.log(2.0) + 0.3 * math.log(8.0)) / 0.8))
+
+    # Zero-weight entry ignores invalid/negative value without poisoning log
+    g_zero = evaluate_scores(df, geomean(Column("a"), Column("b"), Column("c"), weights=[0.5, 0.5, 0.0]))
+    assert g_zero.iloc[2] == pytest.approx(4.0)
+
+    # mean keeps 0.0 and negative values, skips only NaN
+    m = evaluate_scores(df, mean(Column("a"), Column("b"), weights=[0.25, 0.75]))
+    assert m.iloc[0] == pytest.approx(1.0)
+    assert m.iloc[1] == pytest.approx(-1.0)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="length"):
+        geomean(Column("a"), Column("b"), weights=[0.5])
+    with pytest.raises(ValueError, match="non-negative"):
+        mean(Column("a"), Column("b"), weights=[-0.2, 1.2])
+    with pytest.raises(ValueError, match="strictly positive"):
+        geomean(Column("a"), Column("b"), weights=[0.0, 0.0])
+    with pytest.raises(ValueError, match="at least one"):
+        inv_rank_geomean()
+    with pytest.raises(ValueError, match="Unknown keyword"):
+        parse("geomean(a, b, bogus=[1, 2])")
+    with pytest.raises(ValueError, match="Duplicate keyword"):
+        parse("inv_rank_geomean(a, b, floor=0.01, floor=0.02)")
+    with pytest.raises(ValueError, match="Positional argument cannot follow"):
+        parse("geomean(a, weights=[0.5, 0.5], b)")
+
+
+# ---------------------------------------------------------------------------
+# #862: Standardized 4-quantity abundance vocabulary & protein_synthesis
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_transcript_id_preserves_par_y_and_strips_version():
+    assert normalize_transcript_id("ENST00000367770.8") == "ENST00000367770"
+    assert normalize_transcript_id("enst00000381657.7_par_y") == "ENST00000381657_PAR_Y"
+    assert normalize_transcript_id("ENSCAFT00000012345.3") == "ENSCAFT00000012345"
+    assert normalize_transcript_id("novel_pb_isoform_1") == "novel_pb_isoform_1"
+    assert normalize_transcript_id(None) == ""
+    assert normalize_transcript_id(float("nan")) == ""
+    assert normalize_transcript_id("  ") == ""
+
+
+def test_compute_protein_synthesis_paralog_sum_te_and_linear_rate():
+    peptide_tx = pd.DataFrame([
+        # MAGEA paralog peptide: 3 coding transcripts + retained intron + NMD + duplicate
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370274.4", "biotype": "protein_coding"},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370274.4", "biotype": "protein_coding"},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370275.3", "biotype": "protein_coding"},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370276.2", "biotype": "protein_coding"},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000499999.1", "biotype": "retained_intron"},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000488888.1", "biotype": "nonsense_mediated_decay"},
+        # Divergent-TE isoforms: 10 * 2^2 + 10 * 2^-2 = 42.5 != 20.0
+        {"peptide": "ELAGIGILTV", "transcript_id": "ENST00000100001.1", "biotype": "protein_coding"},
+        {"peptide": "ELAGIGILTV", "transcript_id": "ENST00000100002.1", "biotype": "protein_coding"},
+        # Canine unannotated 5' UTR (NaN TE): neutral 1.0x in synthesis, explicit NaN in translation_rate
+        {"peptide": "CANINEPEP", "transcript_id": "ENSCAFT00000000001.1", "biotype": "protein_coding"},
+        {"peptide": "CANINEPEP", "transcript_id": "ENSCAFT00000000002.1", "biotype": "protein_coding"},
+        # PAR_Y preservation
+        {"peptide": "SIINFEKL", "transcript_id": "ENST00000381657.7", "biotype": "protein_coding"},
+        {"peptide": "SIINFEKL", "transcript_id": "ENST00000381657.7_PAR_Y", "biotype": "protein_coding"},
+    ])
+    tpm = {
+        "ENST00000370274.4": 10.0,
+        "ENST00000370275.3": 20.0,
+        "ENST00000370276.2": 30.0,
+        "ENST00000499999.1": 500.0,
+        "ENST00000488888.1": 400.0,
+        "ENST00000100001.1": 10.0,
+        "ENST00000100002.1": 10.0,
+        "ENSCAFT00000000001.1": 12.0,
+        "ENSCAFT00000000002.1": 8.0,
+        "ENST00000381657.7": 4.0,
+        "ENST00000381657.7_PAR_Y": 6.0,
+    }
+    te = {
+        "ENST00000370274.4": 0.0,
+        "ENST00000370275.3": 0.0,
+        "ENST00000370276.2": 0.0,
+        "ENST00000100001.1": 2.0,
+        "ENST00000100002.1": -2.0,
+        "ENSCAFT00000000001.1": float("nan"),
+        "ENST00000381657.7": 1.0,
+        "ENST00000381657.7_PAR_Y": 1.0,
+    }
+
+    res = compute_protein_synthesis(peptide_tx, transcript_tpm=tpm, transcript_te=te, alpha=1.0)
+    by_pep = res.set_index("peptide")
+
+    assert by_pep.loc["YEFLWGPRAL", PEPTIDE_TPM_COLUMN] == pytest.approx(60.0)
+    assert by_pep.loc["YEFLWGPRAL", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(60.0)
+    assert by_pep.loc["YEFLWGPRAL", TRANSLATION_RATE_COLUMN] == pytest.approx(1.0)
+    assert by_pep.loc["YEFLWGPRAL", PREDICTED_TE_COLUMN] == pytest.approx(0.0)
+
+    # True per-transcript weighting: 10*4 + 10*0.25 = 42.5; effective rate = 42.5 / 20 = 2.125
+    assert by_pep.loc["ELAGIGILTV", PEPTIDE_TPM_COLUMN] == pytest.approx(20.0)
+    assert by_pep.loc["ELAGIGILTV", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(42.5)
+    assert by_pep.loc["ELAGIGILTV", TRANSLATION_RATE_COLUMN] == pytest.approx(2.125)
+    assert by_pep.loc["ELAGIGILTV", PREDICTED_TE_COLUMN] == pytest.approx(0.0)
+
+    # Canine missing 5' UTR: neutral 1.0x in synthesis, explicit NaN in translation_rate & predicted_te
+    assert by_pep.loc["CANINEPEP", PEPTIDE_TPM_COLUMN] == pytest.approx(20.0)
+    assert by_pep.loc["CANINEPEP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(20.0)
+    assert math.isnan(by_pep.loc["CANINEPEP", TRANSLATION_RATE_COLUMN])
+    assert math.isnan(by_pep.loc["CANINEPEP", PREDICTED_TE_COLUMN])
+
+    # PAR_Y non-collision
+    assert by_pep.loc["SIINFEKL", PEPTIDE_TPM_COLUMN] == pytest.approx(10.0)
+    assert by_pep.loc["SIINFEKL", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(20.0)
+
+    # Direct linear transcript_translation_rate (e.g. Ribo-seq RPF / RNA) matches exact values
+    linear_rates = {
+        "ENST00000100001.1": 4.0,
+        "ENST00000100002.1": 0.25,
+        "ENSCAFT00000000001.1": float("nan"),
+    }
+    res_linear = compute_protein_synthesis(
+        {"ELAGIGILTV": ["ENST00000100001.1", "ENST00000100002.1"], "CANINEPEP": ["ENSCAFT00000000001.1"]},
+        transcript_tpm=tpm,
+        transcript_translation_rate=linear_rates,
+    ).set_index("peptide")
+    assert res_linear.loc["ELAGIGILTV", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(42.5)
+    assert res_linear.loc["ELAGIGILTV", TRANSLATION_RATE_COLUMN] == pytest.approx(2.125)
+    assert math.isnan(res_linear.loc["ELAGIGILTV", PREDICTED_TE_COLUMN])
+    assert res_linear.loc["CANINEPEP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(12.0)
+    assert math.isnan(res_linear.loc["CANINEPEP", TRANSLATION_RATE_COLUMN])
+
+    # Reject ambiguous TE + linear rate or alpha + linear rate
+    with pytest.raises(ValueError, match="not both"):
+        compute_protein_synthesis(peptide_tx, transcript_te=te, transcript_translation_rate=linear_rates)
+    with pytest.raises(ValueError, match="already-linear"):
+        compute_protein_synthesis(peptide_tx, transcript_translation_rate=linear_rates, alpha=0.5)
+
+
+def test_compute_protein_synthesis_dna_only_keeps_synthesis_and_tpm_nan():
+    """DNA-only mode never conflates dimensionless translation_rate with protein_synthesis (#862)."""
+    peptide_tx = {
+        "HIGH_TE": ["ENST00000200001.1", "ENST00000200002.1"],
+        "CANINE_NO_UTR": ["ENSCAFT00000011111.1"],
+    }
+    te = {
+        "ENST00000200001.1": 1.0,
+        "ENST00000200002.1": 3.0,
+        "ENSCAFT00000011111.1": float("nan"),
+    }
+    res = compute_protein_synthesis(peptide_tx, transcript_tpm=None, transcript_te=te, alpha=0.5)
+    by_pep = res.set_index("peptide")
+
+    assert math.isnan(by_pep.loc["HIGH_TE", PEPTIDE_TPM_COLUMN])
+    assert math.isnan(by_pep.loc["HIGH_TE", PROTEIN_SYNTHESIS_COLUMN])
+    assert by_pep.loc["HIGH_TE", PREDICTED_TE_COLUMN] == pytest.approx(2.0)
+    assert by_pep.loc["HIGH_TE", TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
+
+    assert math.isnan(by_pep.loc["CANINE_NO_UTR", PEPTIDE_TPM_COLUMN])
+    assert math.isnan(by_pep.loc["CANINE_NO_UTR", PROTEIN_SYNTHESIS_COLUMN])
+    assert math.isnan(by_pep.loc["CANINE_NO_UTR", PREDICTED_TE_COLUMN])
+    assert math.isnan(by_pep.loc["CANINE_NO_UTR", TRANSLATION_RATE_COLUMN])
+
+
+def test_compute_protein_synthesis_release_checks_and_attach_container_preservation():
+    pt_df = pd.DataFrame([
+        {"peptide": "SIINFEKL", "transcript_id": "ENST00000370001.1", "ensembl_release": 115},
+    ])
+    tpm_r93 = pd.DataFrame([
+        {"transcript_id": "ENST00000370001.1", "tpm": 15.0, "ensembl_release": 93},
+    ])
+    with pytest.raises(ValueError, match="Ensembl release mismatch"):
+        compute_protein_synthesis(pt_df, transcript_tpm=tpm_r93)
+
+    with pytest.raises(ValueError, match="Zero transcript ID overlap"):
+        compute_protein_synthesis(
+            {"NOMO1PEP": ["ENST00000561111.1"]},
+            transcript_tpm={"ENST00000999999.1": 50.0},
+        )
+
+    df = _make_pred_df([
+        {"peptide": "SIINFEKL", "allele": "HLA-A*02:01", "score": 0.95, "percentile_rank": 0.2},
+    ])
+    orig_cols = list(df.columns)
+    res_df = attach_protein_synthesis(
+        df,
+        {"SIINFEKL": ["ENST00000370001.1"]},
+        transcript_tpm={"ENST00000370001.1": 15.0},
+        transcript_te={"ENST00000370001.1": 1.0},
+        include_counts=True,
+    )
+    assert isinstance(res_df, pd.DataFrame)
+    assert list(df.columns) == orig_cols
+    assert res_df.loc[0, PEPTIDE_TPM_COLUMN] == pytest.approx(15.0)
+    assert res_df.loc[0, TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
+    assert res_df.loc[0, PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(30.0)
+
+    res_obj = attach_protein_synthesis(
+        TopiaryResult(df),
+        {"SIINFEKL": ["ENST00000370001.1"]},
+        transcript_tpm={"ENST00000370001.1": 15.0},
+        transcript_te={"ENST00000370001.1": 1.0},
+    )
+    assert isinstance(res_obj, TopiaryResult)
+    assert res_obj.df.loc[0, PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(30.0)
+
+
+def test_load_orfdata_translation_rate_adapter(monkeypatch):
+    import sys
+
+    fake_missing = SimpleNamespace(__version__="0.81.1")
+    monkeypatch.setitem(sys.modules, "orfdata", fake_missing)
+    with pytest.raises(NotImplementedError, match="orfdata#282"):
+        load_orfdata_translation_rate("human")
+
+    # Log2 TE table from orfdata -> derives linear translation_rate and preserves NaN
+    te_table = pd.DataFrame([
+        {"ensembl_transcript_id": "ENST00000367770.8", "mean_predicted_te": 1.0, "ensembl_release": 115},
+        {"ensembl_transcript_id": "ENSCAFT00000012345.1", "mean_predicted_te": float("nan"), "ensembl_release": 115},
+    ])
+    fake_te = SimpleNamespace(
+        __version__="0.90.0",
+        load_translation_efficiency=lambda **kwargs: te_table,
+    )
+    monkeypatch.setitem(sys.modules, "orfdata", fake_te)
+    loaded = load_orfdata_translation_rate("human", ensembl_release=115, alpha=1.0)
+    assert loaded["transcript_id"].tolist() == ["ENST00000367770", "ENSCAFT00000012345"]
+    assert loaded[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(2.0)
+    assert math.isnan(loaded[TRANSLATION_RATE_COLUMN].iloc[1])
+
+    with pytest.raises(ValueError, match="does not match requested release"):
+        load_orfdata_translation_rate("human", ensembl_release=93)
+
+    # Linear rate table from orfdata -> passed through directly
+    rate_table = pd.DataFrame([
+        {"transcript_id": "ENST00000367770.8", "translation_rate": 3.5},
+    ])
+    fake_linear = SimpleNamespace(
+        __version__="0.90.0",
+        load_translation_rate=lambda **kwargs: rate_table,
+    )
+    monkeypatch.setitem(sys.modules, "orfdata", fake_linear)
+    loaded_lin = load_orfdata_translation_rate("human")
+    assert loaded_lin[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(3.5)
+
+
+def test_all_four_abundance_vocabulary_columns_work_bare_and_as_column_without_collision():
+    """Every #862 canonical column parses cleanly as a bare identifier and Column(...) without colliding."""
+    row = {
+        "source_sequence_name": "S1", "peptide": "SIINFEKLA", "allele": "HLA-A*02:01",
+        "score": 0.95, "percentile_rank": 0.2,
+    }
+    for i, col in enumerate(ABUNDANCE_VOCABULARY_COLUMNS, start=1):
+        row[col] = float(i * 5)
+    df = _make_pred_df([row])
+
+    for i, col in enumerate(ABUNDANCE_VOCABULARY_COLUMNS, start=1):
+        bare = parse(col)
+        explicit = Column(col)
+        assert isinstance(bare, Column), col
+        assert bare.col_name == col
+        assert evaluate_scores(df, bare).iloc[0] == pytest.approx(float(i * 5))
+        assert evaluate_scores(df, explicit).iloc[0] == pytest.approx(float(i * 5))
+
+    # Missing protein_abundance (NaN) stays distinct from 0.0
+    ms_df = _make_pred_df([
+        {"source_sequence_name": "S1", "peptide": "AAAAAAAAA", "allele": "HLA-A*02:01",
+         "score": 0.9, "percentile_rank": 0.2, PROTEIN_ABUNDANCE_COLUMN: 0.0},
+        {"source_sequence_name": "S2", "peptide": "BBBBBBBBB", "allele": "HLA-A*02:01",
+         "score": 0.9, "percentile_rank": 0.2, PROTEIN_ABUNDANCE_COLUMN: float("nan")},
+    ])
+    ms_expr = parse(
+        "where(mhc_gene == 'C', 0.35, 1.0) * presentation['mhcflurry'].rank.inv_rank() "
+        "* (1 + protein_abundance).log2()"
+    )
+    ms_scores = evaluate_scores(ms_df, ms_expr)
+    assert ms_scores.iloc[0] == pytest.approx(0.0)
+    assert math.isnan(ms_scores.iloc[1])
+
+
+def test_synthesis_expression_builders_defaults_and_validation():
+    assert isinstance(hla_c_locus_weight(), WhereExpr)
+    assert DEFAULT_HLA_C_WEIGHT == 0.35
+    assert DEFAULT_ODDS_MAX_P == 0.9999
+    assert DEFAULT_INV_RANK_FLOOR == 0.01
+
+    rna_odds = odds_synthesis_expression()
+    assert repr(parse(repr(rna_odds))) == repr(rna_odds)
+
+    dna_odds = odds_synthesis_expression(dna_only=True)
+    assert "translation_rate" in repr(dna_odds)
+    assert repr(parse(repr(dna_odds))) == repr(dna_odds)
+
+    multi_inv = inv_rank_synthesis_expression(
+        presentation_methods=("mhcflurry", "mhcprime"),
+        weights=[0.6, 0.4],
+        consensus="geomean",
+    )
+    assert "inv_rank_geomean" in repr(multi_inv)
+    assert repr(parse(repr(multi_inv))) == repr(multi_inv)
+
+    multi_mean = inv_rank_synthesis_expression(
+        presentation_methods=("mhcflurry", "mhcprime"),
+        consensus="mean",
+        dna_only=True,
+    )
+    assert "inv_rank_mean" in repr(multi_mean)
+    assert repr(parse(repr(multi_mean))) == repr(multi_mean)
+
+    with pytest.raises(ValueError, match="abundance_column"):
+        odds_synthesis_expression(dna_only=True, abundance_column="peptide_tpm")
+    with pytest.raises(ValueError, match="abundance_column"):
+        inv_rank_synthesis_expression(dna_only=True, abundance_column="peptide_tpm")
+    with pytest.raises(ValueError, match="consensus"):
+        inv_rank_synthesis_expression(presentation_methods=("a", "b"), consensus="median")
+    with pytest.raises(ValueError, match="weights requires multiple"):
+        inv_rank_synthesis_expression(presentation_methods="mhcflurry", weights=[1.0])
+    assert isinstance(mhc_gene, AlleleGene)
+    assert isinstance(mhc_species, AlleleSpecies)
+    assert isinstance(mhc_class, AlleleClass)
+    assert isinstance(mhc_gene.eq("C"), IsIn)
+    assert isinstance(inv_rank_geomean(Presentation.rank), InvRankAgg)

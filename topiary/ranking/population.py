@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .nodes import Column, DSLNode, _as_node, is_stated, prediction_field_values
+from .nodes import AlleleMetadata, Column, DSLNode, _as_node, is_stated, prediction_field_values
 
 
 def _one_sample(ctx):
@@ -36,10 +36,10 @@ class ZScore(DSLNode):
     def __init__(self, inner, by=None):
         from .fields import BestAlleleField
 
-        if by is not None and not isinstance(by, Column) and not (
+        if by is not None and not isinstance(by, (Column, AlleleMetadata)) and not (
             isinstance(by, BestAlleleField) and by.return_allele
         ):
-            raise ValueError("zscore grouping requires a column or best allele label")
+            raise ValueError("zscore grouping requires a column, allele metadata accessor, or best allele label")
         self.inner, self.by = _as_node(inner), by
 
     def eval(self, ctx):
@@ -202,15 +202,6 @@ class FillMissing(DSLNode):
     def eval(self, ctx):
         if isinstance(self.inner, Column) and self.inner.col_name not in ctx.df:
             return pd.Series(self.value, index=ctx.group_index)
-        from .translation import TranslationEfficiency
-        from ..translation_flux import TE_COLUMN_PRIORITY
-
-        if isinstance(self.inner, TranslationEfficiency):
-            if self.inner.column is not None:
-                if self.inner.column not in ctx.df:
-                    return pd.Series(self.value, index=ctx.group_index)
-            elif not any(cand in ctx.df.columns for cand in TE_COLUMN_PRIORITY):
-                return pd.Series(self.value, index=ctx.group_index)
         return self.inner.eval(ctx).fillna(self.value)
 
     def child_nodes(self):

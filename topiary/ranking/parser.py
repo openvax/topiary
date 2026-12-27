@@ -29,6 +29,7 @@ from difflib import get_close_matches
 import numpy as np
 
 from .nodes import (
+    AlleleMetadata,
     BinOp,
     BoolOp,
     Column,
@@ -36,10 +37,12 @@ from .nodes import (
     Const,
     Count,
     DSLNode,
-    IsIn,
     KindAccessor,
     Len,
     PeptideProperty,
+    mhc_class,
+    mhc_gene,
+    mhc_species,
     peptide_view,
     _CONTEXT_KEYWORDS,
     _FIELD_ALIASES,
@@ -48,14 +51,17 @@ from .nodes import (
     resolve_kind,
     resolve_qualified_kind,
     geomean,
+    inv_rank,
+    inv_rank_geomean,
+    inv_rank_mean,
     maximum,
     mean,
     median,
     minimum,
+    where,
 )
 from ..properties import _PROPERTIES
 from .population import ordinal_rank
-from .translation import LocusWeight, TranslatedFlux, TranslationEfficiency
 
 _AGGREGATION_FUNCS = {
     "mean": mean,
@@ -66,10 +72,16 @@ _AGGREGATION_FUNCS = {
     "ordinal_rank": ordinal_rank,
 }
 
+_ALLELE_METADATA_KEYWORDS = {
+    "mhc_gene": mhc_gene,
+    "mhc_species": mhc_species,
+    "mhc_class": mhc_class,
+}
+
 _TRANSFORM_NAMES = {
     "ascending_cdf", "descending_cdf", "norm", "logistic", "logistic_normalized",
     "clip", "hinge", "log", "log2", "log10", "log1p", "exp", "sqrt",
-    "odds", "inverse_rank",
+    "odds", "inv_rank",
     "population_max", "zscore", "population_quantile", "dense_rank", "fillna",
 }
 
@@ -111,6 +123,7 @@ _SINGLE_CHAR_TOKENS: dict[str, str] = {
     ".": "DOT",
     ":": "COLON",
     ",": "COMMA",
+    "=": "EQUALS",
 }
 
 
@@ -328,13 +341,14 @@ class _Parser:
                     f"String literals only support == / != in {self.text!r}; "
                     f"got {op_str!r}."
                 )
-            if not isinstance(left, Column):
+            if not isinstance(left, (Column, AlleleMetadata)):
                 raise ValueError(
                     f"String equality requires a column reference on the "
-                    f"LHS in {self.text!r}; got {type(left).__name__}."
+                    f"LHS (or mhc_gene/mhc_species/mhc_class) in {self.text!r}; "
+                    f"got {type(left).__name__}."
                 )
             self.tokenizer.advance()
-            return IsIn(left.col_name, [next_tok[1]], negate=(op_str == "!="))
+            return left.ne(next_tok[1]) if op_str == "!=" else left.eq(next_tok[1])
         right = self._arith()
         op_map = {
             "<=": operator.le, ">=": operator.ge,
@@ -444,8 +458,43 @@ class _Parser:
                 return abs(_parser_as_node(inner))
             if name in _AGGREGATION_FUNCS:
                 self.tokenizer.advance()
+                if name in ("mean", "geomean"):
+                    args, kwargs = self._call_args_with_kwargs(
+                        allowed_kwargs={"weights": "number_list"},
+                    )
+                    return _AGGREGATION_FUNCS[name](*args, **kwargs)
                 args = self._call_args()
                 return _AGGREGATION_FUNCS[name](*args)
+            if name == "where" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                args = self._call_args()
+                if len(args) != 3:
+                    raise ValueError(
+                        f"where() requires exactly 3 arguments (cond, true_expr, false_expr), "
+                        f"got {len(args)} in {self.text!r}"
+                    )
+                return where(args[0], args[1], args[2])
+            if name == "inv_rank" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                args, kwargs = self._call_args_with_kwargs(
+                    allowed_kwargs={"floor": "number"},
+                )
+                if len(args) == 1:
+                    return inv_rank(args[0], **kwargs)
+                if len(args) == 2 and "floor" not in kwargs:
+                    floor_val = _const_literal_value(args[1])
+                    if floor_val is not None:
+                        return inv_rank(args[0], floor=floor_val)
+                raise ValueError(
+                    f"inv_rank() expects (expr) or (expr, floor) in {self.text!r}"
+                )
+            if name in ("inv_rank_geomean", "inv_rank_mean") and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                args, kwargs = self._call_args_with_kwargs(
+                    allowed_kwargs={"floor": "number", "weights": "number_list"},
+                )
+                fn = inv_rank_geomean if name == "inv_rank_geomean" else inv_rank_mean
+                return fn(*args, **kwargs)
             if name == "criterion" and self.tokenizer.peek_at(1)[0] == "LPAREN":
                 self.tokenizer.advance()
                 self.tokenizer.expect("LPAREN")
@@ -463,35 +512,6 @@ class _Parser:
                 inner = self._or()
                 self.tokenizer.expect("RPAREN")
                 return peptide_view(inner)
-            if name == "translated_flux" and self.tokenizer.peek_at(1)[0] == "LPAREN":
-                self.tokenizer.advance()
-                return self._parse_translated_flux_call()
-            if name == "translation_efficiency" and self.tokenizer.peek_at(1)[0] == "LPAREN":
-                self.tokenizer.advance()
-                self.tokenizer.expect("LPAREN")
-                if self.tokenizer.peek()[0] == "RPAREN":
-                    self.tokenizer.advance()
-                    return TranslationEfficiency()
-                col_tok = self.tokenizer.peek()
-                if col_tok[0] not in {"IDENT", "STRING"}:
-                    raise ValueError(
-                        "translation_efficiency() expects an optional column name or quoted string"
-                    )
-                self.tokenizer.advance()
-                self.tokenizer.expect("RPAREN")
-                return TranslationEfficiency(col_tok[1])
-            if name == "locus_weight" and self.tokenizer.peek_at(1)[0] == "LPAREN":
-                self.tokenizer.advance()
-                args = self._call_args()
-                if len(args) == 0:
-                    return LocusWeight()
-                if len(args) == 1:
-                    val = _const_literal_value(args[0])
-                    if val is not None:
-                        return LocusWeight(c_weight=val)
-                raise ValueError(
-                    "locus_weight() accepts at most one numeric literal c_weight"
-                )
             if name == "len":
                 self.tokenizer.advance()
                 return Len()
@@ -532,6 +552,9 @@ class _Parser:
                 self.tokenizer.advance()
                 self.tokenizer.expect("RPAREN")
                 return Column(col_tok[1])
+            if name in _ALLELE_METADATA_KEYWORDS:
+                self.tokenizer.advance()
+                return _ALLELE_METADATA_KEYWORDS[name]
             if name == "foreignness":
                 # Published policies already use this bare column for an
                 # IEDB similarity feature. The new category prediction has
@@ -765,79 +788,77 @@ class _Parser:
         self.tokenizer.advance()
         return KindAccessor(kind, method=method, scope=scope)
 
-    def _parse_translated_flux_call(self) -> TranslatedFlux:
-        """Parse ``translated_flux([abundance[, te[, alpha[, neutral_missing_te]]]])``."""
+    def _parse_signed_number(self) -> float:
+        """Read a signed numeric literal (int or float)."""
+        token = self.tokenizer.peek()
+        sign = 1.0
+        if token in (("OP", "-"), ("OP", "+")):
+            sign = -1.0 if self.tokenizer.advance()[1] == "-" else 1.0
+            token = self.tokenizer.peek()
+        if token[0] != "NUMBER":
+            raise ValueError(
+                f"Expected numeric literal, got {token[0]} ({token[1]!r}) in {self.text!r}"
+            )
+        return sign * float(self.tokenizer.advance()[1])
+
+    def _parse_numeric_list(self) -> list[float]:
+        """Read a bracketed list of numeric literals such as ``[0.4, 0.4, 0.2]``."""
+        self.tokenizer.expect("LBRACKET")
+        values: list[float] = []
+        if self.tokenizer.peek()[0] != "RBRACKET":
+            values.append(self._parse_signed_number())
+            while self.tokenizer.peek()[0] == "COMMA":
+                self.tokenizer.advance()
+                if self.tokenizer.peek()[0] == "RBRACKET":
+                    break
+                values.append(self._parse_signed_number())
+        self.tokenizer.expect("RBRACKET")
+        return values
+
+    def _call_args_with_kwargs(self, *, allowed_kwargs: dict[str, str]):
+        """Parse positional expression arguments plus validated keyword literals."""
         self.tokenizer.expect("LPAREN")
         args: list[object] = []
+        kwargs: dict[str, object] = {}
+        seen_kwarg = False
         if self.tokenizer.peek()[0] != "RPAREN":
             while True:
-                tok = self.tokenizer.peek()
-                next_tok = self.tokenizer.peek_at(1)
                 if (
-                    tok[0] == "IDENT"
-                    and tok[1].lower() in {"none", "true", "false"}
-                    and next_tok[0] in {"COMMA", "RPAREN"}
+                    self.tokenizer.peek()[0] == "IDENT"
+                    and self.tokenizer.peek_at(1)[0] == "EQUALS"
                 ):
-                    raw = self.tokenizer.advance()[1].lower()
-                    args.append({"none": None, "true": True, "false": False}[raw])
+                    seen_kwarg = True
+                    kw_name = self.tokenizer.advance()[1].lower()
+                    self.tokenizer.expect("EQUALS")
+                    if kw_name not in allowed_kwargs:
+                        raise ValueError(
+                            f"Unknown keyword argument {kw_name!r}; allowed: "
+                            f"{sorted(allowed_kwargs)} in {self.text!r}"
+                        )
+                    if kw_name in kwargs:
+                        raise ValueError(
+                            f"Duplicate keyword argument {kw_name!r} in {self.text!r}"
+                        )
+                    kind = allowed_kwargs[kw_name]
+                    if kind == "number":
+                        kwargs[kw_name] = self._parse_signed_number()
+                    elif kind == "number_list":
+                        kwargs[kw_name] = self._parse_numeric_list()
+                    else:
+                        raise ValueError(f"Unsupported kwarg type {kind!r}")
                 else:
+                    if seen_kwarg:
+                        raise ValueError(
+                            f"Positional argument cannot follow keyword argument in {self.text!r}"
+                        )
                     args.append(self._or())
                 if self.tokenizer.peek()[0] != "COMMA":
                     break
                 self.tokenizer.advance()
+                if self.tokenizer.peek()[0] == "RPAREN":
+                    break
         self.tokenizer.expect("RPAREN")
-
-        if len(args) == 0:
-            return TranslatedFlux()
-        if len(args) == 1:
-            a0 = args[0]
-            if a0 is None:
-                return TranslatedFlux()
-            if isinstance(a0, bool):
-                return TranslatedFlux(neutral_missing_te=a0)
-            num = _const_literal_value(a0)
-            if num is not None:
-                return TranslatedFlux(alpha=num)
-            return TranslatedFlux(abundance=_parser_as_node(a0))
-        if len(args) == 2:
-            a0, a1 = args
-            abund = None if a0 is None else _parser_as_node(a0)
-            if isinstance(a1, bool):
-                return TranslatedFlux(abundance=abund, neutral_missing_te=a1)
-            num1 = _const_literal_value(a1)
-            if num1 is not None:
-                return TranslatedFlux(abundance=abund, alpha=num1)
-            te_node = None if a1 is None else _parser_as_node(a1)
-            return TranslatedFlux(abundance=abund, te=te_node)
-        if len(args) in (3, 4):
-            a0, a1, a2 = args[0], args[1], args[2]
-            abund = None if a0 is None else _parser_as_node(a0)
-            te_node = None if a1 is None else _parser_as_node(a1)
-            if a2 is None:
-                alpha_val = None
-            else:
-                alpha_val = _const_literal_value(a2)
-                if alpha_val is None:
-                    raise ValueError(
-                        "translated_flux(abundance, te, alpha) requires a numeric literal or None for alpha"
-                    )
-            neutral = True
-            if len(args) == 4:
-                if not isinstance(args[3], bool):
-                    raise ValueError(
-                        "translated_flux(..., neutral_missing_te) requires True or False as the 4th argument"
-                    )
-                neutral = args[3]
-            return TranslatedFlux(
-                abundance=abund,
-                te=te_node,
-                alpha=alpha_val,
-                neutral_missing_te=neutral,
-            )
-        raise ValueError(
-            "translated_flux() accepts at most 4 arguments: "
-            "(abundance, te, alpha, neutral_missing_te)"
-        )
+        return args, kwargs
 
     def _call_args(self):
         self.tokenizer.expect("LPAREN")
@@ -895,9 +916,12 @@ class _Parser:
         )
 
     def _apply_categorical(self, node, name):
-        """Route literal-only categorical syntax through the public Column API."""
-        if not isinstance(node, Column):
-            raise ValueError(f".{name}() requires a column reference, got {type(node).__name__}")
+        """Route literal-only categorical syntax through Column or AlleleMetadata."""
+        if not isinstance(node, (Column, AlleleMetadata)):
+            raise ValueError(
+                f".{name}() requires a column or allele metadata accessor, "
+                f"got {type(node).__name__}"
+            )
         self.tokenizer.expect("LPAREN")
         if name == "isin":
             self.tokenizer.expect("LBRACKET")
@@ -927,6 +951,26 @@ class _Parser:
                 where = self._or()
             self.tokenizer.expect("RPAREN")
             return [q, where]
+        if name.lower() in ("inv_rank", "odds"):
+            expected_kw = "floor" if name.lower() == "inv_rank" else "max_p"
+            self.tokenizer.expect("LPAREN")
+            single_arg: list[float] = []
+            if self.tokenizer.peek()[0] != "RPAREN":
+                if (
+                    self.tokenizer.peek()[0] == "IDENT"
+                    and self.tokenizer.peek_at(1)[0] == "EQUALS"
+                ):
+                    kw = self.tokenizer.advance()[1].lower()
+                    self.tokenizer.expect("EQUALS")
+                    if kw != expected_kw:
+                        raise ValueError(
+                            f".{name.lower()}() only accepts keyword {expected_kw!r}, got {kw!r}"
+                        )
+                    single_arg.append(self._parse_signed_number())
+                else:
+                    single_arg.append(self._parse_signed_number())
+            self.tokenizer.expect("RPAREN")
+            return single_arg
         self.tokenizer.expect("LPAREN")
         args: list[float | bool | None] = []
         while self.tokenizer.peek()[0] != "RPAREN":
