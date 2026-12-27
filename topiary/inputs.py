@@ -260,9 +260,9 @@ def exclude_by(df, reference_sequences, mode="substring", min_kmer=8):
         as a k-mer in the reference (at matching length).
 
     min_kmer : int
-        k-mer length for the reference index (default 8).  In substring
+        Window length (default 8).  In substring
         mode, shorter k-mers catch more containment.  In exact mode,
-        the reference is indexed at the predicted peptide lengths instead.
+        the reference is scanned at the predicted peptide lengths instead.
 
     Returns
     -------
@@ -272,30 +272,37 @@ def exclude_by(df, reference_sequences, mode="substring", min_kmer=8):
     if df.empty or not reference_sequences:
         return df
 
+    peptides = df["peptide"]
     if mode == "exact":
-        lengths = sorted(df["peptide"].str.len().unique())
-        ref_kmers = _build_kmer_set(reference_sequences, lengths)
-        mask = df["peptide"].isin(ref_kmers)
+        candidates = set(peptides)
+        lengths = sorted({len(p) for p in candidates})
     elif mode == "substring":
-        ref_kmers = _build_kmer_set(reference_sequences, [min_kmer])
-        mask = df["peptide"].apply(lambda p: _contains_any(p, ref_kmers, min_kmer))
+        lengths = [min_kmer]
+        candidates = {
+            p[i:i + min_kmer]
+            for p in peptides.unique()
+            for i in range(len(p) - min_kmer + 1)
+        }
     else:
         raise ValueError(f"mode must be 'substring' or 'exact', got {mode!r}")
+
+    # A tissue proteome can have millions of distinct windows. Stream them
+    # through the query set, retaining only hits and respecting protein boundaries.
+    matches = candidates.intersection(
+        seq[i:i + k]
+        for seq in reference_sequences.values()
+        for k in lengths
+        for i in range(len(seq) - k + 1)
+    )
+    if mode == "exact":
+        mask = peptides.isin(matches)
+    else:
+        mask = peptides.apply(lambda p: _contains_any(p, matches, min_kmer))
 
     n_removed = mask.sum()
     if n_removed:
         logging.info("Excluded %d/%d predictions (%s mode)", n_removed, len(df), mode)
     return df[~mask].reset_index(drop=True)
-
-
-def _build_kmer_set(sequences, lengths):
-    """Enumerate all k-mers at specified lengths from a dict of sequences."""
-    kmers = set()
-    for seq in sequences.values():
-        for k in lengths:
-            for i in range(len(seq) - k + 1):
-                kmers.add(seq[i:i + k])
-    return kmers
 
 
 def _contains_any(peptide, kmer_set, k):

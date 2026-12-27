@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.47.2
+
+- Reduce peak memory in `exclude_by` by streaming reference windows through the set of queried peptides or substrings. Preserve protein boundaries, order and duplicate predictions.
+- Reuse real tissue and CFTR references within test modules, release sequence caches after use, and bound concurrent cold imports (#939).
+- Build and validate one distribution per CI run. Test that wheel on Python 3.11–3.14, run the offline installed-wheel checks on the Python 3.12 runner that prepares the references, and keep both Isovar versions and the Vaxrank consumer workflow (#940).
+
 ## 6.47.1
 
 - Add shared preflight output-vs-input and output-vs-output path-collision validator (`validate_output_paths` / `PlannedOutput` in `topiary/path_safety.py`) wired into both the CLI (`topiary/cli/script.py`, protecting `--output-csv`, `--output-html`, `--output-provenance`, `--output-fragments`, `--output-variants`, `--output-variant-exons`, `--output-effects-json`, `--output-isovar-dir`, and `--cache-miss-report`, plus `spec:path` expression inputs and BAM/CRAM index sidecars) and `fragments_from_variants()` (`topiary/io_isovar.py`, protecting `alignment_file`, `normal_bam`, CRAM references, germline/phase inputs, and catalogs against `output_effects_json` / `output_varcode_effects` / `output_phase_refined_effects` / `output_isovar_dir`) so no planned write can overwrite an input BAM or other input file (#937).

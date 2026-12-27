@@ -244,6 +244,29 @@ def test_exclude_by_substring_shorter_kmer():
     assert result.iloc[0]["peptide"] == "HEARPEPXX"
 
 
+@pytest.mark.parametrize("mode", ["exact", "substring"])
+def test_exclusion_matches_independent_search_with_mixed_lengths(mode):
+    """Preserve duplicate rows, short peptides, and separate protein boundaries."""
+    import pandas as pd
+
+    ref = {"one": "MTEYKLVVVGAGGVGK", "two": "SALTIQLIQNHFVDEY"}
+    frame = pd.DataFrame({
+        "peptide": ["KLVVVGAG", "YKLVVVGAG", "GVGKSALT", "KLV", "XLIQNHFVD", "GVGKSALT"],
+        "row": list(range(6)),
+    }, index=[10, 10, 50, 60, 80, 80])
+
+    def keep(peptide):
+        size = len(peptide) if mode == "exact" else 8
+        return not any(
+            peptide[i:i + size] in protein
+            for protein in ref.values()
+            for i in range(len(peptide) - size + 1)
+        )
+
+    expected = frame[frame.peptide.map(keep)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(exclude_by(frame, ref, mode=mode), expected)
+
+
 def test_exclude_by_empty_ref():
     import pandas as pd
     df = pd.DataFrame({"peptide": ["AAA", "BBB"]})

@@ -5173,22 +5173,29 @@ def test_dna_exports_preserve_annotation_failures(tmp_path, policy, variant, rea
         assert any(reason in message for message in reasons)
 
 
+@pytest.fixture(scope="module")
+def cftr_grch37():
+    """Share the real CFTR transcript and its sequence indexes across all cases."""
+    from pyensembl import ensembl_grch37
+
+    yield ensembl_grch37, ensembl_grch37.transcript_by_id("ENST00000003084")
+    ensembl_grch37.clear_cache()
+
+
 @pytest.mark.parametrize("position,ref,alt,preferred", [
     (117171168, "G", "T", "Substitution"),
     (117171171, "A", "C", "Intronic"),
 ])
 @pytest.mark.parametrize("with_expression", [False, True])
 def test_varcode11_alternatives_flow_through_both_prediction_paths(
-        tmp_path, position, ref, alt, preferred, with_expression):
+        tmp_path, position, ref, alt, preferred, with_expression, cftr_grch37):
     """Real CFTR annotation and MHCTools scanning, with deterministic test scores."""
-    from pyensembl import EnsemblRelease
     from varcode import EffectCollection, Variant
     from topiary import fragments_from_effects, read_fragments, write_fragments
     from .test_protein_fallback import ProteinModel
     from .test_api_consistency import VARCODE_FRAGMENT_PATHS
 
-    genome = EnsemblRelease(75)
-    transcript = genome.transcript_by_id("ENST00000003084")
+    genome, transcript = cftr_grch37
     effect = Variant("7", position, ref, alt, genome=genome).effect_on_transcript(transcript)
     assert type(effect).__name__ == preferred
     assert type(effect.highest_priority_candidate.effect).__name__ == "Deletion"
@@ -5239,14 +5246,12 @@ def test_varcode11_alternatives_flow_through_both_prediction_paths(
     assert restored.sequence == fragment.sequence
 
 
-def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path):
+def test_varcode_transcript_model_annotator_retains_realized_provenance(tmp_path, cftr_grch37):
     """Direct varcode.predict_transcript_model_effect preserves enumerated EffectCandidate provenance."""
-    from pyensembl import EnsemblRelease
     from varcode import EffectCollection, Variant, predict_transcript_model_effect
     from topiary import fragments_from_effects, read_fragments, write_fragments
 
-    genome = EnsemblRelease(75)
-    transcript = genome.transcript_by_id("ENST00000003084")
+    genome, transcript = cftr_grch37
     effect = predict_transcript_model_effect(
         [Variant("7", 117171168, "G", "T", genome=genome)],
         transcript,
@@ -5735,14 +5740,12 @@ def test_transcript_products_follow_predictor_lengths_and_patient_context(tmp_pa
     assert any(p.get("patient", {}).get("normals") for p in products)
 
 
-def test_transcript_products_preserve_paired_baselines_and_uncertainty():
+def test_transcript_products_preserve_paired_baselines_and_uncertainty(cftr_grch37):
     from dataclasses import replace
-    from pyensembl import EnsemblRelease
     from varcode import GermlineContext, Variant, annotate_transcript_with_context, transcript_product
     from topiary import compare_effect_products, compare_normal_products
 
-    genome = EnsemblRelease(75)
-    tx = genome.transcript_by_id("ENST00000003084")
+    genome, tx = cftr_grch37
     tumor = Variant("7", 117171154, "T", "A", genome)
     inherited = Variant("7", 117171155, "T", "C", genome)
     germline = GermlineContext.from_variants([inherited])
@@ -5814,9 +5817,8 @@ def test_variant_report_compares_transcript_products_without_changing_selection(
         main(["--vcf", str(tumor), "--genome", "GRCh37", "--compare-transcript-products"])
 
 
-def test_varcode11_patient_baseline_and_unavailable_comparisons():
+def test_varcode11_patient_baseline_and_unavailable_comparisons(cftr_grch37):
     from types import SimpleNamespace
-    from pyensembl import EnsemblRelease
     from varcode import (
         EffectCollection,
         GermlineContext,
@@ -5828,8 +5830,7 @@ def test_varcode11_patient_baseline_and_unavailable_comparisons():
     from .test_protein_fallback import ProteinModel
     from .test_api_consistency import VARCODE_FRAGMENT_PATHS
 
-    genome = EnsemblRelease(75)
-    transcript = genome.transcript_by_id("ENST00000003084")
+    genome, transcript = cftr_grch37
     variant = Variant("7", 117171154, "T", "A", genome)
     germline = Variant("7", 117171155, "T", "C", genome)
     effect = variant.effect_on_transcript(
