@@ -1307,3 +1307,31 @@ def test_metadata_models_invalid_keys_fail_before_touching_output(tmp_path, bad_
         with pytest.raises(ValueError, match="Metadata.models key"):
             writer(df, path, metadata=Metadata(models={bad_model: "1.0"}))
         assert not path.exists()
+
+
+def test_memoized_json_cells_do_not_alias_and_gzip_streams_cleanly(tmp_path):
+    """Repeated structured cells round-trip cleanly via gzip without sharing mutable dicts (#854)."""
+    shared_ctx = {"estimate_type": "ml_predicted", "nested": {"tags": ["a", "b"]}}
+    df = pd.DataFrame({
+        "peptide": ["SIINFEKL", "SIINFEKM", "SIINFEKN"],
+        "allele": ["HLA-A*02:01", "HLA-A*02:01", "HLA-A*02:01"],
+        "measurement_context": [shared_ctx, shared_ctx, None],
+        "n_flank": ["AAA", "", None],
+        "c_flank": [None, "BBB", ""],
+    })
+    path = tmp_path / "repeated.tsv.gz"
+    to_tsv(df, path, metadata=Metadata(models={"mhcflurry": "2.5.45"}))
+    restored = read_tsv(path)
+    assert len(restored.df) == 3
+    row0_ctx = restored.df.iloc[0]["measurement_context"]
+    row1_ctx = restored.df.iloc[1]["measurement_context"]
+    assert row0_ctx == shared_ctx
+    assert row1_ctx == shared_ctx
+    assert restored.df.iloc[2]["measurement_context"] is None
+    # Mutating row 0 must never alias row 1.
+    row0_ctx["nested"]["tags"].append("mutated")
+    assert row1_ctx["nested"]["tags"] == ["a", "b"]
+    assert restored.df.iloc[0]["n_flank"] == "AAA"
+    assert restored.df.iloc[1]["n_flank"] == ""
+    assert pd.isna(restored.df.iloc[2]["n_flank"])
+

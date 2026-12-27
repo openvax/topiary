@@ -1466,10 +1466,16 @@ class TopiaryPredictor:
             "fragment_id": [f.fragment_id for f in fragments],
             _RECORD_COLUMN: range(len(fragments)),
         }), on="fragment_id", how="left")
-        records = df[_RECORD_COLUMN].map(fragments.__getitem__)
+        rec_indices = df[_RECORD_COLUMN].tolist()
+
+        def _map_per_fragment(per_frag_values):
+            return pd.Series(
+                [per_frag_values[i] for i in rec_indices],
+                index=df.index,
+            )
 
         def _map_attr(attr):
-            return records.map(lambda f, a=attr: getattr(f, a, None))
+            return _map_per_fragment([getattr(f, attr, None) for f in fragments])
 
         # Identity and provenance: always written, because downstream
         # code below indexes them and because "which variant is this"
@@ -1489,12 +1495,16 @@ class TopiaryPredictor:
         # that makes `gene_expression > 1` a filter that silently empties
         # the frame instead of raising.
         for attr in ("gene_expression", "transcript_expression"):
-            values = _map_attr(attr)
-            if values.notna().any():
-                df[attr] = values
-            prov_values = records.map(lambda f, a=attr: f.provenance_of(a))
-            if prov_values.notna().any():
-                df[f"{attr}_provenance"] = prov_values
+            per_frag = [getattr(f, attr, None) for f in fragments]
+            if any(v is not None and not (isinstance(v, float) and np.isnan(v)) for v in per_frag):
+                values = _map_per_fragment(per_frag)
+                if values.notna().any():
+                    df[attr] = values
+            per_frag_prov = [f.provenance_of(attr) for f in fragments]
+            if any(v is not None for v in per_frag_prov):
+                prov_values = _map_per_fragment(per_frag_prov)
+                if prov_values.notna().any():
+                    df[f"{attr}_provenance"] = prov_values
 
         # RNA evidence, in whichever units the source reported. Each
         # column says what it holds; attach_rna_evidence_columns then
@@ -1509,20 +1519,25 @@ class TopiaryPredictor:
             "n_rna_other_fragments",
             "n_rna_alt_fragments_supporting_protein_sequence",
         ):
-            values = _map_attr(attr)
-            if values.notna().any():
-                df[attr] = values
+            per_frag = [getattr(f, attr, None) for f in fragments]
+            if any(v is not None for v in per_frag):
+                values = _map_per_fragment(per_frag)
+                if values.notna().any():
+                    df[attr] = values
         df = attach_rna_evidence_columns(df)
 
-        def _overlaps(row):
-            f = fragments[row[_RECORD_COLUMN]]
-            if f.target_intervals is None:
-                return None
-            return f.peptide_overlaps_target(
-                int(row["peptide_offset"]), int(row["peptide_length"])
-            )
-
-        df["overlaps_target"] = df.apply(_overlaps, axis=1, result_type="reduce")
+        offsets = df["peptide_offset"].tolist()
+        lengths = df["peptide_length"].tolist()
+        has_targets = [f.target_intervals is not None for f in fragments]
+        df["overlaps_target"] = pd.Series(
+            [
+                fragments[i].peptide_overlaps_target(int(off), int(length))
+                if has_targets[i]
+                else None
+                for i, off, length in zip(rec_indices, offsets, lengths)
+            ],
+            index=df.index,
+        )
 
         # contains_mutant_residues is a narrowed view of overlaps_target:
         # True/False only for variant-derived fragments, None otherwise.
@@ -1531,26 +1546,29 @@ class TopiaryPredictor:
             is_variant, other=None,
         )
 
-        def _wt_peptide(row):
-            base = fragments[row[_RECORD_COLUMN]].effective_baseline
+        # A direct WT counterpart requires 1:1 mutant/baseline
+        # coordinates. Length-changing edits deliberately have no WT;
+        # nearest-self comparison is represented separately.
+        aligned_baselines = [
+            f.effective_baseline
+            if (f.effective_baseline is not None and len(f.effective_baseline) == len(f.sequence))
+            else None
+            for f in fragments
+        ]
+        wt_peptides: list[str | None] = []
+        for i, off, length in zip(rec_indices, offsets, lengths):
+            base = aligned_baselines[i]
             if base is None:
-                return None
-            # A direct WT counterpart requires 1:1 mutant/baseline
-            # coordinates. Length-changing edits deliberately have no WT;
-            # nearest-self comparison is represented separately.
-            if len(base) != len(fragments[row[_RECORD_COLUMN]].sequence):
-                return None
-            start = int(row["peptide_offset"])
-            end = start + int(row["peptide_length"])
-            if end > len(base):
-                return None
-            return base[start:end]
-
-        df["wt_peptide"] = df.apply(_wt_peptide, axis=1, result_type="reduce")
+                wt_peptides.append(None)
+                continue
+            start = int(off)
+            end = start + int(length)
+            wt_peptides.append(base[start:end] if end <= len(base) else None)
+        df["wt_peptide"] = pd.Series(wt_peptides, index=df.index)
         # Int64, not float64: a frameshift row has no WT peptide, and one
         # missing value used to turn every length into 9.0 (#326).
         df["wt_peptide_length"] = pd.array(
-            [len(p) if isinstance(p, str) else None for p in df["wt_peptide"]],
+            [len(p) if isinstance(p, str) else None for p in wt_peptides],
             dtype="Int64",
         )
         df[_WT_OFFSET_COLUMN] = df["peptide_offset"].where(
@@ -1560,7 +1578,7 @@ class TopiaryPredictor:
         # The fragment says which observation a row is; a model's own
         # sample_name (a cache built from another run's output has one)
         # must never label it. Unlabelled stays mhctools' blank.
-        df["sample_name"] = records.map(lambda f: f.sample_name or "")
+        df["sample_name"] = _map_per_fragment([f.sample_name or "" for f in fragments])
 
         all_annotation_keys = set()
         for f in fragments:
@@ -1574,7 +1592,7 @@ class TopiaryPredictor:
                 continue
             if key in df.columns:
                 continue
-            df[key] = records.map(lambda f, k=key: f.annotations.get(k))
+            df[key] = _map_per_fragment([f.annotations.get(key) for f in fragments])
 
         df = df.drop(columns=[_RECORD_COLUMN])
         return self._strip_internal_columns(df) if df.empty else df
