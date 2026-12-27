@@ -307,6 +307,12 @@ def validate_target_space_args(args) -> None:
         raise ValueError("Pass either --input-isovar or --external-input, not both.")
     if getattr(args, "external_input", None) and getattr(args, "fusions", None):
         raise ValueError("--external-input cannot be combined with --fusions.")
+    cancer_type = getattr(args, "cancer_type", None)
+    if cancer_type and (getattr(args, "species", None) is not None or getattr(args, "genome", None)):
+        from ..rna.proxy_expression import validate_human_host_for_cohort_expression
+
+        for sp in resolve_cli_host_species(args):
+            validate_human_host_for_cohort_expression(species=sp, cancer_type=cancer_type)
     if getattr(args, "input_isovar", None) or getattr(args, "external_input", None):
         source_flag = "--input-isovar" if getattr(args, "input_isovar", None) else "--external-input"
         conflicts = [

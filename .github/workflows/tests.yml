@@ -1,11 +1,36 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
+# CI workflow for Topiary (#939, #940).
+#
+# Pull requests run 4 parallel jobs with no cross-job artifact wait:
+#   1. test-and-package            (Python 3.12: build + check sdist/wheel,
+#                                   installed-wheel WEIRDO + offline OncoRef/RNA
+#                                   checks, lint/ty, full pytest + NetMHC, and
+#                                   inline Coveralls upload)
+#   2. compatibility-floors        (Python 3.11 exact dependency floors:
+#                                   pandas==3.0.0, varcode==15.21.4,
+#                                   orfdata==0.81.1, isovar==2.34.3; full pytest)
+#   3. isovar-integration          (Python 3.12, empty Ensembl cache: lazy
+#                                   import check, Isovar/Osteosarc/CRAM/replay)
+#   4. vaxrank-candidate-workflow  (Python 3.12: real downstream Vaxrank check)
+#
+# Pushes to master, weekly scheduled runs, and manual workflow_dispatch runs
+# additionally execute:
+#   5. python-matrix               (Python 3.11, 3.13, 3.14: installed-wheel
+#                                   py.typed + WEIRDO check and full pytest)
+#   6. isovar-floor-integration    (Python 3.12, empty Ensembl cache with
+#                                   isovar==2.34.3 and varcode==15.21.4)
 
 name: Tests
 on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # CPU CI runners have no GPU: disable pip's disk cache (avoiding multi-GB
@@ -16,115 +41,54 @@ env:
   PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
 
 jobs:
-  vaxrank-candidate-workflow:
+  test-and-package:
     runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install the coordinated downstream consumer
-        run: |
-          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          # Bootstrap while vaxrank still pins serializable<2.0.0 (openvax/vaxrank#1347):
-          # prefer direct co-resolution + pip check, falling back to installing vaxrank
-          # without its stale serializable<2.0.0 pin over Topiary + serializable 2.0.
-          if bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.140,<4'; then
-            python -m pip check
-          else
-            echo "::warning::Direct pip resolution with vaxrank failed (pending openvax/vaxrank#1347); exercising vaxrank over Topiary + serializable 2.0"
-            bash scripts/pip_install.sh pytest -e . 'hitlist<3,>=2.151.0' 'jinja2>=3.1' 'openpyxl' 'msgspec<1.0.0,>=0.18.6' 'dnachisel<4.0.0,>=3.2.0' 'pyahocorasick<3,>=2.0' 'biotite<3.0,>=1.0' 'tqdm>=4.60.0' 'platformdirs' 'weasyprint>=62.0' 'pdfkit' 'xvfbwrapper>=0.2.34'
-            bash scripts/pip_install.sh --no-deps 'vaxrank>=3.140,<4'
-          fi
-          python scripts/check_cpu_torch.py
-      - name: Verify table features through DSL scoring and vaccine construction
-        run: python -m pytest scripts/check_vaxrank_candidates.py -q
-
-  build:
-    needs: packaging
-    runs-on: ubuntu-22.04
-    outputs:
-      coverage-jobs: "1"
     env:
-      PANDAS_REQUIREMENT: ${{ matrix.pandas }}
-      VARCODE_REQUIREMENT: ${{ matrix.varcode || 'varcode<16' }}
-      ORFDATA_REQUIREMENT: ${{ matrix.orfdata || 'orfdata<1' }}
       HAS_NETMHC_TOKEN: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN != '' }}
       # Pin pyensembl's data directory rather than trusting its default.
-      # The cache below is only useful if it names the directory pyensembl
-      # actually writes to, and "~/.pyensembl" was not it.
       PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
       ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
       # Tests read Sid alignments from the shared openvax-v1 test data.
       OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Test the pandas, ORFdata and Varcode floors with the full reference data.
-          - python-version: "3.11"
-            pandas: "pandas==3.0.0"
-            varcode: "varcode==15.21.4"
-            orfdata: "orfdata==0.81.1"
-          - python-version: "3.11"
-            pandas: "pandas>=3,<4"
-          - python-version: "3.12"
-            pandas: "pandas>=3,<4"
-          - python-version: "3.13"
-            pandas: "pandas>=3,<4"
-          - python-version: "3.14"
-            pandas: "pandas>=3,<4"
     steps:
       - uses: actions/checkout@v7
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Checkout private netmhc-bundle repo
-        if: env.HAS_NETMHC_TOKEN == 'true'
-        uses: actions/checkout@v7
-        with:
-          repository: openvax/netmhc-bundle
-          token: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN }}
-          path: netmhc-bundle
-
-      - name: Install netmhc-bundle dependencies
-        if: env.HAS_NETMHC_TOKEN == 'true'
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: tcsh gawk
-          version: 1.0
-      - name: Verify netmhc-bundle tools
-        if: env.HAS_NETMHC_TOKEN == 'true'
+          python-version: "3.12"
+      - name: Build and validate distributions
         run: |
-          export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
-          mkdir -p $PWD/netmhc-bundle-tmp
-          export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
-          export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
-          echo `which netMHC` && netMHC -h
-          echo `which netMHCpan` && netMHCpan -h
-          echo `which netMHCcons` && netMHCcons -h
-      - uses: actions/download-artifact@v8
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python tests/check_distributions.py dist
+          python -m twine check --strict dist/*
+      - name: Upload wheel for master/scheduled Python matrix
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
         with:
           name: topiary-wheel
-          path: dist
-      - name: Install the wheel with runtime dependencies and pytest
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Install the built wheel with runtime dependencies and pytest
         run: |
-          python -m pip install --upgrade pip
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh dist/*.whl pytest "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
+          bash scripts/pip_install.sh dist/*.whl pytest
           python -m pip check
           python scripts/check_cpu_torch.py
           python -m pip show pandas pyensembl gtfparse torch
       # Test the distribution outside the checkout before adding dev dependencies.
-      - name: Verify installed imports and WEIRDO scoring, ranking and cache replay
+      - name: Verify installed wheel imports, py.typed, and WEIRDO workflows
         run: |
           mkdir -p "$RUNNER_TEMP/topiary-wheel-check"
           cp -R tests scripts pyproject.toml "$RUNNER_TEMP/topiary-wheel-check/"
           cd "$RUNNER_TEMP/topiary-wheel-check"
           python - <<'PY'
           from pathlib import Path
+          import sys
           import topiary
+          assert "isovar" not in sys.modules
           from mhctools import WEIRDO
           package = Path(topiary.__file__).parent
           assert "site-packages" in package.parts, package
@@ -154,8 +118,6 @@ jobs:
       - name: Verify core integrations are installed
         run: |
           python -c "import isovar, pirlygenes, oncoref, weirdo"
-      - name: Verify Osteosarc is installed in the base environment
-        run: |
           python -c "from importlib.metadata import version; import osteosarc, pysam; print('Osteosarc', version('osteosarc'))"
       - name: Key the openvax-v1 test reads by their manifest
         id: openvax-v1
@@ -169,11 +131,6 @@ jobs:
       - name: Install required Ensembl references
         run: |
           echo "Before installing Ensembl releases" && df -h
-          # Install the canonical sources used by the test consumers (#499).
-          # New mirror caches have distinct identities. Always run the
-          # idempotent installer: a restored directory can be incomplete.
-          # Retry with backoff: the failures seen in practice are 504s and
-          # transient DNS, both of which a second attempt clears.
           install_release() {
             local attempt
             for attempt in 1 2 3; do
@@ -189,17 +146,10 @@ jobs:
           install_release 75 human
           install_release '${{ steps.ensembl-release.outputs.release }}' human
       - name: Verify Ensembl data is present
-        run: |
-          # Exercise both runtime references, including their protein data,
-          # after cache hits and new installs.
-          python scripts/check_default_ensembl.py
-      # On 3.12, use the same fresh reference directories for the wheel and
-      # source suites. Verify the wheel offline before the source tests run.
+        run: python scripts/check_default_ensembl.py
       - name: Download and verify the OncoRef wheel references
-        if: matrix.python-version == '3.12'
         run: python tests/check_oncoref_references.py --fetch
-      - name: Exercise installed RNA, reference, CTA and serialization workflows
-        if: matrix.python-version == '3.12'
+      - name: Exercise installed wheel RNA, reference, CTA and serialization workflows
         env:
           ONCOREF_OFFLINE: "1"
         run: |
@@ -208,75 +158,181 @@ jobs:
           python -m pytest -q --strict-markers \
             tests/test_sources.py \
             tests/test_consumer_workflows.py::test_osteosarc_numpy_custom_creator_survives_serialization
-      - name: Install the editable checkout and development tools
+      - name: Checkout private netmhc-bundle repo
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: openvax/netmhc-bundle
+          token: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN }}
+          path: netmhc-bundle
+      - name: Install netmhc-bundle dependencies
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: tcsh gawk
+          version: 1.0
+      - name: Verify netmhc-bundle tools
+        if: env.HAS_NETMHC_TOKEN == 'true'
         run: |
-          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
+          export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
+          mkdir -p $PWD/netmhc-bundle-tmp
+          export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
+          export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
+          echo `which netMHC` && netMHC -h
+          echo `which netMHCpan` && netMHCpan -h
+          echo `which netMHCcons` && netMHCcons -h
+      - name: Install editable checkout, dev tools, and lint
+        run: |
+          bash scripts/pip_install.sh -e ".[dev]"
           python -m pip check
           python scripts/check_cpu_torch.py
           ./lint.sh
-      - name: Test with pytest
+      - name: Test with pytest and coverage
         env:
-          # Keep headroom for simultaneous reference lookups on 14 GiB runners (#939).
-          TEST_SH_MAX: "2"
-          PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && '-v' || '' }}
-          COVERAGE_CORE: ${{ matrix.python-version == '3.14' && 'sysmon' || '' }}
+          TEST_SH_MAX: "4"
+          COVERAGE_CORE: sysmon
         run: |
           if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
             export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
-            echo "NetMHC-bundle dir:" && ls -l "$NETMHC_BUNDLE_HOME"
             mkdir -p "$PWD/netmhc-bundle-tmp"
             export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
             export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
           fi
           test_args=(--durations=10)
-          if [[ "${{ matrix.python-version }}" != "3.14" ]]; then
-            test_args+=(--no-cov)
-          fi
           if [[ "$HAS_NETMHC_TOKEN" != "true" ]]; then
             test_args+=(-m 'not netmhc' --strict-markers)
           fi
           /usr/bin/time -v ./test.sh "${test_args[@]}"
-      - name: Save coverage for the upload job
-        if: matrix.python-version == '3.14'
-        uses: actions/upload-artifact@v7
+      - name: Validate and publish coverage to Coveralls
+        env:
+          COVERALLS_REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python tests/combine_coverage.py . 1 coverage.xml
+          # Pin the release and its published binary digest together.
+          bash scripts/download_verified.sh \
+            https://github.com/coverallsapp/coverage-reporter/releases/download/v0.6.22/coveralls-linux-x86_64 \
+            34fcaf347627307e505ec207acd617c3bfc6c3e2684b22e760be29eb339c36d5 \
+            "$RUNNER_TEMP/coveralls"
+          chmod +x "$RUNNER_TEMP/coveralls"
+          "$RUNNER_TEMP/coveralls" report coverage.xml --format=cobertura \
+            --build-number="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+  compatibility-floors:
+    runs-on: ubuntu-22.04
+    env:
+      HAS_NETMHC_TOKEN: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN != '' }}
+      PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
+      ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
+      OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
         with:
-          name: coverage-python-${{ matrix.python-version }}-${{ strategy.job-index }}
-          path: .coverage
-          include-hidden-files: true
-          if-no-files-found: error
-          # A retried matrix member replaces only its own data. Successful
-          # members' artifacts remain available on a failed-jobs-only rerun.
-          overwrite: true
+          python-version: "3.11"
+      - name: Checkout private netmhc-bundle repo
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: openvax/netmhc-bundle
+          token: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN }}
+          path: netmhc-bundle
+      - name: Install netmhc-bundle dependencies
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: tcsh gawk
+          version: 1.0
+      - name: Install exact dependency floors
+        run: |
+          python -m pip install --upgrade pip
+          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
+          bash scripts/pip_install.sh -e ".[dev]" \
+            "pandas==3.0.0" "varcode==15.21.4" "orfdata==0.81.1" "isovar==2.34.3"
+          python -m pip check
+          python scripts/check_cpu_torch.py
+          python -m pip show pandas varcode orfdata isovar pyensembl gtfparse torch
+      - name: Resolve the installed default Ensembl release
+        id: ensembl-release
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from pyensembl import ensembl_grch38
+          release = ensembl_grch38.release
+          print(f"release={release}")
+          print(f"cache-key=pyensembl-GRCh37.75-GRCh38.{release}-v5")
+          PY
+      - name: Cache pyensembl data
+        id: ensembl-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/pyensembl-data
+          key: ${{ steps.ensembl-release.outputs.cache-key }}
+          restore-keys: |
+            pyensembl-GRCh37.75-GRCh38.${{ steps.ensembl-release.outputs.release }}-v4
+            pyensembl-GRCh37.75-GRCm38.102-GRCh38.93-GRCm38.93-v2
+      - name: Key the openvax-v1 test reads by their manifest
+        id: openvax-v1
+        run: |
+          echo "manifest=$(python -c 'from osteosarc.shared import published; print(published("openvax-v1")["manifest_sha256"])')" >> "$GITHUB_OUTPUT"
+      - name: Cache the openvax-v1 test reads
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.OSTEOSARC_CACHE }}/osteosarc/bundles
+          key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
+      - name: Install required Ensembl references
+        run: |
+          install_release() {
+            local attempt
+            for attempt in 1 2 3; do
+              if pyensembl install --release "$1" --species "$2"; then
+                return 0
+              fi
+              echo "::warning::pyensembl install $2 $1 failed (attempt $attempt/3)"
+              sleep $((attempt * 15))
+            done
+            echo "::error::pyensembl install $2 $1 failed after 3 attempts"
+            return 1
+          }
+          install_release 75 human
+          install_release '${{ steps.ensembl-release.outputs.release }}' human
+      - name: Verify Ensembl data is present
+        run: python scripts/check_default_ensembl.py
+      - name: Test full suite against dependency floors
+        env:
+          TEST_SH_MAX: "4"
+        run: |
+          if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
+            export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
+            mkdir -p "$PWD/netmhc-bundle-tmp"
+            export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
+            export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
+          fi
+          test_args=(--durations=10 --no-cov)
+          if [[ "$HAS_NETMHC_TOKEN" != "true" ]]; then
+            test_args+=(-m 'not netmhc' --strict-markers)
+          fi
+          /usr/bin/time -v ./test.sh "${test_args[@]}"
 
   isovar-integration:
     runs-on: ubuntu-22.04
     env:
       PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/empty-ensembl-cache
       OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
-    strategy:
-      fail-fast: false
-      matrix:
-        # Check both ends of the supported matched-normal API range.
-        include:
-          - isovar: "isovar==2.34.3"
-            varcode: "varcode==15.21.4"
-          - isovar: "isovar<3"
-            varcode: "varcode<16"
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install Topiary with Isovar (minimum and latest)
+      - name: Install Topiary with latest Isovar and Varcode
         run: |
           python -m pip install --upgrade pip
           python -m pip install pytest pytest-cov pytest-xdist
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e . '${{ matrix.isovar }}' '${{ matrix.varcode }}'
+          bash scripts/pip_install.sh -e . 'isovar<3' 'varcode<16'
           python -m pip check
           python scripts/check_cpu_torch.py
-      - name: Verify Isovar imports
+      - name: Verify lazy Isovar import
         run: |
           python -c "import sys; from importlib.metadata import version; import topiary; assert 'isovar' not in sys.modules; import isovar; print('Isovar', version('isovar'))"
       - name: Key the openvax-v1 test reads by their manifest
@@ -288,7 +344,7 @@ jobs:
         with:
           path: ${{ env.OSTEOSARC_CACHE }}/osteosarc/bundles
           key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
-      - name: Test Isovar integration
+      - name: Test offline Isovar, Osteosarc, and CRAM integration
         run: |
           ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
           # These tests build tiny genomes locally. The marked suite permits
@@ -299,62 +355,194 @@ jobs:
             tests/test_consumer_workflows.py::test_rna_exports_single_pass_dna_and_isovar_replay_parity \
             tests/test_twin_conformance.py::test_live_isovar_and_saved_exports_agree_under_matched_policy
 
-  packaging:
+  vaxrank-candidate-workflow:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Build distributions
+      - name: Install the coordinated downstream consumer
         run: |
-          python -m pip install build twine
-          python -m build
-      - name: Check distribution contents and metadata
-        run: |
-          python tests/check_distributions.py dist
-          python -m twine check --strict dist/*
-      - uses: actions/upload-artifact@v7
-        with:
-          name: topiary-wheel
-          path: dist/*.whl
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
+          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
+          # Bootstrap while vaxrank still pins serializable<2.0.0 (openvax/vaxrank#1347):
+          # prefer direct co-resolution + pip check, falling back to installing vaxrank
+          # without its stale serializable<2.0.0 pin over Topiary + serializable 2.0.
+          if bash scripts/pip_install.sh pytest -e . 'vaxrank>=3.140,<4'; then
+            python -m pip check
+          else
+            echo "::warning::Direct pip resolution with vaxrank failed (pending openvax/vaxrank#1347); exercising vaxrank over Topiary + serializable 2.0"
+            bash scripts/pip_install.sh pytest -e . 'hitlist<3,>=2.151.0' 'jinja2>=3.1' 'openpyxl' 'msgspec<1.0.0,>=0.18.6' 'dnachisel<4.0.0,>=3.2.0' 'pyahocorasick<3,>=2.0' 'biotite<3.0,>=1.0' 'tqdm>=4.60.0' 'platformdirs' 'weasyprint>=62.0' 'pdfkit' 'xvfbwrapper>=0.2.34'
+            bash scripts/pip_install.sh --no-deps 'vaxrank>=3.140,<4'
+          fi
+          python scripts/check_cpu_torch.py
+      - name: Verify table features through DSL scoring and vaccine construction
+        run: python -m pytest scripts/check_vaxrank_candidates.py -q
 
-  coverage:
-    needs: build
+  # Broader Python compatibility matrix and floor-specific empty-Ensembl Isovar
+  # checks run on master pushes, weekly schedules, and manual dispatches so PR
+  # turnaround stays at 4 fast parallel jobs (#940).
+  python-matrix:
+    if: github.event_name != 'pull_request'
+    needs: test-and-package
     runs-on: ubuntu-22.04
+    env:
+      HAS_NETMHC_TOKEN: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN != '' }}
+      PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
+      ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
+      OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
-      - name: Download successful matrix coverage
-        uses: actions/download-artifact@v8
+          python-version: ${{ matrix.python-version }}
+      - name: Checkout private netmhc-bundle repo
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: actions/checkout@v7
         with:
-          pattern: coverage-python-*
-          path: coverage-data
-      - name: Combine the complete test matrix
+          repository: openvax/netmhc-bundle
+          token: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN }}
+          path: netmhc-bundle
+      - name: Install netmhc-bundle dependencies
+        if: env.HAS_NETMHC_TOKEN == 'true'
+        uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: tcsh gawk
+          version: 1.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: topiary-wheel
+          path: dist
+      - name: Install the built wheel with runtime dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
+          bash scripts/pip_install.sh dist/*.whl pytest
+          python -m pip check
+          python scripts/check_cpu_torch.py
+      - name: Verify installed wheel imports, py.typed, and WEIRDO workflows
+        run: |
+          mkdir -p "$RUNNER_TEMP/topiary-wheel-check"
+          cp -R tests scripts pyproject.toml "$RUNNER_TEMP/topiary-wheel-check/"
+          cd "$RUNNER_TEMP/topiary-wheel-check"
+          python - <<'PY'
+          from pathlib import Path
+          import topiary
+          from mhctools import WEIRDO
+          package = Path(topiary.__file__).parent
+          assert "site-packages" in package.parts, package
+          assert (package / "py.typed").is_file()
+          print(WEIRDO().predictor_version)
+          PY
+          python -m pytest -q --strict-markers -m weirdo \
+            tests/test_consumer_workflows.py tests/test_whole_peptide_epitope_staging.py
+      - name: Resolve the installed default Ensembl release
+        id: ensembl-release
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from pyensembl import ensembl_grch38
+          release = ensembl_grch38.release
+          print(f"release={release}")
+          print(f"cache-key=pyensembl-GRCh37.75-GRCh38.{release}-v5")
+          PY
+      - name: Cache pyensembl data
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/pyensembl-data
+          key: ${{ steps.ensembl-release.outputs.cache-key }}
+          restore-keys: |
+            pyensembl-GRCh37.75-GRCh38.${{ steps.ensembl-release.outputs.release }}-v4
+            pyensembl-GRCh37.75-GRCm38.102-GRCh38.93-GRCm38.93-v2
+      - name: Key the openvax-v1 test reads by their manifest
+        id: openvax-v1
+        run: |
+          echo "manifest=$(python -c 'from osteosarc.shared import published; print(published("openvax-v1")["manifest_sha256"])')" >> "$GITHUB_OUTPUT"
+      - name: Cache the openvax-v1 test reads
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.OSTEOSARC_CACHE }}/osteosarc/bundles
+          key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
+      - name: Install required Ensembl references
+        run: |
+          install_release() {
+            local attempt
+            for attempt in 1 2 3; do
+              if pyensembl install --release "$1" --species "$2"; then
+                return 0
+              fi
+              echo "::warning::pyensembl install $2 $1 failed (attempt $attempt/3)"
+              sleep $((attempt * 15))
+            done
+            echo "::error::pyensembl install $2 $1 failed after 3 attempts"
+            return 1
+          }
+          install_release 75 human
+          install_release '${{ steps.ensembl-release.outputs.release }}' human
+      - name: Verify Ensembl data is present
+        run: python scripts/check_default_ensembl.py
+      - name: Install editable checkout and dev tools
+        run: |
+          bash scripts/pip_install.sh -e ".[dev]"
+          python -m pip check
+          python scripts/check_cpu_torch.py
+      - name: Test full suite
         env:
-          EXPECTED_COVERAGE_JOBS: ${{ needs.build.outputs.coverage-jobs }}
+          TEST_SH_MAX: "4"
         run: |
-          python -m pip install coverage
-          python tests/combine_coverage.py coverage-data "$EXPECTED_COVERAGE_JOBS" coverage.xml
-      - name: Install verified Coveralls reporter
+          if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
+            export NETMHC_BUNDLE_HOME=$PWD/netmhc-bundle
+            mkdir -p "$PWD/netmhc-bundle-tmp"
+            export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
+            export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
+          fi
+          test_args=(--durations=10 --no-cov)
+          if [[ "$HAS_NETMHC_TOKEN" != "true" ]]; then
+            test_args+=(-m 'not netmhc' --strict-markers)
+          fi
+          /usr/bin/time -v ./test.sh "${test_args[@]}"
+
+  isovar-floor-integration:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    env:
+      PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/empty-ensembl-cache
+      OSTEOSARC_CACHE: ${{ github.workspace }}/osteosarc-cache
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Topiary with minimum Isovar and Varcode floors
         run: |
-          # Pin the release and its published binary digest together. Avoid
-          # racing separate "latest" archive and checksum downloads.
-          bash scripts/download_verified.sh \
-            https://github.com/coverallsapp/coverage-reporter/releases/download/v0.6.22/coveralls-linux-x86_64 \
-            34fcaf347627307e505ec207acd617c3bfc6c3e2684b22e760be29eb339c36d5 \
-            "$RUNNER_TEMP/coveralls"
-          chmod +x "$RUNNER_TEMP/coveralls"
-      - name: Publish coverage to Coveralls
-        env:
-          COVERALLS_REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-cov pytest-xdist
+          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
+          bash scripts/pip_install.sh -e . 'isovar==2.34.3' 'varcode==15.21.4'
+          python -m pip check
+          python scripts/check_cpu_torch.py
+      - name: Verify lazy Isovar import
         run: |
-          # One non-parallel report: no finish webhook can close a build while
-          # other jobs still need it. Give every rerun a distinct build number.
-          "$RUNNER_TEMP/coveralls" report coverage.xml --format=cobertura \
-            --build-number="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python -c "import sys; from importlib.metadata import version; import topiary; assert 'isovar' not in sys.modules; import isovar; print('Isovar', version('isovar'))"
+      - name: Key the openvax-v1 test reads by their manifest
+        id: openvax-v1
+        run: |
+          echo "manifest=$(python -c 'from osteosarc.shared import published; print(published("openvax-v1")["manifest_sha256"])')" >> "$GITHUB_OUTPUT"
+      - name: Cache the openvax-v1 test reads
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.OSTEOSARC_CACHE }}/osteosarc/bundles
+          key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
+      - name: Test offline Isovar floor integration
+        run: |
+          ./test.sh --no-cov -m 'isovar or osteosarc' --strict-markers
+          python -m pytest --no-cov tests/test_cram_alignments.py tests/test_isovar_library_counts.py \
+            tests/test_isovar_phasing_provenance.py \
+            tests/test_consumer_workflows.py::test_normal_rna_survives_assembly_export_and_cache \
+            tests/test_consumer_workflows.py::test_rna_exports_single_pass_dna_and_isovar_replay_parity \
+            tests/test_twin_conformance.py::test_live_isovar_and_saved_exports_agree_under_matched_policy

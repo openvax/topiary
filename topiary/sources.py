@@ -94,6 +94,129 @@ def ensembl_genome(release=None, species="human"):
 # ---------------------------------------------------------------------------
 
 
+def _evict_genome_object_caches(genome) -> None:
+    """Drop per-gene/transcript/exon and SQLite query caches while keeping FASTA dicts warm."""
+    for attr in ("_genes", "_transcripts", "_exons"):
+        cache = getattr(genome, attr, None)
+        if isinstance(cache, dict):
+            cache.clear()
+    db = genome.__dict__.get("_db") if hasattr(genome, "__dict__") else None
+    clear_db = getattr(db, "clear_cache", None)
+    if callable(clear_db):
+        clear_db()
+
+
+def _protein_sequences_from_genome(genome, *, exclude_gene_ids=None):
+    """Load protein_id -> sequence from a genome, using one bulk CDS query when supported.
+
+    When ``genome`` exposes a PyEnsembl SQLite connection and loaded protein
+    FASTA dictionary, reads ``CDS`` in a single query instead of executing one
+    SQLite query per protein (~245k queries on GRCh38) while preserving exact
+    ``gene_id_of_protein_id`` / ``protein_sequence`` semantics. Falls back to
+    the public ``protein_ids()`` loop for custom or non-SQLite genomes.
+    """
+    db = getattr(genome, "db", None)
+    conn = getattr(db, "connection", None)
+    protein_sequences = getattr(genome, "protein_sequences", None)
+    fasta_dict = (
+        getattr(protein_sequences, "fasta_dictionary", None)
+        if protein_sequences is not None
+        else None
+    )
+    if db is not None and conn is not None and isinstance(fasta_dict, Mapping):
+        try:
+            column_exists = getattr(db, "column_exists", None)
+            has_version = bool(
+                callable(column_exists)
+                and column_exists("CDS", "protein_version")
+            )
+            if exclude_gene_ids is not None:
+                if has_version:
+                    rows = conn.execute(
+                        "SELECT DISTINCT protein_id, protein_version, gene_id FROM CDS "
+                        "WHERE protein_id IS NOT NULL AND protein_id != ''"
+                    ).fetchall()
+                else:
+                    rows = [
+                        (pid, "", gid)
+                        for pid, gid in conn.execute(
+                            "SELECT DISTINCT protein_id, gene_id FROM CDS "
+                            "WHERE protein_id IS NOT NULL AND protein_id != ''"
+                        ).fetchall()
+                    ]
+                gene_ids_by_protein: dict[str, set[str]] = {}
+                versions_by_protein: dict[str, set[str]] = {}
+                for protein_id, version, gene_id in rows:
+                    gene_ids_by_protein.setdefault(protein_id, set()).add(gene_id)
+                    if version:
+                        versions_by_protein.setdefault(protein_id, set()).add(str(version))
+                sequences = {}
+                for protein_id, gene_ids in gene_ids_by_protein.items():
+                    if len(gene_ids) != 1 or next(iter(gene_ids)) in exclude_gene_ids:
+                        continue
+                    seq = _lookup_protein_sequence(
+                        genome, fasta_dict, protein_id, versions_by_protein.get(protein_id)
+                    )
+                    if seq:
+                        sequences[protein_id] = seq
+                return sequences
+
+            if has_version:
+                rows = conn.execute(
+                    "SELECT DISTINCT protein_id, protein_version FROM CDS "
+                    "WHERE protein_id IS NOT NULL AND protein_id != ''"
+                ).fetchall()
+            else:
+                rows = [
+                    (pid, "")
+                    for (pid,) in conn.execute(
+                        "SELECT DISTINCT protein_id FROM CDS "
+                        "WHERE protein_id IS NOT NULL AND protein_id != ''"
+                    ).fetchall()
+                ]
+            versions_by_protein = {}
+            for protein_id, version in rows:
+                versions_by_protein.setdefault(protein_id, set())
+                if version:
+                    versions_by_protein[protein_id].add(str(version))
+            sequences = {}
+            for protein_id, versions in versions_by_protein.items():
+                seq = _lookup_protein_sequence(genome, fasta_dict, protein_id, versions)
+                if seq:
+                    sequences[protein_id] = seq
+            return sequences
+        except Exception:
+            # Custom or minimal SQLite fixtures fall back cleanly to the public API loop.
+            pass
+
+    sequences = {}
+    for protein_id in genome.protein_ids():
+        if exclude_gene_ids is not None:
+            try:
+                gene_id = genome.gene_id_of_protein_id(protein_id)
+            except ValueError:
+                continue
+            if gene_id in exclude_gene_ids:
+                continue
+        seq = genome.protein_sequence(protein_id)
+        if seq:
+            sequences[protein_id] = seq
+    return sequences
+
+
+def _lookup_protein_sequence(genome, fasta_dict, protein_id, versions):
+    """Resolve a protein sequence from the FASTA dict before falling back to pyensembl."""
+    if versions and len(versions) == 1:
+        seq = fasta_dict.get(f"{protein_id}.{next(iter(versions))}")
+        if seq is not None:
+            return seq
+    elif not versions:
+        seq = fasta_dict.get(protein_id)
+        if seq is not None:
+            return seq
+    return genome.protein_sequence(protein_id)
+
+
 def ensembl_proteome(release=None, species="human"):
     """All protein sequences from an Ensembl release.
 
@@ -111,11 +234,7 @@ def ensembl_proteome(release=None, species="human"):
     dict : protein_id -> amino acid sequence
     """
     genome = ensembl_genome(release, species)
-    sequences = {}
-    for protein_id in genome.protein_ids():
-        seq = genome.protein_sequence(protein_id)
-        if seq:
-            sequences[protein_id] = seq
+    sequences = _protein_sequences_from_genome(genome)
     logging.info("Loaded %d protein sequences from Ensembl %s", len(sequences), genome)
     return sequences
 
@@ -479,7 +598,7 @@ def cta_fragments(
     genome = ensembl_genome(release, species)
 
     fragments: list[ProteinFragment] = []
-    for gene_id in gene_ids:
+    for idx, gene_id in enumerate(gene_ids, 1):
         try:
             gene = genome.gene_by_id(gene_id)
         except ValueError:
@@ -500,6 +619,8 @@ def cta_fragments(
                 transcript_name=transcript.name,
             )
         )
+        if idx % _GENE_CACHE_EVICT_BATCH == 0:
+            _evict_genome_object_caches(genome)
 
     if lookup is not None:
         fragments = attach_expression_to_fragments(fragments, lookup)
@@ -888,16 +1009,7 @@ def non_cta_sequences(
         mode=mode,
     )
     genome = ensembl_genome(release, species)
-    sequences = {}
-    for protein_id in genome.protein_ids():
-        try:
-            gene_id = genome.gene_id_of_protein_id(protein_id)
-        except ValueError:
-            continue
-        if gene_id not in cta_ids:
-            seq = genome.protein_sequence(protein_id)
-            if seq:
-                sequences[protein_id] = seq
+    sequences = _protein_sequences_from_genome(genome, exclude_gene_ids=cta_ids)
     logging.info(
         "Loaded %d non-CTA protein sequences (excluded %d %s genes)",
         len(sequences), len(cta_ids), group,
@@ -969,6 +1081,10 @@ def available_tissues():
 # ---------------------------------------------------------------------------
 
 
+_STANDARD_AMINO_ACIDS = frozenset(AMINO_ACIDS)
+_GENE_CACHE_EVICT_BATCH = 256
+
+
 def representative_transcript(transcripts):
     """The transcript whose translation stands for a protein.
 
@@ -1004,19 +1120,32 @@ def representative_transcript(transcripts):
     property, not a claim about a predictor's accepted inputs or canonical
     transcript status. The selected sequence is returned without modification.
     """
-    def rank(transcript):
-        sequence = transcript.protein_sequence
-        return (
-            transcript.biotype == "protein_coding" and transcript.complete,
-            set(AMINO_ACIDS).issuperset(sequence),
-            len(sequence),
-        )
-
-    # Sorted by ID, so the first of several equally good transcripts — which
-    # is the one max() returns — is the same on every run.
+    # Sorted by ID, so the first of several equally good transcripts is
+    # deterministic on every run.
     translated = sorted(
         (t for t in transcripts if t.protein_sequence), key=lambda t: t.id)
-    return max(translated, key=rank) if translated else None
+    if not translated:
+        return None
+    if len(translated) == 1:
+        return translated[0]
+
+    # Sort once by the secondary rank keys (standard alphabet, then length,
+    # preserving ascending transcript ID on ties via Timsort stability). The
+    # first protein-coding transcript with `complete=True` in this order is
+    # mathematically guaranteed to maximize (protein_coding and complete,
+    # standard_aa, length, -id), avoiding `Transcript.complete` (and its
+    # per-transcript exon/codon queries) on every lower-ranked isoform.
+    ranked = sorted(
+        translated,
+        key=lambda t: (
+            not _STANDARD_AMINO_ACIDS.issuperset(t.protein_sequence),
+            -len(t.protein_sequence),
+        ),
+    )
+    for transcript in ranked:
+        if transcript.biotype == "protein_coding" and transcript.complete:
+            return transcript
+    return ranked[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1027,7 +1156,7 @@ def representative_transcript(transcripts):
 def _sequences_for_genes(genome, identifiers, by="name"):
     """Get protein sequences for genes, one representative protein each."""
     sequences = {}
-    for ident in identifiers:
+    for idx, ident in enumerate(identifiers, 1):
         try:
             if by == "name":
                 genes = genome.genes_by_name(ident)
@@ -1041,6 +1170,11 @@ def _sequences_for_genes(genome, identifiers, by="name"):
             if transcript:
                 key = f"{gene.name}|{transcript.id}"
                 sequences[key] = transcript.protein_sequence
+        # Periodically evict unbounded per-gene/transcript/SQLite caches during
+        # large proteome scans (e.g. >10k tissue-expressed genes) without
+        # dropping the loaded FASTA dictionaries (#939).
+        if idx % _GENE_CACHE_EVICT_BATCH == 0:
+            _evict_genome_object_caches(genome)
     return sequences
 
 
