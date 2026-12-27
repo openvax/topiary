@@ -3481,7 +3481,11 @@ def fragment_from_rna_candidate(
     multiple_genes = len(set(gene_ids)) > 1 or len(set(gene_names)) > 1
     gene_id = gene_ids[0] if gene_ids and not multiple_genes else None
     gene = gene_names[0] if gene_names and not multiple_genes else None
-    transcript_id = transcript_ids[0] if len(set(transcript_ids)) == 1 and not multiple_genes else None
+    transcript_id = (
+        transcript_ids[0]
+        if transcript_ids and not multiple_genes and len(set(transcript_ids)) == 1
+        else None
+    )
     if isinstance(gene_expression, Mapping):
         gene_expression = gene_expression.get(gene_id) if gene_id else None
     if isinstance(transcript_expression, Mapping):
