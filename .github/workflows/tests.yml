@@ -16,27 +16,6 @@ env:
   PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
 
 jobs:
-  weirdo-integration:
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install the released WEIRDO integration
-        run: |
-          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh pytest pytest-cov pytest-xdist -e .
-          python -m pip check
-          python scripts/check_cpu_torch.py
-          python -c "from mhctools import WEIRDO; print(WEIRDO().predictor_version)"
-      - name: Exercise scoring, mixed ranking, and cache replay
-        run: ./test.sh --no-cov -m weirdo --strict-markers
-
   vaxrank-candidate-workflow:
     runs-on: ubuntu-22.04
     steps:
@@ -62,10 +41,14 @@ jobs:
         run: python -m pytest scripts/check_vaxrank_candidates.py -q
 
   build:
+    needs: packaging
     runs-on: ubuntu-22.04
     outputs:
       coverage-jobs: "1"
     env:
+      PANDAS_REQUIREMENT: ${{ matrix.pandas }}
+      VARCODE_REQUIREMENT: ${{ matrix.varcode || 'varcode<16' }}
+      ORFDATA_REQUIREMENT: ${{ matrix.orfdata || 'orfdata<1' }}
       HAS_NETMHC_TOKEN: ${{ secrets.NETMHC_BUNDLE_ACCESS_TOKEN != '' }}
       # Pin pyensembl's data directory rather than trusting its default.
       # The cache below is only useful if it names the directory pyensembl
@@ -121,18 +104,35 @@ jobs:
           echo `which netMHC` && netMHC -h
           echo `which netMHCpan` && netMHCpan -h
           echo `which netMHCcons` && netMHCcons -h
-      - name: Install dependencies
-        env:
-          PANDAS_REQUIREMENT: ${{ matrix.pandas }}
-          VARCODE_REQUIREMENT: ${{ matrix.varcode || 'varcode<16' }}
-          ORFDATA_REQUIREMENT: ${{ matrix.orfdata || 'orfdata<1' }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: topiary-wheel
+          path: dist
+      - name: Install the wheel with runtime dependencies and pytest
         run: |
           python -m pip install --upgrade pip
           bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
+          bash scripts/pip_install.sh dist/*.whl pytest "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
           python -m pip check
           python scripts/check_cpu_torch.py
           python -m pip show pandas pyensembl gtfparse torch
+      # Test the distribution outside the checkout before adding dev dependencies.
+      - name: Verify installed imports and WEIRDO scoring, ranking and cache replay
+        run: |
+          mkdir -p "$RUNNER_TEMP/topiary-wheel-check"
+          cp -R tests scripts pyproject.toml "$RUNNER_TEMP/topiary-wheel-check/"
+          cd "$RUNNER_TEMP/topiary-wheel-check"
+          python - <<'PY'
+          from pathlib import Path
+          import topiary
+          from mhctools import WEIRDO
+          package = Path(topiary.__file__).parent
+          assert "site-packages" in package.parts, package
+          assert (package / "py.typed").is_file()
+          print(WEIRDO().predictor_version)
+          PY
+          python -m pytest -q --strict-markers -m weirdo \
+            tests/test_consumer_workflows.py tests/test_whole_peptide_epitope_staging.py
       - name: Resolve the installed default Ensembl release
         id: ensembl-release
         run: |
@@ -166,9 +166,6 @@ jobs:
         with:
           path: ${{ env.OSTEOSARC_CACHE }}/osteosarc/bundles
           key: openvax-v1-${{ steps.openvax-v1.outputs.manifest }}
-      - name: Lint with ruff
-        run: |
-          ./lint.sh
       - name: Install required Ensembl references
         run: |
           echo "Before installing Ensembl releases" && df -h
@@ -196,24 +193,30 @@ jobs:
           # Exercise both runtime references, including their protein data,
           # after cache hits and new installs.
           python scripts/check_default_ensembl.py
-      # Exercise real downloads on a clean runner. Snapshot just the pinned
-      # wheel inputs before pytest populates any other OncoRef caches.
+      # On 3.12, use the same fresh reference directories for the wheel and
+      # source suites. Verify the wheel offline before the source tests run.
       - name: Download and verify the OncoRef wheel references
         if: matrix.python-version == '3.12'
         run: python tests/check_oncoref_references.py --fetch
-      - name: Save verified OncoRef references for the installed wheel
+      - name: Exercise installed RNA, reference, CTA and serialization workflows
         if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
-        with:
-          name: oncoref-test-references
-          path: ${{ env.ONCOREF_CACHE_DIR }}/sources
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-          overwrite: true
+        env:
+          ONCOREF_OFFLINE: "1"
+        run: |
+          cd "$RUNNER_TEMP/topiary-wheel-check"
+          python tests/check_oncoref_references.py
+          python -m pytest -q --strict-markers \
+            tests/test_sources.py \
+            tests/test_consumer_workflows.py::test_osteosarc_numpy_custom_creator_survives_serialization
+      - name: Install the editable checkout and development tools
+        run: |
+          bash scripts/pip_install.sh -e ".[dev]" "$PANDAS_REQUIREMENT" "$VARCODE_REQUIREMENT" "$ORFDATA_REQUIREMENT"
+          python -m pip check
+          python scripts/check_cpu_torch.py
+          ./lint.sh
       - name: Test with pytest
         env:
-          # Cap CI workers at 2 across all Python legs (4 workers OOMs 14 GB runners on 3.11).
+          # Keep headroom for simultaneous reference lookups on 14 GiB runners (#939).
           TEST_SH_MAX: "2"
           PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && '-v' || '' }}
           COVERAGE_CORE: ${{ matrix.python-version == '3.14' && 'sysmon' || '' }}
@@ -225,26 +228,14 @@ jobs:
             export NETMHC_BUNDLE_TMPDIR=$PWD/netmhc-bundle-tmp
             export PATH=$PATH:$NETMHC_BUNDLE_HOME/bin
           fi
-          cov_args=()
+          test_args=(--durations=10)
           if [[ "${{ matrix.python-version }}" != "3.14" ]]; then
-            cov_args=(--no-cov)
+            test_args+=(--no-cov)
           fi
-          if [[ "$HAS_NETMHC_TOKEN" == "true" ]]; then
-            ./test.sh "${cov_args[@]}"
-          else
-            ./test.sh "${cov_args[@]}" -m 'not netmhc' --strict-markers
+          if [[ "$HAS_NETMHC_TOKEN" != "true" ]]; then
+            test_args+=(-m 'not netmhc' --strict-markers)
           fi
-      - name: Save verified Ensembl data for the installed wheel
-        if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ensembl-test-references
-          path: ${{ env.PYENSEMBL_CACHE_DIR }}
-          include-hidden-files: true
-          if-no-files-found: error
-          compression-level: 1
-          retention-days: 7
-          overwrite: true
+          /usr/bin/time -v ./test.sh "${test_args[@]}"
       - name: Save coverage for the upload job
         if: matrix.python-version == '3.14'
         uses: actions/upload-artifact@v7
@@ -308,56 +299,13 @@ jobs:
             tests/test_consumer_workflows.py::test_rna_exports_single_pass_dna_and_isovar_replay_parity \
             tests/test_twin_conformance.py::test_live_isovar_and_saved_exports_agree_under_matched_policy
 
-  installed-wheel:
-    needs: build
+  packaging:
     runs-on: ubuntu-22.04
-    env:
-      PYENSEMBL_CACHE_DIR: ${{ github.workspace }}/pyensembl-data
-      ONCOREF_CACHE_DIR: ${{ github.workspace }}/oncoref-data
-      ONCOREF_OFFLINE: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v8
-        with:
-          name: ensembl-test-references
-          path: ${{ env.PYENSEMBL_CACHE_DIR }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: oncoref-test-references
-          path: ${{ env.ONCOREF_CACHE_DIR }}/sources
-      - name: Install the normal wheel
-        run: |
-          python -m pip install build
-          python -m build
-          bash scripts/pip_install.sh --no-deps --index-url https://download.pytorch.org/whl/cpu torch
-          bash scripts/pip_install.sh dist/*.whl pytest
-          python -m pip check
-          python scripts/check_cpu_torch.py
-      - name: Exercise installed RNA, reference, CTA, ranking and cache workflows
-        run: |
-          mkdir -p "$RUNNER_TEMP/topiary-wheel-check"
-          cp -R tests scripts pyproject.toml "$RUNNER_TEMP/topiary-wheel-check/"
-          cd "$RUNNER_TEMP/topiary-wheel-check"
-          python tests/check_oncoref_references.py
-          python -c "from pathlib import Path; import topiary; assert 'site-packages' in topiary.__file__, topiary.__file__; assert (Path(topiary.__file__).parent / 'py.typed').is_file()"
-          python -m pytest -q --strict-markers \
-            tests/test_sources.py \
-            tests/test_consumer_workflows.py::test_weirdo_model_mixed_ranking_and_cache_replay \
-            tests/test_consumer_workflows.py::test_osteosarc_numpy_custom_creator_survives_serialization
-
-  packaging:
-    runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Build distributions
         run: |
           python -m pip install build twine
@@ -366,6 +314,13 @@ jobs:
         run: |
           python tests/check_distributions.py dist
           python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: topiary-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   coverage:
     needs: build

@@ -131,14 +131,35 @@ def test_gene_names_to_predictions():
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def tissue_reference():
+    """Keep real GRCh38 lookups warm within this module, then release the caches."""
+    from pyensembl import ensembl_grch38
+
+    yield
+    ensembl_grch38.clear_cache()
+
+
+@pytest.fixture(scope="module")
+def testis_sequences(tissue_reference):
+    return tissue_expressed_sequences(["testis"], min_ntpm=100.0)
+
+
+@pytest.fixture(scope="module")
+def reproductive_and_vital_sequences(tissue_reference):
+    return (
+        tissue_expressed_sequences(["testis", "placenta", "ovary"], min_ntpm=1.0),
+        tissue_expressed_sequences(["heart_muscle", "lung", "liver"], min_ntpm=10.0),
+    )
+
+
 @pytest.mark.pirlygenes
 @pytest.mark.parametrize(
     "include_unknown", [False, True], ids=["clean", "with-unknown"]
 )
-def test_tissue_restricted_predict(include_unknown):
+def test_tissue_restricted_predict(include_unknown, testis_sequences):
     """Can predict from tissue-restricted sequences."""
-    seqs = tissue_expressed_sequences(["testis"], min_ntpm=100.0)
-    small = _small_tissue_sample(seqs, include_unknown)
+    small = _small_tissue_sample(testis_sequences, include_unknown)
     df = _predict_with_checked_x_policy(_small_predictor(), small)
     assert len(df) > 0
 
@@ -149,7 +170,7 @@ def test_tissue_restricted_predict(include_unknown):
 
 
 @pytest.mark.pirlygenes
-def test_tissue_exclusion_reduces_predictions():
+def test_tissue_exclusion_reduces_predictions(tissue_reference):
     """Excluding vital-organ peptides should reduce prediction count."""
     seqs = sequences_from_gene_names(["BRAF"])
     predictor = _small_predictor()
@@ -171,7 +192,7 @@ def test_tissue_exclusion_reduces_predictions():
 @pytest.mark.parametrize(
     "include_unknown", [False, True], ids=["clean", "with-unknown"]
 )
-def test_first_principles_workflow(include_unknown):
+def test_first_principles_workflow(include_unknown, reproductive_and_vital_sequences):
     """
     First-principles CTA-like workflow (#603):
       1. Predict from real reproductive-tissue genes with deterministic scores
@@ -179,23 +200,12 @@ def test_first_principles_workflow(include_unknown):
       3. Exclude peptides with an 8-mer substring in vital-organ proteins
          while retaining non-overlapping controls in ranked order
     """
-    # 1. Targets: genes expressed in reproductive tissues
-    target_seqs = tissue_expressed_sequences(
-        ["testis", "placenta", "ovary"],
-        min_ntpm=1.0,
-    )
+    target_seqs, vital_seqs = reproductive_and_vital_sequences
     small_targets = _small_tissue_sample(target_seqs, include_unknown)
 
-    # 2. Vital organ proteome (for exclusion)
-    vital_seqs = tissue_expressed_sequences(
-        ["heart_muscle", "lung", "liver"],
-        min_ntpm=10.0,
-    )
-    vital_8mers = {
-        seq[i : i + 8]
-        for seq in vital_seqs.values()
-        for i in range(max(0, len(seq) - 7))
-    }
+    # Independent oracle for just the six controls we use. A separator
+    # prevents accidental matches across consecutive reference proteins.
+    vital = "\n".join(vital_seqs.values())
 
     # Partition real 9-mers from the X-free target proteins in natural scan
     # order into vital-organ overlapping peptides and non-overlapping controls.
@@ -210,10 +220,14 @@ def test_first_principles_workflow(include_unknown):
             if pep in seen:
                 continue
             seen.add(pep)
-            if pep[:8] in vital_8mers or pep[1:] in vital_8mers:
+            if pep[:8] in vital or pep[1:] in vital:
                 overlapping.append(pep)
             else:
                 controls.append(pep)
+            if len(overlapping) >= 2 and len(controls) >= 4:
+                break
+        if len(overlapping) >= 2 and len(controls) >= 4:
+            break
 
     assert len(overlapping) >= 2, "Expected real vital-organ overlapping 9-mers"
     assert len(controls) >= 4, "Expected real non-overlapping control 9-mers"

@@ -275,11 +275,9 @@ def test_ci_workflow_avoids_pip_cache_and_uses_cpu_torch_index():
                 )
 
     for job_name in (
-        "weirdo-integration",
         "vaxrank-candidate-workflow",
         "build",
         "isovar-integration",
-        "installed-wheel",
     ):
         runs = "\n".join(
             step.get("run", "") for step in workflow["jobs"][job_name]["steps"]

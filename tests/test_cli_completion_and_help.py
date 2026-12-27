@@ -575,7 +575,9 @@ def test_cold_import_every_lazy_export_module_has_no_circular_import():
         )
         return code, proc.returncode, proc.stderr or proc.stdout
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    # Each cold import starts another interpreter, sometimes including torch.
+    # Avoid eight concurrent interpreters inside an already parallel test run.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         failures = [
             (code, out)
             for code, rc, out in pool.map(_check, cases)

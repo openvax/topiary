@@ -160,6 +160,24 @@ def test_test_gate_uses_same_python_for_xdist_probe_and_pytest(
     assert not trap_log.exists()
 
 
+@pytest.mark.parametrize("args, addopts, expected", [
+    ((), "", "--dist=loadfile"),
+    (("--dist", "worksteal"), "", "--dist worksteal"),
+    ((), "--dist=loadscope", ""),
+    (("-n", "0"), "", ""),
+])
+def test_test_gate_groups_files_without_overriding_scheduling(tmp_path, args, addopts, expected):
+    result, calls, _ = _run_gate(tmp_path, "test.sh", *args, env_updates={
+        "XDIST_IMPORT_STATUS": "0", "TEST_SH_MIN": "2", "TEST_SH_MAX": "2",
+        "PYTEST_ADDOPTS": addopts,
+    })
+    assert result.returncode == 0, result.stderr
+    pytest_call = calls[-1]
+    assert pytest_call.count("--dist") == int(bool(expected))
+    if expected:
+        assert expected in pytest_call
+
+
 @pytest.mark.parametrize("script_name", ("lint.sh", "test.sh"))
 def test_gate_rejects_invalid_explicit_python_without_path_fallback(
         tmp_path, script_name):

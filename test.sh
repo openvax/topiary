@@ -240,6 +240,14 @@ if "${PYTHON}" -c "import xdist" 2>/dev/null; then
         XDIST_FLAGS=(-n "$WORKERS")
     fi
     if [[ "$CALLER_N" != "0" ]]; then
+        # Keep module-scoped real-reference fixtures on one worker. Honour
+        # explicit scheduling choices both on the CLI and via PYTEST_ADDOPTS.
+        if (( ${CALLER_N:-$WORKERS} > 1 )); then
+            case " $* ${PYTEST_ADDOPTS:-} " in
+                *" --dist="*|*" --dist "*) ;;
+                *) XDIST_FLAGS+=(--dist=loadfile) ;;
+            esac
+        fi
         case " $* ${PYTEST_ADDOPTS:-} " in
             *" --max-worker-restart"*) ;;
             *) XDIST_FLAGS+=(--max-worker-restart=0) ;;

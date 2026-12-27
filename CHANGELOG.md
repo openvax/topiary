@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.47.2
+
+- Reduce peak memory in `exclude_by` by streaming reference windows through the set of queried peptides or substrings. Preserve protein boundaries, order and duplicate predictions.
+- Reuse real tissue and CFTR references within test modules, release sequence caches after use, and bound concurrent cold imports (#939).
+- Build and validate one distribution per CI run. Test that wheel on Python 3.11–3.14, run the offline installed-wheel checks on the Python 3.12 runner that prepares the references, and keep both Isovar versions and the Vaxrank consumer workflow (#940).
+
 ## 6.47.0
 
 - Add standalone `odds(expr, max_p=0.9999)` DSL function exported from `topiary` and `topiary.ranking` and supported by `topiary.ranking.parse()` (positional or `max_p=` keyword) for parity with `inv_rank()` (#866).
