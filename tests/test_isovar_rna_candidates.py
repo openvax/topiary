@@ -412,3 +412,94 @@ def test_fragments_from_variants_rna_branch_accepts_bulk_expression_lookup(monke
     assert len(frags) == 1
     assert frags[0].gene_expression == pytest.approx(37.5)
     assert frags[0].provenance_of("gene_expression") == MEASURED
+
+
+def test_candidate_scope_checks_are_identical_for_objects_mappings_and_paths(tmp_path):
+    cs = _build_all_six_family_candidate_set()
+    path = tmp_path / "candidates.json.gz"
+    write_rna_candidates(cs, path, write_tsv=False)
+    for data in (cs, cs.to_dict(), path):
+        fragments = fragments_from_isovar(data, sample_name=cs.sample_id, source_label=cs.source)
+        assert {f.sample_name for f in fragments} == {cs.sample_id}
+        assert {f.annotations["isovar_source"] for f in fragments} == {cs.source}
+        with pytest.raises(ValueError, match="sample_id"):
+            fragments_from_isovar(data, sample_name="other")
+        with pytest.raises(ValueError, match="source"):
+            fragments_from_isovar(data, source_label="other")
+
+
+@pytest.mark.parametrize("field", [f"{bucket}_{unit}" for bucket in ("overlapping", "alt", "ref", "other")
+                                    for unit in ("reads", "fragments")])
+def test_candidate_locus_counts_preserve_zero_and_reject_coercion(field):
+    cs = _build_all_six_family_candidate_set()
+    for value in (True, False, 1.2, -1, "bad", float("inf"), float("nan"), 0, None):
+        c = replace(cs[0], rna_support=RNASupport(extra={field: value}))
+        data = replace(cs, candidates=(c,))
+        for source in (data, data.to_dict()):
+            if value is None or (type(value) is int and value == 0):
+                fragment, = fragments_from_isovar(source)
+                name = "n_rna_" + field
+                assert getattr(fragment, name) == value
+                assert fragment.field_provenance.get(name) == ("measured" if value == 0 else None)
+            else:
+                with pytest.raises(ValueError, match=field):
+                    fragments_from_isovar(source)
+
+
+@pytest.mark.parametrize("field", ["allow_partial", "allow_ambiguous",
+                                  "require_passing_filters", "only_representatives"])
+def test_candidate_selectors_require_booleans(field):
+    with pytest.raises(TypeError, match=field):
+        fragments_from_isovar(_build_all_six_family_candidate_set(), **{field: "false"})
+
+
+@pytest.mark.parametrize("origin", [
+    {"representative": "false"}, {"filters": {"passes_all_filters": "false"}},
+    {"passes_all_filters": 0}, {"passes_all_filters": False, "filters": {"passes_all_filters": True}},
+])
+def test_candidate_filters_and_annotations_share_validated_flags(origin):
+    cs = _build_all_six_family_candidate_set()
+    candidate = replace(cs[0], origin=origin)
+    with pytest.raises(ValueError, match="representative|passes_all_filters"):
+        fragment_from_rna_candidate(candidate)
+    with pytest.raises(ValueError, match="representative|passes_all_filters"):
+        fragments_from_isovar(replace(cs, candidates=(candidate,)).to_dict(),
+                              require_passing_filters=True, only_representatives=True)
+
+
+def test_independent_identifier_lists_do_not_invent_expression_pairs():
+    cs = _build_all_six_family_candidate_set()
+    options = dict(gene_expression={"G1": 10., "G2": 1.}, transcript_expression={"TX1": .5, "TX9": 9.})
+    # Sources G1/ZETA/TX9 and G2/ALPHA/TX1 have independently sorted IDs.
+    multi = replace(cs[0], gene_ids=("G1", "G2"), gene_names=("ALPHA", "ZETA"), transcript_ids=("TX1", "TX9"))
+    one_gene = replace(multi, gene_ids=("G1",), gene_names=("ZETA",))
+    single = replace(one_gene, transcript_ids=("TX9",))
+    for candidate, expected in (
+        (multi, (None, None, None, None, None)),
+        (one_gene, ("G1", "ZETA", None, 10., None)),
+        (single, ("G1", "ZETA", "TX9", 10., 9.)),
+    ):
+        direct = fragment_from_rna_candidate(candidate, **options)
+        imported, = fragments_from_isovar(replace(cs, candidates=(candidate,)).to_dict(), **options)
+        for f in (direct, imported):
+            assert (f.gene_id, f.gene, f.transcript_id, f.gene_expression, f.transcript_expression) == expected
+            assert f.annotations["gene_ids"] == list(candidate.gene_ids)
+            assert f.annotations["gene_names"] == list(candidate.gene_names)
+            assert f.annotations["supporting_reference_transcripts"] == list(candidate.transcript_ids)
+
+
+@pytest.mark.parametrize("flag, reasons", [
+    (False, ()), (None, ("isovar_filters_failed",)), (False, ("isovar_filters_failed",)),
+])
+def test_filter_failure_has_one_consistent_projection(flag, reasons):
+    cs = _build_all_six_family_candidate_set()
+    c = replace(cs[0], origin={"filters": {"passes_all_filters": flag}}, reasons=reasons)
+    data = replace(cs, candidates=(c,))
+    for source in (data, data.to_dict()):
+        f, = fragments_from_isovar(source)
+        assert f.annotations["isovar_passes_all_filters"] is False
+        assert f.annotations["isovar_reasons"] == ["isovar_filters_failed"]
+        assert fragments_from_isovar(source, require_passing_filters=True) == []
+    conflict = replace(c, origin={"passes_all_filters": True}, reasons=("isovar_filters_failed",))
+    with pytest.raises(ValueError, match="contradicts"):
+        fragment_from_rna_candidate(conflict)

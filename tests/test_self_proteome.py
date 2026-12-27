@@ -1518,3 +1518,26 @@ class TestOncorefSequenceBundle:
             "ENSG00000185686",
             "ENSG00000169093_PAR_Y",
         }
+
+
+@pytest.mark.parametrize("metric", ["hamming", "blosum62"])
+@pytest.mark.parametrize("include_indels", [True, False])
+def test_nearest_across_tiny_reference_and_query_blocks(monkeypatch, metric, include_indels):
+    import pandas as pd
+    import topiary.self_proteome as module
+
+    ref = SelfProteome.from_peptides(
+        {"first": "SIINFEKM", "other": "ACDEFGHI", "tie": "MIINFEKL", "short": "AAAAAAA"},
+        peptide_lengths=[7, 8],
+    )
+    queries = ["SIINFEKL", "ACDEFGHI", "AAAAAAAA", "MIINFEKL", "SIINFEKM"]
+    expected = ref.nearest(queries, metric=metric, include_indels=include_indels)
+    # Two distance pairs per block, with the best match in different blocks.
+    monkeypatch.setattr(module, "_NEAREST_WORK_BYTES", 32)
+    actual = ref.nearest(queries, metric=metric, include_indels=include_indels)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert actual.loc[1, "self_nearest_edit_distance"] == 0
+    if metric == "hamming":
+        assert actual.loc[0, "self_nearest_gene_id"] == "first"
+    if include_indels:
+        assert actual.loc[2, "self_nearest_gene_id"] == "short"

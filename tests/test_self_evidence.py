@@ -320,3 +320,33 @@ def test_attach_self_evidence_allele_agnostic_and_validation_errors():
     combined_df = pd.concat([ev1.df, ev2.df.assign(query_index=1)], ignore_index=True)
     with pytest.raises(ValueError, match="Conflicting self_evidence"):
         TopiaryResult(pred_df).attach_self_evidence(TopiaryResult(combined_df, extra=ev1.extra))
+
+
+@pytest.mark.parametrize("attach", ATTACH_SELF_EVIDENCE_PATHS)
+@pytest.mark.parametrize("alleles", [None, ["A0201", "A0201", "B0702"]])
+def test_batch_local_query_indices_never_transfer_self_matches(attach, alleles):
+    ref = reference()
+    peptides = ["AAAAAAAA", "SIINFEKL", "SIINFEKL"] if alleles else ["AAAAAAAA", "SIINFEKL"]
+    predictions = TopiaryResult(pd.DataFrame({"peptide": peptides, "allele": alleles or ["A0201"] * 2}))
+    whole = ref.match_candidates(peptides, alleles=alleles, observations=observations())
+    expected = attach(predictions, whole).df
+    parts = [
+        ref.match_candidates([p], alleles=[alleles[i]] if alleles else None, observations=observations()).df
+        for i, p in enumerate(peptides)
+    ]
+    for order in (parts, parts[::-1]):
+        combined = TopiaryResult(pd.concat(order, ignore_index=True), metadata=whole.metadata)
+        actual = attach(predictions, combined).df
+        assert actual.self_in_scope_match_count.tolist() == [0] + [2] * (len(parts) - 1)
+        pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("self_search_complete", False), ("self_search_reason", "missing"),
+    ("self_search_status", "unassessed"), ("self_reference_version", "different"),
+])
+def test_attachment_checks_shared_facts_before_combining_origins(field, value):
+    ev = reference().match_candidates(["SIINFEKL"])
+    ev.df.loc[1, field] = value
+    with pytest.raises(ValueError, match="Conflicting self_evidence"):
+        TopiaryResult(pd.DataFrame({"peptide": ["SIINFEKL"]})).attach_self_evidence(ev)

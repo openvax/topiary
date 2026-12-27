@@ -361,12 +361,26 @@ def _summarize_self_evidence(self_evidence):
     by_key = {}
     digests = {}
     if not ev_df.empty:
-        for _qidx, group in ev_df.groupby("query_index", sort=False):
+        # query_index starts at zero in each batch. Preserve distinct
+        # occurrences, but never pool different peptides or alleles.
+        if ev_df["query_index"].isna().any():
+            raise ValueError("self_evidence contains a missing query_index")
+        if not ev_df["peptide"].map(lambda p: isinstance(p, str) and bool(p)).all():
+            raise ValueError("self_evidence contains a missing peptide key")
+        alleles = ev_df["allele"].map(_canonical_allele_or_missing)
+        shared = ["self_reference_version", "self_search_complete", "self_search_reason"]
+        if not is_binding:
+            shared.append("self_search_status")
+        for (_, peptide, raw_allele), group in ev_df.groupby(
+            ["query_index", "peptide", alleles], sort=False, dropna=False,
+        ):
+            allele = _clean_scalar(raw_allele)
             first = group.iloc[0]
-            peptide = _clean_scalar(first["peptide"])
-            if not isinstance(peptide, str) or not peptide:
-                raise ValueError("self_evidence contains a missing peptide key")
-            allele = _canonical_allele_or_missing(_clean_scalar(first["allele"]))
+            if len(group) > 1:
+                if is_binding or any(group[col].nunique(dropna=False) > 1 for col in shared):
+                    raise ValueError(f"Conflicting self_evidence rows for {(peptide, allele)!r}")
+            if _clean_scalar(first["self_reference_version"]) != search_meta.get("reference_version"):
+                raise ValueError("Conflicting self_evidence reference version")
             if is_binding:
                 candidates = list(first["self_nearest_candidates"] or ())
             else:

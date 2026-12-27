@@ -3335,15 +3335,13 @@ def _disposition(value, name):
     raise ValueError(f"Isovar filter outcome {name!r} must be boolean; got {value!r}.")
 
 
-def _as_count(value):
-    """A non-negative int, or None when the value was not stated."""
+def _as_count(value, field="count"):
+    """Keep omitted Isovar measurements distinct from malformed counts."""
     if value is None:
         return None
-    try:
-        count = int(value)
-    except (TypeError, ValueError):
-        return None
-    return count if count >= 0 else None
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+        raise ValueError(f"Isovar {field} must be a nonnegative integer or None, got {value!r}")
+    return int(value)
 
 
 def _candidate_fragment_id(kind, candidate_id, sequence):
@@ -3390,8 +3388,8 @@ def fragment_from_rna_candidate(
     source_label: Optional[str] = None,
     reference_name: Optional[str] = None,
     default_species: Optional[str] = None,
-    gene_expression: Optional[float] = None,
-    transcript_expression: Optional[float] = None,
+    gene_expression: float | Mapping[str, float] | None = None,
+    transcript_expression: float | Mapping[str, float] | None = None,
     library_counts=None,
 ) -> ProteinFragment:
     """Convert one ``isovar.RNACandidate`` into a :class:`~topiary.ProteinFragment`.
@@ -3414,8 +3412,12 @@ def fragment_from_rna_candidate(
     default_species : str, optional
         Fallback species from the owning ``RNACandidateSet`` when
         ``candidate.species`` is ``None``.
-    gene_expression, transcript_expression : float, optional
-        Optional pre-resolved abundance scalars.
+    gene_expression, transcript_expression : float or mapping, optional
+        Pre-resolved abundance, or values keyed by gene or transcript ID.
+        Lookup requires a single unambiguous identifier. The full source
+        lists remain in annotations.
+    library_counts : mapping or VariantLibraryCounts, optional
+        Whole-library denominators for the supplied rates.
 
     Returns
     -------
@@ -3443,10 +3445,8 @@ def fragment_from_rna_candidate(
         raise ValueError(f"Missing junction target for Isovar fusion {candidate.candidate_id}")
 
     support = getattr(candidate, "rna_support", None)
-    support_reads = _as_count(getattr(support, "reads", None)) if support is not None else None
-    support_fragments = (
-        _as_count(getattr(support, "fragments", None)) if support is not None else None
-    )
+    support_reads = _as_count(getattr(support, "reads", None), "reads")
+    support_fragments = _as_count(getattr(support, "fragments", None), "fragments")
     support_extra = getattr(support, "extra", None) or {}
     origin = dict(getattr(candidate, "origin", None) or {})
 
@@ -3464,7 +3464,7 @@ def fragment_from_rna_candidate(
         ("ref_fragments", "n_rna_ref_fragments"),
         ("other_fragments", "n_rna_other_fragments"),
     ):
-        val = _as_count(support_extra.get(src_key))
+        val = _as_count(support_extra.get(src_key), src_key)
         if val is not None:
             counts[dst_field] = val
 
@@ -3477,6 +3477,19 @@ def fragment_from_rna_candidate(
     gene_names = tuple(getattr(candidate, "gene_names", ()) or ())
     gene_ids = tuple(getattr(candidate, "gene_ids", ()) or ())
     transcript_ids = tuple(getattr(candidate, "transcript_ids", ()) or ())
+    # Isovar sorts these collections independently. Position is not a join key.
+    multiple_genes = len(set(gene_ids)) > 1 or len(set(gene_names)) > 1
+    gene_id = gene_ids[0] if gene_ids and not multiple_genes else None
+    gene = gene_names[0] if gene_names and not multiple_genes else None
+    transcript_id = (
+        transcript_ids[0]
+        if transcript_ids and not multiple_genes and len(set(transcript_ids)) == 1
+        else None
+    )
+    if isinstance(gene_expression, Mapping):
+        gene_expression = gene_expression.get(gene_id) if gene_id else None
+    if isinstance(transcript_expression, Mapping):
+        transcript_expression = transcript_expression.get(transcript_id) if transcript_id else None
     species = getattr(candidate, "species", None) or default_species
 
     variant_label = _format_candidate_variant_label(origin)
@@ -3512,8 +3525,6 @@ def fragment_from_rna_candidate(
         annotations["gene_names"] = list(gene_names)
     if transcript_ids:
         annotations["supporting_reference_transcripts"] = list(transcript_ids)
-    if getattr(candidate, "reasons", ()):
-        annotations["isovar_reasons"] = [str(r) for r in candidate.reasons]
     if support is not None:
         if getattr(support, "umis", None) is not None:
             annotations["rna_support_umis"] = int(support.umis)
@@ -3534,26 +3545,27 @@ def fragment_from_rna_candidate(
         annotations.update(rna_initiation_annotations(origin))
         if origin.get("isovar_rank") is not None:
             annotations["isovar_rank"] = int(origin["isovar_rank"])
-        if origin.get("representative") is not None:
-            annotations["isovar_representative"] = bool(origin["representative"])
-        origin_filters = origin.get("filters")
-        passes_all = (
-            origin_filters.get("passes_all_filters")
-            if isinstance(origin_filters, Mapping)
-            else origin.get("passes_all_filters")
-        )
-        if passes_all is not None:
-            annotations["isovar_passes_all_filters"] = bool(passes_all)
+        filters = origin.get("filters")
+        if filters is not None and not isinstance(filters, Mapping):
+            raise ValueError("Isovar filters must be a mapping or None")
+        flags = {
+            key: origin.get(key) for key in (
+                "representative", "passes_all_filters", "protein_hypotheses_complete",
+                "is_amino_acid_changing",
+            )
+        }
+        if filters is not None and filters.get("passes_all_filters") is not None:
+            passed = filters["passes_all_filters"]
+            if flags["passes_all_filters"] is not None and flags["passes_all_filters"] is not passed:
+                raise ValueError("Conflicting Isovar passes_all_filters flags")
+            flags["passes_all_filters"] = passed
+        for key, value in flags.items():
+            if value is not None:
+                if type(value) is not bool:
+                    raise ValueError(f"Isovar {key} must be a boolean or None")
+                annotations[f"isovar_{key}"] = value
         if origin.get("protein_sequence_limit") is not None:
             annotations["isovar_protein_sequence_limit"] = int(origin["protein_sequence_limit"])
-        if origin.get("protein_hypotheses_complete") is not None:
-            annotations["isovar_protein_hypotheses_complete"] = bool(
-                origin["protein_hypotheses_complete"]
-            )
-        if origin.get("is_amino_acid_changing") is not None:
-            annotations["isovar_is_amino_acid_changing"] = bool(
-                origin["is_amino_acid_changing"]
-            )
         if origin.get("sv_mode"):
             for key in ("event_id", "path_id"):
                 if origin.get(key) is not None:
@@ -3566,6 +3578,18 @@ def fragment_from_rna_candidate(
                         raw_variant[coord_key]
                     )
 
+    # Isovar exports can carry a failed filter in either field. Project
+    # both views once, so selection and downstream reporting agree.
+    reasons: list[str] = list(getattr(candidate, "reasons", ()))
+    if "isovar_filters_failed" in reasons:
+        if annotations.get("isovar_passes_all_filters") is True:
+            raise ValueError("Isovar passes_all_filters contradicts isovar_filters_failed")
+        annotations["isovar_passes_all_filters"] = False
+    elif annotations.get("isovar_passes_all_filters") is False:
+        reasons.append("isovar_filters_failed")
+    if reasons:
+        annotations["isovar_reasons"] = reasons
+
     return ProteinFragment(
         fragment_id=_candidate_fragment_id(kind, candidate.candidate_id, amino_acids),
         source_type=ISOVAR_KIND_TO_SOURCE_TYPE[kind],
@@ -3574,9 +3598,9 @@ def fragment_from_rna_candidate(
         germline_sequence=getattr(candidate, "counterfactual_protein", None),
         target_intervals=target_intervals,
         variant=variant_label,
-        gene=gene_names[0] if gene_names else None,
-        gene_id=gene_ids[0] if gene_ids else None,
-        transcript_id=transcript_ids[0] if transcript_ids else None,
+        gene=gene,
+        gene_id=gene_id,
+        transcript_id=transcript_id,
         gene_expression=gene_expression,
         transcript_expression=transcript_expression,
         n_rna_overlapping_reads=counts.get("n_rna_overlapping_reads"),
@@ -3648,10 +3672,11 @@ def fragments_from_isovar(
         (``origin.get("representative") is False``), matching the direct
         representative view of :func:`fragments_from_variants`.
     sample_name : str, optional
-        Override ``candidate_set.sample_id`` as the fragment ``sample_name``.
+        Expected Isovar ``sample_id``. Supply it for unlabelled live results.
+        A conflicting recorded sample raises for every input representation.
     source_label : str, optional
-        Override ``candidate_set.source`` when converting live results that do
-        not carry a source name.
+        Expected Isovar ``source``. Supply it for live results without a
+        recorded source. It must agree with any recorded source.
     gene_expression : dict, BulkGeneExpressionLookup, CohortProxyExpressionLookup, or GeneExpressionTable, optional
         Optional whole-gene expression to attach to emitted fragments.
     transcript_expression : dict, optional
@@ -3661,16 +3686,15 @@ def fragments_from_isovar(
     -------
     list of ProteinFragment
     """
-    from pathlib import Path
-
-    if not isinstance(require_passing_filters, bool):
-        raise TypeError(
-            f"require_passing_filters must be a bool; got {require_passing_filters!r}."
-        )
-    if not isinstance(only_representatives, bool):
-        raise TypeError(
-            f"only_representatives must be a bool; got {only_representatives!r}."
-        )
+    for name, value in (
+        ("allow_partial", allow_partial), ("allow_ambiguous", allow_ambiguous),
+        ("require_passing_filters", require_passing_filters),
+        ("only_representatives", only_representatives),
+    ):
+        if type(value) is not bool:
+            raise TypeError(f"{name} must be a bool; got {value!r}.")
+    if sample_name is not None:
+        require_sample_name(sample_name)
 
     isovar = require_dependency(
         "isovar",
@@ -3688,9 +3712,7 @@ def fragments_from_isovar(
                 f"{sorted(ISOVAR_KIND_TO_SOURCE_TYPE)}."
             )
 
-    if isinstance(source, isovar.RNACandidateSet):
-        candidate_set = source
-    elif isinstance(source, (str, Path, Mapping)):
+    if isinstance(source, (str, Path)):
         candidate_set = isovar.load_rna_candidates(
             source,
             sample_id=sample_name,
@@ -3708,13 +3730,8 @@ def fragments_from_isovar(
     by_path: dict[tuple, list] = {}
     for row in sv_junction_evidence(candidate_set):
         by_path.setdefault((row["event_id"], row["path_id"]), []).append(row)
-    effective_sample = (
-        require_sample_name(sample_name)
-        if sample_name is not None
-        else (candidate_set.sample_id or None)
-    )
-    gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
-    tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
+    effective_sample = require_sample_name(candidate_set.sample_id)
+    gene_values = gene_expression if isinstance(gene_expression, Mapping) else None
     raw_metadata = getattr(candidate_set, "metadata", None)
     set_library_counts = (
         raw_metadata.get("library_counts") if isinstance(raw_metadata, Mapping) else None
@@ -3728,46 +3745,28 @@ def fragments_from_isovar(
             continue
         if not allow_ambiguous and candidate.ambiguous:
             continue
-        origin = candidate.origin if isinstance(getattr(candidate, "origin", None), Mapping) else {}
-        if require_passing_filters:
-            origin_filters = origin.get("filters")
-            passes_all = (
-                origin_filters.get("passes_all_filters")
-                if isinstance(origin_filters, Mapping)
-                else origin.get("passes_all_filters")
-            )
-            if passes_all is False or "isovar_filters_failed" in (getattr(candidate, "reasons", ()) or ()):
-                continue
-        if only_representatives and origin.get("representative") is False:
-            continue
-        first_gid = candidate.gene_ids[0] if candidate.gene_ids else None
-        first_tid = candidate.transcript_ids[0] if candidate.transcript_ids else None
-        fragments.append(
-            fragment_from_rna_candidate(
-                candidate,
-                sample_name=effective_sample,
-                source_label=candidate_set.source,
-                reference_name=candidate_set.reference_name,
-                default_species=candidate_set.species,
-                gene_expression=(
-                    gene_expr_dict.get(first_gid)
-                    if (gene_expr_dict and first_gid)
-                    else None
-                ),
-                transcript_expression=(
-                    tx_expr_dict.get(first_tid)
-                    if (tx_expr_dict and first_tid)
-                    else None
-                ),
-                library_counts=set_library_counts,
-            )
+        fragment = fragment_from_rna_candidate(
+            candidate,
+            sample_name=effective_sample,
+            source_label=candidate_set.source,
+            reference_name=candidate_set.reference_name,
+            default_species=candidate_set.species,
+            gene_expression=gene_values,
+            transcript_expression=transcript_expression,
+            library_counts=set_library_counts,
         )
+        flags = fragment.annotations
+        if require_passing_filters and flags.get("isovar_passes_all_filters") is False:
+            continue
+        if only_representatives and flags.get("isovar_representative") is False:
+            continue
         if by_path and candidate.kind == "sv":
             key = candidate.origin.get("event_id"), candidate.origin.get("path_id")
             if key in by_path:
-                fragments[-1].annotations["sv_junctions"] = normalize_python_types(by_path[key])
+                fragment.annotations["sv_junctions"] = normalize_python_types(by_path[key])
+        fragments.append(fragment)
 
-    if gene_expression is not None and not isinstance(gene_expression, dict):
+    if gene_expression is not None and gene_values is None:
         from .rna.proxy_expression import attach_expression_to_fragments
 
         fragments = attach_expression_to_fragments(fragments, gene_expression)

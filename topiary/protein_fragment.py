@@ -893,37 +893,42 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         transcript_id: Optional[str] = None,
         transcript_name: Optional[str] = None,
         target_intervals: Optional[list] = None,
-        **extra_kwargs,
+        source_type: Optional[str] = None,
+        sample_name: Optional[str] = None,
+        fragment_prefix: Optional[str] = None,
+        annotations: Optional[dict] = None,
+        **fields,
     ) -> "ProteinFragment":
         """Build a fragment for a variant-derived antigen.
 
-        In-frame mutations: ``target_intervals = [(mutation_start, mutation_end)]``
-        unless explicit *target_intervals* (e.g. disjoint cis-haplotype edits)
-        are supplied.
-        Frameshifts: ``target_intervals = [(mutation_start, len(sequence))]``
-        — everything downstream is novel (caller is responsible for
-        having truncated ``sequence`` at the new stop codon if desired).
+        In-frame mutations use the half-open span from ``mutation_start``
+        to ``mutation_end``. Frameshifts extend from the start to the end
+        of the sequence. Explicit ``target_intervals`` take precedence.
+        The generated ID includes the target coordinates. Supply any
+        remaining observation fields as for ``ProteinFragment``.
         """
-        if inframe:
-            intervals = (
-                list(target_intervals)
-                if target_intervals is not None
-                else [(mutation_start, mutation_end)]
-            )
-            source_type = extra_kwargs.pop("source_type", None) or (
-                "variant:indel" if mutation_end - mutation_start != 1 else "variant:snv"
-            )
-        else:
-            intervals = (
-                list(target_intervals)
-                if target_intervals is not None
-                else [(mutation_start, len(sequence))]
-            )
-            source_type = extra_kwargs.pop("source_type", None) or "variant:frameshift"
-        prefix = extra_kwargs.pop("fragment_prefix", None)
-        if prefix is None:
-            prefix = _default_prefix(gene, effect, variant)
-        fragment_id = make_fragment_id(prefix, sequence, variant=variant)
+        if type(inframe) is not bool:
+            raise TypeError("inframe must be a boolean")
+        if target_intervals is None:
+            target_intervals = [(mutation_start, mutation_end if inframe else len(sequence))]
+        intervals = list(target_intervals)
+        _check_bounds(len(sequence), intervals)
+        intervals = sorted({(int(start), int(end)) for start, end in intervals})
+        if source_type is None:
+            if inframe:
+                source_type = "variant:snv" if mutation_end - mutation_start == 1 else "variant:indel"
+            else:
+                source_type = "variant:frameshift"
+        if fragment_prefix is None:
+            fragment_prefix = _default_prefix(gene, effect, variant)
+        fragment_id = make_fragment_id(
+            fragment_prefix, sequence, variant=variant,
+            # Match the windows collapsed by fragments_from_effects. Expression
+            # can change the representative transcript without changing the window.
+            qualifiers=(
+                source_type, gene_id, reference_sequence, germline_sequence, *map(str, intervals),
+            ),
+        )
         return cls(
             fragment_id=fragment_id,
             source_type=source_type,
@@ -933,14 +938,13 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
             target_intervals=intervals,
             variant=variant,
             effect=effect,
-            effect_type=extra_kwargs.pop("effect_type", None),
             gene=gene,
             gene_id=gene_id,
             transcript_id=transcript_id,
             transcript_name=transcript_name,
-            gene_expression=extra_kwargs.pop("gene_expression", None),
-            transcript_expression=extra_kwargs.pop("transcript_expression", None),
-            annotations=extra_kwargs.pop("annotations", {}) or {},
+            sample_name=sample_name,
+            annotations={} if annotations is None else annotations,
+            **fields,
         )
 
     @classmethod
@@ -960,7 +964,10 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         gene_id: Optional[str] = None,
         transcript_id: Optional[str] = None,
         transcript_name: Optional[str] = None,
-        **extra_kwargs,
+        sample_name: Optional[str] = None,
+        fragment_prefix: Optional[str] = None,
+        annotations: Optional[dict] = None,
+        **fields,
     ) -> "ProteinFragment":
         """Build a fragment for a fusion / splice / cryptic-exon /
         readthrough case.
@@ -971,18 +978,18 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
 
         ``novel_downstream=True`` (splice into novel exon, coding→noncoding
         readthrough, frameshift from junction): targets the junction
-        through the end of ``sequence``.
+        through the end of ``sequence``. Supply any remaining observation
+        fields as for ``ProteinFragment``.
         """
         intervals = [junction_interval(
             junction_position, len(sequence), split_codon=split_codon, novel_downstream=novel_downstream,
         )]
         if source_type is None:
             source_type = "sv:fusion"
-        prefix = extra_kwargs.pop("fragment_prefix", None)
-        if prefix is None:
-            prefix = _default_prefix(gene, effect, variant) or source_type
+        if fragment_prefix is None:
+            fragment_prefix = _default_prefix(gene, effect, variant) or source_type
         fragment_id = make_fragment_id(
-            prefix, sequence, variant=variant,
+            fragment_prefix, sequence, variant=variant,
             qualifiers=(source_type, gene_id, transcript_id, str(intervals[0])),
         )
         return cls(
@@ -994,14 +1001,13 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
             target_intervals=intervals,
             variant=variant,
             effect=effect,
-            effect_type=extra_kwargs.pop("effect_type", None),
             gene=gene,
             gene_id=gene_id,
             transcript_id=transcript_id,
             transcript_name=transcript_name,
-            gene_expression=extra_kwargs.pop("gene_expression", None),
-            transcript_expression=extra_kwargs.pop("transcript_expression", None),
-            annotations=extra_kwargs.pop("annotations", {}) or {},
+            sample_name=sample_name,
+            annotations={} if annotations is None else annotations,
+            **fields,
         )
 
 # =============================================================================
@@ -1564,11 +1570,22 @@ def fragments_from_dataframe(df, *, sequence_column=None):
             # The same rule for a valid count as cross-sample aggregation.
             stated, counts = _validated_stated_counts(frame[column], column, "a reader frame")
             frame.loc[stated, column] = pd.Series(counts, index=frame.index[stated], dtype=object)
+    # Normalize reader aliases before computing identities or deduplicating.
+    if "transcript" in frame and sequence_column != "transcript":
+        alias = frame.pop("transcript")
+        if "transcript_id" in frame:
+            primary = frame["transcript_id"]
+            conflict = primary.notna() & alias.notna() & primary.ne(alias)
+            if conflict.any():
+                raise ValueError("Conflicting transcript_id and transcript in a reader row")
+            alias = primary.where(primary.notna(), alias)
+        frame["transcript_id"] = alias
+        identity = list(dict.fromkeys("transcript_id" if c == "transcript" else c for c in identity))
+
     # Qualifiers hash every identity value the prefix and variant do not
     # already carry, so the ID distinguishes exactly what the rows do. The
     # sample is not one: it labels the observation, not the candidate.
     qualifiers = [c for c in identity if c not in ("sample_name", "variant")]
-    transcript = next((c for c in _FRAME_TRANSCRIPT_COLUMNS if c in frame.columns), None)
 
     fragments = []
     for record in frame.drop_duplicates().to_dict("records"):
@@ -1654,7 +1671,7 @@ def fragments_from_dataframe(df, *, sequence_column=None):
             effect_type=_text(record.get("effect_type")),
             gene=_text(record.get("gene")),
             gene_id=_text(record.get("gene_id")),
-            transcript_id=_text(record.get(transcript)) if transcript else None,
+            transcript_id=_text(record.get("transcript_id")),
             gene_expression=record.get("gene_expression"),
             transcript_expression=record.get("transcript_expression"),
             field_provenance=provenance,
