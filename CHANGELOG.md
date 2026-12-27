@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.47.0
+
+- Add standalone `odds(expr, max_p=0.9999)` DSL function exported from `topiary` and `topiary.ranking` and supported by `topiary.ranking.parse()` (positional or `max_p=` keyword) for parity with `inv_rank()` (#866).
+- Unify `EvalContext._declared_key_frame()` so allele-only (`group_keys=["allele"]` / `["allele", "allele_set"]`) projections union observed keys with declared alleles rather than dropping observed groups (#867).
+- Preserve three-valued `pd.NA` in `WhereExpr.eval()` boolean branches under `preserve_unknown=True` (#868).
+- Unify `AlleleClass` with `AlleleMetadata`'s intra-group conflict validation and projected-allele fallback when an explicit `mhc_class` column is present (#869).
+- Support `nan` and `inf` numeric literals in `topiary.ranking.parse()` so `Const(float("nan"))` / `Const(float("inf"))` round-trip through `parse(repr(expr))` (#870).
+- Preserve `±inf` in `mean()` / `geomean()` (`~np.isnan` masking) and compute `inv_rank_geomean` directly via `1 / geomean(max(r, 0) + floor)` so infinite ranks yield `0.0` rather than being dropped (#871).
+- Harden `topiary/protein_synthesis.py`: preserve explicit `NaN` transcript TPM as unmeasured (`NaN`) rather than `0.0` (#872), resolve linear/TE columns case-insensitively and honor non-default `alpha` in `load_orfdata_translation_rate()` (#873), and route `normalize_transcript_id()` through `is_stated()` and `_extract_ensembl_release()` through strict non-bool integer validation (#874).
+
 ## 6.46.0
 
 - Add `mhcgnomes`-backed allele metadata accessors (`AlleleGene` / `mhc_gene`, `AlleleSpecies` / `mhc_species`, `AlleleClass` / `mhc_class`, plus public `allele_gene_name()`, `allele_species_prefix()`, `derive_mhc_gene()`, and `derive_mhc_species()` in `topiary/alleles.py`) and vectorized `WhereExpr` / `where(cond, true_expr, false_expr)` conditional to `topiary.ranking`, supporting human (`HLA`), mouse (`H2`), dog (`DLA`), class II pairs, and `NaN`/unparseable alleles safely with `.eq()` / `.ne()` / `.isin()` in Python and `==` / `!=` in `parse()`, plus `zscore(by=mhc_gene)` support (#860).

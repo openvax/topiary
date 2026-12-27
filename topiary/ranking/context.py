@@ -854,10 +854,11 @@ class EvalContext:
                     "but the group key is allele-only. Pass a flat "
                     "sequence instead."
                 )
-            return pd.DataFrame({"allele": self.alleles}).drop_duplicates()
-        declared = self._declared_allele_rows(key_df, peptide_keys)
-        if declared is None:
-            return key_df
+            declared = pd.DataFrame({"allele": list(self.alleles)})
+        else:
+            declared = self._declared_allele_rows(key_df, peptide_keys)
+            if declared is None:
+                return key_df
         if ALLELE_SET_COLUMN in self.group_keys:
             # A declared group is an ordinary per-allele group; it makes
             # no claim about a genotype the predictor scored.

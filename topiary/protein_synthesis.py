@@ -134,12 +134,12 @@ def normalize_transcript_id(transcript_id: Any) -> str:
     str
         Canonical stripped transcript identifier, or ``""`` when missing/blank.
     """
-    if transcript_id is None:
-        return ""
-    if isinstance(transcript_id, float) and math.isnan(transcript_id):
+    from .ranking.kinds import is_stated
+
+    if not is_stated(transcript_id):
         return ""
     text = str(transcript_id).strip()
-    if not text or text.lower() in ("nan", "none", "<na>", "na"):
+    if text.lower() == "na":
         return ""
     upper = text.upper()
     if upper.startswith("ENS"):
@@ -156,21 +156,45 @@ def _validate_finite_number(name: str, value: Any) -> float:
     return val
 
 
+def _coerce_ensembl_release_int(value: Any, *, label: str) -> int:
+    """Strictly parse a positive integer Ensembl release, rejecting bools and fractional floats."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} ensembl_release must be an integer, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        rel = int(value)
+    elif isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not math.isfinite(fval) or not fval.is_integer():
+            raise ValueError(f"{label} ensembl_release must be an integer, got {value!r}")
+        rel = int(fval)
+    elif isinstance(value, str):
+        try:
+            rel = int(value.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"{label} ensembl_release must be an integer, got {value!r}"
+            ) from exc
+    else:
+        raise ValueError(f"{label} ensembl_release must be an integer, got {value!r}")
+    if rel <= 0:
+        raise ValueError(f"{label} ensembl_release must be a positive integer, got {value!r}")
+    return rel
+
+
 def _extract_ensembl_release(obj: Any, *, label: str) -> int | None:
     """Extract a single stated Ensembl release from attrs or an ``ensembl_release`` column."""
+    from .ranking.kinds import is_stated
+
     found: set[int] = set()
     if isinstance(obj, pd.DataFrame):
         attr_rel = obj.attrs.get("ensembl_release")
-        if attr_rel is not None and not (isinstance(attr_rel, float) and math.isnan(attr_rel)):
-            if isinstance(attr_rel, bool):
-                raise ValueError(f"{label} ensembl_release must be an integer, got {attr_rel!r}")
-            found.add(int(attr_rel))
+        if attr_rel is not None and is_stated(attr_rel):
+            found.add(_coerce_ensembl_release_int(attr_rel, label=label))
         if "ensembl_release" in obj.columns:
             stated = obj["ensembl_release"].dropna().unique()
             for raw in stated:
-                if isinstance(raw, bool):
-                    raise ValueError(f"{label} ensembl_release must be an integer, got {raw!r}")
-                found.add(int(raw))
+                if is_stated(raw):
+                    found.add(_coerce_ensembl_release_int(raw, label=label))
     if len(found) > 1:
         raise ValueError(
             f"{label} contains multiple conflicting Ensembl releases: {sorted(found)}"
@@ -178,13 +202,13 @@ def _extract_ensembl_release(obj: Any, *, label: str) -> int | None:
     return next(iter(found)) if found else None
 
 
-def _pick_column(
+def _find_column_optional(
     df: pd.DataFrame,
     explicit: str | None,
     candidates: tuple[str, ...],
     *,
     label: str,
-) -> str:
+) -> str | None:
     if explicit is not None:
         if explicit not in df.columns:
             raise ValueError(
@@ -199,6 +223,19 @@ def _pick_column(
         matched = lower_map.get(cand.lower())
         if matched is not None:
             return str(matched)
+    return None
+
+
+def _pick_column(
+    df: pd.DataFrame,
+    explicit: str | None,
+    candidates: tuple[str, ...],
+    *,
+    label: str,
+) -> str:
+    found = _find_column_optional(df, explicit, candidates, label=label)
+    if found is not None:
+        return found
     raise ValueError(
         f"Could not locate {label} column (tried {candidates}); "
         f"available: {sorted(map(str, df.columns))}"
@@ -481,8 +518,8 @@ def compute_protein_synthesis(
             "transcript_translation_rate."
         )
     alpha_val = DEFAULT_TE_ALPHA if alpha is None else _validate_finite_number("alpha", alpha)
-    if ensembl_release is not None and (isinstance(ensembl_release, bool) or not isinstance(ensembl_release, int)):
-        raise ValueError(f"ensembl_release must be an integer or None, got {ensembl_release!r}")
+    if ensembl_release is not None:
+        ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="expected")
 
     peptide_order, by_peptide, pt_release = _normalize_peptide_transcript_rows(
         peptide_transcripts,
@@ -603,9 +640,16 @@ def compute_protein_synthesis(
             weighted_te_num = 0.0
             weighted_te_den = 0.0
             n_expressed = 0
+            has_unmeasured_tpm = False
             for tid in tids:
-                raw_tpm = tpm_map.get(tid)
-                tpm = 0.0 if raw_tpm is None else raw_tpm
+                if tid in tpm_map:
+                    raw_tpm = tpm_map[tid]
+                    if raw_tpm is None:
+                        has_unmeasured_tpm = True
+                        continue
+                    tpm = raw_tpm
+                else:
+                    tpm = 0.0
                 if tpm > 0.0:
                     n_expressed += 1
                 tpm_sum += tpm
@@ -622,21 +666,35 @@ def compute_protein_synthesis(
                         weighted_te_num += tpm * t_val
                         weighted_te_den += tpm
 
-            if weighted_rate_den > 0.0:
-                eff_rate = weighted_rate_num / weighted_rate_den
-            elif finite_rates:
-                eff_rate = sum(finite_rates) / len(finite_rates)
+            if has_unmeasured_tpm:
+                tpm_sum = float("nan")
+                synthesis_sum = float("nan")
+                eff_rate = (
+                    sum(finite_rates) / len(finite_rates)
+                    if finite_rates
+                    else float("nan")
+                )
+                eff_te = (
+                    sum(finite_tes) / len(finite_tes)
+                    if te_map is not None and finite_tes
+                    else float("nan")
+                )
             else:
-                eff_rate = float("nan")
+                if weighted_rate_den > 0.0:
+                    eff_rate = weighted_rate_num / weighted_rate_den
+                elif finite_rates:
+                    eff_rate = sum(finite_rates) / len(finite_rates)
+                else:
+                    eff_rate = float("nan")
 
-            if te_map is None:
-                eff_te = float("nan")
-            elif weighted_te_den > 0.0:
-                eff_te = weighted_te_num / weighted_te_den
-            elif finite_tes:
-                eff_te = sum(finite_tes) / len(finite_tes)
-            else:
-                eff_te = float("nan")
+                if te_map is None:
+                    eff_te = float("nan")
+                elif weighted_te_den > 0.0:
+                    eff_te = weighted_te_num / weighted_te_den
+                elif finite_tes:
+                    eff_te = sum(finite_tes) / len(finite_tes)
+                else:
+                    eff_te = float("nan")
 
             rows.append({
                 peptide_column: pep,
@@ -835,6 +893,8 @@ def load_orfdata_translation_rate(
             "DataFrame or mapping directly to compute_protein_synthesis() / "
             "attach_protein_synthesis()."
         )
+    if ensembl_release is not None:
+        ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="requested")
     kwargs: dict[str, Any] = {"species": norm_species}
     if ensembl_release is not None:
         kwargs["ensembl_release"] = ensembl_release
@@ -851,17 +911,30 @@ def load_orfdata_translation_rate(
         out["transcript_id"] = out[id_col]
     out["transcript_id"] = out["transcript_id"].map(normalize_transcript_id)
 
-    has_linear = cell_type is None and any(
-        c in out.columns for c in _TRANSLATION_RATE_COLUMN_CANDIDATES
-    )
-    if has_linear:
-        rate_col = _pick_column(
+    rate_col = (
+        _find_column_optional(
             out, None, _TRANSLATION_RATE_COLUMN_CANDIDATES, label="orfdata translation_rate"
         )
-        if rate_col != TRANSLATION_RATE_COLUMN:
-            out[TRANSLATION_RATE_COLUMN] = out[rate_col]
+        if cell_type is None
+        else None
+    )
+    te_col = _find_column_optional(out, cell_type, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+    custom_alpha = not math.isclose(alpha_val, DEFAULT_TE_ALPHA, rel_tol=0.0, abs_tol=1e-12)
+
+    if cell_type is not None or custom_alpha:
+        if te_col is None:
+            if custom_alpha and rate_col is not None:
+                raise ValueError(
+                    f"alpha={alpha_val} cannot be applied when orfdata returns only linear "
+                    f"{rate_col!r} without a log2 TE column."
+                )
+            te_col = _pick_column(out, cell_type, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+        out[PREDICTED_TE_COLUMN] = pd.to_numeric(out[te_col], errors="coerce")
+        out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * out[PREDICTED_TE_COLUMN])
+    elif rate_col is not None:
+        out[TRANSLATION_RATE_COLUMN] = pd.to_numeric(out[rate_col], errors="coerce")
     else:
-        te_col = _pick_column(out, cell_type, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+        te_col = _pick_column(out, None, _TE_COLUMN_CANDIDATES, label="orfdata TE")
         out[PREDICTED_TE_COLUMN] = pd.to_numeric(out[te_col], errors="coerce")
         out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * out[PREDICTED_TE_COLUMN])
 

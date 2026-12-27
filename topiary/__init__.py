@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.46.0"
+__version__ = "6.47.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -298,6 +298,7 @@ if TYPE_CHECKING:
         mean as mean,
         median as median,
         minimum as minimum,
+        odds as odds,
         where as where,
         format_allele_set as format_allele_set,
         parse as parse,
@@ -858,6 +859,7 @@ LAZY_EXPORTS = {
     'mean': ('.ranking', 'mean'),
     'median': ('.ranking', 'median'),
     'minimum': ('.ranking', 'minimum'),
+    'odds': ('.ranking', 'odds'),
     'where': ('.ranking', 'where'),
     'AlleleError': ('.alleles', 'AlleleError'),
     'allele_chains': ('.alleles', 'allele_chains'),

@@ -1052,6 +1052,7 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
         mhc_class,
         mhc_gene,
         mhc_species,
+        odds,
         odds_synthesis_expression,
         where,
     )
@@ -1137,6 +1138,17 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
         evaluate_scores(frame, r1.inv_rank(0.02)),
         check_names=False,
     )
+    s1 = Presentation["mhcflurry"].score
+    pd.testing.assert_series_equal(
+        evaluate_scores(frame, odds(s1, 0.995)),
+        evaluate_scores(frame, s1.odds(0.995)),
+        check_names=False,
+    )
+    pd.testing.assert_series_equal(
+        evaluate_scores(frame, parse("odds(presentation['mhcflurry'].score, max_p=0.995)")),
+        evaluate_scores(frame, odds(s1, max_p=0.995)),
+        check_names=False,
+    )
     for w in (None, [0.5, 0.35, 0.15]):
         pd.testing.assert_series_equal(
             evaluate_scores(frame, inv_rank_geomean(r1, r2, r3, floor=0.01, weights=w)),
@@ -1202,6 +1214,16 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             frame,
         ),
         ("odds_direct", Presentation["mhcflurry"].score.odds(0.999), frame),
+        ("odds_standalone", odds(Presentation["mhcflurry"].score, max_p=0.995), frame),
+        (
+            "odds_inv_rank_geomean",
+            geomean(
+                odds(Presentation["mhcflurry"].score),
+                inv_rank(Presentation["mhcprime"].rank),
+                weights=[0.5, 0.5],
+            ),
+            frame,
+        ),
         ("inv_rank_direct", Presentation["mhcflurry"].rank.inv_rank(0.05), frame),
     ]
 

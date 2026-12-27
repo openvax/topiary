@@ -438,6 +438,24 @@ class OddsExpr(DSLNode):
         return f"Odds({self.inner.to_ast_string()}, max_p={_fmt_num(self.max_p)})"
 
 
+def odds(expr, max_p: float = DEFAULT_ODDS_MAX_P) -> OddsExpr:
+    """Standalone uncompressed odds transform ``p / (1 - p)`` with ``p = clip(expr, 0, max_p)``.
+
+    Parameters
+    ----------
+    expr : DSLNode or KindAccessor or number
+        Probability expression on ``[0, 1]`` (e.g. ``Presentation["mhcflurry"].score``).
+    max_p : float, default 0.9999
+        Upper clip strictly between ``0`` and ``1`` preventing division by zero.
+
+    Returns
+    -------
+    OddsExpr
+        Uncompressed odds DSL node identical to ``expr.odds(max_p)``.
+    """
+    return OddsExpr(expr, max_p=max_p)
+
+
 class InvRankExpr(DSLNode):
     """Uncompressed inverse percentile-rank ``1 / (max(rank, 0) + floor)`` (#861).
 
@@ -538,6 +556,10 @@ class WhereExpr(DSLNode):
         t_vals = self.true_expr.eval(ctx).reindex(ctx.group_index)
         f_vals = self.false_expr.eval(ctx).reindex(ctx.group_index)
         if pd.api.types.is_bool_dtype(t_vals.dtype) and pd.api.types.is_bool_dtype(f_vals.dtype):
+            if ctx.preserve_unknown:
+                t_nullable = t_vals.astype("boolean")
+                f_nullable = f_vals.astype("boolean")
+                return t_nullable.where(mask, f_nullable)
             t_bool = t_vals.fillna(False).to_numpy(dtype=bool)
             f_bool = f_vals.fillna(False).to_numpy(dtype=bool)
             return pd.Series(np.where(mask, t_bool, f_bool), index=ctx.group_index, dtype=bool)
@@ -619,16 +641,19 @@ class AggExpr(DSLNode):
 
         if self.name == "mean":
             if self.weights is None:
-                valid = np.isfinite(arr)
+                valid = ~np.isnan(arr)
                 counts = valid.sum(axis=1)
-                total = np.where(valid, arr, 0.0).sum(axis=1)
-                out = np.where(counts > 0, total / np.where(counts > 0, counts, 1), np.nan)
+                with np.errstate(invalid="ignore"):
+                    total = np.where(valid, arr, 0.0).sum(axis=1)
+                    out = np.where(counts > 0, total / np.where(counts > 0, counts, 1), np.nan)
                 return pd.Series(out, index=df_vals.index, dtype=float)
             w = np.asarray(self.weights, dtype=float)
-            valid = np.isfinite(arr) & (w[None, :] > 0.0)
+            valid = (~np.isnan(arr)) & (w[None, :] > 0.0)
             w_sum = np.where(valid, w[None, :], 0.0).sum(axis=1)
-            weighted = np.where(valid, w[None, :] * np.where(valid, arr, 0.0), 0.0).sum(axis=1)
-            out = np.where(w_sum > 0.0, weighted / np.where(w_sum > 0.0, w_sum, 1.0), np.nan)
+            safe_arr = np.where(valid, arr, 0.0)
+            with np.errstate(invalid="ignore"):
+                weighted = (w[None, :] * safe_arr).sum(axis=1)
+                out = np.where(w_sum > 0.0, weighted / np.where(w_sum > 0.0, w_sum, 1.0), np.nan)
             return pd.Series(out, index=df_vals.index, dtype=float)
 
         if self.name == "minimum":
@@ -639,11 +664,11 @@ class AggExpr(DSLNode):
             return df_vals.median(axis=1, skipna=True)
         if self.name == "geomean":
             if self.weights is None:
-                valid = np.isfinite(arr) & (arr > 0.0)
+                valid = (~np.isnan(arr)) & (arr > 0.0)
                 counts = valid.sum(axis=1)
                 safe_log = np.log(np.where(valid, arr, 1.0))
-                log_sum = np.where(valid, safe_log, 0.0).sum(axis=1)
                 with np.errstate(over="ignore", invalid="ignore"):
+                    log_sum = np.where(valid, safe_log, 0.0).sum(axis=1)
                     out = np.where(
                         counts > 0,
                         np.exp(log_sum / np.where(counts > 0, counts, 1)),
@@ -651,11 +676,11 @@ class AggExpr(DSLNode):
                     )
                 return pd.Series(out, index=df_vals.index, dtype=float)
             w = np.asarray(self.weights, dtype=float)
-            valid = np.isfinite(arr) & (arr > 0.0) & (w[None, :] > 0.0)
+            valid = (~np.isnan(arr)) & (arr > 0.0) & (w[None, :] > 0.0)
             w_sum = np.where(valid, w[None, :], 0.0).sum(axis=1)
             safe_log = np.log(np.where(valid, arr, 1.0))
-            log_weighted = np.where(valid, w[None, :] * safe_log, 0.0).sum(axis=1)
             with np.errstate(over="ignore", invalid="ignore"):
+                log_weighted = (w[None, :] * safe_log).sum(axis=1)
                 out = np.where(
                     w_sum > 0.0,
                     np.exp(log_weighted / np.where(w_sum > 0.0, w_sum, 1.0)),
@@ -741,6 +766,13 @@ class InvRankAgg(DSLNode):
         return list(self.exprs)
 
     def eval(self, ctx: EvalContext) -> pd.Series:
+        if self.reducer == "geomean":
+            # Compute 1 / geomean(max(r_i, 0) + floor) directly so +inf ranks
+            # propagate to geomean = +inf -> 0.0 instead of being dropped as 0.0.
+            shifted = [e.clip(0.0, None) + self.floor for e in self.exprs]
+            gm = AggExpr(shifted, "geomean", weights=self.weights).eval(ctx)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return 1.0 / gm
         inv_nodes = [InvRankExpr(e, floor=self.floor) for e in self.exprs]
         return AggExpr(inv_nodes, self.reducer, weights=self.weights).eval(ctx)
 

@@ -703,7 +703,7 @@ Every DSL expression is a `DSLNode`. The tree is composed of:
 | `IsIn(target, values, negate=False)` | Per-group boolean membership test against scalar values (no float cast) over a column name or categorical `AlleleMetadata` node (`mhc_gene`, `mhc_species`, `mhc_class`); reachable via `.eq` / `.ne` / `.isin` |
 | `AlleleGene` / `mhc_gene`, `AlleleSpecies` / `mhc_species`, `AlleleClass` / `mhc_class` | `mhcgnomes`-backed allele gene, species prefix, and class accessors |
 | `WhereExpr(cond, true_expr, false_expr)` / `where(...)` | Vectorized conditional over scalar or `DSLNode` branches (`NaN` condition selects `false_expr`) |
-| `OddsExpr(inner, max_p=0.9999)` / `.odds()` | Uncompressed odds `p / (1 - p)` with `p = inner.clip(0.0, max_p)` |
+| `OddsExpr(inner, max_p=0.9999)` / `.odds()` / `odds(...)` | Uncompressed odds `p / (1 - p)` with `p = inner.clip(0.0, max_p)` |
 | `InvRankExpr(inner, floor=0.01)` / `.inv_rank()` / `inv_rank(...)` | Uncompressed inverse percentile rank `1 / (max(rank, 0) + floor)` |
 | `InvRankAgg` / `inv_rank_geomean(...)` / `inv_rank_mean(...)` | Multi-rank Soft-AND (`geomean`) and Soft-OR (`mean`) inverse-rank consensus with NaN-skipping weight renormalization |
 | `Field(kind, field, method=None, version=None, scope="")` | Per-group first-row of `{scope}{field}` for rows matching `kind` (and `method` / `version` if given) |
