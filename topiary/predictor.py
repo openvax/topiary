@@ -1339,7 +1339,7 @@ class TopiaryPredictor:
         df = self._strip_internal_columns(df)
         return self._attach_result_attrs(df.reset_index(drop=True))
 
-    def predict_from_fragments(self, fragments):
+    def predict_from_fragments(self, fragments, expression_data=None):
         """Predict MHC binding for peptides derived from a collection of
         :class:`ProteinFragment`.
 
@@ -1381,9 +1381,10 @@ class TopiaryPredictor:
         ``annotations["sample_name"]`` fills the ``sample_name`` column.
         """
         fragments = unique_fragments(fragments)
-        return self._finalize_rows(
-            self._build_fragment_rows(fragments), fragments=fragments,
-        )
+        df = self._build_fragment_rows(fragments)
+        if expression_data and not df.empty:
+            df = _attach_expression_data(df, expression_data)
+        return self._finalize_rows(df, fragments=fragments)
 
     def fragment_windows(self, fragments):
         """Select eligible peptide positions in the original fragment coordinates.

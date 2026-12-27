@@ -146,17 +146,25 @@ def _format_float(value):
     return f"{text}.0" if text.lstrip("-").isdigit() else text
 
 
+def has_explicit_ranking(args) -> bool:
+    """Return True when CLI args specify an explicit ranking (``--sort-by`` or ``--selection-policy``)."""
+    return bool(
+        args is not None
+        and (getattr(args, "sort_by", None) or getattr(args, "selection_policy", None))
+    )
+
+
 def _ordered_rows(df, args):
     """Put the rows in the order the output should present them.
 
-    With ``--sort-by``, keep the order the ranking produced. Without it, a
-    protein scan came out alphabetical by peptide, so a window at offset 16
-    preceded one at offset 1 (#326). Rows now keep the order their source
-    sequences first appeared and run in position order within each one.
-    A peptide list, which has one row per source sequence, keeps its input
-    order either way.
+    With ``--sort-by`` or ``--selection-policy``, keep the order the ranking
+    produced. Without explicit ranking, a protein scan came out alphabetical
+    by peptide, so a window at offset 16 preceded one at offset 1 (#326).
+    Rows now keep the order their source sequences first appeared and run in
+    position order within each one. A peptide list, which has one row per
+    source sequence, keeps its input order either way.
     """
-    if getattr(args, "sort_by", None) or df.empty:
+    if has_explicit_ranking(args) or df.empty:
         return df
     if not {"source_sequence_name", "peptide_offset"} <= set(df.columns):
         return df
@@ -181,7 +189,7 @@ def _with_output_row(df, args):
     beside it; ``rank_candidates`` produces ``candidate_rank`` for a real
     per-candidate ranking.
     """
-    if not getattr(args, "sort_by", None) or df.empty or "output_row" in df.columns:
+    if not has_explicit_ranking(args) or df.empty or "output_row" in df.columns:
         return df
     numbered = df.copy()
     numbered.insert(0, "output_row", range(1, len(numbered) + 1))
@@ -329,7 +337,7 @@ def default_output_columns(args=None, *, include_variant=True, expression_data=N
         Ordered output column names.
     """
     columns = []
-    if args is not None and getattr(args, "sort_by", None):
+    if has_explicit_ranking(args):
         columns.append("output_row")
     columns.extend(_CORE_OUTPUT_COLUMNS)
     if include_variant:

@@ -1563,13 +1563,17 @@ def predict_epitopes_from_args(args):
     )
     protein_change_effects = None
     expr_data = None
-    if direct_input is None and not has_target_space_input(args) and not (unified_mode and getattr(args, "cta", False)):
-        _require_variant_input(args)
-        if getattr(args, "protein_change", None):
+    has_genomic = any(
+        getattr(args, name, None) for name in ("vcf", "maf", "variant", "json_variants")
+    )
+    if direct_input is None and not (unified_mode and getattr(args, "cta", False)):
+        if not has_target_space_input(args):
+            _require_variant_input(args)
+        if getattr(args, "protein_change", None) and not (
+            getattr(args, "input_isovar", None) or getattr(args, "external_input", None)
+        ):
             protein_change_effects = protein_change_effects_from_args(args)
-        if any(getattr(args, name, None) for name in (
-            "vcf", "maf", "variant", "json_variants",
-        )):
+        if has_genomic:
             variant_args = args
             if (getattr(args, "genome", None) is None
                     and getattr(args, "ensembl_release", None) is not None):
@@ -1578,19 +1582,14 @@ def predict_epitopes_from_args(args):
                 variant_args = copy(args)
                 variant_args.genome = ensembl_genome(**source_options(args))
             variants = variant_collection_from_args(variant_args)
-        expr_data = expression_data_from_args(args)
-    elif (
-        has_target_space_input(args)
-        and any(getattr(args, name, None) for name in ("vcf", "maf", "variant", "json_variants"))
-    ):
-        variant_args = args
-        if (getattr(args, "genome", None) is None
-                and getattr(args, "ensembl_release", None) is not None):
-            from copy import copy
-            from ..sources import ensembl_genome
-            variant_args = copy(args)
-            variant_args.genome = ensembl_genome(**source_options(args))
-        variants = variant_collection_from_args(variant_args)
+    if not unified_mode:
+        if direct_input is None:
+            expr_data = expression_data_from_args(args)
+    elif getattr(args, "transcript_expression", None) or getattr(args, "variant_expression", None):
+        from copy import copy
+        non_gene_args = copy(args)
+        non_gene_args.gene_expression = []
+        expr_data = expression_data_from_args(non_gene_args)
 
     # Validate output column flags and predictor/allele compatibility before
     # loading heavy models or running predictions (#574).
@@ -1759,6 +1758,8 @@ def predict_epitopes_from_args(args):
             variant_ctx={**variant_ctx, "raise_on_error": raise_on_error},
             direct_input=direct_input,
             is_peptides=is_peptides,
+            expression_data=expr_data,
+            host_species_inputs=host_species_inputs,
         )
         return finish(df)
 

@@ -46,6 +46,16 @@ def test_protein_change_effects_from_args_malformed_missing_alt():
     eq_(len(effects), 0)
 
 
+def test_protein_change_effects_rejects_trailing_frameshift_stop_compound_and_zero_pos():
+    """--protein-change uses fullmatch() and rejects non-missense / 0-position inputs (#881)."""
+    for bad in ("T790Mfs*12", "T790M*", "T790M+C797S", "T0M"):
+        args = arg_parser.parse_args(
+            ["--protein-change", "EGFR", bad, "--genome", "grch37"]
+        )
+        effects = protein_change_effects_from_args(args)
+        assert len(effects) == 0, f"Unexpectedly parsed {bad!r} as {effects}"
+
+
 def test_protein_change_effects_from_args_multiple_effects():
     args = arg_parser.parse_args(
         [

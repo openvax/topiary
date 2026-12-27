@@ -3,12 +3,16 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.47.0"
+__version__ = "6.47.1"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
 if TYPE_CHECKING:
     from .serialization import normalize_python_types as normalize_python_types
+    from .path_safety import (
+        PlannedOutput as PlannedOutput,
+        validate_output_paths as validate_output_paths,
+    )
     from .report_geometry import (
         map_peptide_intervals as map_peptide_intervals,
         mutation_intervals_from_positions as mutation_intervals_from_positions,
@@ -711,6 +715,8 @@ LAZY_EXPORTS = {
     'prediction_mhc_scope': ('.ranking', 'prediction_mhc_scope'),
     'osteosarc_fixture_paths': ('.io_osteosarc', 'osteosarc_fixture_paths'),
     'normalize_python_types': ('.serialization', 'normalize_python_types'),
+    'PlannedOutput': ('.path_safety', 'PlannedOutput'),
+    'validate_output_paths': ('.path_safety', 'validate_output_paths'),
     'TopiaryPredictor': ('.predictor', 'TopiaryPredictor'),
     'describe_prediction_models': ('.predictor', 'describe_prediction_models'),
     'model_from_spec': ('.predictor', 'model_from_spec'),
