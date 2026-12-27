@@ -612,6 +612,7 @@ def _read_delimited(path: str | PathLike[str], sep: str, tag: str | None = None)
             dtype=dtype_map,
             keep_default_na=keep_default_na,
             na_values=na_values,
+            low_memory=False,
             **_float_precision_kwargs(),
         )
         for column in text_columns:

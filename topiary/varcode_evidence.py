@@ -290,27 +290,26 @@ def _compact_genomic_positions(positions: list[Any]) -> tuple[int, str]:
 
 def _plain_record(value: dict[str, Any]) -> Any:
     """Keep type identity as data, without Serializable's reconstruction tags."""
-    cls = value.pop("__class__", None)
-    if cls is not None:
-        module = cls.get("__module__")
-        name = cls.get("__name__")
+    cls = value.get("__class__")
+    if isinstance(cls, dict) and "__module__" in cls and "__name__" in cls:
+        value.pop("__class__")
+        module, name = cls["__module__"], cls["__name__"]
         if module == "builtins" and name in ("tuple", "set", "frozenset"):
             return value["__value__"]
-        if (module == "builtins" and name == "dict") or (
-            module == "collections" and name == "OrderedDict"
+        if (module, name) in (("builtins", "dict"), ("collections", "OrderedDict")) and (
+            len(value) == 1 and isinstance(value.get("__value__"), list)
         ):
-            pairs = value.get("__value__")
-            if (
-                set(value) == {"__value__"}
-                and isinstance(pairs, list)
-                and all(
-                    isinstance(pair, list)
-                    and len(pair) == 2
-                    and not isinstance(pair[0], (list, dict))
-                    for pair in pairs
-                )
+            pairs = value["__value__"]
+            if all(
+                isinstance(entry, list)
+                and len(entry) == 2
+                and (entry[0] is None or isinstance(entry[0], (str, int, float, bool)))
+                for entry in pairs
             ):
                 return {k: v for k, v in pairs}
+            return pairs
+        if len(value) == 1 and "__member__" in value:
+            return value["__member__"]
         value["record_type"] = f"{module}.{name}"
     if isinstance(value.get("genomic_positions"), list):
         positions = value.pop("genomic_positions")
