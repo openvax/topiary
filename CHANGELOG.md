@@ -2,7 +2,7 @@
 
 ## 6.43.0
 
-- Preserve sample, RNA counts and field provenance in both fragment factories. Newly generated variant fragment IDs include the target mask and source identifiers. Archived IDs stay unchanged (#845, #846).
+- Preserve sample, RNA counts and field provenance in both fragment factories. Newly generated variant fragment IDs include the target mask, source type, gene ID and comparison sequences. Changing the representative transcript for an identical window preserves the ID. Archived IDs stay unchanged (#845, #846).
 - Apply Isovar sample and source checks to live and saved candidates alike. Validate counts and flags, keep filter failure reasons consistent with the recorded outcome, and resolve expression only for unambiguous identifiers (#848, #849, #851, #852).
 - Resolve transcript aliases per row when combining reader tables (#850).
 - Keep peptide and allele evidence separate across search batches. Bound temporary storage in nearest-reference searches and preserve first-hit tie breaking (#844, #847).

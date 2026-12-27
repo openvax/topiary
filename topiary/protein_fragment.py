@@ -896,6 +896,7 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         source_type: Optional[str] = None,
         sample_name: Optional[str] = None,
         fragment_prefix: Optional[str] = None,
+        annotations: Optional[dict] = None,
         **fields,
     ) -> "ProteinFragment":
         """Build a fragment for a variant-derived antigen.
@@ -922,7 +923,11 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
             fragment_prefix = _default_prefix(gene, effect, variant)
         fragment_id = make_fragment_id(
             fragment_prefix, sequence, variant=variant,
-            qualifiers=(source_type, gene_id, transcript_id, *map(str, intervals)),
+            # Match the windows collapsed by fragments_from_effects. Expression
+            # can change the representative transcript without changing the window.
+            qualifiers=(
+                source_type, gene_id, reference_sequence, germline_sequence, *map(str, intervals),
+            ),
         )
         return cls(
             fragment_id=fragment_id,
@@ -938,6 +943,7 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
             transcript_id=transcript_id,
             transcript_name=transcript_name,
             sample_name=sample_name,
+            annotations={} if annotations is None else annotations,
             **fields,
         )
 
@@ -960,6 +966,7 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         transcript_name: Optional[str] = None,
         sample_name: Optional[str] = None,
         fragment_prefix: Optional[str] = None,
+        annotations: Optional[dict] = None,
         **fields,
     ) -> "ProteinFragment":
         """Build a fragment for a fusion / splice / cryptic-exon /
@@ -999,6 +1006,7 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
             transcript_id=transcript_id,
             transcript_name=transcript_name,
             sample_name=sample_name,
+            annotations={} if annotations is None else annotations,
             **fields,
         )
 

@@ -622,8 +622,10 @@ __4f9c2a8e                  # no metadata → hash-only fallback
 Prefix is sanitized to `[A-Za-z0-9._:-]`; runs of other characters collapse to `_`. Hash is 8 hex chars of SHA-1 over `sequence`, the optional `variant` and any `qualifiers` — the other values a producer groups records by, such as a reported peptide. Without qualifiers the id is unchanged from earlier releases.
 
 Starting in 6.43, `ProteinFragment.from_variant` includes the source type,
-gene ID, transcript ID and sorted unique target intervals in generated IDs.
-The junction factory uses the same qualifiers for its single interval.
+gene ID, reference and germline sequences, and sorted unique target intervals
+in generated IDs. If several transcripts produce the same window, changing
+the representative transcript leaves the ID unchanged. Junction IDs still
+include the transcript ID and junction interval.
 Both factories accept the usual observation fields, including `sample_name`,
 RNA counts and `field_provenance`. Reading an archive preserves its stored
 IDs. Regenerate dependent tables together before joining on newly computed IDs.

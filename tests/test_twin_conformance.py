@@ -1022,5 +1022,6 @@ def test_fragment_factories_preserve_observations_and_reject_typos(factory, geom
                              target_intervals=[(10, 10)], sample_name="T1", **fields)
     assert a.to_dict() == direct.to_dict() == ProteinFragment.from_dict(a.to_dict()).to_dict()
     assert a.n_rna_ref_reads is None
+    assert factory(**(fields | {"annotations": None}), **geometry).annotations == {}
     with pytest.raises(TypeError, match="sample_nmae"):
         factory(**fields, **geometry, sample_nmae="typo")

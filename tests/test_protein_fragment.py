@@ -615,10 +615,10 @@ class TestUtilities:
 
 
 def test_variant_id_includes_canonical_target_mask_and_preserves_archived_ids():
-    def create(intervals):
+    def create(intervals, **fields):
         return ProteinFragment.from_variant(
             sequence="ACDEFGHIK", mutation_start=1, mutation_end=2, variant="v",
-            inframe=True, target_intervals=intervals,
+            inframe=True, target_intervals=intervals, **fields,
         )
 
     first, last, point, disjoint = [create(mask) for mask in (
@@ -628,5 +628,8 @@ def test_variant_id_includes_canonical_target_mask_and_preserves_archived_ids():
     assert first.peptide_overlaps_target(0, 4) and not last.peptide_overlaps_target(0, 4)
     assert disjoint == create([[7, 8], [1, 2], [7, 8]])
     assert first == create(None)
+    assert create(None, transcript_id="tx1") == create(None, transcript_id="tx2")
+    assert create(None, reference_sequence="AGDEFGHIK") != create(None, reference_sequence="AFDEFGHIK")
+    assert create(None, germline_sequence="AGDEFGHIK") != create(None, germline_sequence="AFDEFGHIK")
     old = first.to_dict() | {"fragment_id": "v__925f5e5e"}
     assert ProteinFragment.from_dict(old).fragment_id == old["fragment_id"]

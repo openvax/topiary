@@ -193,6 +193,7 @@ def test_all_isoforms_deduplicates_windows_and_preserves_top_first(tmp_path):
     assert len(expr_frags) == 3
     assert expr_frags[0].transcript_id == "ENST_T3"
     assert expr_frags[0].transcript_expression == 25.0
+    assert expr_frags[0].fragment_id == exon2b_frag.fragment_id
     assert expr_frags[0].annotations["supporting_reference_transcripts"] == [
         "ENST_T3",
         "ENST_T2",
