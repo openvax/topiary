@@ -255,6 +255,16 @@ class DSLNode:
         from .ops import UnaryOp
         return UnaryOp(self, math.sqrt)
 
+    def odds(self, max_prob=0.9999):
+        """Uncompressed odds ``p / (1 - min(p, max_prob))`` for probabilities."""
+        from .translation import OddsExpr
+        return OddsExpr(self, max_prob)
+
+    def inverse_rank(self, eps=0.01):
+        """Uncompressed inverse percentile rank ``1 / (max(rank, 0) + eps)``."""
+        from .translation import InverseRankExpr
+        return InverseRankExpr(self, eps)
+
     def zscore(self, by=None):
         """Standardize finite values, optionally within a best allele or column."""
         from .population import ZScore

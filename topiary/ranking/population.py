@@ -202,6 +202,15 @@ class FillMissing(DSLNode):
     def eval(self, ctx):
         if isinstance(self.inner, Column) and self.inner.col_name not in ctx.df:
             return pd.Series(self.value, index=ctx.group_index)
+        from .translation import TranslationEfficiency
+        from ..translation_flux import TE_COLUMN_PRIORITY
+
+        if isinstance(self.inner, TranslationEfficiency):
+            if self.inner.column is not None:
+                if self.inner.column not in ctx.df:
+                    return pd.Series(self.value, index=ctx.group_index)
+            elif not any(cand in ctx.df.columns for cand in TE_COLUMN_PRIORITY):
+                return pd.Series(self.value, index=ctx.group_index)
         return self.inner.eval(ctx).fillna(self.value)
 
     def child_nodes(self):

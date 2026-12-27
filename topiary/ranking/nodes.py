@@ -204,3 +204,10 @@ from .accessors import (
     shuffled as shuffled,
     wt as wt,
 )
+from .translation import (
+    InverseRankExpr as InverseRankExpr,
+    LocusWeight as LocusWeight,
+    OddsExpr as OddsExpr,
+    TranslatedFlux as TranslatedFlux,
+    TranslationEfficiency as TranslationEfficiency,
+)

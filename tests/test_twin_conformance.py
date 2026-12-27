@@ -1025,3 +1025,96 @@ def test_fragment_factories_preserve_observations_and_reject_typos(factory, geom
     assert factory(**(fields | {"annotations": None}), **geometry).annotations == {}
     with pytest.raises(TypeError, match="sample_nmae"):
         factory(**fields, **geometry, sample_nmae="typo")
+
+
+def test_translation_flux_dsl_python_parser_and_policy_roundtrip_conformance():
+    """Python DSL, parse(repr(expr)), and SelectionPolicy round-trip agree on every mode (#855)."""
+    from topiary import (
+        Column,
+        LocusWeight,
+        Presentation,
+        SelectionPolicy,
+        TopiaryResult,
+        TranslatedFlux,
+        TranslationEfficiency,
+        evaluate_scores,
+        evaluate_selection_policy,
+        inverse_rank_flux_expression,
+        odds_flux_expression,
+    )
+    from topiary.ranking import parse
+
+    rna_frame = pd.DataFrame([
+        {
+            "source_sequence_name": "S1", "peptide_offset": 0,
+            "peptide": "ELITE_A", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.99, "percentile_rank": 0.05,
+            "coding_tx_tpm_sum": 15.0, "translation_efficiency": 1.5, "translated_flux": 42.4,
+            "alt_tpm": 12.0, "ribonn_te": 0.75,
+        },
+        {
+            "source_sequence_name": "S2", "peptide_offset": 0,
+            "peptide": "ELITE_C", "allele": "HLA-C*03:04", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.99, "percentile_rank": 0.05,
+            "coding_tx_tpm_sum": 15.0, "translation_efficiency": 1.5, "translated_flux": 42.4,
+            "alt_tpm": 12.0, "ribonn_te": 0.75,
+        },
+        {
+            "source_sequence_name": "S3", "peptide_offset": 0,
+            "peptide": "CANINE_NA_TE", "allele": "DLA-88*508:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.92, "percentile_rank": 0.4,
+            "coding_tx_tpm_sum": 25.0, "translation_efficiency": float("nan"), "translated_flux": 25.0,
+            "alt_tpm": 25.0, "ribonn_te": float("nan"),
+        },
+        {
+            "source_sequence_name": "S4", "peptide_offset": 0,
+            "peptide": "MOUSE_LOW", "allele": "H2-Kb", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.60, "percentile_rank": 1.8,
+            "coding_tx_tpm_sum": 0.0, "translation_efficiency": -1.0, "translated_flux": 0.0,
+            "alt_tpm": 0.0, "ribonn_te": -1.0,
+        },
+    ])
+    dna_frame = rna_frame.drop(columns=["translated_flux", "alt_tpm"]).copy()
+    dna_frame["coding_tx_tpm_sum"] = float("nan")
+    no_te_frame = dna_frame.drop(columns=["translation_efficiency", "ribonn_te"]).copy()
+
+    expressions = [
+        ("odds_flux_default", odds_flux_expression(), rna_frame),
+        ("odds_flux_custom_alpha", odds_flux_expression(alpha=0.5, locus_c_weight=0.4), rna_frame),
+        ("odds_flux_dna_only", odds_flux_expression(dna_only=True, alpha=0.5), rna_frame),
+        ("odds_flux_dna_only_no_te", odds_flux_expression(dna_only=True), no_te_frame),
+        ("inv_rank_flux_default", inverse_rank_flux_expression(presentation_method="mhcflurry"), rna_frame),
+        ("inv_rank_flux_dna_only", inverse_rank_flux_expression(presentation_method="mhcflurry", dna_only=True), dna_frame),
+        ("flux_precomputed", TranslatedFlux(), rna_frame),
+        ("flux_negative_alpha", TranslatedFlux(alpha=-0.5), rna_frame),
+        ("flux_explicit_abund_te", TranslatedFlux(Column("alt_tpm"), Column("ribonn_te"), alpha=0.5), rna_frame),
+        ("flux_te_only", TranslatedFlux(te=Column("ribonn_te"), alpha=0.5), dna_frame),
+        ("flux_strict_missing_te", TranslatedFlux(alpha=0.5, neutral_missing_te=False), rna_frame),
+        ("te_auto", TranslationEfficiency(), dna_frame),
+        ("te_explicit", TranslationEfficiency("ribonn_te"), dna_frame),
+        ("locus_weight", LocusWeight(0.35), rna_frame),
+        ("odds_direct", Presentation["mhcflurry"].score.odds(0.999), rna_frame),
+        ("inv_rank_direct", Presentation["mhcflurry"].rank.inverse_rank(0.05), rna_frame),
+    ]
+
+    for label, expr, frame in expressions:
+        reparsed = parse(repr(expr))
+        assert repr(reparsed) == repr(expr), label
+        s_py = evaluate_scores(frame, expr)
+        s_parsed = evaluate_scores(frame, reparsed)
+        pd.testing.assert_series_equal(s_py, s_parsed, check_names=False)
+
+        policy = SelectionPolicy(name=f"twin-{label}", score_by=repr(expr))
+        restored = SelectionPolicy.from_dict(policy.to_dict())
+        assert restored.sha256 == policy.sha256, label
+        ev_orig = evaluate_selection_policy(TopiaryResult(frame), policy).occurrences
+        ev_rest = evaluate_selection_policy(TopiaryResult(frame), restored).occurrences
+        pd.testing.assert_series_equal(
+            ev_orig["score"],
+            ev_rest["score"],
+            check_names=False,
+        )
