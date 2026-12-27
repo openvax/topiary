@@ -181,7 +181,7 @@ def test_fusion_isovar_candidate_set_delegation(tmp_path):
                 ends_with_stop_codon=True,
                 starts_at_reference_start=False,
                 completeness="partial",
-                partial=False,
+                partial=True,
                 ambiguous=False,
                 rna_support=isovar.RNASupport(reads=149, fragments=149),
                 gene_ids=("ENSG00000178982", "ENSG00000146233"),
