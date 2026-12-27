@@ -465,7 +465,7 @@ Everything below works in Python and in string form (`--filter-by`,
 
 - Arithmetic: `0.5 * affinity.score + 0.5 * presentation.score`
 - Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inv_rank()`, `.fillna()`
-- Aggregations and consensus: `mean()`, `geomean()` (both supporting `weights=[...]`), `inv_rank()`, `inv_rank_geomean()`, `inv_rank_mean()`, `minimum()`, `maximum()`, `median()`
+- Aggregations and consensus: `mean()`, `geomean()` (both supporting `weights=[...]`), `odds()`, `inv_rank()`, `inv_rank_geomean()`, `inv_rank_mean()`, `minimum()`, `maximum()`, `median()`
 - Allele metadata and conditionals: `mhc_gene`, `mhc_species`, `mhc_class`, `where(cond, true_expr, false_expr)`
 - `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `predicted_te`, `protein_synthesis`, `alt_protein_synthesis`, `protein_abundance`) in arithmetic, filters, and ranking
 - Scope prefixes: `wt.affinity.score`, `wt.len`, `wt.count('C')`
@@ -831,7 +831,7 @@ weighted multi-predictor consensus, and MHC locus weighting over the
 | `mhc_species` / `AlleleSpecies` | `mhc_species == 'HLA'` | Parsed MHC species prefix via mhcgnomes (`"HLA"`, `"H2"`, `"DLA"`, `"Mamu"`) |
 | `mhc_class` / `AlleleClass` | `mhc_class == 'I'` | Reads explicit `mhc_class` column when present, otherwise derives `"I"` / `"II"` from `allele` via `derive_mhc_class()` |
 | `where(cond, x, y)` | `where(mhc_gene == 'C', 0.35, 1.0)` | Vectorized conditional over scalar or `DSLNode` branches; missing/`NaN` conditions select `y` |
-| `expr.odds(0.9999)` | `(expr).odds(0.9999)` | `p / (1 - p)` with `p = expr.clip(0.0, max_p)` |
+| `expr.odds(0.9999)` / `odds(expr, 0.9999)` | `odds(expr, 0.9999)` / `(expr).odds(0.9999)` | `p / (1 - p)` with `p = expr.clip(0.0, max_p)` |
 | `expr.inv_rank(0.01)` / `inv_rank(expr, 0.01)` | `inv_rank(expr, 0.01)` | `1 / (max(rank, 0) + floor)` for percentile ranks on `0..100` |
 | `geomean(..., weights=[...])` / `mean(..., weights=[...])` | `geomean(e1, e2, weights=[0.4, 0.6])` | Row-wise NaN-skipping weighted geometric or arithmetic mean with per-row weight renormalization (non-positive values also skipped in `geomean`) |
 | `inv_rank_geomean(*ranks, floor=0.01, weights=None)` | `inv_rank_geomean(r1, r2, weights=[0.4, 0.6])` | Soft-AND consensus `geomean(1 / (r_i + floor)) == 1 / geomean(r_i + floor)` with per-row NaN-safe weight renormalization |

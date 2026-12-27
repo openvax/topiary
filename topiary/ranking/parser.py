@@ -58,6 +58,7 @@ from .nodes import (
     mean,
     median,
     minimum,
+    odds,
     where,
 )
 from ..properties import _PROPERTIES
@@ -475,19 +476,9 @@ class _Parser:
                     )
                 return where(args[0], args[1], args[2])
             if name == "inv_rank" and self.tokenizer.peek_at(1)[0] == "LPAREN":
-                self.tokenizer.advance()
-                args, kwargs = self._call_args_with_kwargs(
-                    allowed_kwargs={"floor": "number"},
-                )
-                if len(args) == 1:
-                    return inv_rank(args[0], **kwargs)
-                if len(args) == 2 and "floor" not in kwargs:
-                    floor_val = _const_literal_value(args[1])
-                    if floor_val is not None:
-                        return inv_rank(args[0], floor=floor_val)
-                raise ValueError(
-                    f"inv_rank() expects (expr) or (expr, floor) in {self.text!r}"
-                )
+                return self._parse_unary_param_call("inv_rank", inv_rank, "floor")
+            if name == "odds" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                return self._parse_unary_param_call("odds", odds, "max_p")
             if name in ("inv_rank_geomean", "inv_rank_mean") and self.tokenizer.peek_at(1)[0] == "LPAREN":
                 self.tokenizer.advance()
                 args, kwargs = self._call_args_with_kwargs(
@@ -552,6 +543,12 @@ class _Parser:
                 self.tokenizer.advance()
                 self.tokenizer.expect("RPAREN")
                 return Column(col_tok[1])
+            if name == "nan":
+                self.tokenizer.advance()
+                return Const(float("nan"))
+            if name == "inf":
+                self.tokenizer.advance()
+                return Const(float("inf"))
             if name in _ALLELE_METADATA_KEYWORDS:
                 self.tokenizer.advance()
                 return _ALLELE_METADATA_KEYWORDS[name]
@@ -814,6 +811,22 @@ class _Parser:
                 values.append(self._parse_signed_number())
         self.tokenizer.expect("RBRACKET")
         return values
+
+    def _parse_unary_param_call(self, fn_name: str, fn, param_name: str):
+        """Parse ``fn(expr)``, ``fn(expr, param)``, or ``fn(expr, param=val)``."""
+        self.tokenizer.advance()
+        args, kwargs = self._call_args_with_kwargs(
+            allowed_kwargs={param_name: "number"},
+        )
+        if len(args) == 1:
+            return fn(args[0], **kwargs)
+        if len(args) == 2 and param_name not in kwargs:
+            param_val = _const_literal_value(args[1])
+            if param_val is not None:
+                return fn(args[0], **{param_name: param_val})
+        raise ValueError(
+            f"{fn_name}() expects (expr) or (expr, {param_name}) in {self.text!r}"
+        )
 
     def _call_args_with_kwargs(self, *, allowed_kwargs: dict[str, str]):
         """Parse positional expression arguments plus validated keyword literals."""

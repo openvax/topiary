@@ -187,6 +187,7 @@ from .ops import (
     mean as mean,
     median as median,
     minimum as minimum,
+    odds as odds,
     where as where,
 )
 from .accessors import (

@@ -589,9 +589,30 @@ class AlleleMetadata(DSLNode):
     __slots__ = ()
     _dsl_name: str = ""
     _ast_name: str = ""
+    _explicit_column: str | None = None
 
     def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
         raise NotImplementedError
+
+    def _group_consistent_series(
+        self, raw_values: pd.Series, ctx: EvalContext,
+    ) -> tuple[pd.Series, np.ndarray]:
+        """Group row-level values by ``ctx.row_group_codes()`` and reject conflicts."""
+        codes = ctx.row_group_codes()
+        n_groups = len(ctx.group_index)
+        observed = np.zeros(n_groups, dtype=bool)
+        if len(codes):
+            observed[codes] = True
+        grouped = raw_values.groupby(codes, sort=False)
+        nunique = grouped.nunique(dropna=True)
+        if (nunique > 1).any():
+            raise ValueError(
+                f"Conflicting {self._dsl_name} values within a single group; "
+                "include 'allele' in group_keys to keep alleles separate."
+            )
+        first = grouped.first()
+        series = first.reindex(range(n_groups)).set_axis(ctx.group_index)
+        return series, observed
 
     def _eval_from_alleles(self, ctx: EvalContext) -> pd.Series:
         if len(ctx.group_index) == 0:
@@ -606,20 +627,22 @@ class AlleleMetadata(DSLNode):
         if "allele" not in ctx.df.columns:
             return pd.Series(pd.NA, index=ctx.group_index, dtype=object)
         derived = self._derive_from_alleles(ctx.df["allele"])
-        codes = ctx.row_group_codes()
-        grouped = derived.groupby(codes, sort=False)
-        nunique = grouped.nunique(dropna=True)
-        if (nunique > 1).any():
-            raise ValueError(
-                f"Conflicting {self._dsl_name} values within a single group; "
-                "include 'allele' in group_keys to keep alleles separate."
-            )
-        first = grouped.first()
-        return first.reindex(range(len(ctx.group_index))).set_axis(
-            ctx.group_index
-        )
+        series, _ = self._group_consistent_series(derived, ctx)
+        return series
 
     def eval(self, ctx: EvalContext) -> pd.Series:
+        if len(ctx.group_index) == 0:
+            return pd.Series([], index=ctx.group_index, dtype=object)
+        if self._explicit_column is not None and self._explicit_column in ctx.df.columns:
+            from .kinds import stated_values
+
+            raw_col = ctx.df[self._explicit_column]
+            cleaned = raw_col.where(stated_values(raw_col), pd.NA)
+            series, observed = self._group_consistent_series(cleaned, ctx)
+            if not observed.all():
+                derived = self._eval_from_alleles(ctx)
+                series = series.where(observed, derived)
+            return series
         return self._eval_from_alleles(ctx)
 
     def eq(self, value) -> IsIn:
@@ -671,28 +694,20 @@ class AlleleClass(AlleleMetadata):
     """MHC class accessor (``"I"`` / ``"II"``), column-first with ``mhcgnomes`` fallback.
 
     Reads an explicit ``mhc_class`` column when present (matching existing
-    pVACseq and annotated tables) and derives via :func:`topiary.derive_mhc_class`
-    from ``allele`` when no ``mhc_class`` column is present.
+    pVACseq and annotated tables), validating intra-group consistency and
+    deriving via :func:`topiary.derive_mhc_class` for projected allele groups
+    or frames without a ``mhc_class`` column.
     """
 
     __slots__ = ()
     _dsl_name = "mhc_class"
     _ast_name = "AlleleClass"
+    _explicit_column = "mhc_class"
 
     def _derive_from_alleles(self, alleles: pd.Series) -> pd.Series:
         from ..alleles import derive_mhc_class
 
         return derive_mhc_class(alleles)
-
-    def eval(self, ctx: EvalContext) -> pd.Series:
-        if len(ctx.group_index) == 0:
-            return pd.Series([], index=ctx.group_index, dtype=object)
-        if "mhc_class" in ctx.df.columns:
-            vals = ctx.df.groupby(
-                ctx.group_keys, sort=False, dropna=False
-            )["mhc_class"].first()
-            return vals.reindex(ctx.group_index)
-        return self._eval_from_alleles(ctx)
 
 
 #: ``mhcgnomes``-backed MHC gene accessor (e.g. ``where(mhc_gene.eq("C"), 0.35, 1.0)``).
