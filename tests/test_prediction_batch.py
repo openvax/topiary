@@ -2,6 +2,7 @@
 
 from io import StringIO
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -182,10 +183,25 @@ def test_cli_default_is_still_strict(tmp_path, capsys):
     assert error.value.code == 1 and capsys.readouterr().out == ""
 
 
-def test_cli_report_write_failure_prevents_prediction_output(tmp_path, capsys):
+def test_cli_report_write_failure_prevents_prediction_output(tmp_path, capsys, monkeypatch):
     args, _, _ = cli_inputs(tmp_path, [PEPTIDE, MISSING])
-    with pytest.warns(PartialPredictionWarning), pytest.raises(SystemExit) as error:
+    # Missing parent directory fails in preflight before predicting or printing stdout.
+    with pytest.raises(SystemExit) as early_error:
         main(args + ["--cache-miss-report", str(tmp_path / "absent" / "report.json")])
+    assert early_error.value.code == 1 and capsys.readouterr().out == ""
+
+    # A write-time failure after prediction still prevents emitting prediction output.
+    report = tmp_path / "report.json"
+    orig_write_text = Path.write_text
+
+    def fail_report_write(self, *w_args, **w_kwargs):
+        if self.resolve() == report.resolve():
+            raise OSError("disk full")
+        return orig_write_text(self, *w_args, **w_kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_report_write)
+    with pytest.warns(PartialPredictionWarning), pytest.raises(SystemExit) as error:
+        main(args + ["--cache-miss-report", str(report)])
     assert error.value.code == 1 and capsys.readouterr().out == ""
 
 

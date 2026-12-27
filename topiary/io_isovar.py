@@ -2775,6 +2775,8 @@ def fragments_from_variants(
             padding_around_mutation, epitope_lengths
         )
 
+    from .path_safety import PlannedOutput, extract_filesystem_paths, validate_output_paths
+
     effects_json_path: Optional[Path] = None
     if output_effects_json is not None:
         effects_json_path = Path(output_effects_json).expanduser()
@@ -2790,13 +2792,33 @@ def fragments_from_variants(
         destination = Path(output_isovar_dir).expanduser()
         if destination.exists() or not destination.parent.is_dir():
             raise ValueError(f"Isovar output requires a new directory in an existing parent: {destination}")
-        if effects_json_path is not None:
-            resolved_dest = destination.resolve()
-            resolved_effects = effects_json_path.resolve()
-            if resolved_effects == resolved_dest or resolved_dest in resolved_effects.parents:
-                raise ValueError(
-                    "output_effects_json must not collide with or sit inside output_isovar_dir."
-                )
+
+    planned_outputs = [
+        PlannedOutput("output_effects_json", output_effects_json),
+        PlannedOutput("output_isovar_dir", output_isovar_dir, is_dir=True),
+        PlannedOutput("output_varcode_effects", isovar_kwargs.get("output_varcode_effects")),
+        PlannedOutput(
+            "output_phase_refined_effects",
+            isovar_kwargs.get("output_phase_refined_effects"),
+        ),
+    ]
+    if any(spec.path is not None for spec in planned_outputs):
+        input_entries: list[tuple[str, Path, bool]] = []
+        for label, value in (
+            ("alignment_file", alignment_file),
+            ("normal_bam", normal_bam),
+            ("reference_filename", reference_filename),
+            ("normal_cram_reference", normal_cram_reference),
+            ("nc_orf_catalog", nc_orf_catalog),
+            ("germline", germline),
+            ("phase_resolver", phase_resolver),
+            ("sv_variants", sv_variants),
+            ("gene_expression", gene_expression),
+            ("transcript_expression", transcript_expression),
+        ):
+            for path in extract_filesystem_paths(value):
+                input_entries.append((label, path, path.is_dir()))
+        validate_output_paths(planned_outputs, input_entries)
     if normal_cram_reference is not None and normal_bam is None:
         raise ValueError("normal_cram_reference requires normal_bam.")
     if variant_report is not None:

@@ -36,6 +36,7 @@ import sys
 
 import argcomplete
 
+from ..path_safety import PlannedOutput, validate_output_paths
 from .args import (
     CommandLineError,
     _has_prediction_input,
@@ -118,43 +119,108 @@ def format_actionable_error(error):
     return message
 
 
-def _report_path(args, field):
-    value = getattr(args, field, None)
-    flag = "--" + field.replace("_", "-")
-    if value is None:
-        return None
-    if not value or value == "-":
-        kind = "JSON " if field == "cache_miss_report" else ""
-        raise CommandLineError(f"{flag} requires a {kind}file path, not stdout")
-    path = Path(value).expanduser().resolve()
+# Single source of truth for every CLI output path flag:
+# (attr_name, cli_flag, is_dir, allow_stdout)
+_CLI_OUTPUT_SPECS = (
+    ("output_csv", "--output-csv", False, True),
+    ("output_html", "--output-html", False, False),
+    ("output_provenance", "--output-provenance", False, False),
+    ("output_fragments", "--output-fragments", False, False),
+    ("output_variants", "--output-variants", False, False),
+    ("output_variant_exons", "--output-variant-exons", False, False),
+    ("output_effects_json", "--output-effects-json", False, False),
+    ("output_isovar_dir", "--output-isovar-dir", True, False),
+    ("cache_miss_report", "--cache-miss-report", False, False),
+)
+
+_CLI_OUTPUT_ATTRS = frozenset(attr for attr, _, _, _ in _CLI_OUTPUT_SPECS)
+
+_CLI_EXPRESSION_SPEC_ATTRS = frozenset(
+    {"gene_expression", "transcript_expression", "variant_expression"}
+)
+
+# Flags that always name filesystem inputs (even before existence checks)
+_CLI_STRICT_INPUT_ATTRS = frozenset({
+    "fasta", "peptide_fasta", "peptide_csv", "sequence_csv",
+    "vcf", "maf", "json_variants", "interval_list", "regions",
+    "germline_vcf", "phase_vcf", "genome_fasta",
+    "bam", "normal_bam", "cram_reference", "normal_cram_reference",
+    "input_isovar", "external_input", "fusions",
+    "apm_expression", "mhc_alleles_file", "mhc_cache_file",
+    "mhc_cache_directory", "exclude_fasta", "nearest_self_fasta",
+    "titer_weights_dir",
+})
+
+# Flags that accept either a preset/program name or a filesystem path
+_CLI_MAYBE_PATH_INPUT_ATTRS = frozenset({
+    "nc_orf_catalog", "selection_policy", "nearest_self_oncoref",
+    "mhc_predictor_path", "mhc_predictor_models_path", "mixmhcpred_python",
+})
+
+
+def _cli_input_paths(args) -> list[tuple[str, Path, bool]]:
+    """Collect every input file/directory path referenced by CLI arguments."""
+    from ..rna.expression_loader import parse_expression_spec
+
+    inputs: list[tuple[str, Path, bool]] = []
     for name, values in vars(args).items():
-        if name == field:
+        if name in _CLI_OUTPUT_ATTRS or values is None:
             continue
-        if not (name in ("fasta", "vcf", "maf", "json_variants", "regions", "gene_expression",
-                         "transcript_expression", "variant_expression", "output_html",
-                         "output_provenance", "output_fragments", "output_variants", "output_variant_exons",
-                         "output_effects_json", "output_isovar_dir", "cache_miss_report", "germline_vcf", "phase_vcf",
-                         "bam", "cram_reference", "normal_bam", "normal_cram_reference",
-                         "input_isovar", "external_input", "fusions",
-                         "nc_orf_catalog", "selection_policy", "apm_expression")
-                or name.endswith(("_file", "_files", "_csv", "_fasta", "_path", "_directory"))):
+        flag = "--" + name.replace("_", "-")
+        items = values if isinstance(values, (list, tuple)) else [values]
+        if name in _CLI_EXPRESSION_SPEC_ATTRS:
+            for item in items:
+                if not isinstance(item, str) or not item or item == "-":
+                    continue
+                try:
+                    _, filepath, _, _ = parse_expression_spec(item)
+                except ValueError:
+                    filepath = item
+                candidate = Path(filepath).expanduser()
+                inputs.append((flag, candidate, candidate.is_dir()))
             continue
-        for item in values if isinstance(values, (list, tuple)) else [values]:
+        is_strict = name in _CLI_STRICT_INPUT_ATTRS or name.endswith(
+            ("_file", "_files", "_csv", "_fasta", "_directory")
+        )
+        is_maybe = name in _CLI_MAYBE_PATH_INPUT_ATTRS or name.endswith("_path")
+        if not (is_strict or is_maybe):
+            continue
+        for item in items:
             if not isinstance(item, str) or not item or item == "-":
                 continue
-            # Existing files cover inputs (including aliases/hardlinks); explicit
-            # output paths must also be protected before those files exist.
-            other = Path(item).expanduser()
-            if other.is_file() or name in (
-                "output_csv", "output_html", "output_provenance", "output_fragments", "mhc_cache_directory",
-                "output_variants", "output_variant_exons", "output_effects_json", "output_isovar_dir", "cache_miss_report",
-            ):
-                other = other.resolve()
-                if (path == other or (path.exists() and other.exists() and path.samefile(other))
-                        or (name in ("mhc_cache_directory", "output_isovar_dir") and other in path.parents)
-                        or (field == "output_isovar_dir" and path in other.parents)):
-                    raise CommandLineError(f"{flag} must differ from inputs, cache directories and outputs")
-    return path
+            candidate = Path(item).expanduser()
+            if is_strict or candidate.exists():
+                is_dir = name in ("mhc_cache_directory", "titer_weights_dir") or candidate.is_dir()
+                inputs.append((flag, candidate, is_dir))
+    return inputs
+
+
+def validate_cli_output_paths(args) -> dict[str, Path]:
+    """Validate all planned CLI outputs against all inputs and one another (#937)."""
+    outputs = [
+        PlannedOutput(
+            label=flag,
+            path=getattr(args, attr, None),
+            is_dir=is_dir,
+            allow_stdout=allow_stdout,
+        )
+        for attr, flag, is_dir, allow_stdout in _CLI_OUTPUT_SPECS
+    ]
+    return validate_output_paths(
+        outputs,
+        _cli_input_paths(args),
+        error_type=CommandLineError,
+    )
+
+
+def _report_path(args, field):
+    """Validate and resolve a single CLI output path field (delegates to shared preflight)."""
+    value = getattr(args, field, None)
+    if value is None:
+        return None
+    resolved = validate_cli_output_paths(args)
+    flag = "--" + field.replace("_", "-")
+    return resolved.get(flag)
 
 
 def _check_paths_before_predicting(args):
@@ -163,16 +229,11 @@ def _check_paths_before_predicting(args):
     Predicting can take minutes, and an unwritable output used to surface
     only when the results were about to be saved (#310).
     """
-    for flag, value in (
-        ("--output-csv", args.output_csv),
-        ("--output-html", args.output_html),
-        ("--output-provenance", getattr(args, "output_provenance", None)),
-        ("--output-fragments", getattr(args, "output_fragments", None)),
-        ("--output-variants", getattr(args, "output_variants", None)),
-        ("--output-effects-json", getattr(args, "output_effects_json", None)),
-        ("--output-variant-exons", getattr(args, "output_variant_exons", None)),
-    ):
-        if not value or value == "-":
+    for attr, flag, is_dir, allow_stdout in _CLI_OUTPUT_SPECS:
+        if is_dir:
+            continue
+        value = getattr(args, attr, None)
+        if not value or (allow_stdout and value == "-"):
             continue
         path = Path(value).expanduser()
         if path.is_dir():
@@ -209,9 +270,8 @@ def main(args_list=None):
         return 0
     cache_misses = []
     try:
-        report_path = _report_path(args, "cache_miss_report")
-        for name in ("output_variants", "output_variant_exons", "output_effects_json", "output_isovar_dir"):
-            _report_path(args, name)
+        resolved_outputs = validate_cli_output_paths(args)
+        report_path = resolved_outputs.get("--cache-miss-report")
         _check_paths_before_predicting(args)
         # Predictor and input-reader progress belongs with diagnostics; stdout
         # is reserved for the result table, including parseable CSV pipelines.
@@ -247,7 +307,7 @@ def main(args_list=None):
         target_output_requested(args)
         and not cached_predictor_in_use(args)
         and not getattr(args, "mhc_predictor", None)
-        and not getattr(args, "input_external", None)
+        and not getattr(args, "external_input", None)
     )
     if not (fragments_only and df.empty):
         from ..ranking import stated_values
