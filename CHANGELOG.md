@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.45.0
+
+- Add lightweight, zero-GPU peptide-level coding-transcript summed TPM (`coding_tx_tpm_sum`) and translation-efficiency flux (`translated_flux = sum_{t: p in ORF(t)} TPM(t) * 2^(alpha * TE(t))`) helpers in `topiary/translation_flux.py`: `normalize_transcript_id()`, `compute_peptide_translated_flux()`, `attach_translated_flux()`, and `load_orfdata_translation_efficiency()` (adapter for `openvax/orfdata#282`), with coding-only biotype filtering (`NONCODING_TRANSCRIPT_BIOTYPES`), GENCODE `_PAR_Y` preservation, Ensembl release / transcript-ID overlap provenance checks, neutral handling of missing/`NaN` TE in RNA+TE mode (e.g., unannotated canine 5' UTRs), and explicit `NaN` preservation in DNA-only mode (#855).
+- Add ranking DSL nodes, transforms, and zero-fitting scoring-geometry builders in `topiary/ranking/translation.py` and `topiary/translation_flux.py`: `OddsExpr` (`.odds(max_prob=0.9999)`), `InverseRankExpr` (`.inverse_rank(eps=0.01)`), `LocusWeight` (`locus_weight(c_weight=0.35)`, classifying human `HLA-C` via `mhcgnomes`), `TranslationEfficiency` (`translation_efficiency()`), `TranslatedFlux` (`translated_flux(...)`), `odds_flux_expression()`, and `inverse_rank_flux_expression()`, with full `parse(repr(expr))` and `SelectionPolicy` serialization parity while preserving bare `translated_flux` and `translation_efficiency` as ordinary `Column` references (#855).
+
 ## 6.44.0
 
 - Adopt `serializable>=2.0.0,<3.0.0` alongside `pyensembl>=2.48.2,<3.0.0`, `mhctools>=4.50.1`, `varcode>=15.21.4,<16`, and `orfdata>=0.81.1,<1` so Topiary co-installs cleanly across the migrated OpenVax stack, and unwrap `serializable 2.0.0` `frozenset` and escaped `dict`/`OrderedDict` wrappers in `topiary/varcode_evidence.py` (#854).

@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.44.0"
+__version__ = "6.45.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -116,6 +116,24 @@ if TYPE_CHECKING:
         select_cytosolic_peptidase_panel as select_cytosolic_peptidase_panel,
         select_endolysosomal_panel as select_endolysosomal_panel,
     )
+    from .translation_flux import (
+        ABUNDANCE_COLUMN_PRIORITY as ABUNDANCE_COLUMN_PRIORITY,
+        CODING_TX_TPM_SUM_COLUMN as CODING_TX_TPM_SUM_COLUMN,
+        DEFAULT_HLA_C_WEIGHT as DEFAULT_HLA_C_WEIGHT,
+        DEFAULT_ODDS_MAX_PROB as DEFAULT_ODDS_MAX_PROB,
+        DEFAULT_RANK_EPS as DEFAULT_RANK_EPS,
+        DEFAULT_TE_ALPHA as DEFAULT_TE_ALPHA,
+        NONCODING_TRANSCRIPT_BIOTYPES as NONCODING_TRANSCRIPT_BIOTYPES,
+        TE_COLUMN_PRIORITY as TE_COLUMN_PRIORITY,
+        TRANSLATED_FLUX_COLUMN as TRANSLATED_FLUX_COLUMN,
+        TRANSLATION_EFFICIENCY_COLUMN as TRANSLATION_EFFICIENCY_COLUMN,
+        attach_translated_flux as attach_translated_flux,
+        compute_peptide_translated_flux as compute_peptide_translated_flux,
+        inverse_rank_flux_expression as inverse_rank_flux_expression,
+        load_orfdata_translation_efficiency as load_orfdata_translation_efficiency,
+        normalize_transcript_id as normalize_transcript_id,
+        odds_flux_expression as odds_flux_expression,
+    )
     from .class1_presentation import (
         Class1Presentation as Class1Presentation,
         presentation_contributions as presentation_contributions,
@@ -224,6 +242,11 @@ if TYPE_CHECKING:
         LogisticExpr as LogisticExpr,
         LogisticNormalizedExpr as LogisticNormalizedExpr,
         NormExpr as NormExpr,
+        OddsExpr as OddsExpr,
+        InverseRankExpr as InverseRankExpr,
+        LocusWeight as LocusWeight,
+        TranslatedFlux as TranslatedFlux,
+        TranslationEfficiency as TranslationEfficiency,
         PeptideProperty as PeptideProperty,
         PeptideView as PeptideView,
         Presentation as Presentation,
@@ -639,6 +662,22 @@ LAZY_EXPORTS = {
     'rna_activity_reliability': ('.apm_conditioning', 'rna_activity_reliability'),
     'select_cytosolic_peptidase_panel': ('.apm_conditioning', 'select_cytosolic_peptidase_panel'),
     'select_endolysosomal_panel': ('.apm_conditioning', 'select_endolysosomal_panel'),
+    'ABUNDANCE_COLUMN_PRIORITY': ('.translation_flux', 'ABUNDANCE_COLUMN_PRIORITY'),
+    'CODING_TX_TPM_SUM_COLUMN': ('.translation_flux', 'CODING_TX_TPM_SUM_COLUMN'),
+    'DEFAULT_HLA_C_WEIGHT': ('.translation_flux', 'DEFAULT_HLA_C_WEIGHT'),
+    'DEFAULT_ODDS_MAX_PROB': ('.translation_flux', 'DEFAULT_ODDS_MAX_PROB'),
+    'DEFAULT_RANK_EPS': ('.translation_flux', 'DEFAULT_RANK_EPS'),
+    'DEFAULT_TE_ALPHA': ('.translation_flux', 'DEFAULT_TE_ALPHA'),
+    'NONCODING_TRANSCRIPT_BIOTYPES': ('.translation_flux', 'NONCODING_TRANSCRIPT_BIOTYPES'),
+    'TE_COLUMN_PRIORITY': ('.translation_flux', 'TE_COLUMN_PRIORITY'),
+    'TRANSLATED_FLUX_COLUMN': ('.translation_flux', 'TRANSLATED_FLUX_COLUMN'),
+    'TRANSLATION_EFFICIENCY_COLUMN': ('.translation_flux', 'TRANSLATION_EFFICIENCY_COLUMN'),
+    'attach_translated_flux': ('.translation_flux', 'attach_translated_flux'),
+    'compute_peptide_translated_flux': ('.translation_flux', 'compute_peptide_translated_flux'),
+    'inverse_rank_flux_expression': ('.translation_flux', 'inverse_rank_flux_expression'),
+    'load_orfdata_translation_efficiency': ('.translation_flux', 'load_orfdata_translation_efficiency'),
+    'normalize_transcript_id': ('.translation_flux', 'normalize_transcript_id'),
+    'odds_flux_expression': ('.translation_flux', 'odds_flux_expression'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),
@@ -744,6 +783,11 @@ LAZY_EXPORTS = {
     'LogisticExpr': ('.ranking', 'LogisticExpr'),
     'LogisticNormalizedExpr': ('.ranking', 'LogisticNormalizedExpr'),
     'NormExpr': ('.ranking', 'NormExpr'),
+    'OddsExpr': ('.ranking', 'OddsExpr'),
+    'InverseRankExpr': ('.ranking', 'InverseRankExpr'),
+    'LocusWeight': ('.ranking', 'LocusWeight'),
+    'TranslatedFlux': ('.ranking', 'TranslatedFlux'),
+    'TranslationEfficiency': ('.ranking', 'TranslationEfficiency'),
     'PeptideProperty': ('.ranking', 'PeptideProperty'),
     'PeptideView': ('.ranking', 'PeptideView'),
     'Aromaticity': ('.properties', 'Aromaticity'),

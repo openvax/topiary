@@ -178,3 +178,64 @@ df = predictor.predict_from_variants(variants, expression_data=expression_data)
 Readers that import another pipeline's report bring their own expression and
 read-support columns under canonical names; see the
 [consumer guide](consumer-guide.md#rna-and-dna-evidence) for that vocabulary.
+
+## Peptide-level coding-transcript TPM and translated flux
+
+Gene-level TPM and single-transcript maximum TPM miss two common sources of
+peptide abundance error: retained-intron and nonsense-mediated-decay (NMD)
+transcripts inflate gene TPM without producing protein, while peptides shared
+across multiple expressed isoforms or paralogs (such as `MAGEA1/2/3/4/6`) have
+their peptide supply under-counted by single-transcript `max`.
+
+`compute_peptide_translated_flux()` and `attach_translated_flux()` sum
+transcript-level linear TPM across all encoding coding transcripts and
+optionally weight each transcript by predicted log2 translation efficiency
+(`TE = log2(RPF / mRNA)`):
+
+```python
+from topiary import (
+    attach_translated_flux,
+    odds_flux_expression,
+    evaluate_scores,
+)
+
+enriched = attach_translated_flux(
+    result,
+    peptide_transcripts,        # DataFrame or {peptide: [transcript_ids]}
+    transcript_tpm=salmon_df,   # linear TPM (or None for DNA-only mode)
+    transcript_te=te_df,        # log2 TE per transcript (optional)
+    alpha=1.0,
+    ensembl_release=115,
+)
+scores = evaluate_scores(enriched.df, odds_flux_expression())
+```
+
+Key behaviors:
+
+- **Coding-only summing:** By default (`exclude_noncoding=True`), transcripts
+  annotated with `is_coding=False` or a non-coding / retained-intron / NMD
+  biotype (`NONCODING_TRANSCRIPT_BIOTYPES`) are excluded while GENCODE `_PAR_Y`
+  suffixes are preserved via `normalize_transcript_id()`.
+- **Per-transcript TE weighting:** Computes
+  `coding_tx_tpm_sum = sum_{t: p in ORF(t)} TPM(t)` and
+  `translated_flux = sum_{t: p in ORF(t)} TPM(t) * 2^(alpha * TE_eff(t))`.
+- **Missing TE and DNA-only mode:** In RNA+TE mode, missing or `NaN` TE (such
+  as unannotated canine 5' UTRs or novel transcripts) is treated neutrally as
+  `0.0` (`2^0 = 1.0`) so expressed candidates are not dropped, while the
+  `translation_efficiency` column preserves explicit `NaN`. When
+  `transcript_tpm=None` (DNA-only mode), `coding_tx_tpm_sum` remains `NaN` and
+  `translated_flux` equals `2^(alpha * TE)`.
+- **Ensembl release checks:** With `require_release_match=True` (default),
+  mismatched `ensembl_release` metadata or zero transcript-ID overlap between
+  `peptide_transcripts` and `transcript_tpm`/`transcript_te` raises
+  `ValueError` instead of silently zeroing expression.
+- **Zero GPU runtime dependencies:** Topiary does not depend on PyTorch,
+  RiboNN, or ViennaRNA. Precomputed Ensembl transcript TE tables from
+  [orfdata](https://github.com/openvax/orfdata) (tracked in
+  `openvax/orfdata#282`) can be loaded via
+  `load_orfdata_translation_efficiency()` once installed, or supplied directly
+  as any DataFrame or mapping.
+
+See [ranking expressions](ranking.md#translated-flux-and-odds-space-scoring)
+for the matching `TranslatedFlux`, `TranslationEfficiency`, `LocusWeight`,
+`.odds()`, and `.inverse_rank()` DSL helpers.

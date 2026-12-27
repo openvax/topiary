@@ -464,8 +464,9 @@ Everything below works in Python and in string form (`--filter-by`,
 `--sort-by`):
 
 - Arithmetic: `0.5 * affinity.score + 0.5 * presentation.score`
-- Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`
+- Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inverse_rank()`
 - Aggregations: `mean()`, `geomean()`, `minimum()`, `maximum()`, `median()`
+- Translation flux & locus weights: `translated_flux()`, `translation_efficiency()`, `locus_weight()`
 - `column(x)` in arithmetic, filters, and ranking
 - Scope prefixes: `wt.affinity.score`, `wt.len`, `wt.count('C')`
 
@@ -810,6 +811,54 @@ single-allele MHCflurry runs are not equivalent to a joint haplotype run).
 Best-allele DSL accessors such as `Affinity["netmhcpan"].best_value_allele` and
 `Presentation["netmhcpan"].best_score_allele` work across the combined grid;
 read allele-free processing quantities directly with `peptide_view(...)`.
+
+## Translated flux and odds-space scoring
+
+Multiplying raw sigmoid presentation probabilities (`p` near `1.0`) by RNA
+abundance compresses differences among top binders: an elite `p = 0.995`
+binder has 100x higher odds than a `p = 0.65` binder, yet their raw
+probabilities differ by less than 1.6x, allowing an abundant mediocre peptide
+to outrank a genuine binder.
+
+Topiary provides zero-fitting, batch-invariant (no cohort z-scoring) DSL nodes
+and builders that combine uncompressed presentation scores with
+[coding-transcript translated flux](expression.md#peptide-level-coding-transcript-tpm-and-translated-flux)
+and MHC locus surface-expression weights:
+
+| Python API | String DSL | Formula / behavior |
+|---|---|---|
+| `expr.odds(0.9999)` / `OddsExpr` | `(expr).odds(0.9999)` | `p / (1 - min(p, max_prob))` for `p >= 0` |
+| `expr.inverse_rank(0.01)` / `InverseRankExpr` | `(expr).inverse_rank(0.01)` | `1 / (max(rank, 0) + eps)` |
+| `LocusWeight(0.35)` | `locus_weight(0.35)` | `0.35` for human `HLA-C` (classified via `mhcgnomes`), `1.0` for `HLA-A`/`HLA-B`/mouse/dog/allele-free |
+| `TranslationEfficiency()` | `translation_efficiency()` | Auto-resolves `translation_efficiency`, `ribonn_te`, `predicted_te`, or `te`, preserving `NaN` |
+| `TranslatedFlux(alpha=1.0)` | `translated_flux(1)` | Reads precomputed `translated_flux` when compatible; else `abundance * 2^(alpha * TE)` (neutral `0.0` for missing TE), or `2^(alpha * TE)` in DNA-only tables |
+
+Bare `translated_flux` and `translation_efficiency` without parentheses continue
+to parse as plain `Column(...)` references.
+
+Two composable expression builders wire these pieces together and serialize
+through `parse(repr(expr))` and `SelectionPolicy`:
+
+```python
+from topiary import (
+    SelectionPolicy,
+    inverse_rank_flux_expression,
+    odds_flux_expression,
+)
+
+# RNA + TE odds-space score:
+# locus_weight(0.35) * Presentation["mhcflurry"].score.odds(0.9999) * log2(1 + translated_flux())
+rna_expr = odds_flux_expression()
+
+# Model-agnostic inverse-%rank score:
+# locus_weight(0.35) * Presentation.rank.inverse_rank(0.01) * log2(1 + translated_flux())
+inv_expr = inverse_rank_flux_expression()
+
+# DNA-only mode (strictly ignores RNA columns; missing TE -> neutral 1.0x):
+dna_expr = odds_flux_expression(dna_only=True, alpha=1.0)
+
+policy = SelectionPolicy("odds-flux-v1", repr(rna_expr))
+```
 
 ## WEIRDO foreignness
 

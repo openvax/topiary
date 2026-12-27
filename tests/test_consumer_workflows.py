@@ -8485,3 +8485,143 @@ def test_apm_endolysosomal_ctsl_lgmn_and_cytosolic_cleavage_workflow(tmp_path):
         reloaded["prediction_method_name"] == "nrdc-dibasic",
         "apm_rna_activity_reliability",
     ].eq("weak_moderate_constitutive").all()
+
+
+def test_coding_transcript_flux_and_odds_scoring_end_to_end(tmp_path):
+    """End-to-end #855 workflow: coding-tx TPM + TE -> attach -> TSV round-trip -> SelectionPolicy."""
+    from topiary import (
+        SelectionPolicy,
+        attach_translated_flux,
+        evaluate_selection_policy,
+        inverse_rank_flux_expression,
+        odds_flux_expression,
+        read_tsv,
+        to_tsv,
+    )
+
+    # Prediction table with shared MAGEA paralog peptide, single-tx high-TE peptide,
+    # HLA-C elite binder, abundant mediocre binder, and canine unannotated-5'-UTR binder.
+    pred_df = pd.DataFrame([
+        {
+            "peptide": "YEFLWGPRAL", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.992, "percentile_rank": 0.04,
+            "source_sequence_name": "MAGEA3", "peptide_offset": 10, "peptide_length": 10,
+        },
+        {
+            "peptide": "HIGH_TE_PEP", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.992, "percentile_rank": 0.04,
+            "source_sequence_name": "GENE_TE", "peptide_offset": 5, "peptide_length": 11,
+        },
+        {
+            "peptide": "YEFLWGPRAL", "allele": "HLA-C*07:02", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.992, "percentile_rank": 0.04,
+            "source_sequence_name": "MAGEA3", "peptide_offset": 10, "peptide_length": 10,
+        },
+        {
+            "peptide": "MEDIOCRE_HI", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.65, "percentile_rank": 1.5,
+            "source_sequence_name": "HOUSEKEEP", "peptide_offset": 1, "peptide_length": 11,
+        },
+        {
+            "peptide": "CANINE_BIND", "allele": "DLA-88*508:01", "kind": "pMHC_presentation",
+            "prediction_method_name": "mhcflurry", "prediction_method_version": "2.5.0",
+            "score": 0.990, "percentile_rank": 0.06,
+            "source_sequence_name": "DOG_GENE", "peptide_offset": 2, "peptide_length": 11,
+        },
+    ])
+    peptide_tx = pd.DataFrame([
+        # MAGEA paralog peptide encoded by 3 coding transcripts + 1 retained intron
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370274.4", "biotype": "protein_coding", "ensembl_release": 115},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370275.3", "biotype": "protein_coding", "ensembl_release": 115},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370276.2", "biotype": "protein_coding", "ensembl_release": 115},
+        {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000499999.1", "biotype": "retained_intron", "ensembl_release": 115},
+        # Single transcript with lower TPM (10) than MAGEA sum (30) but high TE (+2.5 -> flux=56.57 > 30)
+        {"peptide": "HIGH_TE_PEP", "transcript_id": "ENST00000390001.2", "biotype": "protein_coding", "ensembl_release": 115},
+        # Abundant mediocre housekeeping peptide
+        {"peptide": "MEDIOCRE_HI", "transcript_id": "ENST00000390002.1", "biotype": "protein_coding", "ensembl_release": 115},
+        # Canine peptide with unannotated 5' UTR (NaN TE)
+        {"peptide": "CANINE_BIND", "transcript_id": "ENSCAFT00000012345.1", "biotype": "protein_coding", "ensembl_release": 115},
+    ])
+    tx_tpm = pd.DataFrame([
+        {"Name": "ENST00000370274.4", "TPM": 10.0, "ensembl_release": 115},
+        {"Name": "ENST00000370275.3", "TPM": 10.0, "ensembl_release": 115},
+        {"Name": "ENST00000370276.2", "TPM": 10.0, "ensembl_release": 115},
+        {"Name": "ENST00000499999.1", "TPM": 5000.0, "ensembl_release": 115},
+        {"Name": "ENST00000390001.2", "TPM": 10.0, "ensembl_release": 115},
+        {"Name": "ENST00000390002.1", "TPM": 600.0, "ensembl_release": 115},
+        {"Name": "ENSCAFT00000012345.1", "TPM": 20.0, "ensembl_release": 115},
+    ])
+    tx_te = pd.DataFrame([
+        {"transcript_id": "ENST00000370274.4", "mean_predicted_te": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370275.3", "mean_predicted_te": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370276.2", "mean_predicted_te": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390001.2", "mean_predicted_te": 2.5, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390002.1", "mean_predicted_te": 0.5, "ensembl_release": 115},
+        {"transcript_id": "ENSCAFT00000012345.1", "mean_predicted_te": float("nan"), "ensembl_release": 115},
+    ])
+
+    enriched = attach_translated_flux(
+        TopiaryResult(pred_df),
+        peptide_tx,
+        transcript_tpm=tx_tpm,
+        transcript_te=tx_te,
+        ensembl_release=115,
+        include_counts=True,
+    )
+    out_tsv = tmp_path / "translated_flux.tsv"
+    to_tsv(enriched, out_tsv)
+    reloaded = read_tsv(out_tsv)
+
+    # 1. RNA+TE odds-flux policy: TE elevates HIGH_TE_PEP above MAGEA paralog sum;
+    #    both beat abundant MEDIOCRE_HI; HLA-A beats HLA-C; canine NaN TE stays scored (not dropped).
+    odds_policy = SelectionPolicy("odds-flux-rna", repr(odds_flux_expression()))
+    odds_eval = evaluate_selection_policy(reloaded, odds_policy).selected.sort_values(
+        "score", ascending=False
+    )
+    ranked_pairs = list(zip(odds_eval["peptide"], odds_eval["allele"]))
+    assert ranked_pairs[0] == ("HIGH_TE_PEP", "HLA-A*02:01")
+    assert ranked_pairs[1] == ("YEFLWGPRAL", "HLA-A*02:01")
+    assert ("CANINE_BIND", "DLA-88*508:01") in ranked_pairs
+    assert ranked_pairs.index(("YEFLWGPRAL", "HLA-A*02:01")) < ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02"))
+    assert ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02")) < ranked_pairs.index(("MEDIOCRE_HI", "HLA-A*02:01"))
+
+    # 2. Setting alpha=0 removes TE advantage -> MAGEA paralog sum (30 TPM) takes #1,
+    #    CANINE_BIND (20 TPM, neutral NaN TE) takes #2, and HIGH_TE_PEP (10 TPM) drops to #3
+    no_te_policy = SelectionPolicy("odds-flux-alpha0", repr(odds_flux_expression(alpha=0.0)))
+    no_te_eval = evaluate_selection_policy(reloaded, no_te_policy).selected.sort_values(
+        "score", ascending=False
+    )
+    no_te_pairs = list(zip(no_te_eval["peptide"], no_te_eval["allele"]))
+    assert no_te_pairs[0] == ("YEFLWGPRAL", "HLA-A*02:01")
+    assert no_te_pairs[1] == ("CANINE_BIND", "DLA-88*508:01")
+    assert no_te_pairs[2] == ("HIGH_TE_PEP", "HLA-A*02:01")
+
+    # 3. Inverse-rank policy agrees on ordering after TSV round-trip
+    inv_policy = SelectionPolicy(
+        "inv-rank-rna",
+        repr(inverse_rank_flux_expression(presentation_method="mhcflurry")),
+    )
+    inv_eval = evaluate_selection_policy(reloaded, inv_policy).selected.sort_values(
+        "score", ascending=False
+    )
+    assert (inv_eval.iloc[0]["peptide"], inv_eval.iloc[0]["allele"]) == ("HIGH_TE_PEP", "HLA-A*02:01")
+    assert (inv_eval.iloc[1]["peptide"], inv_eval.iloc[1]["allele"]) == ("YEFLWGPRAL", "HLA-A*02:01")
+    assert (inv_eval.iloc[-1]["peptide"], inv_eval.iloc[-1]["allele"]) == ("MEDIOCRE_HI", "HLA-A*02:01")
+
+    # 4. DNA-only policy strictly ignores RNA abundance even on the RNA-enriched table
+    dna_policy = SelectionPolicy("odds-flux-dna", repr(odds_flux_expression(dna_only=True)))
+    dna_eval = evaluate_selection_policy(reloaded, dna_policy).selected
+    scores_by_pair = {
+        (row["peptide"], row["allele"]): row["score"]
+        for _, row in dna_eval.iterrows()
+    }
+    # HIGH_TE_PEP (TE=+2.5) gets 2^2.5 boost over YEFLWGPRAL (TE=0.0) at identical presentation score
+    assert scores_by_pair[("HIGH_TE_PEP", "HLA-A*02:01")] == pytest.approx(
+        (2.0 ** 2.5) * scores_by_pair[("YEFLWGPRAL", "HLA-A*02:01")]
+    )
+    # Canine NaN TE stays finite and scored (neutral 1.0x multiplier)
+    assert np.isfinite(scores_by_pair[("CANINE_BIND", "DLA-88*508:01")])

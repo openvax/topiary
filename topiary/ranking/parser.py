@@ -55,6 +55,7 @@ from .nodes import (
 )
 from ..properties import _PROPERTIES
 from .population import ordinal_rank
+from .translation import LocusWeight, TranslatedFlux, TranslationEfficiency
 
 _AGGREGATION_FUNCS = {
     "mean": mean,
@@ -68,6 +69,7 @@ _AGGREGATION_FUNCS = {
 _TRANSFORM_NAMES = {
     "ascending_cdf", "descending_cdf", "norm", "logistic", "logistic_normalized",
     "clip", "hinge", "log", "log2", "log10", "log1p", "exp", "sqrt",
+    "odds", "inverse_rank",
     "population_max", "zscore", "population_quantile", "dense_rank", "fillna",
 }
 
@@ -245,6 +247,21 @@ def _parser_as_node(x):
     if isinstance(x, (int, float, bool)):
         return Const(float(x))
     raise TypeError(f"Cannot convert {type(x).__name__} to DSLNode")
+
+
+def _const_literal_value(node) -> float | None:
+    """Return the numeric value when *node* is a positive or negated scalar literal."""
+    if isinstance(node, Const):
+        return node.val
+    if (
+        isinstance(node, BinOp)
+        and node.op is operator.mul
+        and isinstance(node.left, Const)
+        and node.left.val == -1.0
+        and isinstance(node.right, Const)
+    ):
+        return -node.right.val
+    return None
 
 
 def _as_bool_node(node):
@@ -446,6 +463,35 @@ class _Parser:
                 inner = self._or()
                 self.tokenizer.expect("RPAREN")
                 return peptide_view(inner)
+            if name == "translated_flux" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                return self._parse_translated_flux_call()
+            if name == "translation_efficiency" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                self.tokenizer.expect("LPAREN")
+                if self.tokenizer.peek()[0] == "RPAREN":
+                    self.tokenizer.advance()
+                    return TranslationEfficiency()
+                col_tok = self.tokenizer.peek()
+                if col_tok[0] not in {"IDENT", "STRING"}:
+                    raise ValueError(
+                        "translation_efficiency() expects an optional column name or quoted string"
+                    )
+                self.tokenizer.advance()
+                self.tokenizer.expect("RPAREN")
+                return TranslationEfficiency(col_tok[1])
+            if name == "locus_weight" and self.tokenizer.peek_at(1)[0] == "LPAREN":
+                self.tokenizer.advance()
+                args = self._call_args()
+                if len(args) == 0:
+                    return LocusWeight()
+                if len(args) == 1:
+                    val = _const_literal_value(args[0])
+                    if val is not None:
+                        return LocusWeight(c_weight=val)
+                raise ValueError(
+                    "locus_weight() accepts at most one numeric literal c_weight"
+                )
             if name == "len":
                 self.tokenizer.advance()
                 return Len()
@@ -718,6 +764,80 @@ class _Parser:
         self.tokenizer.advance()
         self.tokenizer.advance()
         return KindAccessor(kind, method=method, scope=scope)
+
+    def _parse_translated_flux_call(self) -> TranslatedFlux:
+        """Parse ``translated_flux([abundance[, te[, alpha[, neutral_missing_te]]]])``."""
+        self.tokenizer.expect("LPAREN")
+        args: list[object] = []
+        if self.tokenizer.peek()[0] != "RPAREN":
+            while True:
+                tok = self.tokenizer.peek()
+                next_tok = self.tokenizer.peek_at(1)
+                if (
+                    tok[0] == "IDENT"
+                    and tok[1].lower() in {"none", "true", "false"}
+                    and next_tok[0] in {"COMMA", "RPAREN"}
+                ):
+                    raw = self.tokenizer.advance()[1].lower()
+                    args.append({"none": None, "true": True, "false": False}[raw])
+                else:
+                    args.append(self._or())
+                if self.tokenizer.peek()[0] != "COMMA":
+                    break
+                self.tokenizer.advance()
+        self.tokenizer.expect("RPAREN")
+
+        if len(args) == 0:
+            return TranslatedFlux()
+        if len(args) == 1:
+            a0 = args[0]
+            if a0 is None:
+                return TranslatedFlux()
+            if isinstance(a0, bool):
+                return TranslatedFlux(neutral_missing_te=a0)
+            num = _const_literal_value(a0)
+            if num is not None:
+                return TranslatedFlux(alpha=num)
+            return TranslatedFlux(abundance=_parser_as_node(a0))
+        if len(args) == 2:
+            a0, a1 = args
+            abund = None if a0 is None else _parser_as_node(a0)
+            if isinstance(a1, bool):
+                return TranslatedFlux(abundance=abund, neutral_missing_te=a1)
+            num1 = _const_literal_value(a1)
+            if num1 is not None:
+                return TranslatedFlux(abundance=abund, alpha=num1)
+            te_node = None if a1 is None else _parser_as_node(a1)
+            return TranslatedFlux(abundance=abund, te=te_node)
+        if len(args) in (3, 4):
+            a0, a1, a2 = args[0], args[1], args[2]
+            abund = None if a0 is None else _parser_as_node(a0)
+            te_node = None if a1 is None else _parser_as_node(a1)
+            if a2 is None:
+                alpha_val = None
+            else:
+                alpha_val = _const_literal_value(a2)
+                if alpha_val is None:
+                    raise ValueError(
+                        "translated_flux(abundance, te, alpha) requires a numeric literal or None for alpha"
+                    )
+            neutral = True
+            if len(args) == 4:
+                if not isinstance(args[3], bool):
+                    raise ValueError(
+                        "translated_flux(..., neutral_missing_te) requires True or False as the 4th argument"
+                    )
+                neutral = args[3]
+            return TranslatedFlux(
+                abundance=abund,
+                te=te_node,
+                alpha=alpha_val,
+                neutral_missing_te=neutral,
+            )
+        raise ValueError(
+            "translated_flux() accepts at most 4 arguments: "
+            "(abundance, te, alpha, neutral_missing_te)"
+        )
 
     def _call_args(self):
         self.tokenizer.expect("LPAREN")
