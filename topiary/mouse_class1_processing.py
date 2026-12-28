@@ -35,6 +35,9 @@ from mhctools.base_predictor import BasePredictor, _normalize_sequence_dict
 from mhctools.pred import aligned_peptide_results, peptide_results_dataframe
 
 from .class1_processing import (
+    _component_protein_flank_lengths,
+    _is_pepsickle_nterm_cterm,
+    _predict_pepsickle_cleavage_windows,
     processing_score_from_z,
     standardize_processing_score,
 )
@@ -430,15 +433,7 @@ class MouseClass1Processing(BasePredictor):
 
     def protein_flank_lengths(self) -> tuple[int, int]:
         """Return upstream and downstream context needed by active murine components."""
-        n, c = 0, 0
-        tap = self.components.get("tap_smm_mouse", (None, None))[1]
-        if tap is not None:
-            overhangs = getattr(tap, "precursor_overhangs", (0,))
-            n = max(n, max(overhangs) if overhangs else 0)
-        if any(k in self.components for k in ("pepsickle", "pepsickle_constitutive", "pepsickle_immunoproteasome")):
-            n = max(n, 7)
-            c = max(c, 7)
-        return (n, c)
+        return _component_protein_flank_lengths(self.components)
 
     def protein_input_flank_lengths(self) -> tuple[int, int]:
         """Alias matching MHCTools' protein flank declaration protocol."""
@@ -530,7 +525,7 @@ class MouseClass1Processing(BasePredictor):
         tap_ref = "tap_smm_mouse_mean_k0_1" if tap_overhangs == (0, 1) else "tap_smm_mouse_k0"
         pep_ref = (
             "pepsickle_all_mammal_nterm_cterm"
-            if getattr(pep, "scoring", None) == "nterm_cterm"
+            if _is_pepsickle_nterm_cterm(pep)
             else "pepsickle_all_mammal_cterm"
         )
         lam = (
@@ -561,11 +556,16 @@ class MouseClass1Processing(BasePredictor):
             if lam is not None:
                 c_score = by_component["pepsickle_constitutive"][i].score
                 i_score = by_component["pepsickle_immunoproteasome"][i].score
-                blended = (
-                    ((1.0 - lam) * float(c_score) + lam * float(i_score))
-                    if (c_score is not None and i_score is not None)
-                    else None
-                )
+                if lam == 0.0:
+                    blended = float(c_score) if c_score is not None else None
+                elif lam == 1.0:
+                    blended = float(i_score) if i_score is not None else None
+                else:
+                    blended = (
+                        ((1.0 - lam) * float(c_score) + lam * float(i_score))
+                        if (c_score is not None and i_score is not None)
+                        else None
+                    )
                 extra_evidence.append(
                     Prediction(
                         kind=Kind.proteasome_cleavage,
@@ -648,47 +648,14 @@ class MouseClass1Processing(BasePredictor):
         from .protein_predictions import _protein_windows
 
         sources = _normalize_sequence_dict(sequence_dict)
-        lengths = self.default_peptide_lengths if peptide_lengths is None else peptide_lengths
-        windows = _protein_windows(sources, lengths)
+        windows = _protein_windows(sources, self._check_peptide_lengths(peptide_lengths))
         if not windows:
             return {name: [] for name in sources}
         return self.predict_cleavage_windows(sources, windows)
 
     def predict_cleavage_windows(self, sequence_dict, windows):
         """Score selected protein windows using native all-mammal Pepsickle cleavage."""
-        scanners = self.protein_cleavage_models
-        if not scanners:
-            raise ValueError("Native cleavage windows require Pepsickle")
-        n, c = self.protein_flank_lengths()
-        windows = list(windows)
-        sources = _normalize_sequence_dict(sequence_dict)
-        if not windows:
-            return {name: [] for name in sources}
-        for name, pos, size in windows:
-            if name not in sources or pos < 0 or size < 1 or pos + size > len(sources[name]):
-                raise ValueError(f"Window {(name, pos, size)!r} is out of bounds")
-        cleavage_map = {
-            comp_name: scanner.predict_protein_windows(sources, windows)
-            for comp_name, scanner in scanners.items()
-        }
-        first_cleavage = next(iter(cleavage_map.values()))
-        peptides = [row.preds[0].peptide for row in first_cleavage]
-        upstream = [sources[name][max(0, pos - n) : pos] for name, pos, _ in windows]
-        downstream = [sources[name][pos + size : pos + size + c] for name, pos, size in windows]
-        cleavage_arg = (
-            cleavage_map["pepsickle"] if list(cleavage_map) == ["pepsickle"] else cleavage_map
-        )
-        combined = self.predict_components(peptides, upstream, downstream, cleavage=cleavage_arg)
-        results: dict[str, list[PeptideResult]] = {name: [] for name in sources}
-        for (name, pos, _), row in zip(windows, combined, strict=True):
-            results[name].append(
-                PeptideResult(
-                    preds=tuple(
-                        replace(pred, source_sequence_name=name, offset=pos) for pred in row.preds
-                    )
-                )
-            )
-        return results
+        return _predict_pepsickle_cleavage_windows(self, sequence_dict, windows)
 
     def predict_proteins_dataframe(self, sequence_dict, peptide_lengths=None, sample_name=""):
         """``predict_proteins()`` flattened to a DataFrame."""

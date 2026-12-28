@@ -12,6 +12,12 @@ from .predictor import from_predictions
 from .ranking import format_allele_set, is_stated, prediction_mhc_scope
 
 
+MULTI_METHOD_OCCURRENCE_KINDS = frozenset({
+    "antigen_processing",
+    "proteasome_cleavage",
+})
+
+
 def annotate_protein_prediction_context(predictions, model):
     """Record the configured scanner window without inferring it from rows.
 
@@ -235,7 +241,11 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
             continue
         scope = prediction_mhc_scope(row["allele"], dependence=mode, allele_set=row.get("allele_set"))
         key = (row["source_sequence_name"], offset, len(row["peptide"]), kind, scope)
-        method = row.get("prediction_method_name") if kind == "antigen_processing" else None
+        method = (
+            row.get("prediction_method_name")
+            if kind in MULTI_METHOD_OCCURRENCE_KINDS
+            else None
+        )
         measurement = (key, method if is_stated(method) else None)
         if measurement in measurements:
             raise ValueError("Protein fallback returned duplicate occurrence predictions")

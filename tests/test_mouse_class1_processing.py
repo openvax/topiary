@@ -265,3 +265,134 @@ def test_mouse_selection_policies_ranking_gating_and_species_warnings():
         evaluate_selection_policy(
             TopiaryResult(human_df), mouse_class1_rna_high_sensitivity(tap_gate=True)
         )
+
+
+def test_mouse_class1_processing_flank_lengths_x_slicing_and_cache_compatibility():
+    """MouseClass1Processing declares (15, 15) flanks for Pepsickle, slices X windows, and caches cleanly (#883)."""
+    from topiary import CachedPredictor
+
+    model = MouseClass1Processing(default_peptide_lengths=[9])
+    assert model.protein_flank_lengths() == (15, 15)
+    assert MouseClass1Processing(weights={"tap_smm_mouse": 1.0}).protein_flank_lengths() == (0, 0)
+    assert MouseClass1Processing(
+        weights={"tap_smm_mouse": 1.0},
+        tap_predictor=MouseTAPSMM(precursor_overhangs=(0, 1)),
+    ).protein_flank_lengths() == (1, 0)
+
+    # Two proteins sharing 7-aa flanks around SIINFEKLA that differ at the 8th C-flank residue
+    # (Pepsickle uses 8-aa context) must keep distinct flanks in CachedPredictor without conflict.
+    p_w = "AAAAAAAAAAAAAAASIINFEKLAAAAAAAAWAAAAAAA"
+    p_d = "AAAAAAAAAAAAAAASIINFEKLAAAAAAAADAAAAAAA"
+    pred_df = TopiaryPredictor(models=[model]).predict_from_named_sequences(
+        {"p_w": p_w, "p_d": p_d},
+    )
+    proc_only = pred_df.loc[
+        pred_df["prediction_method_name"] == "mouse_class1_processing"
+    ].assign(predictor_version="1.0")
+    cached = CachedPredictor(proc_only)
+    replayed = cached.predict_proteins_dataframe({"p_w": p_w, "p_d": p_d})
+    w_score = float(
+        replayed.loc[
+            (replayed["source_sequence_name"] == "p_w") & (replayed["peptide"] == "SIINFEKLA"),
+            "score",
+        ].iloc[0]
+    )
+    d_score = float(
+        replayed.loc[
+            (replayed["source_sequence_name"] == "p_d") & (replayed["peptide"] == "SIINFEKLA"),
+            "score",
+        ].iloc[0]
+    )
+    assert w_score != d_score
+    pep_only = pred_df.loc[pred_df["prediction_method_name"] == "pepsickle"]
+    cached_pep = CachedPredictor(pep_only)
+    replayed_pep = cached_pep.predict_proteins_dataframe({"p_w": p_w, "p_d": p_d})
+    assert len(replayed_pep) == len(pep_only)
+
+    # Under protein_x_policy="windows", X at the 8th C-flank residue must be excluded
+    # rather than leaked into Pepsickle, while an X beyond 15 aa must not alter the score.
+    p_x8 = "AAAAAAAAAAAAAAASIINFEKLAAAAAAAAXAAAAAAA"
+    p_x20 = "AAAAAAAAAAAAAAASIINFEKLAAAAAAAAWAAAAAAAX"
+    res_x = TopiaryPredictor(
+        models=[model], protein_x_policy="windows",
+    ).predict_from_named_sequences({"p_x8": p_x8, "p_x20": p_x20, "p_clean": p_w})
+    proc_x = res_x.loc[res_x["prediction_method_name"] == "mouse_class1_processing"]
+    assert proc_x.loc[
+        (proc_x["source_sequence_name"] == "p_x8") & (proc_x["peptide"] == "SIINFEKLA")
+    ].empty
+    clean_score = float(
+        proc_x.loc[
+            (proc_x["source_sequence_name"] == "p_clean") & (proc_x["peptide"] == "SIINFEKLA"),
+            "score",
+        ].iloc[0]
+    )
+    x20_score = float(
+        proc_x.loc[
+            (proc_x["source_sequence_name"] == "p_x20") & (proc_x["peptide"] == "SIINFEKLA"),
+            "score",
+        ].iloc[0]
+    )
+    assert x20_score == pytest.approx(clean_score)
+
+
+def test_mouse_class1_processing_nterm_cterm_calibration_scalar_length_and_mixed_windows():
+    """nterm_cterm picks the right calibration (#884), scalar peptide_lengths works (#885), mixed windows validate (#886)."""
+    from topiary import (
+        predict_protein_windows,
+        processing_score_from_z,
+        standardize_processing_score,
+    )
+
+    # #884: Pepsickle(scoring="nterm_cterm") exposes a callable function, not a string.
+    pep_ntct = Pepsickle(model_type="epitope", human_only=False, scoring="nterm_cterm")
+    model_ntct = MouseClass1Processing(pepsickle_predictor=pep_ntct)
+    df = model_ntct.predict_dataframe([OVA_PEP], n_flanks=["SGLEQLES"], c_flanks=["TEWTSSNV"])
+    by_method = df.set_index("predictor_name")["score"]
+    cal = load_mouse_processing_calibration()
+    expected_z = (
+        0.5 * standardize_processing_score(float(by_method["pepsickle"]), "pepsickle_all_mammal_nterm_cterm", cal)
+        + 0.5 * standardize_processing_score(float(by_method["tap_smm_mouse"]), "tap_smm_mouse_k0", cal)
+    )
+    wrong_z = (
+        0.5 * standardize_processing_score(float(by_method["pepsickle"]), "pepsickle_all_mammal_cterm", cal)
+        + 0.5 * standardize_processing_score(float(by_method["tap_smm_mouse"]), "tap_smm_mouse_k0", cal)
+    )
+    assert float(by_method["mouse_class1_processing"]) == pytest.approx(
+        processing_score_from_z(expected_z)
+    )
+    assert abs(float(by_method["mouse_class1_processing"]) - processing_score_from_z(wrong_z)) > 1e-3
+
+    # #885: predict_proteins accepts scalar int peptide_lengths.
+    model = MouseClass1Processing()
+    scalar_res = model.predict_proteins({"OVA": OVA_SEQ}, peptide_lengths=8)
+    list_res = model.predict_proteins({"OVA": OVA_SEQ}, peptide_lengths=[8])
+    assert [r.preds[0].peptide for r in scalar_res["OVA"]] == [
+        r.preds[0].peptide for r in list_res["OVA"]
+    ]
+
+    # #886: mixed proteasome mode passes validate_protein_predictions via predict_protein_windows
+    # and TopiaryPredictor(only_novel_epitopes=True).
+    mixed = MouseClass1Processing(proteasome_state="mixed", default_peptide_lengths=[8])
+    win_df = predict_protein_windows(mixed, {"OVA": OVA_SEQ}, [("OVA", 8, 8)])
+    assert {
+        "mouse_class1_processing",
+        "tap_smm_mouse",
+        PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD,
+        PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD,
+        PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD,
+    } <= set(win_df["prediction_method_name"])
+
+    frag = ProteinFragment(
+        fragment_id="ova_mut",
+        source_type="variant:reference",
+        sequence=OVA_SEQ,
+        target_intervals=[(10, 11)],
+        annotations={"species": "mouse"},
+    )
+    novel_df = TopiaryPredictor(models=[mixed], only_novel_epitopes=True).predict_from_fragments([frag])
+    assert {
+        "mouse_class1_processing",
+        PEPSICKLE_ALL_MAMMAL_CONSTITUTIVE_METHOD,
+        PEPSICKLE_ALL_MAMMAL_IMMUNOPROTEASOME_METHOD,
+        PEPSICKLE_ALL_MAMMAL_PROTEASOME_BLEND_METHOD,
+    } <= set(novel_df["prediction_method_name"])

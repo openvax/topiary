@@ -156,3 +156,26 @@ def test_interval_arguments_are_validated():
         cleavage_interval_coverage(table, 0, 3.0)
     with pytest.raises(ValueError, match="from_cleavage_results"):
         select_cleavage_sites(pd.DataFrame({"bond": [1]}), 0, 3)
+
+
+def test_coverage_handles_nan_model_metadata_after_csv_roundtrip(tmp_path):
+    """NaN predictor_version (e.g. blank version round-tripped via CSV) must not zero out n_assessed (#890)."""
+    blank_version_model = replace(reference_model(), version="")
+    table = from_cleavage_results([scored("APAAKLMN", 10, [2, 4], model=blank_version_model)])
+    csv_path = tmp_path / "cleavage_blank_version.csv"
+    table.to_csv(csv_path, index=False)
+    reloaded = pd.read_csv(csv_path)
+    assert pd.isna(reloaded.loc[0, "predictor_version"])
+
+    cov = cleavage_interval_coverage(reloaded, 10, 18)
+    assert len(cov) == 1
+    assert int(cov.loc[0, "n_internal_bonds"]) == 7
+    assert int(cov.loc[0, "n_assessed"]) == 2
+    assert int(cov.loc[0, "n_unassessed"]) == 5
+    assert float(cov.loc[0, "fraction_assessed"]) == pytest.approx(2 / 7)
+
+    # Also verify empty inside interval with NaN metadata yields 0 cleanly.
+    cov_empty = cleavage_interval_coverage(reloaded, 0, 5)
+    assert len(cov_empty) == 1
+    assert int(cov_empty.loc[0, "n_assessed"]) == 0
+    assert int(cov_empty.loc[0, "n_unassessed"]) == 4

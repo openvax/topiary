@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.48.2
+
+- Share `_component_protein_flank_lengths()`, `_predict_pepsickle_cleavage_windows()`, and `_is_pepsickle_nterm_cterm()` between `Class1Processing` and `MouseClass1Processing`: `MouseClass1Processing` now declares `(15, 15)` flanks when Pepsickle is active (matching `Class1Processing` and its 15-aa GRCm39 calibration), slices `X`-containing proteins to clean windows under `protein_x_policy="windows"`, detects real `Pepsickle(..., scoring="nterm_cterm")` functions cleanly, and accepts scalar `int` `peptide_lengths` in `predict_proteins()` (#883, #884, #885).
+- Share `MULTI_METHOD_OCCURRENCE_KINDS = frozenset({"antigen_processing", "proteasome_cleavage"})` between `validate_protein_predictions()` and `predict_peptide_occurrences()` so mixed-proteasome `Class1Processing` / `MouseClass1Processing` protein window scans keep constitutive, immunoproteasome, and blended cleavage rows distinct (#886).
+- Enforce finite non-boolean numeric inputs at entry in `processing_score_from_z()`, `processing_percentile_rank()`, and `standardize_processing_score()` instead of clamping `NaN` / `±inf` to `1.0` / `100.0` / `0.0` (#887).
+- Short-circuit `proteasome_blend_expression()` (and runtime blended cleavage in `Class1Processing` / `MouseClass1Processing`) at `lambda == 0.0` and `lambda == 1.0` so single-proteasome tables succeed without missing-method errors or `0.0 * NaN` propagation (#888).
+- Treat NumPy scalar `NaN` values (`np.float32("nan")`, etc.) as unmeasured (`None`) in `_extract_gene_tpm_map()` (#889).
+- Join `n_assessed` via left `merge()` in `cleavage_interval_coverage()` so models with `NaN` metadata columns (such as blank `predictor_version` after CSV/TSV round-trip) report accurate coverage instead of `0` (#890).
+
 ## 6.48.1
 
 - Resolve fusion partner genes (`fusion_gene_id1`/`fusion_gene1` then `fusion_gene_id2`/`fusion_gene2`) uniformly in `attach_expression_to_fragments()` and route all `fragments_from_fusions(..., gene_expression=...)` inputs through it so `BulkGeneExpressionLookup`, `CohortProxyExpressionLookup`, `GeneExpressionTable`, and plain mappings match partner genes identically and stamp `field_provenance["gene_expression"]` consistently (#909).

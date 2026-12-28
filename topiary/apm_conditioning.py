@@ -757,7 +757,11 @@ def _extract_gene_tpm_map(
         key = raw_key.strip().upper()
         if key.startswith("ENS"):
             key = normalize_ensembl_id(key, preserve_par_y=True).upper()
-        if raw_val is None or (isinstance(raw_val, float) and math.isnan(raw_val)):
+        if raw_val is None or (
+            isinstance(raw_val, Real)
+            and not isinstance(raw_val, bool)
+            and math.isnan(float(raw_val))
+        ):
             val: float | None = None
         elif isinstance(raw_val, bool) or not isinstance(raw_val, Real):
             raise ValueError(
@@ -1124,6 +1128,10 @@ def proteasome_blend_expression(
     lam = float(state.immunoproteasome_weight)
     c_node = peptide_view(ProteasomeCleavage[constitutive_method.strip()].score)
     i_node = peptide_view(ProteasomeCleavage[immunoproteasome_method.strip()].score)
+    if lam == 0.0:
+        return c_node
+    if lam == 1.0:
+        return i_node
     return (1.0 - lam) * c_node + lam * i_node
 
 
