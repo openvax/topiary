@@ -384,7 +384,19 @@ def test_occurrence_policy_matches_vaxrank_sources_windows_constructs_and_native
                            selection={"audit": changed.audit.to_json(orient="records")})
     path = tmp_path / "native-vaxrank.tsv"
     saved.save(path)
-    restored = EpitopeDataset.load(path)
+    # Pending openvax/vaxrank#1364: vaxrank 3.161.2+ inserts restored constant
+    # columns one by one in _restore_constant_table_columns(), triggering
+    # pandas' PerformanceWarning under Topiary's filterwarnings=["error"].
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="DataFrame is highly fragmented",
+            category=pd.errors.PerformanceWarning,
+            module=r"vaxrank\.epitope_dataset",
+        )
+        restored = EpitopeDataset.load(path)
     replay = replay_selection_policy(restored.result)
     assert restored.selection == saved.selection
     pd.testing.assert_frame_equal(replay.occurrences, changed.occurrences, check_exact=True)

@@ -14,8 +14,7 @@ from topiary.cli.args import CommandLineError, _validate_input_modes, create_arg
 from topiary.cli.targets import run_unified_target_pipeline, validate_target_space_args
 
 
-@pytest.fixture
-def detached_cram_fixture(tmp_path: Path):
+def _build_detached_cram_fixture(tmp_path: Path):
     """Build a self-contained synthetic 1-gene Genome plus matching indexed BAM and detached CRAM.
 
     The CRAM is written against a temporary FASTA that is immediately deleted and
@@ -116,12 +115,21 @@ def detached_cram_fixture(tmp_path: Path):
     shutil.move(str(orig_fasta) + ".fai", str(detached_fasta) + ".fai")
     assert not orig_fasta.exists()
 
+    from .conftest import register_temp_genome
+
+    register_temp_genome(genome)
     variant = Variant("1", mut_pos, "G", "A", genome=genome)
     variants = VariantCollection([variant])
+    return variants, bam_path, cram_path, detached_fasta
+
+
+@pytest.fixture
+def detached_cram_fixture(tmp_path: Path):
+    variants, bam_path, cram_path, detached_fasta = _build_detached_cram_fixture(tmp_path)
     try:
         yield variants, bam_path, cram_path, detached_fasta
     finally:
-        genome.db.close()
+        variants[0].genome.db.close()
 
 
 def test_cram_alignments_work_across_python_api_and_cli(
