@@ -517,6 +517,43 @@ class TestProtectedTissuesScope:
         assert "lung" in ref.reference_version
         assert "brain" in ref.reference_version
 
+    def test_homo_sapiens_species_accepted_for_protected_tissues(self, monkeypatch):
+        """species='homo_sapiens' is accepted identically to 'human' (#915)."""
+        monkeypatch.setattr(
+            "topiary.sources.tissue_expressed_gene_ids",
+            lambda tissues, min_ntpm=1.0: {"GENE_X"},
+        )
+        fake = MagicMock()
+        fake.protein_ids.return_value = ["PX"]
+        fake.gene_id_of_protein_id.side_effect = lambda pid: "GENE_X"
+        fake.transcript_id_of_protein_id.side_effect = lambda pid: "TX_X"
+        fake.protein_sequence.side_effect = lambda pid: "SIINFEKLA"
+        monkeypatch.setattr("pyensembl.ensembl_grch38", fake)
+        ref = SelfProteome.from_ensembl(
+            species="homo_sapiens",
+            include="protected_tissues",
+            tissues=["heart_muscle"],
+            peptide_lengths=[9],
+        )
+        assert ref.n_reference_peptides == 1
+
+
+def test_soft_masked_lowercase_reference_and_lowercase_indel_queries():
+    """Lowercase reference residues and lowercase indel queries must not cause silent false negatives (#914)."""
+    sp = SelfProteome.from_peptides({"g1": "MASIINfeklGG"}, peptide_lengths=[7, 8, 9])
+    for kwargs in ({"max_mismatches": 0}, {"max_mismatches": 1}, {"max_edits": 1}):
+        res = sp.match_candidates(["SIINFEKL"], **kwargs)
+        assert "SIINFEKL" in set(res.df["self_peptide"])
+        assert (res.df["self_search_status"] == "matched").all()
+        assert bool(res.df["self_search_complete"].all()) is True
+        assert res.extra["self_search"]["reference_coverage"]["8"]["n_unsupported"] == 0
+
+    sp_indel = SelfProteome.from_peptides({"g1": "SIINFEKL"}, peptide_lengths=[8, 9])
+    out = sp_indel.nearest(["siinfekla"], include_indels=True)
+    assert out.at[0, "self_nearest_peptide"] == "SIINFEKL"
+    assert int(out.at[0, "self_nearest_edit_distance"]) == 1
+    assert out.at[0, "self_nearest_edit_type"] == "deletion"
+
 
 # ---------------------------------------------------------------------------
 # BLOSUM62 distance metric

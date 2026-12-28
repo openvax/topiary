@@ -396,3 +396,102 @@ def test_public_mhc_scope_normalizes_identity_and_does_not_match_unknowns():
     assert prediction_mhc_scope(None, dependence="none") == ("none",)
     with pytest.raises(ValueError, match="Unknown MHC dependence"):
         prediction_mhc_scope("A0201", dependence="unknown")
+
+
+def test_comparator_pass_drops_primary_peptide_input_for_wt_scoring():
+    """_attach_comparators drops primary peptide_input so WT does not crash or inherit PTM (#917)."""
+    from mhctools import PeptideInput
+
+    class _PTMModel:
+        alleles = ["HLA-A*02:01"]
+        uses_flanking_sequences = False
+
+        def kind_support(self):
+            return {"pMHC_affinity": {"mhc_dependence": "single_allele"}}
+
+        def predict_dataframe(self, peptides, **kwargs):
+            rows = []
+            for p in peptides:
+                if isinstance(p, PeptideInput):
+                    seq = p.sequence
+                    val = 100.0 if p.n_term == "acetylated" else 500.0
+                else:
+                    seq = str(p)
+                    val = 500.0 if seq == "SIINFEKL" else 800.0
+                rows.append(dict(
+                    peptide=seq, allele="HLA-A*02:01", kind="pMHC_affinity",
+                    value=val, score=1.0 / val, percentile_rank=1.0,
+                    prediction_method_name="ptm_model", predictor_version="1",
+                ))
+            return pd.DataFrame(rows)
+
+    acetyl = PeptideInput(sequence="SIINFEKL", n_term="acetylated")
+    occ = [
+        {"prediction_id": "diff_wt", "peptide": "SIINFEKL", "peptide_offset": 0,
+         "peptide_input": acetyl, "wt_peptide": "SIINFEKM"},
+        {"prediction_id": "same_aa_wt", "peptide": "SIINFEKL", "peptide_offset": 1,
+         "peptide_input": acetyl, "wt_peptide": "SIINFEKL"},
+    ]
+    out = predict_peptide_occurrences(occ, _PTMModel(), use_flanks=False, predict_wt=True)
+    by_id = out.set_index("prediction_id")
+    assert float(by_id.at["diff_wt", "value"]) == pytest.approx(100.0)
+    assert float(by_id.at["diff_wt", "wt_value"]) == pytest.approx(800.0)
+    assert float(by_id.at["same_aa_wt", "value"]) == pytest.approx(100.0)
+    assert float(by_id.at["same_aa_wt", "wt_value"]) == pytest.approx(500.0)
+
+
+def test_panel_occurrences_handle_multi_ptm_and_preserve_order_without_offset():
+    """Panel occurrence scoring normalizes peptide_input and peptide_offset before reordering (#919)."""
+    from mhctools import Panel, PeptideInput
+
+    class _Step:
+        alleles = ["HLA-A*02:01"]
+        uses_flanking_sequences = False
+
+        def __init__(self, method_name, kind, base):
+            self._method = method_name
+            self._kind = kind
+            self._base = base
+
+        def kind_support(self):
+            return {self._kind: {"mhc_dependence": "single_allele"}}
+
+        def predict(self, peptides, **kwargs):
+            return []
+
+        def predict_dataframe(self, peptides, **kwargs):
+            rows = []
+            for p in peptides:
+                seq = p.sequence if isinstance(p, PeptideInput) else str(p)
+                bonus = 10.0 if isinstance(p, PeptideInput) and p.n_term == "acetylated" else 0.0
+                rows.append(dict(
+                    peptide=seq, allele="HLA-A*02:01", kind=self._kind,
+                    value=self._base + bonus, score=0.5, percentile_rank=1.0,
+                    prediction_method_name=self._method, predictor_version="1",
+                ))
+            return pd.DataFrame(rows)
+
+    panel = Panel([
+        ("m1", _Step("m1", "pMHC_affinity", 100.0)),
+        ("m2", _Step("m2", "pMHC_presentation", 200.0)),
+    ])
+
+    # (a) Two PTM variants sharing (prediction_id, peptide, peptide_offset).
+    ptm_occ = [
+        {"prediction_id": "p1", "peptide": "SIINFEKL", "peptide_offset": 0,
+         "peptide_input": PeptideInput(sequence="SIINFEKL")},
+        {"prediction_id": "p1", "peptide": "SIINFEKL", "peptide_offset": 0,
+         "peptide_input": PeptideInput(sequence="SIINFEKL", n_term="acetylated")},
+    ]
+    ptm_out = predict_peptide_occurrences(ptm_occ, panel, use_flanks=False)
+    assert len(ptm_out) == 4
+    assert ptm_out["value"].tolist() == [100.0, 200.0, 110.0, 210.0]
+
+    # (b) Two occurrences without optional peptide_offset keep occurrence-major order.
+    no_offset_occ = [
+        {"prediction_id": "occ1", "peptide": "SIINFEKL"},
+        {"prediction_id": "occ2", "peptide": "GILGFVFTL"},
+    ]
+    no_offset_out = predict_peptide_occurrences(no_offset_occ, panel, use_flanks=False)
+    assert no_offset_out["prediction_id"].tolist() == ["occ1", "occ1", "occ2", "occ2"]
+    assert no_offset_out["prediction_method_name"].tolist() == ["m1", "m2", "m1", "m2"]

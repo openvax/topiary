@@ -548,3 +548,76 @@ def test_mixed_inputs_reuse_one_prediction_for_identical_retained_context(cached
     # A result table must remain suitable for a cache: repeated identical model
     # inputs cannot acquire contradictory measurements from separate batches.
     CachedPredictor(result)
+
+
+def test_whole_peptide_model_respects_x_wt_policy_and_novel_windows_and_lowercase():
+    """Whole-peptide models filter X in WT (#921), honor novel windows (#922), and tolerate lowercase proteins (#923)."""
+    from mhctools import Calis, Panel
+    from topiary import ProteinFragment, predict_protein_windows, validate_protein_predictions
+
+    # #921: protein_x_policy="windows" skips X-containing wt_peptide for whole-peptide models.
+    frag_x_wt = ProteinFragment(
+        fragment_id="f_xwt",
+        source_type="variant:snv",
+        sequence="MASIINFEKL",
+        reference_sequence="MASIINFEKX",
+        target_intervals=[(9, 10)],
+    )
+    df_wt = TopiaryPredictor(
+        models=Calis(min_peptide_length=8, max_peptide_length=8),
+        predict_wt=True,
+        protein_x_policy="windows",
+    ).predict_from_fragments([frag_x_wt])
+    assert not df_wt.empty
+    x_wt_rows = df_wt[df_wt["wt_peptide"].astype(str).str.contains("X")]
+    assert not x_wt_rows.empty
+    assert x_wt_rows["wt_score"].isna().all()
+    clean_wt_rows = df_wt[~df_wt["wt_peptide"].astype(str).str.contains("X")]
+    assert not clean_wt_rows.empty
+    assert clean_wt_rows["wt_score"].notna().all()
+
+    # #922: only_novel_epitopes=True slices ONLY novel windows before calling whole-peptide models.
+    seen_peptides: list[str] = []
+
+    class _RecordingCalis(Calis):
+        def predict(self, peptides):
+            seen_peptides.extend(list(peptides))
+            return super().predict(peptides)
+
+    frag_24 = ProteinFragment(
+        fragment_id="f24",
+        source_type="variant:snv",
+        sequence="AAAAAAAAAASIINFEKLAAAAAA",  # len 24 -> 17 total 8-mers, 8 novel around index 12
+        target_intervals=[(12, 13)],
+    )
+    novel_df = TopiaryPredictor(
+        models=_RecordingCalis(min_peptide_length=8, max_peptide_length=8),
+        only_novel_epitopes=True,
+    ).predict_from_fragments([frag_24])
+    assert len(novel_df) == 8
+    assert len(seen_peptides) == 8
+
+    # #923: Lowercase protein inputs succeed through predict_protein_windows & validate_protein_predictions.
+    lower_seq = {"p_low": "masiinfekl"}
+    calis_panel = Panel([("imm", Calis(min_peptide_length=8, max_peptide_length=8))])
+    win_df = predict_protein_windows(
+        calis_panel, lower_seq, [("p_low", 2, 8)], peptide_lengths=[8]
+    )
+    assert len(win_df) == 1
+    assert win_df.at[0, "peptide"] == "SIINFEKL"
+
+    class _UpperProteinModel(ProteinModel):
+        def predict_proteins_dataframe(self, sequences):
+            raw = super().predict_proteins_dataframe(sequences)
+            raw["peptide"] = raw["peptide"].str.upper()
+            return raw
+
+    upper_model = _UpperProteinModel()
+    validated = validate_protein_predictions(
+        upper_model.predict_proteins_dataframe(lower_seq),
+        lower_seq,
+        upper_model,
+        peptide_lengths=[9],
+    )
+    assert len(validated) == 2
+    assert validated["peptide"].tolist() == ["MASIINFEK", "ASIINFEKL"]

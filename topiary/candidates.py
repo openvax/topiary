@@ -12,9 +12,10 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from .alleles import _canonical_allele_or_missing, derive_mhc_class
+from .alleles import _canonical_allele_or_missing, canonical_allele_name, derive_mhc_class
 from mhctools.pred import value_unit
 
+from ._predictor_specs import model_alleles_for_kind
 from .peptide_occurrences import predict_peptide_occurrences
 from .ranking import (
     apply_filter, as_dsl_node, evaluate_scores, format_allele_set, is_stated,
@@ -36,13 +37,21 @@ _PREDICTION_MEASUREMENTS = PREDICTION_COLUMNS | set(PROTEIN_SCAN_METADATA_COLUMN
 }
 _MEASUREMENT_FIELDS = (_PREDICTION_MEASUREMENTS - {"prediction_run_name"}) | {
     "allele", "allele_set", "mhc_class", "value_unit", "measurement_context",
-    "peptide_input", "cache_key",
+    "peptide_input", "cache_key", "prediction_mhc_dependence",
 }
 _ADDED_COLUMNS = (
     "source_label", "source_row", "source_observation_id", "candidate_id",
     "candidate_sample", "candidate_allele", "candidate_mhc_class",
     "protein_sequence_id", "source_prediction_mhc_dependence", *SOURCE_PREDICTION_COLUMNS.values(),
 )
+
+
+def _canonical_allele_set(value) -> str:
+    """Canonicalize a comma-separated allele_set string or iterable."""
+    names = split_allele_set(value)
+    if not names:
+        return ""
+    return format_allele_set(canonical_allele_name(name) for name in names)
 
 
 def _identity(values):
@@ -598,10 +607,10 @@ def rescore_candidates(result, models, *, prefix, select=None, use_flanks=True):
     descriptors: dict[str, dict[str, Any]] = {}
 
     def add_prediction(prediction, dependence, model, historical, key=None):
-        kind = str(prediction.kind)
-        if not is_stated(prediction.prediction_method_name):
+        kind = str(prediction["kind"])
+        if not is_stated(prediction.get("prediction_method_name")):
             raise ValueError("Prediction features require a stated model name")
-        method = str(prediction.prediction_method_name)
+        method = str(prediction["prediction_method_name"])
         if not re.fullmatch(r"[A-Za-z0-9_]+", method):
             raise ValueError(f"Predictor name {method!r} cannot form a DSL feature identifier")
         for field in ("value", "score", "percentile_rank"):
@@ -618,10 +627,14 @@ def rescore_candidates(result, models, *, prefix, select=None, use_flanks=True):
                                   unit=unit if field == "value" else ("percent" if field == "percentile_rank" else None))
             descriptor: dict[str, Any] = {k: str(v) if is_stated(v) else None for k, v in raw_descriptor.items()}
             if dependence != "none" and not historical:
-                descriptor["configured_alleles"] = split_allele_set(
-                    format_allele_set(getattr(model, "alleles", ())))
+                pred_allele_set = _canonical_allele_set(prediction.get("allele_set"))
+                descriptor["configured_alleles"] = (
+                    split_allele_set(pred_allele_set)
+                    if (dependence == "haplotype" and pred_allele_set)
+                    else model_alleles_for_kind(model, kind)
+                )
             if historical:
-                descriptor["historical_source_id"] = prediction.historical_source_id
+                descriptor["historical_source_id"] = prediction["historical_source_id"]
             if historical:
                 descriptor["measurement_context"] = (
                     None if pd.api.types.is_scalar(measurement) and pd.isna(measurement)
@@ -644,36 +657,48 @@ def rescore_candidates(result, models, *, prefix, select=None, use_flanks=True):
         if historical:
             predicted = model.lookup_occurrences(selected, use_flanks=use_flanks)
             if not selected.empty:
-                for _, reported in model.to_dataframe(selected=True).iterrows():
-                    add_prediction(reported, reported.prediction_mhc_dependence, model, True)
+                for reported in model.to_dataframe(selected=True).to_dict("records"):
+                    add_prediction(reported, reported["prediction_mhc_dependence"], model, True)
             support = {}
             query_key = "historical_query_index"
         else:
             predicted = predict_peptide_occurrences(requests, model, use_flanks=use_flanks)
             support = model.kind_support()
             query_key = "prediction_id"
-        by_occurrence = {str(name): rows for name, rows in predicted.groupby(query_key, sort=False)} if not predicted.empty else {}
-        for index, row in selected.iterrows():
-            genotype = format_allele_set(split_allele_set(row.get("allele_set")))
+        by_occurrence = (
+            {str(name): rows.to_dict("records") for name, rows in predicted.groupby(query_key, sort=False)}
+            if not predicted.empty
+            else {}
+        )
+        for index, row in enumerate(selected.to_dict("records")):
+            genotype = _canonical_allele_set(row.get("allele_set"))
             if historical and str(index) not in by_occurrence:
                 continue
             predictions = by_occurrence[str(index)]
             matched_kinds = set()
-            for _, prediction in predictions.iterrows():
-                kind = str(prediction.kind)
+            for prediction in predictions:
+                kind = str(prediction["kind"])
                 spec: dict[str, Any] = next((v for k, v in support.items() if str(getattr(k, "value", k)) == kind), {})
-                dependence = prediction.prediction_mhc_dependence if historical else spec.get("mhc_dependence")
+                row_dep = prediction.get("prediction_mhc_dependence")
+                dependence = (
+                    row_dep
+                    if (historical or is_stated(row_dep))
+                    else spec.get("mhc_dependence")
+                )
                 if dependence not in {"none", "single_allele", "haplotype"}:
                     raise ValueError(f"Model must declare MHC dependence for {kind!r}")
                 if dependence == "haplotype":
-                    actual = format_allele_set(split_allele_set(prediction.get("allele_set"))) if historical else format_allele_set(getattr(model, "alleles", []))
+                    actual = (
+                        _canonical_allele_set(prediction.get("allele_set"))
+                        or format_allele_set(model_alleles_for_kind(model, kind))
+                    )
                     if not genotype or genotype != actual:
                         raise ValueError("Haplotype re-scoring requires allele_set matching the configured model")
-                elif dependence != "none" and _canonical_allele_or_missing(prediction.get("allele"), missing="") != row.candidate_allele:
+                elif dependence != "none" and _canonical_allele_or_missing(prediction.get("allele"), missing="") != row["candidate_allele"]:
                     continue
                 matched_kinds.add(kind)
                 add_prediction(prediction, dependence, model, historical,
-                               (row.source_observation_id, row.candidate_id, genotype))
+                               (row["source_observation_id"], row["candidate_id"], genotype))
             # Processing output is useful on its own, but cannot stand in for
             # a missing affinity/presentation result for the selected allele.
             required_kinds = {
@@ -683,12 +708,12 @@ def rescore_candidates(result, models, *, prefix, select=None, use_flanks=True):
             missing_kinds = required_kinds - matched_kinds
             if missing_kinds:
                 raise ValueError(f"Model returned no {', '.join(sorted(missing_kinds))} prediction "
-                                 f"for {row.peptide}/{row.candidate_allele}")
+                                 f"for {row['peptide']}/{row['candidate_allele']}")
             if not matched_kinds and not historical:
-                raise ValueError(f"Model returned no prediction for {row.peptide}/{row.candidate_allele}")
+                raise ValueError(f"Model returned no prediction for {row['peptide']}/{row['candidate_allele']}")
     output = frame.copy()
     genotypes = frame.get("allele_set", pd.Series(None, index=frame.index, dtype=object)).map(
-        lambda value: format_allele_set(split_allele_set(value)))
+        _canonical_allele_set)
     keys = list(zip(frame.source_observation_id, frame.candidate_id, genotypes))
     for column, values in features.items():
         output[column] = [values.get(key, np.nan) for key in keys]

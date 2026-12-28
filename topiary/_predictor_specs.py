@@ -41,6 +41,33 @@ def _model_metadata_name(model):
     return _stated_model_metadata_name(model) or type(model).__name__
 
 
+def iter_panel_leaf_steps(model):
+    """Yield non-Panel leaf predictors from a single model or nested Panel."""
+    if isinstance(model, Panel):
+        for _, step in model.steps:
+            yield from iter_panel_leaf_steps(step)
+    else:
+        yield model
+
+
+def model_alleles_for_kind(model, kind: str) -> list[str]:
+    """Return sorted canonical configured alleles for *kind* across a predictor or Panel."""
+    from .alleles import canonical_allele_name
+    from .ranking import kind_value
+
+    target = kind_value(kind)
+    alleles: set[str] = set()
+    for step in iter_panel_leaf_steps(model):
+        support_fn = getattr(step, "kind_support", None)
+        if callable(support_fn):
+            step_kinds = {kind_value(k) for k in support_fn()}
+            if target not in step_kinds:
+                continue
+        for allele in getattr(step, "alleles", ()) or ():
+            alleles.add(canonical_allele_name(allele))
+    return sorted(alleles)
+
+
 def _unique_model_keys(models):
     """Readable, unique internal names for configured model instances."""
     bases = [str(_model_metadata_name(model)) for model in models]

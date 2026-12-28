@@ -165,3 +165,45 @@ def test_predictions_are_not_duplicated_by_the_join():
     after = len(_predict(predict_self_nearest=True))
 
     assert before == after == len(ALLELES)
+
+
+def test_haplotype_self_nearest_joins_by_genotype_scope_across_deconvolved_alleles():
+    """Haplotype self_nearest_* populates even when deconvolved best allele differs (#916)."""
+    class _HaplotypePresenter:
+        alleles = ["HLA-A*02:01", "HLA-B*07:02"]
+        default_peptide_lengths = [8]
+        uses_flanking_sequences = False
+
+        def kind_support(self):
+            return {"pMHC_presentation": {"mhc_dependence": "haplotype"}}
+
+        def predict_dataframe(self, peptides, **kwargs):
+            rows = []
+            for p in peptides:
+                best_allele = "HLA-A*02:01" if p.startswith("S") else "HLA-B*07:02"
+                val = 0.9 if p.startswith("S") else 0.3
+                rows.append(dict(
+                    peptide=p, allele=best_allele, kind="pMHC_presentation",
+                    value=val, score=val, percentile_rank=1.0 if p.startswith("S") else 5.0,
+                    prediction_method_name="hap_presenter", predictor_version="1",
+                ))
+            return pd.DataFrame(rows)
+
+        def predict_proteins_dataframe(self, inputs, **kwargs):
+            return pd.concat([
+                self.predict_dataframe([seq]).assign(source_sequence_name=name, peptide_offset=0)
+                for name, seq in inputs.items()
+            ], ignore_index=True)
+
+    sp = SelfProteome.from_peptides({"g1": "GIINFEKL"}, peptide_lengths=[8])
+    df = TopiaryPredictor(
+        models=_HaplotypePresenter(),
+        self_proteome=sp,
+        predict_self_nearest=True,
+    ).predict_from_named_sequences({"mut": "SIINFEKL"})
+    assert len(df) == 1
+    assert df.at[0, "allele"] == "HLA-A*02:01"
+    assert df.at[0, "self_nearest_peptide"] == "GIINFEKL"
+    assert float(df.at[0, "self_nearest_value"]) == pytest.approx(0.3)
+    assert float(df.at[0, "self_nearest_score"]) == pytest.approx(0.3)
+    assert float(df.at[0, "self_nearest_percentile_rank"]) == pytest.approx(5.0)

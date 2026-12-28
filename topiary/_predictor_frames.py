@@ -491,33 +491,55 @@ def _add_legacy_mutation_columns(df, fragments):
         df["peptide_offset"].astype(int) + _ann(_SUBSEQ_OFFSET_KEY).fillna(0).astype(int)
     )
 
-    mut_start = _ann(_MUTATION_START_KEY)
-    mut_end = _ann(_MUTATION_END_KEY)
-    peptide_start = df["peptide_offset"].astype(int)
-    peptide_length = df["peptide_length"].astype(int)
-    peptide_end = peptide_start + peptide_length
+    intervals_by_fragment: dict[str, list[tuple[int, int]]] = {}
+    for frag in fragments:
+        subseq_offset = int(frag.annotations.get(_SUBSEQ_OFFSET_KEY) or 0)
+        if frag.target_intervals is not None:
+            intervals_by_fragment[frag.fragment_id] = [
+                (int(start) + subseq_offset, int(end) + subseq_offset)
+                for start, end in frag.target_intervals
+            ]
+        else:
+            ms = frag.annotations.get(_MUTATION_START_KEY)
+            me = frag.annotations.get(_MUTATION_END_KEY)
+            if ms is not None and me is not None:
+                intervals_by_fragment[frag.fragment_id] = [(int(ms), int(me))]
+            else:
+                intervals_by_fragment[frag.fragment_id] = []
 
-    overlaps = (
-        mut_start.notna()
-        & mut_end.notna()
-        & (peptide_start < mut_end)
-        & (peptide_end > mut_start)
-    )
+    starts: list[int | None] = []
+    ends: list[int | None] = []
+    for frag_id, pep_start, pep_len in zip(
+        df["fragment_id"].tolist(),
+        df["peptide_offset"].astype(int).tolist(),
+        df["peptide_length"].astype(int).tolist(),
+        strict=True,
+    ):
+        pep_end = pep_start + pep_len
+        hits: list[tuple[int, int]] = []
+        for iv_start, iv_end in intervals_by_fragment.get(frag_id, ()):
+            if iv_start < iv_end:
+                overlaps = pep_start < iv_end and pep_end > iv_start
+            else:
+                overlaps = pep_start < iv_start < pep_end
+            if overlaps:
+                hits.append(
+                    peptide_mutation_interval(
+                        peptide_start_in_protein=pep_start,
+                        peptide_length=pep_len,
+                        mutation_start_in_protein=iv_start,
+                        mutation_end_in_protein=iv_end,
+                    )
+                )
+        if hits:
+            starts.append(min(s for s, _ in hits))
+            ends.append(max(e for _, e in hits))
+        else:
+            starts.append(None)
+            ends.append(None)
 
-    def _interval(row):
-        if not row["_overlap"]:
-            return (None, None)
-        return peptide_mutation_interval(
-            peptide_start_in_protein=int(row["peptide_offset"]),
-            peptide_length=int(row["peptide_length"]),
-            mutation_start_in_protein=int(row["_mut_start"]),
-            mutation_end_in_protein=int(row["_mut_end"]),
-        )
-
-    tmp = df.assign(_overlap=overlaps, _mut_start=mut_start, _mut_end=mut_end)
-    intervals = tmp.apply(_interval, axis=1, result_type="expand")
-    df["mutation_start_in_peptide"] = intervals[0]
-    df["mutation_end_in_peptide"] = intervals[1]
+    df["mutation_start_in_peptide"] = starts
+    df["mutation_end_in_peptide"] = ends
     return df
 
 

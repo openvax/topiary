@@ -571,7 +571,7 @@ class TopiaryPredictor:
                 )
             else:
                 occurrences_df = self._slice_candidate_occurrences(
-                    name_to_sequence_dict, direct_scan_lengths
+                    name_to_sequence_dict, direct_scan_lengths, windows=windows
                 )
             for idx, model, model_key in epitope_peptide_entries:
                 results_by_index[idx] = self._predict_staged_epitopes_for_model(
@@ -597,26 +597,55 @@ class TopiaryPredictor:
             occ = occ[~occ["peptide"].astype(str).str.upper().str.contains("X", regex=False)]
         return occ.reset_index(drop=True)
 
-    def _slice_candidate_occurrences(self, name_to_sequence_dict, peptide_lengths):
+    def _slice_candidate_occurrences(
+        self, name_to_sequence_dict, peptide_lengths, windows=None
+    ):
         """Slice sliding peptide windows directly when all models are whole-peptide epitope models."""
         rows = []
         skip_x = self.protein_x_policy == "windows"
-        for name, sequence in name_to_sequence_dict.items():
-            seq_str = str(sequence)
-            seq_len = len(seq_str)
-            for length in peptide_lengths:
-                if length <= 0 or length > seq_len:
+        if windows is not None:
+            allowed_lengths = set(peptide_lengths)
+            seen: set[tuple[Any, int, int]] = set()
+            for name, offset, length in windows:
+                offset_i = int(offset)
+                length_i = int(length)
+                key = (name, offset_i, length_i)
+                if (
+                    key in seen
+                    or name not in name_to_sequence_dict
+                    or length_i not in allowed_lengths
+                ):
                     continue
-                for offset in range(seq_len - length + 1):
-                    peptide = seq_str[offset : offset + length].upper()
-                    if skip_x and "X" in peptide:
+                seq_str = str(name_to_sequence_dict[name])
+                if offset_i < 0 or length_i <= 0 or offset_i + length_i > len(seq_str):
+                    continue
+                peptide = seq_str[offset_i : offset_i + length_i].upper()
+                if skip_x and "X" in peptide:
+                    continue
+                seen.add(key)
+                rows.append({
+                    "source_sequence_name": name,
+                    "peptide_offset": offset_i,
+                    "peptide": peptide,
+                    "peptide_length": length_i,
+                })
+        else:
+            for name, sequence in name_to_sequence_dict.items():
+                seq_str = str(sequence)
+                seq_len = len(seq_str)
+                for length in peptide_lengths:
+                    if length <= 0 or length > seq_len:
                         continue
-                    rows.append({
-                        "source_sequence_name": name,
-                        "peptide_offset": offset,
-                        "peptide": peptide,
-                        "peptide_length": length,
-                    })
+                    for offset in range(seq_len - length + 1):
+                        peptide = seq_str[offset : offset + length].upper()
+                        if skip_x and "X" in peptide:
+                            continue
+                        rows.append({
+                            "source_sequence_name": name,
+                            "peptide_offset": offset,
+                            "peptide": peptide,
+                            "peptide_length": length,
+                        })
         if not rows:
             return pd.DataFrame(
                 columns=["source_sequence_name", "peptide_offset", "peptide", "peptide_length"]
@@ -876,13 +905,20 @@ class TopiaryPredictor:
         }
         if not genotype_kinds:
             return df
-        allele_set = format_allele_set(getattr(model, "alleles", ()) or ())
-        if not allele_set:
+        from ._predictor_specs import model_alleles_for_kind
+
+        allele_set_by_kind = {
+            kind: format_allele_set(model_alleles_for_kind(model, kind))
+            for kind in genotype_kinds
+        }
+        allele_set_by_kind = {k: v for k, v in allele_set_by_kind.items() if v}
+        if not allele_set_by_kind:
             return df
         df = df.copy()
         if ALLELE_SET_COLUMN not in df.columns:
             df[ALLELE_SET_COLUMN] = ""
-        df.loc[df["kind"].isin(genotype_kinds), ALLELE_SET_COLUMN] = allele_set
+        for kind, allele_set in allele_set_by_kind.items():
+            df.loc[df["kind"].eq(kind), ALLELE_SET_COLUMN] = allele_set
         return df
 
     def _strip_internal_columns(self, df):
@@ -1030,6 +1066,49 @@ class TopiaryPredictor:
         nearest = self.self_proteome.nearest(unique)
         return df.merge(nearest, on="peptide", how="left")
 
+    def _mhc_scope_series(self, frame: pd.DataFrame) -> pd.Series:
+        """Compute declared MHC scope per row, matching haplotype models by genotype."""
+        if frame.empty:
+            return pd.Series(dtype=object, index=frame.index)
+        support = self.kind_support
+        model_keys = (
+            frame[_MODEL_KEY_COLUMN].tolist()
+            if _MODEL_KEY_COLUMN in frame.columns
+            else [None] * len(frame)
+        )
+        kinds = frame["kind"].tolist() if "kind" in frame.columns else [None] * len(frame)
+        alleles = frame["allele"].tolist() if "allele" in frame.columns else [None] * len(frame)
+        allele_sets = (
+            frame[ALLELE_SET_COLUMN].tolist()
+            if ALLELE_SET_COLUMN in frame.columns
+            else [None] * len(frame)
+        )
+        deps_col = (
+            frame["prediction_mhc_dependence"].tolist()
+            if "prediction_mhc_dependence" in frame.columns
+            else [None] * len(frame)
+        )
+        scopes = []
+        for model_key, kind, allele, allele_set, row_dep in zip(
+            model_keys, kinds, alleles, allele_sets, deps_col, strict=True
+        ):
+            declared = support.get(model_key, {}).get(kind, {})
+            dependence = declared.get("mhc_dependence")
+            if not dependence:
+                if is_stated(row_dep):
+                    dependence = str(row_dep)
+                else:
+                    dependence = mhc_dependence(
+                        kind,
+                        rows=pd.DataFrame(
+                            [{"kind": kind, "allele": allele, ALLELE_SET_COLUMN: allele_set}]
+                        ),
+                    )
+            scopes.append(
+                prediction_mhc_scope(allele, dependence=dependence, allele_set=allele_set)
+            )
+        return pd.Series(scopes, index=frame.index, dtype=object)
+
     def _maybe_predict_self_nearest(self, df):
         """Score each ``self_nearest_peptide`` at the row's own allele.
 
@@ -1089,7 +1168,12 @@ class TopiaryPredictor:
             return _ensure(df)
 
         self_predictions = pd.concat(predicted, ignore_index=True)
-        join_keys = [_MODEL_KEY_COLUMN, "allele", "kind", "prediction_method_name",
+        scope_column = "_topiary_self_mhc_scope"
+        df = df.copy()
+        df[scope_column] = self._mhc_scope_series(df)
+        self_predictions[scope_column] = self._mhc_scope_series(self_predictions)
+        self_predictions = self_predictions[self_predictions[scope_column].notna()]
+        join_keys = [_MODEL_KEY_COLUMN, scope_column, "kind", "prediction_method_name",
                      "predictor_version"]
         available = [k for k in join_keys if k in self_predictions.columns
                      and k in df.columns]
@@ -1102,9 +1186,10 @@ class TopiaryPredictor:
             "percentile_rank": "self_nearest_percentile_rank",
         }).drop_duplicates(subset=["self_nearest_peptide", *available])
 
-        return _ensure(df.merge(
+        merged = df.merge(
             joined, on=["self_nearest_peptide", *available], how="left",
-        ))
+        ).drop(columns=[scope_column], errors="ignore")
+        return _ensure(merged)
 
     def _maybe_predict_wt_peptides(self, df, fragments=None):
         """Score populated ``wt_peptide`` values and attach ``wt_*``
@@ -1198,6 +1283,15 @@ class TopiaryPredictor:
                     )
                     .reset_index(drop=True)
                 )
+                if self.protein_x_policy == "windows":
+                    wt_occurrences = wt_occurrences[
+                        ~wt_occurrences["peptide"]
+                        .astype(str)
+                        .str.upper()
+                        .str.contains("X", regex=False)
+                    ].reset_index(drop=True)
+                if wt_occurrences.empty:
+                    continue
                 model_raw = self._predict_staged_epitopes_for_model(
                     model, wt_occurrences, model_key=model_key, stage="wildtype"
                 )
@@ -1243,16 +1337,9 @@ class TopiaryPredictor:
         wt_join["wt_predictor_version"] = wt_join.get("predictor_version")
 
         scope_column = "_topiary_wt_mhc_scope"
-        support = self.kind_support
-
-        def scope(row):
-            declared = support.get(row.get(_MODEL_KEY_COLUMN), {}).get(row["kind"], {})
-            dependence = declared.get("mhc_dependence") or mhc_dependence(row["kind"], rows=row.to_frame().T)
-            return prediction_mhc_scope(row.get("allele"), dependence=dependence, allele_set=row.get("allele_set"))
-
         df = df.copy()
-        df[scope_column] = df.apply(scope, axis=1)
-        wt_join[scope_column] = wt_join.apply(scope, axis=1) if not wt_join.empty else pd.Series(dtype=object)
+        df[scope_column] = self._mhc_scope_series(df)
+        wt_join[scope_column] = self._mhc_scope_series(wt_join)
         wt_join = wt_join[wt_join[scope_column].notna()]
 
         join_cols = [

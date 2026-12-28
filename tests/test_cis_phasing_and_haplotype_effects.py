@@ -397,3 +397,43 @@ def test_annotate_noncanonical_coding_and_cryptic_splice_policy_consistently(tmp
         assert any("V" in pep for pep in df["peptide"])
     finally:
         genome.close()
+
+
+def test_legacy_mutation_columns_use_disjoint_target_intervals_not_bounding_span():
+    """Pure-WT peptides between disjoint phased mutations must not get legacy mutation bounds (#918)."""
+    import pandas as pd
+    from topiary import ProteinFragment
+    from topiary._predictor_frames import (
+        _MUTATION_END_KEY,
+        _MUTATION_START_KEY,
+        _SUBSEQ_OFFSET_KEY,
+        _add_legacy_mutation_columns,
+    )
+
+    # Disjoint mutations at protein positions [5, 6) and [20, 21), bounding span [5, 21).
+    seq = "AAAAAVAAAAAAAAAAAAAAWAAAAA"  # len 26
+    frag = ProteinFragment(
+        fragment_id="hap1",
+        source_type="variant:haplotype",
+        sequence=seq,
+        target_intervals=[(5, 6), (20, 21)],
+        annotations={
+            _SUBSEQ_OFFSET_KEY: 0,
+            _MUTATION_START_KEY: 5,
+            _MUTATION_END_KEY: 21,
+        },
+    )
+    rows = pd.DataFrame([
+        {"fragment_id": "hap1", "peptide_offset": off, "peptide_length": 9, "peptide": seq[off : off + 9]}
+        for off in range(len(seq) - 8)
+    ])
+    out = _add_legacy_mutation_columns(rows, [frag]).set_index("peptide_offset")
+
+    # Offset 0 (0..9) overlaps ONLY [5, 6) -> (5, 6), not (5, 9).
+    assert (out.at[0, "mutation_start_in_peptide"], out.at[0, "mutation_end_in_peptide"]) == (5, 6)
+    # Offsets 6..11 (spanning 6..15 through 11..20) are strictly between [5, 6) and [20, 21) -> pure WT.
+    for wt_off in range(6, 12):
+        assert pd.isna(out.at[wt_off, "mutation_start_in_peptide"])
+        assert pd.isna(out.at[wt_off, "mutation_end_in_peptide"])
+    # Offset 16 (16..25) overlaps ONLY [20, 21) -> (4, 5).
+    assert (out.at[16, "mutation_start_in_peptide"], out.at[16, "mutation_end_in_peptide"]) == (4, 5)
