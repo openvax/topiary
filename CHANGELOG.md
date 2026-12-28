@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.48.1
+
+- Resolve fusion partner genes (`fusion_gene_id1`/`fusion_gene1` then `fusion_gene_id2`/`fusion_gene2`) uniformly in `attach_expression_to_fragments()` and route all `fragments_from_fusions(..., gene_expression=...)` inputs through it so `BulkGeneExpressionLookup`, `CohortProxyExpressionLookup`, `GeneExpressionTable`, and plain mappings match partner genes identically and stamp `field_provenance["gene_expression"]` consistently (#909).
+- Forward `transcript_expression` consistently through `fragments_from_variants()` into RNA-assembled fragments, dual-reading-frame fragments, single-isoform RNA-alt fallback fragments (`all_isoforms=False`), and ncORF candidates, attaching transcript expression whenever a fragment's supporting transcript ID is unambiguous (#910).
+- Guard `fragment_from_effect()` returning `None` (e.g., stop codon at residue 0) in `_fragment_from_extracted()` under `reference_fallback="always"` by sharing `_build_fallback_base_fragments()` instead of mutating `None.annotations` (#911).
+- Sort `removed_edits` by `(observed_interval, cdna_interval)` (rejecting overlapping `observed_interval`s) before reverting indels in `_validate_patient_background_edits()`, and canonicalize duplicate pair records with `json.dumps(..., sort_keys=True, allow_nan=False)` in `_parse_patient_background_pair()` so `True` stays distinct from `1` (#912).
+
 ## 6.48.0
 
 - Connect `load_orfdata_translation_rate()` to `orfdata>=0.85.0`'s released `load_translation_table()` API with explicit species, assembly, Ensembl release, and tissue panel selection (`panel=` / `cell_type=`), preserving `transcript_version`, `versioned_transcript_id`, `unavailable_reason`, `missing_5utr`, and cross-species `transfer` metadata while keeping compatibility with older `orfdata` installs (#936).

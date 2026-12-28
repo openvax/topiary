@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import csv
-from dataclasses import replace
 import gzip
 import logging
 from numbers import Integral
@@ -506,14 +505,6 @@ def fragments_from_fusions(
 
     if fmt == "isovar" or gene_expression is None or not retained:
         return retained
-    if not isinstance(gene_expression, dict):
-        from .rna.proxy_expression import attach_expression_to_fragments
+    from .rna.proxy_expression import attach_expression_to_fragments
 
-        return attach_expression_to_fragments(retained, gene_expression)
-    for index, fragment in enumerate(retained):
-        for key in ("fusion_gene_id1", "fusion_gene_id2", "fusion_gene1", "fusion_gene2"):
-            partner = fragment.annotations.get(key)
-            if partner and partner in gene_expression:
-                retained[index] = replace(fragment, gene_expression=gene_expression[partner])
-                break
-    return retained
+    return attach_expression_to_fragments(retained, gene_expression)

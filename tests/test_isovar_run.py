@@ -616,3 +616,146 @@ def test_reference_fallback_applies_the_same_error_policy_as_dna(monkeypatch, pa
         with pytest.raises(ReferenceMismatchError, match="Reference allele mismatch"):
             fragments_from_variants([bad], **options)
         assert fragments_from_variants([bad], raise_on_error=False, **options) == []
+
+
+def test_fragments_from_variants_forwards_transcript_expression_consistently(monkeypatch):
+    """Transcript expression flows through RNA-assembled, dual-frame, fallback, and ncORF paths (#910)."""
+    from types import SimpleNamespace
+
+    tx_expr = {"ENST1": 99.5, "ENST2": 12.0}
+
+    # 1. RNA-assembled with single unambiguous supporting transcript -> attaches 99.5.
+    _fake(monkeypatch, [_Result(supported=True, passes=True)])
+    assembled, = fragments_from_variants(
+        ["v"], alignment_file=object(), transcript_expression=tx_expr,
+    )
+    assert assembled.transcript_id == "ENST1"
+    assert assembled.transcript_expression == pytest.approx(99.5)
+
+    # 2. RNA-assembled with multiple distinct supporting transcripts -> does not guess.
+    class _AmbiguousProtein(_ProteinSequence):
+        transcript_ids = ["ENST1", "ENST2"]
+        transcript_names = ["BRAF-204", "BRAF-201"]
+
+    ambiguous = _Result(supported=True, passes=True)
+    ambiguous.top_protein_sequence = _AmbiguousProtein()
+    _fake(monkeypatch, [ambiguous])
+    ambiguous_frag, = fragments_from_variants(
+        ["v"], alignment_file=object(), transcript_expression=tx_expr,
+    )
+    assert ambiguous_frag.transcript_expression is None
+
+    # 3. Dual reading frames each resolve their own unambiguous transcript expression.
+    class _SecondFrameProtein(_ProteinSequence):
+        amino_acids = "MDDDDDDDDDDRRRRRRRRRRR"
+        transcript_ids = ["ENST2"]
+        transcript_names = ["CDKN2A-ARF"]
+
+    dual = _Result(supported=True, passes=True)
+    dual.distinct_reading_frame_protein_sequences = [
+        _ProteinSequence(), _SecondFrameProtein(),
+    ]
+    _fake(monkeypatch, [dual])
+    dual_frags = fragments_from_variants(
+        ["v"], alignment_file=object(), transcript_expression=tx_expr,
+    )
+    assert [f.transcript_id for f in dual_frags] == ["ENST1", "ENST2"]
+    assert [f.transcript_expression for f in dual_frags] == [
+        pytest.approx(99.5), pytest.approx(12.0),
+    ]
+
+    # 4. Unassembled RNA-alt fallback agrees between all_isoforms=False and all_isoforms=True.
+    effect = _Effect(variant="v", gene="BRAF", transcript="ENST1")
+    unassembled = _Result(supported=False, passes=False, variant=effect.variant)
+    unassembled.predicted_effect = effect
+    unassembled.varcode_effects = [effect]
+    _fake(monkeypatch, [unassembled])
+    for all_isoforms in (False, True):
+        fb_frag, = fragments_from_variants(
+            [effect.variant],
+            alignment_file=object(),
+            reference_fallback="always",
+            all_isoforms=all_isoforms,
+            transcript_expression=tx_expr,
+        )
+        assert fb_frag.source_type == "variant:rna_alt_confirmed"
+        assert fb_frag.transcript_id == "ENST1"
+        assert fb_frag.transcript_expression == pytest.approx(99.5)
+
+    # 5. ncORF candidate resolves transcript_expression from candidate transcript_id.
+    nc_result = _Result(supported=False, passes=False)
+    nc_result.num_alt_reads = 0
+    nc_result.num_alt_fragments = 0
+    nc_result.nc_orf_protein_candidates = [
+        {
+            "candidate_id": "nc1",
+            "orf_id": "orf1",
+            "gene_name": "BRAF",
+            "transcript_id": "ENST1",
+            "protein_sequence": "MKTVRQERLKSIVRILEDAAWQ",
+            "mutation_interval": [5, 6],
+            "coding_support": {"reads": 4, "fragments": 2},
+        },
+    ]
+    _fake(monkeypatch, [nc_result])
+    nc_frag, = fragments_from_variants(
+        ["v"],
+        alignment_file=object(),
+        include_nc_orf_candidates=True,
+        transcript_expression=tx_expr,
+    )
+    assert nc_frag.source_type == "variant:ncorf_rna_assembled"
+    assert nc_frag.transcript_expression == pytest.approx(99.5)
+
+    # 6. Direct fragment_from_isovar_result also resolves Mapping transcript_expression cleanly.
+    from topiary import fragment_from_isovar_result
+
+    zero_alt = SimpleNamespace(
+        top_protein_sequence=None,
+        predicted_effect=effect,
+        variant=effect.variant,
+        passes_all_filters=False,
+        num_total_fragments=10,
+        num_total_reads=20,
+        num_alt_fragments=0,
+        num_alt_reads=0,
+        num_ref_fragments=10,
+        num_ref_reads=20,
+    )
+    direct = fragment_from_isovar_result(
+        zero_alt, reference_fallback="always", transcript_expression=tx_expr,
+    )
+    assert direct is not None
+    assert direct.transcript_expression == pytest.approx(99.5)
+
+
+def test_fragment_from_isovar_result_handles_stop_at_zero_fallback():
+    """Stop codon at position 0 makes fragment_from_effect return None; do not crash (#911)."""
+    from types import SimpleNamespace
+    from topiary import fragment_from_isovar_result
+
+    stop_effect = SimpleNamespace(
+        mutant_protein_sequence="*ABCDEF",
+        original_protein_sequence="MABCDEF",
+        aa_mutation_start_offset=0,
+        aa_mutation_end_offset=1,
+        gene_name="BRAF",
+        gene_id="ENSG1",
+        transcript_id="ENST1",
+        transcript_name="BRAF-204",
+        short_description="p.M1*",
+        variant=SimpleNamespace(short_description="chr7 g.1A>T"),
+    )
+    result = SimpleNamespace(
+        top_protein_sequence=None,
+        predicted_effect=stop_effect,
+        variant=stop_effect.variant,
+        passes_all_filters=False,
+        num_total_fragments=10,
+        num_total_reads=20,
+        num_alt_fragments=0,
+        num_alt_reads=0,
+        num_ref_fragments=10,
+        num_ref_reads=20,
+    )
+    assert fragment_from_isovar_result(result, reference_fallback="always") is None
