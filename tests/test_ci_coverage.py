@@ -266,6 +266,13 @@ def test_ci_workflow_avoids_pip_cache_and_uses_cpu_torch_index():
     assert top_env.get("PIP_NO_CACHE_DIR") == "1"
     assert top_env.get("PIP_EXTRA_INDEX_URL") == "https://download.pytorch.org/whl/cpu"
 
+    # PyYAML parses bare YAML 1.1 `on:` as boolean True.
+    triggers = workflow.get("on", workflow.get(True, {}))
+    assert "pull_request" in triggers
+    assert "push" in triggers
+    assert "schedule" in triggers
+    assert "workflow_dispatch" in triggers
+
     for job_name, job in workflow["jobs"].items():
         for step in job["steps"]:
             if str(step.get("uses", "")).startswith("actions/setup-python"):
@@ -274,10 +281,29 @@ def test_ci_workflow_avoids_pip_cache_and_uses_cpu_torch_index():
                     f"Job {job_name!r} must not save multi-GB pip caches (#564)"
                 )
 
-    for job_name in (
-        "vaxrank-candidate-workflow",
-        "build",
+    pr_jobs = [
+        name
+        for name, job in workflow["jobs"].items()
+        if "github.event_name != 'pull_request'" not in str(job.get("if", ""))
+    ]
+    assert set(pr_jobs) == {
+        "test-and-package",
+        "compatibility-floors",
         "isovar-integration",
+        "vaxrank-candidate-workflow",
+    }
+    for name in pr_jobs:
+        assert "needs" not in workflow["jobs"][name], (
+            f"PR job {name!r} should run in parallel without waiting on another job (#940)"
+        )
+
+    for job_name in (
+        "test-and-package",
+        "compatibility-floors",
+        "isovar-integration",
+        "vaxrank-candidate-workflow",
+        "python-matrix",
+        "isovar-floor-integration",
     ):
         runs = "\n".join(
             step.get("run", "") for step in workflow["jobs"][job_name]["steps"]
@@ -287,12 +313,13 @@ def test_ci_workflow_avoids_pip_cache_and_uses_cpu_torch_index():
         assert "python scripts/check_cpu_torch.py" in runs, job_name
 
     # Preserve Ensembl reference caching, idempotent install, and runtime validation.
-    build_steps = workflow["jobs"]["build"]["steps"]
-    assert any(
-        str(step.get("uses", "")).startswith("actions/cache")
-        and "pyensembl-data" in str(step.get("with", {}).get("path", ""))
-        for step in build_steps
-    )
-    build_runs = "\n".join(step.get("run", "") for step in build_steps)
-    assert "pyensembl install --release" in build_runs
-    assert "python scripts/check_default_ensembl.py" in build_runs
+    for job_name in ("test-and-package", "compatibility-floors", "python-matrix"):
+        steps = workflow["jobs"][job_name]["steps"]
+        assert any(
+            str(step.get("uses", "")).startswith("actions/cache")
+            and "pyensembl-data" in str(step.get("with", {}).get("path", ""))
+            for step in steps
+        ), job_name
+        runs = "\n".join(step.get("run", "") for step in steps)
+        assert "pyensembl install --release" in runs, job_name
+        assert "python scripts/check_default_ensembl.py" in runs, job_name

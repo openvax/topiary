@@ -10,7 +10,9 @@ from mhctools import RandomBindingPredictor
 from topiary import Affinity, ProteinInputWarning, TopiaryPredictor
 from topiary.inputs import exclude_by
 from topiary.sources import (
+    sequences_from_gene_ids,
     sequences_from_gene_names,
+    tissue_expressed_gene_ids,
     tissue_expressed_sequences,
 )
 
@@ -147,10 +149,12 @@ def testis_sequences(tissue_reference):
 
 @pytest.fixture(scope="module")
 def reproductive_and_vital_sequences(tissue_reference):
-    return (
-        tissue_expressed_sequences(["testis", "placenta", "ovary"], min_ntpm=1.0),
-        tissue_expressed_sequences(["heart_muscle", "lung", "liver"], min_ntpm=10.0),
-    )
+    repro_ids = tissue_expressed_gene_ids(["testis", "placenta", "ovary"], min_ntpm=1.0)
+    vital_ids = tissue_expressed_gene_ids(["heart_muscle", "lung", "liver"], min_ntpm=10.0)
+    shared = sequences_from_gene_ids(sorted(repro_ids & vital_ids))
+    repro_only = sequences_from_gene_ids(sorted(repro_ids - vital_ids))
+    vital_only = sequences_from_gene_ids(sorted(vital_ids - repro_ids))
+    return ({**shared, **repro_only}, {**shared, **vital_only})
 
 
 @pytest.mark.pirlygenes
@@ -170,14 +174,14 @@ def test_tissue_restricted_predict(include_unknown, testis_sequences):
 
 
 @pytest.mark.pirlygenes
-def test_tissue_exclusion_reduces_predictions(tissue_reference):
+def test_tissue_exclusion_reduces_predictions(reproductive_and_vital_sequences):
     """Excluding vital-organ peptides should reduce prediction count."""
     seqs = sequences_from_gene_names(["BRAF"])
     predictor = _small_predictor()
     df = predictor.predict_from_named_sequences(seqs)
     n_before = len(df)
 
-    vital_seqs = tissue_expressed_sequences(["heart_muscle"], min_ntpm=1.0)
+    _, vital_seqs = reproductive_and_vital_sequences
     df_filtered = exclude_by(df, vital_seqs, mode="substring")
 
     assert len(df_filtered) < n_before

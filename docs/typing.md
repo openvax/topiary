@@ -32,8 +32,9 @@ There are no per-module suppressions or global ignores.
   helpers, allele class derivation, and cleavage tables, along with negative
   boundary checks.
 - `tests/check_distributions.py` verifies that `topiary/py.typed` is included
-  in both the wheel and source distribution, and the `installed-wheel` CI job
-  verifies `py.typed` in the installed package.
+  in both the wheel and source distribution, and CI (`test-and-package` on PRs,
+  plus `python-matrix` on `master`/weekly runs) verifies `py.typed` in the
+  installed wheel outside the source checkout.
 
 ## Relationship to runtime validation
 

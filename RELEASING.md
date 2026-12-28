@@ -125,9 +125,17 @@ do not restore a temporary source-migration pin after its release is published.
 
 CI also installs the normal wheel without extras and runs RNA assembly,
 reference/CTA inputs, Weirdo ranking and typed cache replay outside the source
-checkout. Isovar, PirlyGenes, OncoRef and Weirdo are core dependencies; their
-test markers select workflows, not optional installations. The coordinated
-data combination is PirlyGenes 6.1 with OncoRef 1.24.
+checkout. Pull requests run 4 parallel test jobs (`test-and-package` on
+Python 3.12 with distribution validation, installed-wheel checks, lint/type
+checking, full pytest, and Coveralls; `compatibility-floors` on Python 3.11
+with exact minimum dependency pins; `isovar-integration` on Python 3.12 with
+an empty Ensembl cache; and `vaxrank-candidate-workflow` on Python 3.12),
+while pushes to `master`, weekly scheduled runs, and manual dispatches also
+run the broader Python 3.11/3.13/3.14 wheel + full-suite matrix and the
+empty-Ensembl Isovar floor check. Isovar, PirlyGenes, OncoRef and Weirdo are
+core dependencies; their test markers select workflows, not optional
+installations. The coordinated data combination is PirlyGenes 6.1 with OncoRef
+1.24.
 
 The #520 sequence-utility audit found that Topiary's FASTA readers preserve
 different record shapes (a named sequence mapping versus all provenance

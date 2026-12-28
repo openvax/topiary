@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.47.3
+
+- Validate `--cancer-type` host-species compatibility against `--species` / `--genome` during `validate_target_space_args()` preflight before variant loading so non-human genomes (e.g. `GRCm39`) reject immediately without downloading or indexing a genome (#879, #939).
+- Reduce PyEnsembl memory growth and query overhead in `topiary/sources.py`: use a single bulk `CDS` table query in `ensembl_proteome()` and `non_cta_sequences()` (with fallback for custom genomes), short-circuit single-isoform genes in `representative_transcript()`, and periodically evict per-gene/transcript/exon and SQLite query caches during large gene scans in `_sequences_for_genes()` and `cta_fragments()` (#939).
+- Add module-boundary PyEnsembl cache reclamation and Linux `malloc_trim(0)` in `tests/conftest.py` (without touching unloaded genomes), reuse the module vital-organ proteome fixture in `tests/test_integration.py`, and enable 4 parallel CI pytest workers (`TEST_SH_MAX=4`) with `--max-worker-restart=0` (#939).
+- Consolidate pull-request CI in `.github/workflows/tests.yml` to 4 parallel jobs with no cross-job wait (`test-and-package`, `compatibility-floors`, `isovar-integration`, and `vaxrank-candidate-workflow`) while running the broader Python 3.11/3.13/3.14 wheel and full-suite matrix (`python-matrix`) and empty-Ensembl floor check (`isovar-floor-integration`) on `master` pushes, weekly schedules, and manual dispatches (#940).
+
 ## 6.47.2
 
 - Reduce peak memory in `exclude_by` by streaming reference windows through the set of queried peptides or substrings. Preserve protein boundaries, order and duplicate predictions.

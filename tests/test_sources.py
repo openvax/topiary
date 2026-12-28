@@ -222,6 +222,37 @@ def test_representative_transcript_without_any_translation():
     assert representative_transcript([FakeTranscript("ENST1", None)]) is None
 
 
+def test_representative_transcript_short_circuits_complete_on_lower_ranked_isoforms():
+    """Once the highest-ranked coding transcript is complete, lower isoforms are not queried."""
+    checked = []
+
+    class CountingTranscript(FakeTranscript):
+        @property
+        def complete(self):
+            checked.append(self.id)
+            return self._complete
+
+        @complete.setter
+        def complete(self, value):
+            self._complete = value
+
+    winner = CountingTranscript("ENST2", "M" + "A" * 200, complete=True)
+    shorter = CountingTranscript("ENST1", "M" + "A" * 100, complete=True)
+    noncoding = CountingTranscript("ENST3", "M" + "A" * 300, biotype="nonsense_mediated_decay", complete=True)
+    assert representative_transcript([shorter, noncoding, winner]) is winner
+    assert checked == ["ENST2"]
+
+    # Exhaustive equivalence against full lexicographic rank across mixed attributes
+    candidates = [
+        FakeTranscript("ENST4", "X" + "A" * 300, complete=True, biotype="protein_coding"),
+        FakeTranscript("ENST3", "M" + "A" * 150, complete=False, biotype="protein_coding"),
+        FakeTranscript("ENST2", "M" + "A" * 150, complete=True, biotype="nonsense_mediated_decay"),
+        FakeTranscript("ENST1", "M" + "A" * 120, complete=True, biotype="protein_coding"),
+        FakeTranscript("ENST0", "M" + "A" * 120, complete=True, biotype="protein_coding"),
+    ]
+    assert representative_transcript(candidates) is candidates[-1]
+
+
 def test_reported_gene_sequences_use_standard_residues():
     """The three genes from #573, read from the installed Ensembl release."""
     sequences = sequences_from_gene_names(["IZUMO2", "C16orf90", "LLCFC1"])
@@ -345,3 +376,65 @@ def test_cta_sources_forward_oncoref_groups_and_filters_consistently(monkeypatch
     non_cta_g = sources.non_cta_sequences(release=115, species="dog", group="CTA-G")
     assert set(non_cta_all) == {"P_NORMAL"}
     assert set(non_cta_g) == {"P_O", "P_NORMAL"}
+
+
+def test_bulk_protein_sequences_matches_public_api_with_versions_and_multi_gene_rows():
+    """Bulk CDS query path in ensembl_proteome / non_cta_sequences matches public pyensembl lookup."""
+    import sqlite3
+    from types import SimpleNamespace
+    import topiary.sources as sources
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE CDS (protein_id TEXT, protein_version TEXT, gene_id TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO CDS VALUES (?, ?, ?)",
+        [
+            ("ENSP001", "2", "ENSG_KEEP"),
+            ("ENSP002", "1", "ENSG_CTA"),
+            # Ambiguous protein mapping to two genes must be skipped like gene_id_of_protein_id()
+            ("ENSP_AMBIG", "1", "ENSG_A"),
+            ("ENSP_AMBIG", "1", "ENSG_B"),
+            # Unversioned FASTA fallback
+            ("ENSP_UNVER", "", "ENSG_KEEP"),
+            # Version missing in FASTA dict -> falls back to genome.protein_sequence()
+            ("ENSP_FALLBACK", "9", "ENSG_KEEP"),
+        ],
+    )
+    fasta_dict = {
+        "ENSP001.2": "MAAAA",
+        "ENSP002.1": "MCCCC",
+        "ENSP_AMBIG.1": "MDDDD",
+        "ENSP_UNVER": "MGGGG",
+    }
+    fallback_calls = []
+
+    class SQLiteGenome:
+        db = SimpleNamespace(
+            connection=conn,
+            column_exists=lambda table, col: table == "CDS" and col == "protein_version",
+        )
+        protein_sequences = SimpleNamespace(fasta_dictionary=fasta_dict)
+
+        def protein_sequence(self, protein_id):
+            fallback_calls.append(protein_id)
+            return "MTTTT" if protein_id == "ENSP_FALLBACK" else None
+
+    genome = SQLiteGenome()
+    all_prots = sources._protein_sequences_from_genome(genome)
+    assert all_prots == {
+        "ENSP001": "MAAAA",
+        "ENSP002": "MCCCC",
+        "ENSP_AMBIG": "MDDDD",
+        "ENSP_UNVER": "MGGGG",
+        "ENSP_FALLBACK": "MTTTT",
+    }
+    non_cta = sources._protein_sequences_from_genome(genome, exclude_gene_ids={"ENSG_CTA"})
+    assert non_cta == {
+        "ENSP001": "MAAAA",
+        "ENSP_UNVER": "MGGGG",
+        "ENSP_FALLBACK": "MTTTT",
+    }
+    assert fallback_calls == ["ENSP_FALLBACK", "ENSP_FALLBACK"]
+    conn.close()

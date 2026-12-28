@@ -236,11 +236,19 @@ def test_cli_selection_policy_preserves_ranking_order_and_includes_output_row(tm
     assert int(df.iloc[0]["peptide_offset"]) == 9
 
 
-def test_cli_cancer_type_rejects_mouse_genome_without_explicit_species(tmp_path):
-    """--cancer-type resolves species from --genome/variants and rejects non-human hosts (#879)."""
+def test_cli_cancer_type_rejects_mouse_genome_without_explicit_species(tmp_path, monkeypatch):
+    """--cancer-type resolves species from --genome/fragments and rejects non-human hosts before genome download (#879)."""
+    from topiary import ProteinFragment
+    from topiary.cli.targets import _attach_cli_hybrid_expression
+
     args = parse_args(["--genome", "GRCm39", "--cancer-type", "SKCM"])
     assert resolve_cli_host_species(args) == ["mus_musculus"]
 
+    # Rejects mouse --genome immediately during argument validation without
+    # downloading or indexing GRCm39.
+    empty_cache = tmp_path / "empty_pyensembl"
+    empty_cache.mkdir()
+    monkeypatch.setenv("PYENSEMBL_CACHE_DIR", str(empty_cache))
     out_frags = tmp_path / "mouse_frags.tsv"
     with pytest.raises(SystemExit) as exc_info:
         main([
@@ -251,6 +259,20 @@ def test_cli_cancer_type_rejects_mouse_genome_without_explicit_species(tmp_path)
         ])
     assert exc_info.value.code == 1
     assert not out_frags.exists()
+    assert not list(empty_cache.rglob("*"))
+
+    # Also rejects non-human fragments even when --genome and --species are omitted.
+    frag = ProteinFragment(
+        fragment_id="mouse-1",
+        source_type="cta",
+        sequence="MASIINFEKLGGG",
+        gene="Trp53",
+        annotations={"species": "mus_musculus"},
+    )
+    args_no_genome = parse_args(["--cancer-type", "SKCM"])
+    assert resolve_cli_host_species(args_no_genome, fragments=[frag]) == ["mus_musculus"]
+    with pytest.raises(ValueError, match="mus_musculus"):
+        _attach_cli_hybrid_expression([frag], args_no_genome)
 
 
 def test_cli_unified_pipeline_preserves_transcript_variant_expression_and_protein_change_with_fusions(
