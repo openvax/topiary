@@ -766,6 +766,55 @@ def processing_weights(
     return {k: v / total for k, v in cleaned.items()}
 
 
+def _precursor_identity_fields(
+    kind: str,
+    predictor_name: str,
+    source_preds: Iterable[Prediction] = (),
+    *,
+    model: Any = None,
+) -> tuple[str, str, str, str, str]:
+    """Return ``(predictor_version, software_version, model_name, weights_version, weights_sha256)``.
+
+    Preserves provenance fields carried by precursor predictions and falls back
+    to the installed mhctools ``DeepTAP`` / ``ERAMER`` ``predictor_version`` so
+    aggregated or empty-precursor predictions match direct ``model.predict()``
+    outputs across mhctools versions.
+    """
+    preds = list(source_preds)
+    model_cls = (
+        DeepTAP
+        if kind == Kind.tap_transport
+        else ERAMER
+        if kind == Kind.erap_trimming
+        else None
+    )
+    default_version = str(
+        getattr(model, "predictor_version", "")
+        or getattr(model_cls, "predictor_version", "")
+        or ""
+    )
+
+    def _first(field: str, fallback: str = "") -> str:
+        for pred in preds:
+            val = getattr(pred, field, "") or ""
+            if val:
+                return str(val)
+        return fallback
+
+    predictor_version = _first("predictor_version", default_version)
+    software_version = _first("software_version", predictor_version)
+    model_name = _first("model_name", predictor_name if software_version else "")
+    weights_version = _first("weights_version", "")
+    weights_sha256 = _first("weights_sha256", "")
+    return (
+        predictor_version,
+        software_version,
+        model_name,
+        weights_version,
+        weights_sha256,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Class1PrecursorEvidence:
     """Substrate scores for one occurrence, before the ranking policy is applied.
@@ -843,19 +892,37 @@ class Class1PrecursorEvidence:
         if aggregation not in ("max", "mean"):
             raise ValueError(f"Unsupported precursor aggregation {aggregation}")
         scores = []
+        used_preds = []
         for sequence in substrates:
             pred = values.get(len(sequence) - len(self.peptide))
             if pred is None or pred.peptide != sequence or pred.score is None:
                 raise ValueError(f"Missing {name} prediction for valid precursor {sequence}")
             scores.append(pred.score)
+            used_preds.append(pred)
         if not isinstance(c_flank, str):
             raise TypeError("c_flank must be a string")
         c_flank = c_flank.strip().upper()
         score = None
         if scores:
             score = max(scores) if aggregation == "max" else sum(scores) / len(scores)
-        return Prediction(kind=kind, score=score, peptide=self.peptide, n_flank=self.n_flank,
-                          c_flank=c_flank, predictor_name=name)
+        pred_ver, sw_ver, model_name, weights_ver, weights_sha = _precursor_identity_fields(
+            kind,
+            name,
+            used_preds or values.values(),
+        )
+        return Prediction(
+            kind=kind,
+            score=score,
+            peptide=self.peptide,
+            n_flank=self.n_flank,
+            c_flank=c_flank,
+            predictor_name=name,
+            predictor_version=pred_ver,
+            software_version=sw_ver,
+            model_name=model_name,
+            weights_version=weights_ver,
+            weights_sha256=weights_sha,
+        )
 
 
 def aligned_precursor_evidence(peptides, n_flanks, evidence):

@@ -21,7 +21,7 @@ from mhctools.pred import (
     finite_number_or_none, peptide_results_dataframe,
 )
 
-from .class1_processing import aligned_precursor_evidence
+from .class1_processing import _precursor_identity_fields, aligned_precursor_evidence
 
 
 # Pooled means and sample SDs, COLO829 and HCC1395. See the technical report
@@ -328,9 +328,24 @@ class Class1Presentation(MHCflurry):
                     predictor_name="class1_presentation"))
             if tap is None:
                 anchor = row.preds[0]
-                tap = Prediction(kind=Kind.tap_transport, score=None, peptide=anchor.peptide,
-                                 n_flank=anchor.n_flank, c_flank=anchor.c_flank,
-                                 predictor_name="deeptap_cla")
+                pred_ver, sw_ver, model_name, weights_ver, weights_sha = _precursor_identity_fields(
+                    Kind.tap_transport,
+                    "deeptap_cla",
+                    model=self.deeptap_predictor,
+                )
+                tap = Prediction(
+                    kind=Kind.tap_transport,
+                    score=None,
+                    peptide=anchor.peptide,
+                    n_flank=anchor.n_flank,
+                    c_flank=anchor.c_flank,
+                    predictor_name="deeptap_cla",
+                    predictor_version=pred_ver,
+                    software_version=sw_ver,
+                    model_name=model_name,
+                    weights_version=weights_ver,
+                    weights_sha256=weights_sha,
+                )
             preds.append(tap)
             yield PeptideResult(preds=tuple(preds)), evidence
 

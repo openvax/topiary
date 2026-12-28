@@ -532,6 +532,53 @@ def test_class1_processing_uses_adapter_length_limits_and_normalizes_inputs(tmp_
         model.predict_components([PRAME], ["LQCL"], ["L"], cleavage=[])
 
 
+def test_class1_precursor_aggregate_preserves_model_provenance(monkeypatch):
+    from mhctools import DeepTAP, ERAMER, Kind, Prediction
+    from topiary import Class1PrecursorEvidence
+
+    tap_pred = Prediction(
+        kind=Kind.tap_transport,
+        score=0.7,
+        peptide="QCL" + PRAME,
+        predictor_name="deeptap_cla",
+        predictor_version="rev-tap",
+        software_version="rev-tap",
+        model_name="deeptap_cla",
+        weights_version="w1",
+        weights_sha256="abc",
+    )
+    ev = Class1PrecursorEvidence(PRAME, "LQCL", deeptap={3: tap_pred}, eramer={})
+    agg_tap = ev.aggregate(Kind.tap_transport, ["QCL" + PRAME], "max", c_flank="L")
+    assert agg_tap.predictor_version == "rev-tap"
+    assert agg_tap.software_version == "rev-tap"
+    assert agg_tap.model_name == "deeptap_cla"
+    assert agg_tap.weights_version == "w1"
+    assert agg_tap.weights_sha256 == "abc"
+
+    # When precursor predictions are empty (e.g. N-terminal peptide for ERAMER)
+    # or carry bare subclass predictions, fall back to the installed mhctools
+    # adapter class predictor_version (populated in mhctools>=4.52.8).
+    monkeypatch.setattr(ERAMER, "predictor_version", "rev-eramer", raising=False)
+    monkeypatch.setattr(DeepTAP, "predictor_version", "rev-deeptap", raising=False)
+    empty_eramer = ev.aggregate(Kind.erap_trimming, [], "max", c_flank="L")
+    assert empty_eramer.score is None
+    assert empty_eramer.predictor_version == "rev-eramer"
+    assert empty_eramer.software_version == "rev-eramer"
+    assert empty_eramer.model_name == "eramer"
+
+    bare_tap = Prediction(
+        kind=Kind.tap_transport,
+        score=0.5,
+        peptide=PRAME,
+        predictor_name="deeptap_cla",
+    )
+    ev_bare = Class1PrecursorEvidence(PRAME, "", deeptap={0: bare_tap})
+    agg_bare = ev_bare.aggregate(Kind.tap_transport, [PRAME], "max")
+    assert agg_bare.predictor_version == "rev-deeptap"
+    assert agg_bare.software_version == "rev-deeptap"
+    assert agg_bare.model_name == "deeptap_cla"
+
+
 def test_class1_protein_scans_use_native_pepsickle_termini(tmp_path):
     from mhctools import Panel, Pepsickle
     from topiary import Class1Processing, predict_protein_windows

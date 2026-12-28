@@ -194,8 +194,25 @@ def predict_precursor_evidence(model, peptides, n_flanks, c_flanks):
         if not result.preds:
             if model.precursor_sequences(peptide, n):
                 raise ValueError(f"Missing {name} prediction for {peptide} with valid precursor")
+            from .class1_processing import _precursor_identity_fields
+
+            pred_ver, sw_ver, model_name, weights_ver, weights_sha = _precursor_identity_fields(
+                kind,
+                name,
+                model=model,
+            )
             result = PeptideResult(preds=(Prediction(
-                kind=kind, score=None, peptide=peptide, n_flank=n, c_flank=c, predictor_name=name,
+                kind=kind,
+                score=None,
+                peptide=peptide,
+                n_flank=n,
+                c_flank=c,
+                predictor_name=name,
+                predictor_version=pred_ver,
+                software_version=sw_ver,
+                model_name=model_name,
+                weights_version=weights_ver,
+                weights_sha256=weights_sha,
             ),))
         results.append(result)
     return results
