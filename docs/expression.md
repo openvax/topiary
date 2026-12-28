@@ -186,15 +186,16 @@ turnover, whereas HLA class I presentation supply is driven primarily by
 nascent protein production per unit time. Topiary aligns its columns and
 [ranking expressions](ranking.md#protein-synthesis-odds-space-and-multi-rank-scoring)
 around four distinct abundance quantities shared across
-[ORFdata](https://github.com/openvax/orfdata), `tsamerge`, Topiary, and
+[ORFdata](https://github.com/openvax/orfdata),
+[Isovar](https://github.com/openvax/isovar), `tsamerge`, Topiary, and
 [Vaxrank](https://github.com/openvax/vaxrank):
 
-| Canonical columns | Biophysical quantity | Notes and missingness |
+| Canonical columns | Biophysical quantity | Scale and notes |
 |---|---|---|
 | `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | mRNA abundance in linear TPM | `gene_tpm` is gene-level, `transcript_tpm` is single-transcript, `alt_tpm` is mutant allele-specific, and `peptide_tpm = sum_{t: p in ORF(t)} TPM(t)` sums across coding isoforms and paralogs (excluding retained-intron, NMD, and non-coding biotypes). |
-| `translation_rate` (calibrated linear) and `predicted_te` (log2) | Proteins translated per mRNA (turnover-free) | `translation_rate(t) = 2^(alpha * TE(t))` from genuine log2 TE ratios or independently calibrated experimental Ribo-seq `RPF / RNA`. Missing values remain `NaN` in tables and opt into neutrality with `.fillna(1.0)` in expressions. |
-| `relative_translation_weight` (dimensionless) and `te_residual` (natural-log residual) | Relative translation ranking weight from ORFdata RiboNN / SimpleTE (`units="compositional_regression_residual"`) | `relative_translation_weight(t) = exp(te_residual(t))` applied per transcript before aggregation. Kept separate from calibrated `translation_rate` because compositional regression residuals are relative weights, not calibrated protein production rates. |
-| `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis` | Nascent protein synthesis (turnover-free) vs. weighted TPM | `protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * translation_rate(t)` for calibrated/log2 inputs; `relative_protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * exp(te_residual(t))` (weighted TPM, not absolute copies per cell per hour) for ORFdata compositional regression residuals. Both stay `NaN` in DNA-only tables without mRNA TPM. |
+| `translation_efficiency_residual` and `relative_translation_weight` | Relative translation ranking weight from ORFdata RiboNN / SimpleTE (`units="compositional_regression_residual"`) | RiboNN (Zheng et al., *Nature Biotechnology* 2026) and `CenikLab/TE_model` define translation efficiency as a compositional linear regression residual in natural-log centered log-ratio (CLR) coordinates. Topiary computes `relative_translation_weight(t) = exp(translation_efficiency_residual(t))` per transcript before aggregation and keeps it distinct from calibrated `translation_rate`. |
+| `natural_log_translation_efficiency` (`ln`), `log2_translation_efficiency` (`log2`), and `translation_rate` (linear) | Proteins translated per mRNA (turnover-free) | Models trained on natural-log ratios `ln(RPF / mRNA)` (UTR-LM TE heads, Cao-RF, MTtrans Ribo-seq tasks; `units="natural_log_translation_efficiency"`) transform via `exp(alpha * score)`. Classical paired Ribo-seq `log2(RPF / mRNA)` (`units="log2_translation_efficiency"`) transforms via `2^(alpha * score)`. Direct linear Ribo-seq `RPF / mRNA` uses `units="linear_rate"`. Linear Mean Ribosome Load (`units="mean_ribosome_load"`) is rejected from log exponentiation. Missing values stay `NaN` in tables and opt into neutrality with `.fillna(1.0)` in expressions. |
+| `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis` | Nascent protein synthesis (turnover-free) vs. weighted TPM | `protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * translation_rate(t)` for calibrated/log-ratio inputs; `relative_protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * exp(translation_efficiency_residual(t))` (weighted TPM, not absolute copies per cell per hour) for ORFdata compositional regression residuals. Both stay `NaN` in DNA-only tables without mRNA TPM. |
 | `protein_abundance` | Steady-state protein mass or copies per cell (includes turnover) | Direct mass-spectrometry proteomics (`protein_synthesis * protein_half_life`). Missing non-detections remain `NaN` and are distinct from `0.0`. |
 
 Gene-level TPM and single-transcript maximum TPM miss two common sources of
@@ -204,24 +205,33 @@ across multiple expressed isoforms or paralogs (such as `MAGEA1/2/3/4/6`) have
 their peptide supply under-counted by single-transcript `max`.
 
 `compute_protein_synthesis()` and `attach_protein_synthesis()` sum
-transcript-level linear TPM across all encoding coding transcripts and support
-two explicitly separated weighting paths:
+transcript-level linear TPM across all encoding coding transcripts and require
+all translation inputs to be passed as explicit keyword arguments so base-*e*
+models can never flow silently into a base-2 transform:
 
 - **ORFdata RiboNN / SimpleTE (`units="compositional_regression_residual"`)**:
   load reference tables via `load_orfdata_translation_rate()` (backed by
   `orfdata.load_translation_table()` in `orfdata>=0.85.0`) or score spliced
-  transcripts via `predict_orfdata_translation_weights()` (backed by
-  `orfdata.load_simple_te()`), then pass `transcript_relative_weight=` (or raw
-  residuals via `transcript_te_residual=`). Topiary computes
-  `exp(te_residual)` per transcript before summing into
-  `relative_protein_synthesis` (weighted TPM) and keeps `te_residual`,
-  `unavailable_reasons`, and scope metadata explicit. Passing a
-  `compositional_regression_residual` table to `transcript_te=` or
+  transcripts via `predict_orfdata_translation_weights()`, then pass
+  `transcript_relative_translation_weight=` (or raw residuals via
+  `transcript_translation_efficiency_residual=`). Topiary computes
+  `exp(translation_efficiency_residual)` per transcript before summing into
+  `relative_protein_synthesis` (weighted TPM) and keeps
+  `translation_efficiency_residual`, `unavailable_reasons`, and scope metadata
+  explicit. Passing a `compositional_regression_residual` table to
+  `transcript_log2_translation_efficiency=`,
+  `transcript_natural_log_translation_efficiency=`, or
   `transcript_translation_rate=` raises `ValueError`.
-- **Genuine log2 TE (`transcript_te`) or independently calibrated linear rates
-  (`transcript_translation_rate`)**: computes `2^(alpha * TE)` (or uses the
-  supplied calibrated linear rate) and emits `translation_rate`, `predicted_te`,
-  and `protein_synthesis`.
+- **Natural-log translation efficiency (`transcript_natural_log_translation_efficiency`)**:
+  for natural-log `ln(RPF / mRNA)` models (UTR-LM TE heads, Cao-RF, MTtrans
+  Ribo-seq tasks), computes `exp(alpha * score)` per transcript and emits
+  `translation_rate`, `natural_log_translation_efficiency`, and
+  `protein_synthesis`.
+- **Base-2 log translation efficiency (`transcript_log2_translation_efficiency`)
+  or independently calibrated linear rates (`transcript_translation_rate`)**:
+  computes `2^(alpha * score)` (or uses the supplied calibrated linear rate)
+  and emits `translation_rate`, `log2_translation_efficiency`, and
+  `protein_synthesis`.
 
 ```python
 from topiary import (
@@ -243,7 +253,7 @@ enriched = attach_protein_synthesis(
     result,
     peptide_transcripts,        # DataFrame or {peptide: [versioned_transcript_ids]}
     transcript_tpm=salmon_df,   # linear TPM (or None for DNA-only mode)
-    transcript_relative_weight=weights,
+    transcript_relative_translation_weight=weights,
     ensembl_release=115,
 )
 scores = evaluate_scores(
@@ -261,21 +271,23 @@ Key behaviors:
 - Per-transcript weighting before aggregation: computes
   `peptide_tpm = sum_{t: p in ORF(t)} TPM(t)` and either
   `relative_protein_synthesis = sum_{t: p in ORF(t)} TPM(t) * weight_eff(t)`
-  (for `exp(te_residual)`) or
+  (for `exp(translation_efficiency_residual)`) or
   `protein_synthesis = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)` (for
-  calibrated linear rates or genuine log2 `transcript_te`).
+  calibrated linear rates, natural-log `exp(alpha * score)`, or base-2
+  `2^(alpha * score)`).
 - Missing translation weight and DNA-only mode: in RNA mode, a transcript with
-  missing or `NaN` TE, residual, or weight acts neutrally (`1.0`) inside the
-  synthesis sum so expressed candidates are not dropped, while preserving
-  `unavailable_reasons` and explicit `NaN` on the rate/weight summary when no
-  encoding transcript has an estimate. When `transcript_tpm=None` (DNA-only
-  mode), `peptide_tpm` and `protein_synthesis` / `relative_protein_synthesis`
-  remain `NaN`.
+  missing or `NaN` translation efficiency, residual, or weight acts neutrally
+  (`1.0`) inside the synthesis sum so expressed candidates are not dropped,
+  while preserving `unavailable_reasons` and explicit `NaN` on the rate/weight
+  summary when no encoding transcript has an estimate. When
+  `transcript_tpm=None` (DNA-only mode), `peptide_tpm` and
+  `protein_synthesis` / `relative_protein_synthesis` remain `NaN`.
 - Scope and transcript-version checks: with `require_release_match=True`
   (default), mismatched `species`, `assembly`, `ensembl_release`, or stated
   transcript versions (for example `ENST00000290219.10` vs
-  `ENST00000290219.11`, checked before version stripping), unknown score
-  `units`, or zero transcript-ID overlap raise `ValueError`.
+  `ENST00000290219.11`, checked before version stripping), unsupported score
+  `units` (including `mean_ribosome_load`), or zero transcript-ID overlap
+  raise `ValueError`.
 - Zero GPU runtime dependencies: Topiary does not depend on PyTorch, RiboNN,
   or ViennaRNA. Precomputed Ensembl transcript tables from
   [ORFdata](https://github.com/openvax/orfdata) (`openvax/orfdata#282`) can be

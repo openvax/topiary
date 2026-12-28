@@ -1,27 +1,43 @@
 """Standardized 4-quantity peptide abundance & nascent protein synthesis helpers (#862, #936, #946).
 
 Implements lightweight, zero-GPU helpers aligned with the cross-repo OpenVax /
-PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``tsamerge``,
-``topiary``, ``vaxrank``, ``oncoref``, ``tsarun``):
+PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``isovar``,
+``tsamerge``, ``topiary``, ``vaxrank``, ``oncoref``, ``tsarun``):
 
-1. ``tpm`` / ``peptide_tpm`` / ``alt_tpm`` — mRNA abundance in linear TPM
+1. ``tpm`` / ``peptide_tpm`` / ``alt_tpm`` -- mRNA abundance in linear TPM
    (``peptide_tpm = sum_{t: p in ORF(t)} TPM(t)`` over encoding coding
    transcripts, excluding retained-intron, NMD, and non-coding biotypes, with
    Ensembl release and transcript-version checks).
-2. ``translation_rate`` (calibrated linear proteins translated per mRNA,
-   turnover-free, from paired Ribo-seq ``RPF / RNA`` or genuine log2
-   ``predicted_te`` via ``2^(alpha * TE)``) **distinct from**
-   ``relative_translation_weight`` (dimensionless ``exp(te_residual)`` from
-   ``orfdata`` RiboNN / SimpleTE predictions reported in
-   ``units="compositional_regression_residual"``). Missing estimates (such as
-   unannotated 5' UTRs) stay ``NaN`` in tables and opt into neutrality with
-   ``Column(...).fillna(1.0)`` in expressions.
+2. Per-mRNA translation efficiency and linear multiplier (turnover-free), with
+   explicit base-$e$ vs. base-2 scale separation verified against upstream
+   papers and source code:
+
+   - ``translation_efficiency_residual`` (``units="compositional_regression_residual"``,
+     from ``orfdata`` RiboNN and SimpleTE; natural-log CLR residual in
+     ``CenikLab/TE_model`` / ``propr``) transforms via ``exp(score)`` into
+     dimensionless ``relative_translation_weight``.
+   - ``natural_log_translation_efficiency`` (``units="natural_log_translation_efficiency"``,
+     natural-log ratio ``ln(RPF / mRNA)`` from UTR-LM TE heads, Cao-RF, and
+     MTtrans Ribo-seq tasks) transforms via ``exp(alpha * score)`` into
+     ``translation_rate``.
+   - ``log2_translation_efficiency`` (``units="log2_translation_efficiency"``,
+     classical base-2 ratio ``log2(RPF / mRNA)`` from paired Ribo-seq / Xtail /
+     DeltaTE / RiboDiff) transforms via ``2^(alpha * score)`` into
+     ``translation_rate``.
+   - ``translation_rate`` (``units="linear_rate"``, independently calibrated
+     linear proteins translated per mRNA from paired Ribo-seq ``RPF / mRNA``
+     or pulse-SILAC).
+   - Linear Mean Ribosome Load (``units="mean_ribosome_load"``, e.g., Optimus
+     5-Prime, FramePool, UTR-LM MRL head) is rejected from log exponentiation.
+
+   Missing estimates (such as unannotated 5' UTRs) stay ``NaN`` in tables and
+   opt into neutrality with ``Column(...).fillna(1.0)`` in expressions.
 3. ``protein_synthesis`` / ``alt_protein_synthesis`` (calibrated linear rates)
    and ``relative_protein_synthesis`` (weighted TPM
-   ``sum_{t: p in ORF(t)} TPM(t) * exp(te_residual(t))`` for ranking, never
-   labeled as absolute protein copies per cell per hour). Both remain ``NaN``
-   in DNA-only mode (``transcript_tpm is None``).
-4. ``protein_abundance`` — reserved strictly for steady-state MS proteomics
+   ``sum_{t: p in ORF(t)} TPM(t) * exp(translation_efficiency_residual(t))``
+   for ranking, never labeled as absolute protein copies per cell per hour).
+   Both remain ``NaN`` in DNA-only mode (``transcript_tpm is None``).
+4. ``protein_abundance`` -- reserved strictly for steady-state MS proteomics
    mass / copies per cell (``protein_synthesis * protein_half_life``,
    including turnover), where missing ``NaN`` is never conflated with ``0.0``.
 """
@@ -43,20 +59,23 @@ from .ranking.ops import DEFAULT_INV_RANK_FLOOR, DEFAULT_ODDS_MAX_P
 
 PEPTIDE_TPM_COLUMN = "peptide_tpm"
 TRANSLATION_RATE_COLUMN = "translation_rate"
-PREDICTED_TE_COLUMN = "predicted_te"
+LOG2_TRANSLATION_EFFICIENCY_COLUMN = "log2_translation_efficiency"
+NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN = "natural_log_translation_efficiency"
 PROTEIN_SYNTHESIS_COLUMN = "protein_synthesis"
 ALT_PROTEIN_SYNTHESIS_COLUMN = "alt_protein_synthesis"
 PROTEIN_ABUNDANCE_COLUMN = "protein_abundance"
-TE_RESIDUAL_COLUMN = "te_residual"
+TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN = "translation_efficiency_residual"
 RELATIVE_TRANSLATION_WEIGHT_COLUMN = "relative_translation_weight"
 RELATIVE_PROTEIN_SYNTHESIS_COLUMN = "relative_protein_synthesis"
 
 COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS = "compositional_regression_residual"
-LOG2_TE_UNITS = "log2_te"
+NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS = "natural_log_translation_efficiency"
+LOG2_TRANSLATION_EFFICIENCY_UNITS = "log2_translation_efficiency"
 LINEAR_RATE_UNITS = "linear_rate"
 SUPPORTED_ORFDATA_TRANSLATION_UNITS: frozenset[str] = frozenset({
     COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
-    LOG2_TE_UNITS,
+    NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
+    LOG2_TRANSLATION_EFFICIENCY_UNITS,
     LINEAR_RATE_UNITS,
 })
 
@@ -68,8 +87,9 @@ ABUNDANCE_VOCABULARY_COLUMNS: tuple[str, ...] = (
     PEPTIDE_TPM_COLUMN,
     "alt_tpm",
     TRANSLATION_RATE_COLUMN,
-    PREDICTED_TE_COLUMN,
-    TE_RESIDUAL_COLUMN,
+    LOG2_TRANSLATION_EFFICIENCY_COLUMN,
+    NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN,
+    TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
     RELATIVE_TRANSLATION_WEIGHT_COLUMN,
     PROTEIN_SYNTHESIS_COLUMN,
     ALT_PROTEIN_SYNTHESIS_COLUMN,
@@ -77,7 +97,7 @@ ABUNDANCE_VOCABULARY_COLUMNS: tuple[str, ...] = (
     PROTEIN_ABUNDANCE_COLUMN,
 )
 
-DEFAULT_TE_ALPHA = 1.0
+DEFAULT_TRANSLATION_EFFICIENCY_ALPHA = 1.0
 DEFAULT_HLA_C_WEIGHT = 0.35
 
 #: Transcript biotypes excluded when ``exclude_noncoding=True``.
@@ -122,7 +142,9 @@ _TRANSCRIPT_ID_CANDIDATES = (
     "tx_id",
 )
 _TPM_COLUMN_CANDIDATES = ("tpm", "TPM", "fl_tpm", "FL_TPM", "transcript_tpm", "value")
-_TE_COLUMN_CANDIDATES = (
+_LOG2_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES = (
+    "log2_translation_efficiency",
+    "log2_te",
     "predicted_te",
     "translation_efficiency",
     "mean_predicted_te",
@@ -131,7 +153,16 @@ _TE_COLUMN_CANDIDATES = (
     "te",
     "TE",
 )
-_TE_RESIDUAL_COLUMN_CANDIDATES = (
+_NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES = (
+    "natural_log_translation_efficiency",
+    "ln_translation_efficiency",
+    "te_log",
+    "log_te",
+    "translation_efficiency",
+)
+_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN_CANDIDATES = (
+    "translation_efficiency_residual",
+    "mean_translation_efficiency_residual",
     "te_residual",
     "mean_predicted_te",
     "mean_te",
@@ -141,7 +172,7 @@ _TRANSLATION_RATE_COLUMN_CANDIDATES = (
     "ribo_seq_rate",
     "rpf_per_rna",
 )
-_RELATIVE_WEIGHT_COLUMN_CANDIDATES = (
+_RELATIVE_TRANSLATION_WEIGHT_COLUMN_CANDIDATES = (
     "relative_translation_weight",
 )
 _BIOTYPE_COLUMN_CANDIDATES = ("transcript_biotype", "biotype", "tx_biotype")
@@ -654,14 +685,45 @@ def _normalize_peptide_transcript_rows(
     return peptide_order, by_peptide, versions, release, species, assembly
 
 
+def _reject_mrl_units(units: str, *, context: str) -> None:
+    if units == "mean_ribosome_load":
+        raise ValueError(
+            f"Unsupported translation score units 'mean_ribosome_load' for {context}: "
+            "Mean Ribosome Load (average ribosomes per mRNA from polysome profiling, "
+            "e.g., Optimus 5-Prime, FramePool, or UTR-LM MRL heads) is already on a "
+            "linear ribosome-count scale and must not be exponentiated as a log "
+            "translation efficiency."
+        )
+
+
+def _validate_input_units(
+    obj: Any,
+    *,
+    label: str,
+    expected_units: str,
+    guidance: Mapping[str, str],
+) -> None:
+    stated = _extract_translation_units(obj, label=label)
+    if stated is None or stated == expected_units:
+        return
+    _reject_mrl_units(stated, context=label)
+    hint = guidance.get(stated)
+    if hint is not None:
+        raise ValueError(hint)
+    raise ValueError(
+        f"Unsupported units {stated!r} for {label}; expected {expected_units!r}."
+    )
+
+
 def compute_protein_synthesis(
     peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
     transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
-    transcript_te: Mapping[str, Any] | pd.DataFrame | None = None,
     *,
+    transcript_log2_translation_efficiency: Mapping[str, Any] | pd.DataFrame | None = None,
+    transcript_natural_log_translation_efficiency: Mapping[str, Any] | pd.DataFrame | None = None,
     transcript_translation_rate: Mapping[str, Any] | pd.DataFrame | None = None,
-    transcript_te_residual: Mapping[str, Any] | pd.DataFrame | Any | None = None,
-    transcript_relative_weight: Mapping[str, Any] | pd.DataFrame | None = None,
+    transcript_translation_efficiency_residual: Mapping[str, Any] | pd.DataFrame | Any | None = None,
+    transcript_relative_translation_weight: Mapping[str, Any] | pd.DataFrame | None = None,
     alpha: float | None = None,
     ensembl_release: int | None = None,
     species: str | None = None,
@@ -671,52 +733,76 @@ def compute_protein_synthesis(
     peptide_column: str = "peptide",
     transcript_id_column: str | None = None,
     tpm_column: str | None = None,
-    te_column: str | None = None,
+    log2_translation_efficiency_column: str | None = None,
+    natural_log_translation_efficiency_column: str | None = None,
     translation_rate_column: str | None = None,
-    te_residual_column: str | None = None,
-    relative_weight_column: str | None = None,
+    translation_efficiency_residual_column: str | None = None,
+    relative_translation_weight_column: str | None = None,
     biotype_column: str | None = None,
 ) -> pd.DataFrame:
     """Compute per-peptide mRNA TPM and translation-weighted synthesis across coding transcripts.
 
-    Supports two explicitly separated scales so dimensionless ranking weights
-    cannot be confused with calibrated absolute protein production rates:
+    Supports four explicitly separated biophysical scales so base-e natural-log
+    models, base-2 log ratios, linear rates, and dimensionless ranking weights
+    are never conflated:
 
-    1. **Calibrated / log2 TE mode** (``transcript_te`` or
-       ``transcript_translation_rate``)::
+    1. **Relative ranking weight mode** (``transcript_translation_efficiency_residual``
+       or ``transcript_relative_translation_weight``, for ``orfdata`` RiboNN and
+       SimpleTE predictions in ``units="compositional_regression_residual"``,
+       which live in natural-log CLR coordinates)::
 
-           peptide_tpm(p)       = sum_{t: p in ORF(t)} TPM(t)
-           translation_rate(t)  = 2^(alpha * TE(t))  (or supplied calibrated linear rate)
-           protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)
-
-       Emits ``peptide_tpm``, ``translation_rate``, ``predicted_te``, and
-       ``protein_synthesis``.
-    2. **Relative ranking weight mode** (``transcript_te_residual`` or
-       ``transcript_relative_weight``, for ``orfdata`` RiboNN / SimpleTE
-       predictions with ``units="compositional_regression_residual"``)::
-
-           relative_translation_weight(t) = exp(te_residual(t))
+           relative_translation_weight(t) = exp(translation_efficiency_residual(t))
            relative_protein_synthesis(p)  = sum_{t: p in ORF(t)} TPM(t) * weight_eff(t)
 
-       Applies ``exp(s)`` per transcript **before** aggregation and emits
-       ``peptide_tpm``, ``relative_translation_weight``, ``te_residual``, and
-       ``relative_protein_synthesis`` (weighted TPM, not absolute copies per
-       cell per hour).
+       Applies ``exp(score)`` per transcript **before** aggregation and emits
+       ``peptide_tpm``, ``relative_translation_weight``,
+       ``translation_efficiency_residual``, and ``relative_protein_synthesis``
+       (weighted TPM, never labeled as absolute copies per cell per hour).
+    2. **Natural-log translation efficiency mode**
+       (``transcript_natural_log_translation_efficiency``, for models trained on
+       natural-log ``ln(RPF / mRNA)`` such as UTR-LM TE heads, Cao-RF, and
+       MTtrans Ribo-seq tasks)::
+
+           translation_rate(t)  = exp(alpha * natural_log_translation_efficiency(t))
+           protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)
+
+       Emits ``peptide_tpm``, ``translation_rate``,
+       ``natural_log_translation_efficiency``, and ``protein_synthesis``.
+    3. **Base-2 log translation efficiency mode**
+       (``transcript_log2_translation_efficiency``, for classical paired
+       Ribo-seq ``log2(RPF / mRNA)`` from Ingolia / Xtail / DeltaTE / RiboDiff)::
+
+           translation_rate(t)  = 2^(alpha * log2_translation_efficiency(t))
+           protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)
+
+       Emits ``peptide_tpm``, ``translation_rate``,
+       ``log2_translation_efficiency``, and ``protein_synthesis``.
+    4. **Calibrated linear translation rate mode**
+       (``transcript_translation_rate``, direct ``RPF / mRNA`` or calibrated
+       proteins translated per mRNA)::
+
+           protein_synthesis(p) = sum_{t: p in ORF(t)} TPM(t) * rate_eff(t)
+
+       Emits ``peptide_tpm``, ``translation_rate``,
+       ``log2_translation_efficiency`` (``NaN``), and ``protein_synthesis``.
+
+    All translation inputs are keyword-only so natural-log predictions can
+    never be passed positionally into a base-2 slot.
 
     Missingness and scope rules:
 
     - **RNA mode** (``transcript_tpm is not None``): a transcript lacking a
       finite rate/weight (such as an unannotated 5' UTR) contributes neutral
       ``1.0`` inside the synthesis sum so expressed candidates are not dropped,
-      while ``translation_rate`` / ``relative_translation_weight`` and
-      ``predicted_te`` / ``te_residual`` remain explicitly ``NaN`` when no
-      encoding transcript has an estimate.
+      while ``translation_rate`` / ``relative_translation_weight`` and the log
+      efficiency / residual summary remain explicitly ``NaN`` when no encoding
+      transcript has an estimate.
     - **DNA-only mode** (``transcript_tpm is None``): ``peptide_tpm`` and
       ``protein_synthesis`` / ``relative_protein_synthesis`` stay ``NaN``.
     - **Scope validation** (``require_release_match=True``): checks matching
       ``species``, ``assembly``, ``ensembl_release``, and transcript versions
       before stripping Ensembl versions, and rejects unknown or mismatched
-      score ``units``.
+      score ``units`` (including ``units="mean_ribosome_load"``).
 
     Parameters
     ----------
@@ -726,26 +812,31 @@ def compute_protein_synthesis(
         ``transcript_biotype`` or boolean ``is_coding``).
     transcript_tpm : mapping or pandas.DataFrame, optional
         Transcript-level linear TPM. ``None`` selects DNA-only mode.
-    transcript_te : mapping or pandas.DataFrame, optional
-        Transcript-level genuine log2 translation efficiency ``log2(RPF / mRNA)``.
-        Mutually exclusive with *transcript_translation_rate*,
-        *transcript_te_residual*, and *transcript_relative_weight*.
+    transcript_log2_translation_efficiency : mapping or pandas.DataFrame, optional
+        Transcript-level base-2 log translation efficiency ``log2(RPF / mRNA)``
+        (transforms via ``2^(alpha * score)``). Mutually exclusive with all
+        other translation inputs.
+    transcript_natural_log_translation_efficiency : mapping or pandas.DataFrame, optional
+        Transcript-level natural-log translation efficiency ``ln(RPF / mRNA)``
+        such as UTR-LM TE heads, Cao-RF, or MTtrans Ribo-seq tasks (transforms
+        via ``exp(alpha * score)``).
     transcript_translation_rate : mapping or pandas.DataFrame, optional
         Transcript-level independently calibrated linear rate (non-negative
         proteins translated per mRNA).
-    transcript_te_residual : mapping, pandas.DataFrame, or orfdata TranslationTable, optional
+    transcript_translation_efficiency_residual : mapping, pandas.DataFrame, or orfdata TranslationTable, optional
         Transcript-level natural-log compositional regression residuals
         (``units="compositional_regression_residual"`` from ``orfdata`` RiboNN
         or SimpleTE), converted per transcript via ``exp(score)`` before
         aggregation into ``relative_protein_synthesis``.
-    transcript_relative_weight : mapping or pandas.DataFrame, optional
+    transcript_relative_translation_weight : mapping or pandas.DataFrame, optional
         Transcript-level pre-exponentiated dimensionless relative weights
         (for example the DataFrame returned by
         :func:`load_orfdata_translation_rate` or
         :func:`predict_orfdata_translation_weights`).
     alpha : float, optional
-        Exponent scaling factor in ``2^(alpha * TE)`` (valid only with
-        *transcript_te*).
+        Exponent scaling factor valid only with
+        *transcript_log2_translation_efficiency* (``2^(alpha * score)``) or
+        *transcript_natural_log_translation_efficiency* (``exp(alpha * score)``).
     ensembl_release : int, optional
         Expected Ensembl release verified across all transcript inputs.
     species : str, optional
@@ -763,7 +854,7 @@ def compute_protein_synthesis(
         Peptide column name in *peptide_transcripts*.
     transcript_id_column : str, optional
         Explicit transcript ID column override.
-    tpm_column, te_column, translation_rate_column, te_residual_column, relative_weight_column, biotype_column : str, optional
+    tpm_column, log2_translation_efficiency_column, natural_log_translation_efficiency_column, translation_rate_column, translation_efficiency_residual_column, relative_translation_weight_column, biotype_column : str, optional
         Explicit column name overrides for the corresponding tables.
 
     Returns
@@ -775,10 +866,20 @@ def compute_protein_synthesis(
     provided_modes = [
         name
         for name, val in (
-            ("transcript_te", transcript_te),
+            ("transcript_log2_translation_efficiency", transcript_log2_translation_efficiency),
+            (
+                "transcript_natural_log_translation_efficiency",
+                transcript_natural_log_translation_efficiency,
+            ),
             ("transcript_translation_rate", transcript_translation_rate),
-            ("transcript_te_residual", transcript_te_residual),
-            ("transcript_relative_weight", transcript_relative_weight),
+            (
+                "transcript_translation_efficiency_residual",
+                transcript_translation_efficiency_residual,
+            ),
+            (
+                "transcript_relative_translation_weight",
+                transcript_relative_translation_weight,
+            ),
         )
         if val is not None
     ]
@@ -786,71 +887,119 @@ def compute_protein_synthesis(
         raise ValueError(
             f"Pass at most one translation input (got {', '.join(provided_modes)}; not both)."
         )
-    if alpha is not None and transcript_te is None:
+    has_log_ratio_input = (
+        transcript_log2_translation_efficiency is not None
+        or transcript_natural_log_translation_efficiency is not None
+    )
+    if alpha is not None and not has_log_ratio_input:
         if transcript_translation_rate is not None:
             raise ValueError(
-                "alpha applies only to log2 transcript_te (2^(alpha * TE)), not already-linear "
+                "alpha applies only to log translation efficiency inputs "
+                "(transcript_log2_translation_efficiency or "
+                "transcript_natural_log_translation_efficiency), not already-linear "
                 "transcript_translation_rate."
             )
-        if transcript_te_residual is not None or transcript_relative_weight is not None:
+        if (
+            transcript_translation_efficiency_residual is not None
+            or transcript_relative_translation_weight is not None
+        ):
             raise ValueError(
-                "alpha applies only to log2 transcript_te (2^(alpha * TE)), not "
-                "compositional_regression_residual scores or relative weights (which use exp(score))."
+                "alpha applies only to log translation efficiency inputs "
+                "(transcript_log2_translation_efficiency or "
+                "transcript_natural_log_translation_efficiency), not "
+                "compositional_regression_residual scores or relative weights "
+                "(which use exp(score))."
             )
-    alpha_val = DEFAULT_TE_ALPHA if alpha is None else _validate_finite_number("alpha", alpha)
+    alpha_val = (
+        DEFAULT_TRANSLATION_EFFICIENCY_ALPHA
+        if alpha is None
+        else _validate_finite_number("alpha", alpha)
+    )
     if ensembl_release is not None:
         ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="expected")
     expected_species = normalize_species_name(species) if species is not None else None
     expected_assembly = assembly.strip() if isinstance(assembly, str) and assembly.strip() else None
 
-    # Validate explicit score units before reading columns so residuals cannot
-    # silently flow through log2 (2**s) or calibrated linear rate paths.
-    if transcript_te is not None:
-        te_units = _extract_translation_units(transcript_te, label="transcript_te")
-        if te_units == COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
-            raise ValueError(
-                "transcript_te expects log2 TE ratios (2^(alpha * TE)), not "
-                "units='compositional_regression_residual'. Pass transcript_te_residual=... "
-                "or transcript_relative_weight=... to transform via exp(score) into "
-                "relative_protein_synthesis."
-            )
-        if te_units is not None and te_units != LOG2_TE_UNITS:
-            raise ValueError(
-                f"Unsupported units {te_units!r} for transcript_te; expected {LOG2_TE_UNITS!r}."
-            )
+    # Validate explicit score units before reading columns so natural-log residuals,
+    # natural-log ratios, base-2 ratios, linear rates, and MRL cannot cross paths.
+    if transcript_log2_translation_efficiency is not None:
+        _validate_input_units(
+            transcript_log2_translation_efficiency,
+            label="transcript_log2_translation_efficiency",
+            expected_units=LOG2_TRANSLATION_EFFICIENCY_UNITS,
+            guidance={
+                COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS: (
+                    "transcript_log2_translation_efficiency expects base-2 log ratios "
+                    "(2^(alpha * score)), not units='compositional_regression_residual'. "
+                    "Pass transcript_translation_efficiency_residual=... or "
+                    "transcript_relative_translation_weight=... to transform via exp(score) "
+                    "into relative_protein_synthesis."
+                ),
+                NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS: (
+                    "transcript_log2_translation_efficiency expects base-2 log ratios "
+                    "(2^(alpha * score)), not units='natural_log_translation_efficiency'. "
+                    "Pass transcript_natural_log_translation_efficiency=... to transform "
+                    "via exp(alpha * score)."
+                ),
+            },
+        )
+    if transcript_natural_log_translation_efficiency is not None:
+        _validate_input_units(
+            transcript_natural_log_translation_efficiency,
+            label="transcript_natural_log_translation_efficiency",
+            expected_units=NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
+            guidance={
+                COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS: (
+                    "transcript_natural_log_translation_efficiency expects natural-log "
+                    "ratios ln(RPF / mRNA), not units='compositional_regression_residual'. "
+                    "Pass transcript_translation_efficiency_residual=... or "
+                    "transcript_relative_translation_weight=... for relative_protein_synthesis."
+                ),
+                LOG2_TRANSLATION_EFFICIENCY_UNITS: (
+                    "transcript_natural_log_translation_efficiency expects natural-log "
+                    "ratios (exp(alpha * score)), not units='log2_translation_efficiency'. "
+                    "Pass transcript_log2_translation_efficiency=... instead."
+                ),
+            },
+        )
     if transcript_translation_rate is not None:
-        rate_units = _extract_translation_units(
-            transcript_translation_rate, label="transcript_translation_rate"
+        _validate_input_units(
+            transcript_translation_rate,
+            label="transcript_translation_rate",
+            expected_units=LINEAR_RATE_UNITS,
+            guidance={
+                COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS: (
+                    "transcript_translation_rate expects independently calibrated linear rates "
+                    "(proteins per mRNA), not units='compositional_regression_residual' relative "
+                    "weights. Pass transcript_relative_translation_weight=... or "
+                    "transcript_translation_efficiency_residual=... instead."
+                ),
+                NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS: (
+                    "transcript_translation_rate expects linear rates, not "
+                    "units='natural_log_translation_efficiency'. Pass "
+                    "transcript_natural_log_translation_efficiency=... instead."
+                ),
+                LOG2_TRANSLATION_EFFICIENCY_UNITS: (
+                    "transcript_translation_rate expects linear rates, not "
+                    "units='log2_translation_efficiency'. Pass "
+                    "transcript_log2_translation_efficiency=... instead."
+                ),
+            },
         )
-        if rate_units == COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
-            raise ValueError(
-                "transcript_translation_rate expects independently calibrated linear rates "
-                "(proteins per mRNA), not units='compositional_regression_residual' relative "
-                "weights. Pass transcript_relative_weight=... or transcript_te_residual=... instead."
-            )
-        if rate_units is not None and rate_units != LINEAR_RATE_UNITS:
-            raise ValueError(
-                f"Unsupported units {rate_units!r} for transcript_translation_rate; "
-                f"expected {LINEAR_RATE_UNITS!r}."
-            )
-    if transcript_te_residual is not None:
-        res_units = _extract_translation_units(
-            transcript_te_residual, label="transcript_te_residual"
+    if transcript_translation_efficiency_residual is not None:
+        _validate_input_units(
+            transcript_translation_efficiency_residual,
+            label="transcript_translation_efficiency_residual",
+            expected_units=COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
+            guidance={},
         )
-        if res_units is not None and res_units != COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
-            raise ValueError(
-                f"Unsupported units {res_units!r} for transcript_te_residual; "
-                f"expected {COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS!r}."
-            )
-    if transcript_relative_weight is not None:
-        wt_units = _extract_translation_units(
-            transcript_relative_weight, label="transcript_relative_weight"
+    if transcript_relative_translation_weight is not None:
+        _validate_input_units(
+            transcript_relative_translation_weight,
+            label="transcript_relative_translation_weight",
+            expected_units=COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
+            guidance={},
         )
-        if wt_units is not None and wt_units != COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
-            raise ValueError(
-                f"Unsupported units {wt_units!r} for transcript_relative_weight; "
-                f"expected {COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS!r}."
-            )
 
     (
         peptide_order,
@@ -899,34 +1048,56 @@ def compute_protein_synthesis(
         assembly_items.append(("transcript_tpm", tpm_assembly))
 
     relative_mode = (
-        transcript_te_residual is not None or transcript_relative_weight is not None
+        transcript_translation_efficiency_residual is not None
+        or transcript_relative_translation_weight is not None
     )
-    te_map: dict[str, float | None] | None = None
+    natural_log_mode = transcript_natural_log_translation_efficiency is not None
+    log2_map: dict[str, float | None] | None = None
+    ln_map: dict[str, float | None] | None = None
     residual_map: dict[str, float | None] | None = None
     rate_map: dict[str, float | None] | None = None
     reason_map: dict[str, str] = {}
     has_reason_column = False
     score_source_attrs: dict[Any, Any] = {}
 
-    if transcript_te is not None:
-        te_map, te_versions, reason_map, te_release, te_species, te_assembly = (
+    if transcript_log2_translation_efficiency is not None:
+        log2_map, log2_versions, reason_map, log2_release, log2_species, log2_assembly = (
             _coerce_transcript_scalar_map(
-                transcript_te,
-                label="transcript_te",
-                value_candidates=_TE_COLUMN_CANDIDATES,
+                transcript_log2_translation_efficiency,
+                label="transcript_log2_translation_efficiency",
+                value_candidates=_LOG2_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES,
                 explicit_id_col=transcript_id_column,
-                explicit_val_col=te_column,
+                explicit_val_col=log2_translation_efficiency_column,
                 nonnegative=False,
             )
         )
         rate_map = {
             tid: (None if val is None else 2.0 ** (alpha_val * val))
-            for tid, val in te_map.items()
+            for tid, val in log2_map.items()
         }
-        version_maps.append(("transcript_te", te_versions))
-        release_items.append(("transcript_te", te_release))
-        species_items.append(("transcript_te", te_species))
-        assembly_items.append(("transcript_te", te_assembly))
+        version_maps.append(("transcript_log2_translation_efficiency", log2_versions))
+        release_items.append(("transcript_log2_translation_efficiency", log2_release))
+        species_items.append(("transcript_log2_translation_efficiency", log2_species))
+        assembly_items.append(("transcript_log2_translation_efficiency", log2_assembly))
+    elif transcript_natural_log_translation_efficiency is not None:
+        ln_map, ln_versions, reason_map, ln_release, ln_species, ln_assembly = (
+            _coerce_transcript_scalar_map(
+                transcript_natural_log_translation_efficiency,
+                label="transcript_natural_log_translation_efficiency",
+                value_candidates=_NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES,
+                explicit_id_col=transcript_id_column,
+                explicit_val_col=natural_log_translation_efficiency_column,
+                nonnegative=False,
+            )
+        )
+        rate_map = {
+            tid: (None if val is None else math.exp(alpha_val * val))
+            for tid, val in ln_map.items()
+        }
+        version_maps.append(("transcript_natural_log_translation_efficiency", ln_versions))
+        release_items.append(("transcript_natural_log_translation_efficiency", ln_release))
+        species_items.append(("transcript_natural_log_translation_efficiency", ln_species))
+        assembly_items.append(("transcript_natural_log_translation_efficiency", ln_assembly))
     elif transcript_translation_rate is not None:
         rate_map, rate_versions, reason_map, rate_release, rate_species, rate_assembly = (
             _coerce_transcript_scalar_map(
@@ -942,12 +1113,12 @@ def compute_protein_synthesis(
         release_items.append(("transcript_translation_rate", rate_release))
         species_items.append(("transcript_translation_rate", rate_species))
         assembly_items.append(("transcript_translation_rate", rate_assembly))
-    elif transcript_te_residual is not None:
+    elif transcript_translation_efficiency_residual is not None:
         src_frame = (
-            transcript_te_residual.frame
-            if hasattr(transcript_te_residual, "frame")
-            and isinstance(transcript_te_residual.frame, pd.DataFrame)
-            else transcript_te_residual
+            transcript_translation_efficiency_residual.frame
+            if hasattr(transcript_translation_efficiency_residual, "frame")
+            and isinstance(transcript_translation_efficiency_residual.frame, pd.DataFrame)
+            else transcript_translation_efficiency_residual
         )
         has_reason_column = (
             isinstance(src_frame, pd.DataFrame) and "unavailable_reason" in src_frame.columns
@@ -956,11 +1127,11 @@ def compute_protein_synthesis(
             score_source_attrs = dict(src_frame.attrs)
         residual_map, res_versions, reason_map, res_release, res_species, res_assembly = (
             _coerce_transcript_scalar_map(
-                transcript_te_residual,
-                label="transcript_te_residual",
-                value_candidates=_TE_RESIDUAL_COLUMN_CANDIDATES,
+                transcript_translation_efficiency_residual,
+                label="transcript_translation_efficiency_residual",
+                value_candidates=_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN_CANDIDATES,
                 explicit_id_col=transcript_id_column,
-                explicit_val_col=te_residual_column,
+                explicit_val_col=translation_efficiency_residual_column,
                 nonnegative=False,
             )
         )
@@ -968,46 +1139,46 @@ def compute_protein_synthesis(
             tid: (None if val is None else math.exp(val))
             for tid, val in residual_map.items()
         }
-        version_maps.append(("transcript_te_residual", res_versions))
-        release_items.append(("transcript_te_residual", res_release))
-        species_items.append(("transcript_te_residual", res_species))
-        assembly_items.append(("transcript_te_residual", res_assembly))
-    elif transcript_relative_weight is not None:
-        if isinstance(transcript_relative_weight, pd.DataFrame):
-            has_reason_column = "unavailable_reason" in transcript_relative_weight.columns
-            score_source_attrs = dict(transcript_relative_weight.attrs)
+        version_maps.append(("transcript_translation_efficiency_residual", res_versions))
+        release_items.append(("transcript_translation_efficiency_residual", res_release))
+        species_items.append(("transcript_translation_efficiency_residual", res_species))
+        assembly_items.append(("transcript_translation_efficiency_residual", res_assembly))
+    elif transcript_relative_translation_weight is not None:
+        if isinstance(transcript_relative_translation_weight, pd.DataFrame):
+            has_reason_column = "unavailable_reason" in transcript_relative_translation_weight.columns
+            score_source_attrs = dict(transcript_relative_translation_weight.attrs)
         rate_map, wt_versions, reason_map, wt_release, wt_species, wt_assembly = (
             _coerce_transcript_scalar_map(
-                transcript_relative_weight,
-                label="transcript_relative_weight",
-                value_candidates=_RELATIVE_WEIGHT_COLUMN_CANDIDATES,
+                transcript_relative_translation_weight,
+                label="transcript_relative_translation_weight",
+                value_candidates=_RELATIVE_TRANSLATION_WEIGHT_COLUMN_CANDIDATES,
                 explicit_id_col=transcript_id_column,
-                explicit_val_col=relative_weight_column,
+                explicit_val_col=relative_translation_weight_column,
                 nonnegative=True,
             )
         )
         if (
-            isinstance(transcript_relative_weight, pd.DataFrame)
+            isinstance(transcript_relative_translation_weight, pd.DataFrame)
             and _find_column_optional(
-                transcript_relative_weight,
-                te_residual_column,
-                (TE_RESIDUAL_COLUMN,),
-                label="transcript_relative_weight te_residual",
+                transcript_relative_translation_weight,
+                translation_efficiency_residual_column,
+                (TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,),
+                label="transcript_relative_translation_weight translation_efficiency_residual",
             )
             is not None
         ):
             residual_map, _, _, _, _, _ = _coerce_transcript_scalar_map(
-                transcript_relative_weight,
-                label="transcript_relative_weight",
-                value_candidates=(TE_RESIDUAL_COLUMN,),
+                transcript_relative_translation_weight,
+                label="transcript_relative_translation_weight",
+                value_candidates=(TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,),
                 explicit_id_col=transcript_id_column,
-                explicit_val_col=te_residual_column,
+                explicit_val_col=translation_efficiency_residual_column,
                 nonnegative=False,
             )
-        version_maps.append(("transcript_relative_weight", wt_versions))
-        release_items.append(("transcript_relative_weight", wt_release))
-        species_items.append(("transcript_relative_weight", wt_species))
-        assembly_items.append(("transcript_relative_weight", wt_assembly))
+        version_maps.append(("transcript_relative_translation_weight", wt_versions))
+        release_items.append(("transcript_relative_translation_weight", wt_release))
+        species_items.append(("transcript_relative_translation_weight", wt_species))
+        assembly_items.append(("transcript_relative_translation_weight", wt_assembly))
 
     stated_releases = {k: v for k, v in release_items if v is not None}
     stated_species = {k: v for k, v in species_items if v is not None}
@@ -1039,10 +1210,17 @@ def compute_protein_synthesis(
     if require_release_match and all_coding_tids:
         for map_label, mapping in (
             ("transcript_tpm", tpm_map),
-            ("transcript_te", te_map),
+            ("transcript_log2_translation_efficiency", log2_map),
+            ("transcript_natural_log_translation_efficiency", ln_map),
             ("transcript_translation_rate", rate_map if transcript_translation_rate is not None else None),
-            ("transcript_te_residual", residual_map if transcript_te_residual is not None else None),
-            ("transcript_relative_weight", rate_map if transcript_relative_weight is not None else None),
+            (
+                "transcript_translation_efficiency_residual",
+                residual_map if transcript_translation_efficiency_residual is not None else None,
+            ),
+            (
+                "transcript_relative_translation_weight",
+                rate_map if transcript_relative_translation_weight is not None else None,
+            ),
         ):
             if mapping is not None and len(mapping) > 0 and not (all_coding_tids & set(mapping)):
                 raise ValueError(
@@ -1050,10 +1228,21 @@ def compute_protein_synthesis(
                     "check Ensembl release / transcript ID format (pass require_release_match=False to override)."
                 )
 
-    score_map = residual_map if relative_mode else te_map
-    rate_out_col = RELATIVE_TRANSLATION_WEIGHT_COLUMN if relative_mode else TRANSLATION_RATE_COLUMN
-    score_out_col = TE_RESIDUAL_COLUMN if relative_mode else PREDICTED_TE_COLUMN
-    synth_out_col = RELATIVE_PROTEIN_SYNTHESIS_COLUMN if relative_mode else PROTEIN_SYNTHESIS_COLUMN
+    if relative_mode:
+        score_map = residual_map
+        rate_out_col = RELATIVE_TRANSLATION_WEIGHT_COLUMN
+        score_out_col = TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN
+        synth_out_col = RELATIVE_PROTEIN_SYNTHESIS_COLUMN
+    elif natural_log_mode:
+        score_map = ln_map
+        rate_out_col = TRANSLATION_RATE_COLUMN
+        score_out_col = NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN
+        synth_out_col = PROTEIN_SYNTHESIS_COLUMN
+    else:
+        score_map = log2_map
+        rate_out_col = TRANSLATION_RATE_COLUMN
+        score_out_col = LOG2_TRANSLATION_EFFICIENCY_COLUMN
+        synth_out_col = PROTEIN_SYNTHESIS_COLUMN
 
     rows: list[dict[str, Any]] = []
     for pep in peptide_order:
@@ -1157,7 +1346,7 @@ def compute_protein_synthesis(
             }
         else:
             # DNA-only mode: peptide_tpm and synthesis stay NaN (no RNA measured).
-            if not relative_mode and te_map is not None:
+            if not relative_mode and log2_map is not None:
                 if finite_scores:
                     mean_score = sum(finite_scores) / len(finite_scores)
                     dna_rate = 2.0 ** (alpha_val * mean_score)
@@ -1170,7 +1359,7 @@ def compute_protein_synthesis(
                     if score_map is not None and finite_scores
                     else float("nan")
                 )
-                # Transform (exp(s)) was already applied per transcript before aggregation.
+                # Transform (exp(score) / exp(alpha * score)) already applied per transcript.
                 dna_rate = (
                     sum(finite_rates) / len(finite_rates)
                     if finite_rates
@@ -1214,9 +1403,12 @@ def compute_protein_synthesis(
     if relative_mode:
         result.attrs["translation_score_units"] = COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
         result.attrs["units"] = COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
-    elif transcript_te is not None:
-        result.attrs["topiary_te_alpha"] = alpha_val
-        result.attrs["translation_score_units"] = LOG2_TE_UNITS
+    elif transcript_natural_log_translation_efficiency is not None:
+        result.attrs["topiary_translation_efficiency_alpha"] = alpha_val
+        result.attrs["translation_score_units"] = NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS
+    elif transcript_log2_translation_efficiency is not None:
+        result.attrs["topiary_translation_efficiency_alpha"] = alpha_val
+        result.attrs["translation_score_units"] = LOG2_TRANSLATION_EFFICIENCY_UNITS
     elif transcript_translation_rate is not None:
         result.attrs["translation_score_units"] = LINEAR_RATE_UNITS
     if resolved_release is not None:
@@ -1232,11 +1424,12 @@ def attach_protein_synthesis(
     predictions: pd.DataFrame | Any,
     peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
     transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
-    transcript_te: Mapping[str, Any] | pd.DataFrame | None = None,
     *,
+    transcript_log2_translation_efficiency: Mapping[str, Any] | pd.DataFrame | None = None,
+    transcript_natural_log_translation_efficiency: Mapping[str, Any] | pd.DataFrame | None = None,
     transcript_translation_rate: Mapping[str, Any] | pd.DataFrame | None = None,
-    transcript_te_residual: Mapping[str, Any] | pd.DataFrame | Any | None = None,
-    transcript_relative_weight: Mapping[str, Any] | pd.DataFrame | None = None,
+    transcript_translation_efficiency_residual: Mapping[str, Any] | pd.DataFrame | Any | None = None,
+    transcript_relative_translation_weight: Mapping[str, Any] | pd.DataFrame | None = None,
     alpha: float | None = None,
     ensembl_release: int | None = None,
     species: str | None = None,
@@ -1246,22 +1439,24 @@ def attach_protein_synthesis(
     peptide_column: str = "peptide",
     transcript_id_column: str | None = None,
     tpm_column: str | None = None,
-    te_column: str | None = None,
+    log2_translation_efficiency_column: str | None = None,
+    natural_log_translation_efficiency_column: str | None = None,
     translation_rate_column: str | None = None,
-    te_residual_column: str | None = None,
-    relative_weight_column: str | None = None,
+    translation_efficiency_residual_column: str | None = None,
+    relative_translation_weight_column: str | None = None,
     biotype_column: str | None = None,
     include_counts: bool = False,
 ):
     """Attach peptide-level mRNA TPM and translation-weighted synthesis columns.
 
-    Attaches ``peptide_tpm``, ``translation_rate``, ``predicted_te``, and
-    ``protein_synthesis`` in calibrated/log2 mode, or ``peptide_tpm``,
-    ``relative_translation_weight``, ``te_residual``, and
-    ``relative_protein_synthesis`` in ``compositional_regression_residual``
-    mode. Accepts either a :class:`pandas.DataFrame` or a
-    :class:`~topiary.TopiaryResult` and returns the same container type without
-    mutating the input in place.
+    Attaches ``peptide_tpm``, ``translation_rate``,
+    ``log2_translation_efficiency`` (or ``natural_log_translation_efficiency``),
+    and ``protein_synthesis`` for calibrated/log-ratio inputs, or
+    ``peptide_tpm``, ``relative_translation_weight``,
+    ``translation_efficiency_residual``, and ``relative_protein_synthesis`` in
+    ``compositional_regression_residual`` mode. Accepts either a
+    :class:`pandas.DataFrame` or a :class:`~topiary.TopiaryResult` and returns
+    the same container type without mutating the input in place.
     """
     from .result import TopiaryResult
 
@@ -1279,10 +1474,11 @@ def attach_protein_synthesis(
     synth_df = compute_protein_synthesis(
         peptide_transcripts,
         transcript_tpm=transcript_tpm,
-        transcript_te=transcript_te,
+        transcript_log2_translation_efficiency=transcript_log2_translation_efficiency,
+        transcript_natural_log_translation_efficiency=transcript_natural_log_translation_efficiency,
         transcript_translation_rate=transcript_translation_rate,
-        transcript_te_residual=transcript_te_residual,
-        transcript_relative_weight=transcript_relative_weight,
+        transcript_translation_efficiency_residual=transcript_translation_efficiency_residual,
+        transcript_relative_translation_weight=transcript_relative_translation_weight,
         alpha=alpha,
         ensembl_release=ensembl_release,
         species=species,
@@ -1292,30 +1488,39 @@ def attach_protein_synthesis(
         peptide_column=peptide_column,
         transcript_id_column=transcript_id_column,
         tpm_column=tpm_column,
-        te_column=te_column,
+        log2_translation_efficiency_column=log2_translation_efficiency_column,
+        natural_log_translation_efficiency_column=natural_log_translation_efficiency_column,
         translation_rate_column=translation_rate_column,
-        te_residual_column=te_residual_column,
-        relative_weight_column=relative_weight_column,
+        translation_efficiency_residual_column=translation_efficiency_residual_column,
+        relative_translation_weight_column=relative_translation_weight_column,
         biotype_column=biotype_column,
     )
     relative_mode = (
-        transcript_te_residual is not None or transcript_relative_weight is not None
+        transcript_translation_efficiency_residual is not None
+        or transcript_relative_translation_weight is not None
     )
-    attach_cols = (
-        [
+    natural_log_mode = transcript_natural_log_translation_efficiency is not None
+    if relative_mode:
+        attach_cols = [
             PEPTIDE_TPM_COLUMN,
             RELATIVE_TRANSLATION_WEIGHT_COLUMN,
-            TE_RESIDUAL_COLUMN,
+            TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
             RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
         ]
-        if relative_mode
-        else [
+    elif natural_log_mode:
+        attach_cols = [
             PEPTIDE_TPM_COLUMN,
             TRANSLATION_RATE_COLUMN,
-            PREDICTED_TE_COLUMN,
+            NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN,
             PROTEIN_SYNTHESIS_COLUMN,
         ]
-    )
+    else:
+        attach_cols = [
+            PEPTIDE_TPM_COLUMN,
+            TRANSLATION_RATE_COLUMN,
+            LOG2_TRANSLATION_EFFICIENCY_COLUMN,
+            PROTEIN_SYNTHESIS_COLUMN,
+        ]
     if "unavailable_reasons" in synth_df.columns:
         attach_cols.append("unavailable_reasons")
     if include_counts:
@@ -1333,7 +1538,7 @@ def attach_protein_synthesis(
         out[col] = pep_series.map(indexed_synth[col])
     out.attrs = dict(df.attrs)
     for attr_key in (
-        "topiary_te_alpha",
+        "topiary_translation_efficiency_alpha",
         "ensembl_release",
         "species",
         "assembly",
@@ -1396,11 +1601,25 @@ def _resolve_orfdata_scope(
     )
 
 
+_PANEL_PREFIXES = (
+    "translation_efficiency_residual_",
+    "translation_efficiency_",
+    "te_",
+)
+
+
+def _strip_panel_prefix(name: str) -> str:
+    for prefix in _PANEL_PREFIXES:
+        if name.startswith(prefix):
+            return name[len(prefix) :]
+    return name
+
+
 def _resolve_panel_name(panel: str | None, cell_type: str | None) -> str:
     if panel is not None and cell_type is not None:
         p_clean = panel.strip()
         c_clean = cell_type.strip()
-        if p_clean.removeprefix("te_") != c_clean.removeprefix("te_"):
+        if _strip_panel_prefix(p_clean) != _strip_panel_prefix(c_clean):
             raise ValueError(
                 f"Conflicting panel={panel!r} and cell_type={cell_type!r}; pass only one."
             )
@@ -1429,24 +1648,34 @@ def load_orfdata_translation_rate(
 
     Connects to ``orfdata>=0.85.0``'s :func:`orfdata.load_translation_table`
     (RiboNN precomputed reference tables with
-    ``units="compositional_regression_residual"``), while keeping compatibility
-    with older or custom loaders returning log2 TE or calibrated linear rates.
+    ``units="compositional_regression_residual"``), while supporting tables in
+    ``units="natural_log_translation_efficiency"`` (``exp(alpha * score)``),
+    ``units="log2_translation_efficiency"`` (``2^(alpha * score)``), and
+    ``units="linear_rate"``.
 
     Unit semantics:
 
     - For ``units="compositional_regression_residual"`` (``orfdata`` RiboNN
-      tables): preserves the native transcript score in ``te_residual`` and
-      computes dimensionless ``relative_translation_weight = exp(te_residual)``.
+      tables): preserves the native transcript score in
+      ``translation_efficiency_residual`` and computes dimensionless
+      ``relative_translation_weight = exp(translation_efficiency_residual)``.
       Does **not** apply ``2^(alpha * score)`` or claim an independently
       calibrated absolute ``translation_rate``. Pass the returned DataFrame to
-      ``compute_protein_synthesis(..., transcript_relative_weight=table)``.
+      ``compute_protein_synthesis(..., transcript_relative_translation_weight=table)``.
+    - For ``units="natural_log_translation_efficiency"`` (UTR-LM TE heads,
+      Cao-RF, MTtrans Ribo-seq tasks): preserves
+      ``natural_log_translation_efficiency`` and computes
+      ``translation_rate = exp(alpha * score)``.
+    - For ``units="log2_translation_efficiency"`` (classical paired Ribo-seq
+      ``log2(RPF / mRNA)``): preserves ``log2_translation_efficiency`` and
+      computes ``translation_rate = 2^(alpha * score)``.
     - Preserves ``transcript_version``, ``versioned_transcript_id``,
       ``unavailable_reason``, ``missing_5utr``, ``transfer``, ``species``,
       ``assembly``, ``ensembl_release``, ``model``, ``model_version``,
       ``units``, and ``panel`` so version checks happen before Ensembl
       version stripping.
-    - Rejects unknown score ``units``, unknown tissue panels, and release or
-      assembly mismatches.
+    - Rejects ``units="mean_ribosome_load"``, unknown score ``units``, unknown
+      tissue panels, and release or assembly mismatches.
 
     Parameters
     ----------
@@ -1460,8 +1689,9 @@ def load_orfdata_translation_rate(
     ensembl_release : int, optional
         Ensembl release number (e.g. ``115``).
     panel : str, optional
-        Tissue / cell-line panel to select (e.g. ``"HepG2"``, ``"K562"``, or
-        ``"te_HepG2"``). Defaults to ``"mean"`` (``mean_predicted_te``).
+        Tissue / cell-line panel to select (e.g. ``"HepG2"``, ``"K562"``,
+        ``"translation_efficiency_residual_HepG2"``, or upstream
+        ``"te_HepG2"``). Defaults to ``"mean"``.
     cell_type : str, optional
         Alias for *panel*.
     download : bool, default False
@@ -1472,8 +1702,10 @@ def load_orfdata_translation_rate(
         Optional local Parquet file path forwarded to
         ``orfdata.load_translation_table(path=...)``.
     alpha : float, optional
-        Scaling exponent for genuine log2 TE tables (``2^(alpha * TE)``).
-        Rejected on ``compositional_regression_residual`` and linear-rate tables.
+        Scaling exponent valid only for ``log2_translation_efficiency``
+        (``2^(alpha * score)``) or ``natural_log_translation_efficiency``
+        (``exp(alpha * score)``) tables. Rejected on
+        ``compositional_regression_residual`` and ``linear_rate`` tables.
 
     Returns
     -------
@@ -1487,7 +1719,8 @@ def load_orfdata_translation_rate(
         If the installed ``orfdata`` package does not expose
         ``load_translation_table`` (requires ``orfdata>=0.85.0``).
     ValueError
-        On unknown score ``units``, unknown panel names, or scope mismatches.
+        On ``mean_ribosome_load`` or unknown score ``units``, unknown panel
+        names, or scope mismatches.
     """
     import orfdata
 
@@ -1496,10 +1729,12 @@ def load_orfdata_translation_rate(
     if ensembl_release is not None:
         ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="requested")
     alpha_val = (
-        DEFAULT_TE_ALPHA if alpha is None else _validate_finite_number("alpha", alpha)
+        DEFAULT_TRANSLATION_EFFICIENCY_ALPHA
+        if alpha is None
+        else _validate_finite_number("alpha", alpha)
     )
     custom_alpha = alpha is not None and not math.isclose(
-        alpha_val, DEFAULT_TE_ALPHA, rel_tol=0.0, abs_tol=1e-12
+        alpha_val, DEFAULT_TRANSLATION_EFFICIENCY_ALPHA, rel_tol=0.0, abs_tol=1e-12
     )
 
     table_loader = getattr(orfdata, "load_translation_table", None)
@@ -1557,8 +1792,11 @@ def load_orfdata_translation_rate(
         raise NotImplementedError(
             f"Installed orfdata {getattr(orfdata, '__version__', 'unknown')} does not expose "
             "load_translation_table() (requires orfdata>=0.85.0; tracked in #936 / "
-            "openvax/orfdata#282). Upgrade orfdata or pass transcript_te, "
-            "transcript_te_residual, transcript_relative_weight, or "
+            "openvax/orfdata#282). Upgrade orfdata or pass "
+            "transcript_translation_efficiency_residual, "
+            "transcript_relative_translation_weight, "
+            "transcript_natural_log_translation_efficiency, "
+            "transcript_log2_translation_efficiency, or "
             "transcript_translation_rate directly to compute_protein_synthesis()."
         )
     legacy_kwargs: dict[str, Any] = {"species": norm_species}
@@ -1573,12 +1811,16 @@ def load_orfdata_translation_rate(
         )
     stated_units = _extract_translation_units(table, label="orfdata translation table")
     if stated_units is not None:
+        _reject_mrl_units(stated_units, context="orfdata translation table")
         if stated_units not in SUPPORTED_ORFDATA_TRANSLATION_UNITS:
             raise ValueError(
                 f"Unsupported orfdata translation score units {stated_units!r}; "
                 f"supported: {sorted(SUPPORTED_ORFDATA_TRANSLATION_UNITS)}."
             )
-        if stated_units == COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
+        if stated_units in (
+            COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
+            NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
+        ):
             return _normalize_orfdata_translation_frame(
                 table,
                 species=norm_species,
@@ -1602,24 +1844,43 @@ def load_orfdata_translation_rate(
         if explicit_panel is None
         else None
     )
-    te_col = _find_column_optional(out, explicit_panel, _TE_COLUMN_CANDIDATES, label="orfdata TE")
+    log2_col = _find_column_optional(
+        out,
+        explicit_panel,
+        _LOG2_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES,
+        label="orfdata log2_translation_efficiency",
+    )
 
     if explicit_panel is not None or custom_alpha:
-        if te_col is None:
+        if log2_col is None:
             if custom_alpha and rate_col is not None:
                 raise ValueError(
                     f"alpha={alpha_val} cannot be applied when orfdata returns only linear "
-                    f"{rate_col!r} without a log2 TE column."
+                    f"{rate_col!r} without a log2_translation_efficiency column."
                 )
-            te_col = _pick_column(out, explicit_panel, _TE_COLUMN_CANDIDATES, label="orfdata TE")
-        out[PREDICTED_TE_COLUMN] = pd.to_numeric(out[te_col], errors="coerce")
-        out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * out[PREDICTED_TE_COLUMN])
+            log2_col = _pick_column(
+                out,
+                explicit_panel,
+                _LOG2_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES,
+                label="orfdata log2_translation_efficiency",
+            )
+        out[LOG2_TRANSLATION_EFFICIENCY_COLUMN] = pd.to_numeric(out[log2_col], errors="coerce")
+        out[TRANSLATION_RATE_COLUMN] = np.power(
+            2.0, alpha_val * out[LOG2_TRANSLATION_EFFICIENCY_COLUMN]
+        )
     elif rate_col is not None:
         out[TRANSLATION_RATE_COLUMN] = pd.to_numeric(out[rate_col], errors="coerce")
     else:
-        te_col = _pick_column(out, None, _TE_COLUMN_CANDIDATES, label="orfdata TE")
-        out[PREDICTED_TE_COLUMN] = pd.to_numeric(out[te_col], errors="coerce")
-        out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * out[PREDICTED_TE_COLUMN])
+        log2_col = _pick_column(
+            out,
+            None,
+            _LOG2_TRANSLATION_EFFICIENCY_COLUMN_CANDIDATES,
+            label="orfdata log2_translation_efficiency",
+        )
+        out[LOG2_TRANSLATION_EFFICIENCY_COLUMN] = pd.to_numeric(out[log2_col], errors="coerce")
+        out[TRANSLATION_RATE_COLUMN] = np.power(
+            2.0, alpha_val * out[LOG2_TRANSLATION_EFFICIENCY_COLUMN]
+        )
 
     if ensembl_release is not None:
         stated = _extract_ensembl_release(out, label="orfdata translation table")
@@ -1646,6 +1907,7 @@ def _normalize_orfdata_translation_frame(
         raise ValueError(
             "orfdata translation table is missing required 'units' metadata."
         )
+    _reject_mrl_units(stated_units, context="orfdata translation table")
     if stated_units not in SUPPORTED_ORFDATA_TRANSLATION_UNITS:
         raise ValueError(
             f"Unsupported orfdata translation score units {stated_units!r}; "
@@ -1705,43 +1967,72 @@ def _normalize_orfdata_translation_frame(
         score_col = _pick_column(
             out,
             None,
-            ("mean_predicted_te", "mean_te", "predicted_te", "te_residual"),
+            (
+                "mean_translation_efficiency_residual",
+                "translation_efficiency_residual",
+                "natural_log_translation_efficiency",
+                "log2_translation_efficiency",
+                "mean_predicted_te",
+                "mean_te",
+                "predicted_te",
+                "te_residual",
+                "te_log",
+                "log_te",
+            ),
             label="orfdata mean translation score",
         )
         panel_label = "mean"
     else:
         tissue_cols = sorted(
-            str(c) for c in out.columns if isinstance(c, str) and c.startswith("te_")
+            str(c)
+            for c in out.columns
+            if isinstance(c, str) and any(c.startswith(prefix) for prefix in _PANEL_PREFIXES)
         )
-        available_panels = [c[len("te_") :] for c in tissue_cols]
-        bare_panel = selected_panel[len("te_") :] if selected_panel.startswith("te_") else selected_panel
-        candidate_col = f"te_{bare_panel}"
-        if candidate_col in out.columns:
-            score_col = candidate_col
-            panel_label = bare_panel
-        elif selected_panel in out.columns:
-            score_col = selected_panel
-            panel_label = bare_panel
-        else:
+        available_panels = sorted({_strip_panel_prefix(c) for c in tissue_cols})
+        bare_panel = _strip_panel_prefix(selected_panel)
+        matched_col: str | None = None
+        for prefix in _PANEL_PREFIXES:
+            candidate_col = f"{prefix}{bare_panel}"
+            if candidate_col in out.columns:
+                matched_col = candidate_col
+                break
+        if matched_col is None and selected_panel in out.columns:
+            matched_col = selected_panel
+        if matched_col is None:
             raise ValueError(
                 f"Unknown orfdata translation panel {selected_panel!r}; "
                 f"available tissue panels: {available_panels}."
             )
+        score_col = matched_col
+        panel_label = bare_panel
 
     if stated_units == COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS:
         if alpha is not None:
             raise ValueError(
-                "alpha applies only to log2 TE inputs, not "
+                "alpha applies only to log translation efficiency ratio inputs, not "
                 "units='compositional_regression_residual' scores (which transform via "
                 "exp(score) into dimensionless relative_translation_weight)."
             )
         scores = pd.to_numeric(out[score_col], errors="coerce").astype("float64")
-        out[TE_RESIDUAL_COLUMN] = scores
+        out[TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] = scores
         out[RELATIVE_TRANSLATION_WEIGHT_COLUMN] = np.exp(scores).astype("float64")
-    elif stated_units == LOG2_TE_UNITS:
-        alpha_val = DEFAULT_TE_ALPHA if alpha is None else _validate_finite_number("alpha", alpha)
+    elif stated_units == NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS:
+        alpha_val = (
+            DEFAULT_TRANSLATION_EFFICIENCY_ALPHA
+            if alpha is None
+            else _validate_finite_number("alpha", alpha)
+        )
         scores = pd.to_numeric(out[score_col], errors="coerce").astype("float64")
-        out[PREDICTED_TE_COLUMN] = scores
+        out[NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN] = scores
+        out[TRANSLATION_RATE_COLUMN] = np.exp(alpha_val * scores).astype("float64")
+    elif stated_units == LOG2_TRANSLATION_EFFICIENCY_UNITS:
+        alpha_val = (
+            DEFAULT_TRANSLATION_EFFICIENCY_ALPHA
+            if alpha is None
+            else _validate_finite_number("alpha", alpha)
+        )
+        scores = pd.to_numeric(out[score_col], errors="coerce").astype("float64")
+        out[LOG2_TRANSLATION_EFFICIENCY_COLUMN] = scores
         out[TRANSLATION_RATE_COLUMN] = np.power(2.0, alpha_val * scores).astype("float64")
     else:
         if alpha is not None:
@@ -1789,14 +2080,15 @@ def predict_orfdata_translation_weights(
     download: bool = False,
     cache_root: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Score spliced mRNA transcripts with ``orfdata`` SimpleTE into ``exp(score)`` weights.
+    """Score spliced mRNA transcripts with ``orfdata``'s CPU translation model into ``exp(score)`` weights.
 
     Validates each row before batch scoring so unscored transcripts (such as
     missing 5' UTRs or ambiguous nucleotides) remain in the output with
     explicit ``NaN`` scores and ``unavailable_reason`` rather than failing the
-    entire batch. Preserves native ``te_residual`` scores alongside
-    dimensionless ``relative_translation_weight = exp(te_residual)`` and scope
-    metadata.
+    entire batch. Preserves native ``translation_efficiency_residual`` scores
+    alongside dimensionless
+    ``relative_translation_weight = exp(translation_efficiency_residual)`` and
+    scope metadata.
 
     Parameters
     ----------
@@ -1805,31 +2097,31 @@ def predict_orfdata_translation_weights(
         ``utr5_size``, and ``cds_size`` (in nucleotides, including the terminal
         stop codon in ``cds_size``).
     species : str, default "human"
-        Target species (``"human"`` or ``"mouse"``; SimpleTE does not support
-        cross-species dog transfer).
+        Target species (``"human"`` or ``"mouse"``; the CPU model does not
+        support cross-species dog transfer).
     panel : str, optional
         Cell-line panel column (e.g. ``"HepG2"``, ``"K562"``). Defaults to
-        ``"mean"`` (SimpleTE's ``"mean_te"`` output).
-    model : orfdata.SimpleTE, optional
-        Preloaded SimpleTE model instance reused across worker batches. When
-        omitted, calls ``orfdata.load_simple_te(native_species, ...)``.
+        ``"mean"``.
+    model : object, optional
+        Preloaded ``orfdata`` CPU translation model reused across worker
+        batches. When omitted, loads via ``orfdata``.
     assembly : str, optional
         Optional genome assembly label recorded in provenance metadata.
     ensembl_release : int, optional
         Optional Ensembl release number recorded in provenance metadata.
     download : bool, default False
-        Forwarded to ``orfdata.load_simple_te(download=...)`` when *model* is
-        not supplied.
+        Forwarded to ``orfdata`` model loading when *model* is not supplied.
     cache_root : str or Path, optional
-        Optional DataCache root override forwarded to ``orfdata.load_simple_te``.
+        Optional DataCache root override forwarded to ``orfdata``.
 
     Returns
     -------
     pandas.DataFrame
         Transcript-level DataFrame with ``transcript_id``,
-        ``transcript_version``, ``versioned_transcript_id``, ``te_residual``,
-        ``relative_translation_weight``, ``unavailable_reason``, and model /
-        scope provenance columns and ``attrs``.
+        ``transcript_version``, ``versioned_transcript_id``,
+        ``translation_efficiency_residual``, ``relative_translation_weight``,
+        ``unavailable_reason``, and model / scope provenance columns and
+        ``attrs``.
     """
     import orfdata
 
@@ -1841,7 +2133,7 @@ def predict_orfdata_translation_weights(
     missing_cols = sorted(required_cols - set(transcripts.columns))
     if missing_cols:
         raise ValueError(
-            f"transcripts DataFrame missing required SimpleTE columns: {missing_cols}."
+            f"transcripts DataFrame missing required spliced-transcript columns: {missing_cols}."
         )
     norm_species = normalize_species_name(species)
     native_map = {"homo_sapiens": "human", "mus_musculus": "mouse"}
@@ -1856,11 +2148,13 @@ def predict_orfdata_translation_weights(
         ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="requested")
 
     if model is None:
-        loader = getattr(orfdata, "load_simple_te", None)
+        loader = getattr(orfdata, "load_simple_translation_efficiency", None) or getattr(
+            orfdata, "load_simple_te", None
+        )
         if loader is None:
             raise NotImplementedError(
                 f"Installed orfdata {getattr(orfdata, '__version__', 'unknown')} does not expose "
-                "load_simple_te() (requires orfdata>=0.85.0)."
+                "a CPU translation model loader (requires orfdata>=0.85.0)."
             )
         load_kwargs: dict[str, Any] = {"download": download}
         if cache_root is not None:
@@ -1919,7 +2213,7 @@ def predict_orfdata_translation_weights(
             "cds_size": cds_int,
         })
 
-    te_scores = np.full(len(rows_df), np.nan, dtype="float64")
+    residual_scores = np.full(len(rows_df), np.nan, dtype="float64")
     if cleaned_batch_rows:
         batch_df = pd.DataFrame(cleaned_batch_rows)
         try:
@@ -1927,14 +2221,20 @@ def predict_orfdata_translation_weights(
         except TypeError:
             pred_df = model.predict(batch_df)
         if selected_panel == "mean":
-            if "mean_te" not in pred_df.columns:
+            mean_candidates = (
+                "mean_translation_efficiency_residual",
+                "mean_translation_efficiency",
+                "mean_te",
+            )
+            score_col = next((c for c in mean_candidates if c in pred_df.columns), None)
+            if score_col is None:
                 raise ValueError(
-                    f"SimpleTE prediction frame missing 'mean_te'; available: {list(pred_df.columns)}"
+                    "SimpleTE prediction frame missing mean score column "
+                    f"(tried {mean_candidates}); available: {list(pred_df.columns)}"
                 )
-            score_col = "mean_te"
             panel_label = "mean"
         else:
-            bare = selected_panel[len("te_") :] if selected_panel.startswith("te_") else selected_panel
+            bare = _strip_panel_prefix(selected_panel)
             if bare in pred_df.columns:
                 score_col = bare
                 panel_label = bare
@@ -1942,19 +2242,19 @@ def predict_orfdata_translation_weights(
                 score_col = selected_panel
                 panel_label = bare
             else:
-                avail = [str(c) for c in pred_df.columns if c != "mean_te"]
+                avail = [
+                    str(c)
+                    for c in pred_df.columns
+                    if c not in ("mean_te", "mean_translation_efficiency", "mean_translation_efficiency_residual")
+                ]
                 raise ValueError(
                     f"Unknown SimpleTE panel {selected_panel!r}; available panels: {avail}."
                 )
         scored_vals = pd.to_numeric(pred_df[score_col], errors="coerce").to_numpy(dtype="float64")
         for out_idx, val in zip(valid_indices, scored_vals, strict=True):
-            te_scores[out_idx] = val
+            residual_scores[out_idx] = val
     else:
-        panel_label = (
-            "mean"
-            if selected_panel == "mean"
-            else (selected_panel[len("te_") :] if selected_panel.startswith("te_") else selected_panel)
-        )
+        panel_label = "mean" if selected_panel == "mean" else _strip_panel_prefix(selected_panel)
 
     stables: list[str] = []
     versions: list[Any] = []
@@ -1973,8 +2273,8 @@ def predict_orfdata_translation_weights(
         "transcript_id": stables,
         "transcript_version": versions,
         "versioned_transcript_id": versioned_ids,
-        TE_RESIDUAL_COLUMN: te_scores,
-        RELATIVE_TRANSLATION_WEIGHT_COLUMN: np.exp(te_scores).astype("float64"),
+        TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN: residual_scores,
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN: np.exp(residual_scores).astype("float64"),
         "unavailable_reason": [r if r is not None else pd.NA for r in reasons],
         "species": norm_species,
         "model": model_name,

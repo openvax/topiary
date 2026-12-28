@@ -8606,20 +8606,20 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
         {"Name": "ENST00000390002.1", "TPM": 600.0, "ensembl_release": 115},
         {"Name": "ENSCAFT00000012345.1", "TPM": 20.0, "ensembl_release": 115},
     ])
-    tx_te = pd.DataFrame([
-        {"transcript_id": "ENST00000370274.4", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000370275.3", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000370276.2", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000390001.2", "predicted_te": 2.5, "ensembl_release": 115},
-        {"transcript_id": "ENST00000390002.1", "predicted_te": 0.5, "ensembl_release": 115},
-        {"transcript_id": "ENSCAFT00000012345.1", "predicted_te": float("nan"), "ensembl_release": 115},
+    tx_log2_eff = pd.DataFrame([
+        {"transcript_id": "ENST00000370274.4", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370275.3", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370276.2", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390001.2", "log2_translation_efficiency": 2.5, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390002.1", "log2_translation_efficiency": 0.5, "ensembl_release": 115},
+        {"transcript_id": "ENSCAFT00000012345.1", "log2_translation_efficiency": float("nan"), "ensembl_release": 115},
     ])
 
     enriched = attach_protein_synthesis(
         TopiaryResult(pred_df),
         peptide_tx,
         transcript_tpm=tx_tpm,
-        transcript_te=tx_te,
+        transcript_log2_translation_efficiency=tx_log2_eff,
         ensembl_release=115,
         include_counts=True,
     )

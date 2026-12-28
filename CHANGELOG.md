@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.49.0
+
+- Expand all abbreviated `te` identifiers in `topiary.protein_synthesis` and `topiary.__init__` into explicit, biologist-readable names with primary-source-verified base-*e* vs. base-2 scale separation (aligned with `openvax/orfdata#292`, `openvax/isovar#1044`, and `openvax/vaxrank#1376`):
+  - Replace `PREDICTED_TE_COLUMN` / `predicted_te` with `LOG2_TRANSLATION_EFFICIENCY_COLUMN` (`"log2_translation_efficiency"`), `TE_RESIDUAL_COLUMN` / `te_residual` with `TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN` (`"translation_efficiency_residual"`), `LOG2_TE_UNITS` / `"log2_te"` with `LOG2_TRANSLATION_EFFICIENCY_UNITS` (`"log2_translation_efficiency"`), `DEFAULT_TE_ALPHA` with `DEFAULT_TRANSLATION_EFFICIENCY_ALPHA`, and `attrs["topiary_te_alpha"]` with `attrs["topiary_translation_efficiency_alpha"]`.
+  - Add first-class `NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN` (`"natural_log_translation_efficiency"`) and `NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS` (`"natural_log_translation_efficiency"`) transforming via `exp(alpha * score)` for natural-log `ln(RPF / mRNA)` models (UTR-LM TE heads, Cao-RF, MTtrans Ribo-seq tasks), distinct from `compositional_regression_residual` (`exp(score)` for RiboNN / SimpleTE) and `log2_translation_efficiency` (`2^(alpha * score)` for classical Ribo-seq).
+  - Make all five translation inputs on `compute_protein_synthesis()` and `attach_protein_synthesis()` keyword-only (`transcript_log2_translation_efficiency`, `transcript_natural_log_translation_efficiency`, `transcript_translation_rate`, `transcript_translation_efficiency_residual`, `transcript_relative_translation_weight`, with matching `*_column` overrides) so natural-log predictions cannot be passed positionally into a base-2 slot, and reject `units="mean_ribosome_load"` from log exponentiation.
+- Raise minimum Isovar floor to `isovar>=2.36.2,<3` (incorporating `openvax/isovar#1043` shared homopolymer tail scanner and `openvax/isovar#1044` cross-library abundance handoff vocabulary).
+
 ## 6.48.4
 
 - Harmonize Topiary with `isovar>=2.36.0,<3` (and `varcode>=15.21.9,<16`): migrate `scripts/osteosarc_rna_overlay.py`'s `POLICY` and the pinned historical `isovar 1.21.0` replay test in `tests/test_consumer_workflows.py` from removed `use_soft_clipped_bases=False` to Isovar 2.36.0's orthogonal `soft_clips="none"` (removing the obsolete `ISOVAR_1_122_0_DELTAS` splice-clip workaround now that strictly-aligned mode matches all 174 pinned osteosarc loci verbatim), subclass `isovar.ReadCollector` in the stub collector fixture, and update dependency floors, CI floor pins, distribution metadata checks, and docs (`openvax/isovar#1039`).

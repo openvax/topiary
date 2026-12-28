@@ -14,10 +14,12 @@ from topiary import (
     DEFAULT_HLA_C_WEIGHT,
     DEFAULT_INV_RANK_FLOOR,
     DEFAULT_ODDS_MAX_P,
+    LOG2_TRANSLATION_EFFICIENCY_COLUMN,
+    NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN,
     PEPTIDE_TPM_COLUMN,
-    PREDICTED_TE_COLUMN,
     PROTEIN_ABUNDANCE_COLUMN,
     PROTEIN_SYNTHESIS_COLUMN,
+    TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
     TRANSLATION_RATE_COLUMN,
     Affinity,
     AlleleClass,
@@ -494,25 +496,30 @@ def test_compute_protein_synthesis_paralog_sum_te_and_linear_rate():
         "ENST00000381657.7_PAR_Y": 1.0,
     }
 
-    res = compute_protein_synthesis(peptide_tx, transcript_tpm=tpm, transcript_te=te, alpha=1.0)
+    res = compute_protein_synthesis(
+        peptide_tx,
+        transcript_tpm=tpm,
+        transcript_log2_translation_efficiency=te,
+        alpha=1.0,
+    )
     by_pep = res.set_index("peptide")
 
     assert by_pep.loc["YEFLWGPRAL", PEPTIDE_TPM_COLUMN] == pytest.approx(60.0)
     assert by_pep.loc["YEFLWGPRAL", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(60.0)
     assert by_pep.loc["YEFLWGPRAL", TRANSLATION_RATE_COLUMN] == pytest.approx(1.0)
-    assert by_pep.loc["YEFLWGPRAL", PREDICTED_TE_COLUMN] == pytest.approx(0.0)
+    assert by_pep.loc["YEFLWGPRAL", LOG2_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(0.0)
 
     # True per-transcript weighting: 10*4 + 10*0.25 = 42.5; effective rate = 42.5 / 20 = 2.125
     assert by_pep.loc["ELAGIGILTV", PEPTIDE_TPM_COLUMN] == pytest.approx(20.0)
     assert by_pep.loc["ELAGIGILTV", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(42.5)
     assert by_pep.loc["ELAGIGILTV", TRANSLATION_RATE_COLUMN] == pytest.approx(2.125)
-    assert by_pep.loc["ELAGIGILTV", PREDICTED_TE_COLUMN] == pytest.approx(0.0)
+    assert by_pep.loc["ELAGIGILTV", LOG2_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(0.0)
 
-    # Canine missing 5' UTR: neutral 1.0x in synthesis, explicit NaN in translation_rate & predicted_te
+    # Canine missing 5' UTR: neutral 1.0x in synthesis, explicit NaN in translation_rate & log2_translation_efficiency
     assert by_pep.loc["CANINEPEP", PEPTIDE_TPM_COLUMN] == pytest.approx(20.0)
     assert by_pep.loc["CANINEPEP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(20.0)
     assert math.isnan(by_pep.loc["CANINEPEP", TRANSLATION_RATE_COLUMN])
-    assert math.isnan(by_pep.loc["CANINEPEP", PREDICTED_TE_COLUMN])
+    assert math.isnan(by_pep.loc["CANINEPEP", LOG2_TRANSLATION_EFFICIENCY_COLUMN])
 
     # PAR_Y non-collision
     assert by_pep.loc["SIINFEKL", PEPTIDE_TPM_COLUMN] == pytest.approx(10.0)
@@ -531,15 +538,21 @@ def test_compute_protein_synthesis_paralog_sum_te_and_linear_rate():
     ).set_index("peptide")
     assert res_linear.loc["ELAGIGILTV", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(42.5)
     assert res_linear.loc["ELAGIGILTV", TRANSLATION_RATE_COLUMN] == pytest.approx(2.125)
-    assert math.isnan(res_linear.loc["ELAGIGILTV", PREDICTED_TE_COLUMN])
+    assert math.isnan(res_linear.loc["ELAGIGILTV", LOG2_TRANSLATION_EFFICIENCY_COLUMN])
     assert res_linear.loc["CANINEPEP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(12.0)
     assert math.isnan(res_linear.loc["CANINEPEP", TRANSLATION_RATE_COLUMN])
 
-    # Reject ambiguous TE + linear rate or alpha + linear rate
+    # Reject ambiguous log2 + linear rate or alpha + linear rate, and require keyword-only translation inputs
     with pytest.raises(ValueError, match="not both"):
-        compute_protein_synthesis(peptide_tx, transcript_te=te, transcript_translation_rate=linear_rates)
+        compute_protein_synthesis(
+            peptide_tx,
+            transcript_log2_translation_efficiency=te,
+            transcript_translation_rate=linear_rates,
+        )
     with pytest.raises(ValueError, match="already-linear"):
         compute_protein_synthesis(peptide_tx, transcript_translation_rate=linear_rates, alpha=0.5)
+    with pytest.raises(TypeError):
+        compute_protein_synthesis(peptide_tx, tpm, te)  # type: ignore[misc]
 
 
 def test_compute_protein_synthesis_dna_only_keeps_synthesis_and_tpm_nan():
@@ -553,17 +566,22 @@ def test_compute_protein_synthesis_dna_only_keeps_synthesis_and_tpm_nan():
         "ENST00000200002.1": 3.0,
         "ENSCAFT00000011111.1": float("nan"),
     }
-    res = compute_protein_synthesis(peptide_tx, transcript_tpm=None, transcript_te=te, alpha=0.5)
+    res = compute_protein_synthesis(
+        peptide_tx,
+        transcript_tpm=None,
+        transcript_log2_translation_efficiency=te,
+        alpha=0.5,
+    )
     by_pep = res.set_index("peptide")
 
     assert math.isnan(by_pep.loc["HIGH_TE", PEPTIDE_TPM_COLUMN])
     assert math.isnan(by_pep.loc["HIGH_TE", PROTEIN_SYNTHESIS_COLUMN])
-    assert by_pep.loc["HIGH_TE", PREDICTED_TE_COLUMN] == pytest.approx(2.0)
+    assert by_pep.loc["HIGH_TE", LOG2_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(2.0)
     assert by_pep.loc["HIGH_TE", TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
 
     assert math.isnan(by_pep.loc["CANINE_NO_UTR", PEPTIDE_TPM_COLUMN])
     assert math.isnan(by_pep.loc["CANINE_NO_UTR", PROTEIN_SYNTHESIS_COLUMN])
-    assert math.isnan(by_pep.loc["CANINE_NO_UTR", PREDICTED_TE_COLUMN])
+    assert math.isnan(by_pep.loc["CANINE_NO_UTR", LOG2_TRANSLATION_EFFICIENCY_COLUMN])
     assert math.isnan(by_pep.loc["CANINE_NO_UTR", TRANSLATION_RATE_COLUMN])
 
 
@@ -591,7 +609,7 @@ def test_compute_protein_synthesis_release_checks_and_attach_container_preservat
         df,
         {"SIINFEKL": ["ENST00000370001.1"]},
         transcript_tpm={"ENST00000370001.1": 15.0},
-        transcript_te={"ENST00000370001.1": 1.0},
+        transcript_log2_translation_efficiency={"ENST00000370001.1": 1.0},
         include_counts=True,
     )
     assert isinstance(res_df, pd.DataFrame)
@@ -604,7 +622,7 @@ def test_compute_protein_synthesis_release_checks_and_attach_container_preservat
         TopiaryResult(df),
         {"SIINFEKL": ["ENST00000370001.1"]},
         transcript_tpm={"ENST00000370001.1": 15.0},
-        transcript_te={"ENST00000370001.1": 1.0},
+        transcript_log2_translation_efficiency={"ENST00000370001.1": 1.0},
     )
     assert isinstance(res_obj, TopiaryResult)
     assert res_obj.df.loc[0, PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(30.0)
@@ -966,7 +984,7 @@ def test_compute_protein_synthesis_preserves_explicit_nan_tpm():
             "ENST00000000001": float("nan"),
             "ENST00000000002": 15.0,
         },
-        transcript_te={"ENST00000000001": 1.0, "ENST00000000002": 1.0},
+        transcript_log2_translation_efficiency={"ENST00000000001": 1.0, "ENST00000000002": 1.0},
     ).set_index("peptide")
 
     assert math.isnan(res.loc["UNMEASURED_ONLY", PEPTIDE_TPM_COLUMN])
@@ -1000,9 +1018,9 @@ def test_load_orfdata_translation_rate_case_insensitive_and_alpha(monkeypatch):
     with pytest.raises(ValueError, match="alpha=0.5"):
         load_orfdata_translation_rate("human", alpha=0.5)
 
-    # When both linear rate and log2 TE exist, non-default alpha recomputes 2^(alpha * TE)
+    # When both linear rate and log2 efficiency exist, non-default alpha recomputes 2^(alpha * score)
     both_cols = pd.DataFrame([
-        {"transcript_id": "ENST00000367770.8", "Translation_Rate": 4.0, "predicted_te": 2.0},
+        {"transcript_id": "ENST00000367770.8", "Translation_Rate": 4.0, "log2_translation_efficiency": 2.0},
     ])
     monkeypatch.setitem(
         sys.modules,
@@ -1093,12 +1111,13 @@ def _grch38_r115_orfdata_slice(*, include_tissues: bool = True, units: str = "co
     return df
 
 
-def test_compositional_regression_residual_uses_exp_before_aggregation_vs_log2():
-    """#946 regression check: 10*exp(ln(2)) + 5*exp(0) == 25.0 vs log2 21.17."""
+def test_compositional_regression_residual_and_natural_log_vs_log2_bases():
+    """#946 + base-e vs base-2 audit: exp(ln(2)) -> 25.0 vs 2**(ln(2)) -> 21.17."""
     from topiary import (
+        LOG2_TRANSLATION_EFFICIENCY_UNITS,
+        NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
         RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
         RELATIVE_TRANSLATION_WEIGHT_COLUMN,
-        TE_RESIDUAL_COLUMN,
     )
 
     links = {"PEP_EXP": ["ENST00000100001.1", "ENST00000100002.1"]}
@@ -1108,39 +1127,143 @@ def test_compositional_regression_residual_uses_exp_before_aggregation_vs_log2()
     rel = compute_protein_synthesis(
         links,
         transcript_tpm=tpm,
-        transcript_te_residual=scores,
+        transcript_translation_efficiency_residual=scores,
         ensembl_release=115,
     ).set_index("peptide")
     assert rel.loc["PEP_EXP", PEPTIDE_TPM_COLUMN] == pytest.approx(15.0)
     assert rel.loc["PEP_EXP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(25.0)
     assert rel.loc["PEP_EXP", RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(25.0 / 15.0)
-    assert rel.loc["PEP_EXP", TE_RESIDUAL_COLUMN] == pytest.approx((10.0 * math.log(2.0)) / 15.0)
+    assert rel.loc["PEP_EXP", TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(
+        (10.0 * math.log(2.0)) / 15.0
+    )
     assert PROTEIN_SYNTHESIS_COLUMN not in rel.columns
     assert TRANSLATION_RATE_COLUMN not in rel.columns
 
-    # Preserve existing genuine log2 behavior (2**s -> ~21.17)
+    # Natural-log ratio models (UTR-LM TE heads, Cao-RF, MTtrans RP): exp(alpha * score)
+    ln_df = pd.DataFrame([
+        {
+            "transcript_id": "ENST00000100001.1",
+            "te_log": math.log(2.0),
+            "units": NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
+            "ensembl_release": 115,
+        },
+        {
+            "transcript_id": "ENST00000100002.1",
+            "te_log": 0.0,
+            "units": NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS,
+            "ensembl_release": 115,
+        },
+    ])
+    ln_res = compute_protein_synthesis(
+        links,
+        transcript_tpm=tpm,
+        transcript_natural_log_translation_efficiency=ln_df,
+        ensembl_release=115,
+    )
+    assert ln_res.attrs["translation_score_units"] == NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS
+    assert ln_res.attrs["topiary_translation_efficiency_alpha"] == pytest.approx(1.0)
+    ln_by_pep = ln_res.set_index("peptide")
+    assert ln_by_pep.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(25.0)
+    assert ln_by_pep.loc["PEP_EXP", TRANSLATION_RATE_COLUMN] == pytest.approx(25.0 / 15.0)
+    assert ln_by_pep.loc["PEP_EXP", NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(
+        (10.0 * math.log(2.0)) / 15.0
+    )
+
+    # alpha scaling on natural-log ratio: exp(0.5 * ln(4)) == 2.0
+    ln_alpha = compute_protein_synthesis(
+        {"PEP": ["ENST00000100001.1"]},
+        transcript_tpm={"ENST00000100001.1": 10.0},
+        transcript_natural_log_translation_efficiency={"ENST00000100001.1": math.log(4.0)},
+        alpha=0.5,
+    ).set_index("peptide")
+    assert ln_alpha.loc["PEP", TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
+    assert ln_alpha.loc["PEP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(20.0)
+
+    # Base-2 log ratio (classical paired Ribo-seq): 2**s -> ~21.17
     log2_res = compute_protein_synthesis(
         links,
         transcript_tpm=tpm,
-        transcript_te=scores,
+        transcript_log2_translation_efficiency=scores,
         ensembl_release=115,
-    ).set_index("peptide")
-    assert log2_res.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+    )
+    assert log2_res.attrs["translation_score_units"] == LOG2_TRANSLATION_EFFICIENCY_UNITS
+    assert log2_res.attrs["topiary_translation_efficiency_alpha"] == pytest.approx(1.0)
+    log2_by_pep = log2_res.set_index("peptide")
+    assert log2_by_pep.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
         10.0 * (2.0 ** math.log(2.0)) + 5.0
     )
-    assert log2_res.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(21.17, abs=0.01)
+    assert log2_by_pep.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(21.17, abs=0.01)
+
+    # Cross-unit mismatches and linear MRL units must fail loudly
+    with pytest.raises(ValueError, match="natural_log_translation_efficiency"):
+        compute_protein_synthesis(
+            links,
+            transcript_tpm=tpm,
+            transcript_log2_translation_efficiency=ln_df,
+        )
+    log2_tagged = pd.DataFrame([
+        {
+            "transcript_id": "ENST00000100001.1",
+            "log2_translation_efficiency": 1.0,
+            "units": LOG2_TRANSLATION_EFFICIENCY_UNITS,
+        }
+    ])
+    with pytest.raises(ValueError, match="log2_translation_efficiency"):
+        compute_protein_synthesis(
+            links,
+            transcript_tpm=tpm,
+            transcript_natural_log_translation_efficiency=log2_tagged,
+        )
+    mrl_df = pd.DataFrame([
+        {
+            "transcript_id": "ENST00000100001.1",
+            "translation_efficiency": 6.2,
+            "units": "mean_ribosome_load",
+        }
+    ])
+    with pytest.raises(ValueError, match="Mean Ribosome Load"):
+        compute_protein_synthesis(
+            links,
+            transcript_tpm=tpm,
+            transcript_natural_log_translation_efficiency=mrl_df,
+        )
+    with pytest.raises(ValueError, match="Mean Ribosome Load"):
+        compute_protein_synthesis(
+            links,
+            transcript_tpm=tpm,
+            transcript_log2_translation_efficiency=mrl_df,
+        )
 
     # DNA-only mode leaves relative_protein_synthesis and peptide_tpm NaN,
     # applying exp(s) per transcript before averaging weights.
     dna_only = compute_protein_synthesis(
         links,
         transcript_tpm=None,
-        transcript_te_residual=scores,
+        transcript_translation_efficiency_residual=scores,
     ).set_index("peptide")
     assert math.isnan(dna_only.loc["PEP_EXP", PEPTIDE_TPM_COLUMN])
     assert math.isnan(dna_only.loc["PEP_EXP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN])
     assert dna_only.loc["PEP_EXP", RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(1.5)
-    assert dna_only.loc["PEP_EXP", TE_RESIDUAL_COLUMN] == pytest.approx(0.5 * math.log(2.0))
+    assert dna_only.loc["PEP_EXP", TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(
+        0.5 * math.log(2.0)
+    )
+
+    # attach_protein_synthesis attaches natural_log_translation_efficiency cleanly
+    pred_df = _make_pred_df([
+        {"peptide": "PEP_EXP", "allele": "HLA-A*02:01", "score": 0.95, "percentile_rank": 0.2},
+    ])
+    attached_ln = attach_protein_synthesis(
+        pred_df,
+        links,
+        transcript_tpm=tpm,
+        transcript_natural_log_translation_efficiency=ln_df,
+        ensembl_release=115,
+    )
+    assert attached_ln.loc[0, NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(
+        (10.0 * math.log(2.0)) / 15.0
+    )
+    assert attached_ln.loc[0, PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(25.0)
+    assert attached_ln.attrs["translation_score_units"] == NATURAL_LOG_TRANSLATION_EFFICIENCY_UNITS
 
 
 def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missingness(
@@ -1152,7 +1275,6 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
         RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
         RELATIVE_TRANSLATION_WEIGHT_COLUMN,
-        TE_RESIDUAL_COLUMN,
     )
 
     class FakeTranslationTable:
@@ -1197,7 +1319,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         "ENST00000290219.11",
         "ENST00000007722.11",
     ]
-    assert mean_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
+    assert mean_df.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
     assert mean_df.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.0860))
     assert math.isnan(mean_df.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
     assert mean_df.loc[1, "unavailable_reason"] == "missing_5utr"
@@ -1211,14 +1333,14 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         "human", assembly="GRCh38", ensembl_release=115, panel="HepG2"
     )
     assert calls[-1]["include_tissues"] is True
-    assert hepg2_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.050)
+    assert hepg2_df.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.050)
     assert hepg2_df.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
     assert hepg2_df.attrs["panel"] == "HepG2"
 
     k562_df = load_orfdata_translation_rate(
         "human", assembly="GRCh38", ensembl_release=115, cell_type="te_K562"
     )
-    assert k562_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.120)
+    assert k562_df.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.120)
     assert k562_df.attrs["panel"] == "K562"
 
     with pytest.raises(ValueError, match="Unknown orfdata translation panel"):
@@ -1244,7 +1366,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
     synth = compute_protein_synthesis(
         links,
         transcript_tpm=tpm,
-        transcript_relative_weight=mean_df,
+        transcript_relative_translation_weight=mean_df,
         ensembl_release=115,
     ).set_index("peptide")
     assert synth.loc["SCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
@@ -1263,7 +1385,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
     no_rna = compute_protein_synthesis(
         links,
         transcript_tpm=None,
-        transcript_relative_weight=mean_df,
+        transcript_relative_translation_weight=mean_df,
         ensembl_release=115,
     ).set_index("peptide")
     assert math.isnan(no_rna.loc["SCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN])
@@ -1274,7 +1396,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         compute_protein_synthesis(
             {"BAD_VER": ["ENST00000290219.10"]},
             transcript_tpm={"ENST00000290219.10": 10.0},
-            transcript_relative_weight=mean_df,
+            transcript_relative_translation_weight=mean_df,
             ensembl_release=115,
         )
 
@@ -1283,15 +1405,21 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         compute_protein_synthesis(
             links,
             transcript_tpm=tpm,
-            transcript_relative_weight=mean_df,
+            transcript_relative_translation_weight=mean_df,
             assembly="GRCh37",
             ensembl_release=115,
         )
 
-    # Passing compositional_regression_residual table into log2 transcript_te or calibrated
-    # transcript_translation_rate is rejected loudly.
+    # Passing compositional_regression_residual table into log2, natural-log ratio,
+    # or calibrated transcript_translation_rate is rejected loudly.
     with pytest.raises(ValueError, match="compositional_regression_residual"):
-        compute_protein_synthesis(links, transcript_tpm=tpm, transcript_te=mean_df)
+        compute_protein_synthesis(
+            links, transcript_tpm=tpm, transcript_log2_translation_efficiency=mean_df
+        )
+    with pytest.raises(ValueError, match="compositional_regression_residual"):
+        compute_protein_synthesis(
+            links, transcript_tpm=tpm, transcript_natural_log_translation_efficiency=mean_df
+        )
     with pytest.raises(ValueError, match="compositional_regression_residual"):
         compute_protein_synthesis(links, transcript_tpm=tpm, transcript_translation_rate=mean_df)
 
@@ -1304,7 +1432,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         TopiaryResult(pred_df),
         links,
         transcript_tpm=tpm,
-        transcript_relative_weight=mean_df,
+        transcript_relative_translation_weight=mean_df,
         ensembl_release=115,
         include_counts=True,
     )
@@ -1374,7 +1502,7 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
     with pytest.raises(ValueError, match="no native tissue predictions"):
         load_orfdata_translation_rate("dog", panel="HepG2")
 
-    # Unknown score units rejected in both load_orfdata_translation_rate and compute_protein_synthesis
+    # Unknown score units and linear Mean Ribosome Load rejected loudly
     bad_units = _grch38_r115_orfdata_slice(include_tissues=False, units="arbitrary_zscore")
     monkeypatch.setitem(
         sys.modules,
@@ -1392,8 +1520,62 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
         compute_protein_synthesis(
             {"PEP": ["ENST00000290219.11"]},
             transcript_tpm={"ENST00000290219.11": 10.0},
-            transcript_te_residual=bad_units,
+            transcript_translation_efficiency_residual=bad_units,
         )
+
+    mrl_units = _grch38_r115_orfdata_slice(include_tissues=False, units="mean_ribosome_load")
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.85.0",
+            load_translation_table=lambda **kwargs: SimpleNamespace(
+                frame=mrl_units.set_index("transcript_id", drop=False)
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="Mean Ribosome Load"):
+        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+
+    # Natural-log ratio table (UTR-LM / Cao-RF / MTtrans) loads via exp(alpha * score)
+    ln_units = _grch38_r115_orfdata_slice(
+        include_tissues=False, units="natural_log_translation_efficiency"
+    )
+    ln_units["natural_log_translation_efficiency"] = [math.log(2.0), float("nan")]
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.85.0",
+            load_translation_table=lambda **kwargs: SimpleNamespace(
+                frame=ln_units.set_index("transcript_id", drop=False)
+            ),
+        ),
+    )
+    loaded_ln = load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+    assert loaded_ln.loc[0, NATURAL_LOG_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(math.log(2.0))
+    assert loaded_ln.loc[0, TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
+
+    # Expanded future orfdata#292 residual & tissue panel column names load seamlessly
+    expanded_df = _grch38_r115_orfdata_slice(include_tissues=False).rename(
+        columns={"mean_predicted_te": "mean_translation_efficiency_residual"}
+    )
+    expanded_df["translation_efficiency_residual_HepG2"] = [-0.050, float("nan")]
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.90.0",
+            load_translation_table=lambda **kwargs: SimpleNamespace(
+                frame=expanded_df.set_index("transcript_id", drop=False)
+            ),
+        ),
+    )
+    loaded_exp = load_orfdata_translation_rate(
+        "human", assembly="GRCh38", ensembl_release=115, panel="HepG2"
+    )
+    assert loaded_exp.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.050)
+    assert loaded_exp.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
 
 
 def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expressions(monkeypatch):
@@ -1402,7 +1584,6 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     from topiary import (
         RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
         RELATIVE_TRANSLATION_WEIGHT_COLUMN,
-        TE_RESIDUAL_COLUMN,
         predict_orfdata_translation_weights,
     )
 
@@ -1448,7 +1629,7 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     mean_w = predict_orfdata_translation_weights(
         tx_rows, species="human", assembly="GRCh38", ensembl_release=115
     )
-    assert mean_w.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.3449)
+    assert mean_w.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.3449)
     assert mean_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.3449))
     assert math.isnan(mean_w.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
     assert mean_w.loc[1, "unavailable_reason"] == "missing_5utr"
@@ -1456,7 +1637,7 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     assert mean_w.attrs["model_version"] == "3"
 
     hepg2_w = predict_orfdata_translation_weights(tx_rows, species="human", panel="HepG2")
-    assert hepg2_w.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.20)
+    assert hepg2_w.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.20)
     assert hepg2_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.20))
 
     with pytest.raises(ValueError, match="Unknown SimpleTE panel"):
@@ -1467,7 +1648,7 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     synth = compute_protein_synthesis(
         {"P1": ["ENST00000290219.11"], "P2": ["ENST00000007722.11"]},
         transcript_tpm={"ENST00000290219.11": 20.0, "ENST00000007722.11": 20.0},
-        transcript_relative_weight=mean_w,
+        transcript_relative_translation_weight=mean_w,
         ensembl_release=115,
     ).set_index("peptide")
     assert synth.loc["P1", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
@@ -1497,7 +1678,6 @@ def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_
     from topiary import (
         RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
         RELATIVE_TRANSLATION_WEIGHT_COLUMN,
-        TE_RESIDUAL_COLUMN,
     )
 
     if not hasattr(orfdata, "load_translation_table"):
@@ -1515,7 +1695,7 @@ def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_
         path=parquet_path,
     )
     assert loaded.loc[0, "versioned_transcript_id"] == "ENST00000290219.11"
-    assert loaded.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
+    assert loaded.loc[0, TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
     assert loaded.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.0860))
     assert math.isnan(loaded.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
     assert loaded.loc[1, "unavailable_reason"] == "missing_5utr"
@@ -1523,7 +1703,7 @@ def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_
     synth = compute_protein_synthesis(
         {"SCORED": ["ENST00000290219.11"], "UNSCORED": ["ENST00000007722.11"]},
         transcript_tpm={"ENST00000290219.11": 10.0, "ENST00000007722.11": 10.0},
-        transcript_relative_weight=loaded,
+        transcript_relative_translation_weight=loaded,
         ensembl_release=115,
     ).set_index("peptide")
     assert synth.loc["SCORED", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(

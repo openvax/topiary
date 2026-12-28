@@ -467,7 +467,7 @@ Everything below works in Python and in string form (`--filter-by`,
 - Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inv_rank()`, `.fillna()`
 - Aggregations and consensus: `mean()`, `geomean()` (both supporting `weights=[...]`), `odds()`, `inv_rank()`, `inv_rank_geomean()`, `inv_rank_mean()`, `minimum()`, `maximum()`, `median()`
 - Allele metadata and conditionals: `mhc_gene`, `mhc_species`, `mhc_class`, `where(cond, true_expr, false_expr)`
-- `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `predicted_te`, `protein_synthesis`, `alt_protein_synthesis`, `protein_abundance`) in arithmetic, filters, and ranking
+- `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `log2_translation_efficiency`, `natural_log_translation_efficiency`, `translation_efficiency_residual`, `relative_translation_weight`, `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis`, `protein_abundance`) in arithmetic, filters, and ranking
 - Scope prefixes: `wt.affinity.score`, `wt.len`, `wt.count('C')`
 
 `--sort-direction` controls whether lower or higher values rank first. The
@@ -843,14 +843,16 @@ overriding Python `==`, so nodes remain hashable). Passing a Python `bool` to
 `where()` raises a `TypeError` pointing to `.eq()`.
 
 All canonical abundance column families (`peptide_tpm`, `alt_tpm`,
-`translation_rate`, `predicted_te`, `te_residual`,
+`translation_rate`, `log2_translation_efficiency`,
+`natural_log_translation_efficiency`, `translation_efficiency_residual`,
 `relative_translation_weight`, `protein_synthesis`, `alt_protein_synthesis`,
 `relative_protein_synthesis`, `protein_abundance`) work as bare identifiers and
 `Column(...)` nodes in both Python and `parse()`. Use
 `relative_protein_synthesis` / `relative_translation_weight` when weighting
 with `orfdata` RiboNN or SimpleTE (`units="compositional_regression_residual"`,
 transformed via `exp(score)`), and reserve `protein_synthesis` /
-`translation_rate` for calibrated rates or genuine log2 TE ratios:
+`translation_rate` for calibrated linear rates, natural-log ratios (`exp`), or
+base-2 log ratios (`2^x`):
 
 ```python
 from topiary import (
