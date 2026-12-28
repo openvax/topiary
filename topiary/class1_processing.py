@@ -590,13 +590,107 @@ def standardize_processing_score(
     stats = components[reference_key]
     mean = float(stats["mean"])
     std = float(stats["std"])
-    if not math.isfinite(float(score)) or not math.isfinite(mean):
+    val = _require_finite_score(score, "Processing score")
+    if not math.isfinite(mean):
         raise ValueError("Processing score and reference mean must be finite")
     if not math.isfinite(std) or std <= 0.0:
         raise ValueError(
             "Invalid non-positive reference std for %r: %r"
             % (reference_key, std))
-    return (float(score) - mean) / std
+    return (val - mean) / std
+
+
+def _require_finite_score(value: float, label: str = "Processing score") -> float:
+    """Validate that a numeric processing score or z-score is finite and non-boolean."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return numeric
+
+
+def _is_pepsickle_nterm_cterm(pep) -> bool:
+    """Return True when a Pepsickle predictor uses N- and C-terminal scoring."""
+    scoring = getattr(pep, "scoring", None)
+    if scoring == "nterm_cterm":
+        return True
+    return getattr(scoring, "__name__", None) == "score_nterm_cterm"
+
+
+def _component_protein_flank_lengths(
+    components: Mapping[str, tuple[Any, Any]],
+) -> tuple[int, int]:
+    """Return max ``(n_flank, c_flank)`` lengths required across processing components."""
+    from .protein_inputs import protein_scan_flank_lengths
+
+    # Both human and murine Pepsickle/MHCflurry processing references use 15-aa flanks.
+    lengths = [
+        protein_scan_flank_lengths(model) or (15, 15)
+        for _, model in components.values()
+    ]
+    if not lengths:
+        return (0, 0)
+    return max(n for n, _ in lengths), max(c for _, c in lengths)
+
+
+def _predict_pepsickle_cleavage_windows(predictor, sequence_dict, windows):
+    """Score selected protein windows with native Pepsickle cleavage and X-window slicing."""
+    scanners = predictor.protein_cleavage_models
+    if not scanners:
+        raise ValueError("Native cleavage windows require Pepsickle")
+    n, c = predictor.protein_flank_lengths()
+    sources = _normalize_sequence_dict(sequence_dict)
+    windows = list(windows)
+    if not windows:
+        return {name: [] for name in sources}
+    for name, pos, size in windows:
+        if name not in sources:
+            raise ValueError(f"Unknown protein source {name!r}")
+        if pos < 0 or size < 1 or pos + size > len(sources[name]):
+            raise ValueError(f"Window {(name, pos, size)!r} is out of bounds")
+    # With the X-free windows policy, an unselected part of an X-containing
+    # source can still contain X. Slice only affected sources to the
+    # complete declared input window while keeping clean proteins intact.
+    dirty = {name for name in {w[0] for w in windows} if "X" in sources[name].upper()}
+    if dirty:
+        inputs, requests = {}, []
+        for i, (name, offset, length) in enumerate(windows):
+            if name in dirty:
+                key = f"__window_{i}"
+                while key in inputs or key in sources:
+                    key = "_" + key
+                start = max(0, offset - n)
+                inputs[key] = sources[name][start : offset + length + c]
+                requests.append((key, offset - start, length))
+            else:
+                inputs[name] = sources[name]
+                requests.append((name, offset, length))
+    else:
+        inputs = sources
+        requests = windows
+    cleavage_map = {
+        comp_name: scanner.predict_protein_windows(inputs, requests)
+        for comp_name, scanner in scanners.items()
+    }
+    first_cleavage = next(iter(cleavage_map.values()))
+    peptides = [row.preds[0].peptide for row in first_cleavage]
+    upstream = [sources[name][max(0, pos - n) : pos] for name, pos, _ in windows]
+    downstream = [sources[name][pos + size : pos + size + c] for name, pos, size in windows]
+    cleavage_arg = (
+        cleavage_map["pepsickle"] if list(cleavage_map) == ["pepsickle"] else cleavage_map
+    )
+    combined = predictor.predict_components(peptides, upstream, downstream, cleavage=cleavage_arg)
+    results = {name: [] for name in sources}
+    for (name, pos, _), row in zip(windows, combined, strict=True):
+        results[name].append(
+            PeptideResult(
+                preds=tuple(
+                    replace(pred, source_sequence_name=name, offset=pos) for pred in row.preds
+                )
+            )
+        )
+    return results
 
 
 def processing_score_from_z(z_score: float) -> float:
@@ -612,7 +706,8 @@ def processing_score_from_z(z_score: float) -> float:
     float
         Sigmoid score for ranking.
     """
-    clamped = max(-30.0, min(30.0, float(z_score)))
+    val = _require_finite_score(z_score, "Processing z-score")
+    clamped = max(-30.0, min(30.0, val))
     return 1.0 / (1.0 + math.exp(-clamped))
 
 
@@ -636,6 +731,7 @@ def processing_percentile_rank(
     float
         Rank from zero to 100. Lower is better.
     """
+    val = _require_finite_score(score, "Processing score")
     cal = load_processing_calibration() if calibration is None else calibration
     components = cal["components"]
     if reference_key not in components:
@@ -644,10 +740,9 @@ def processing_percentile_rank(
             % (reference_key, sorted(components)))
     quantiles = components[reference_key].get("quantiles_0_to_100")
     if not quantiles or len(quantiles) != 101:
-        z = standardize_processing_score(score, reference_key, cal)
+        z = standardize_processing_score(val, reference_key, cal)
         return 100.0 * 0.5 * math.erfc(z / math.sqrt(2.0))
 
-    val = float(score)
     if val <= quantiles[0]:
         return 100.0
     if val >= quantiles[-1]:
@@ -1052,10 +1147,7 @@ class Class1Processing(BasePredictor):
         return {kind: {"mhc_dependence": "none", "mhc_class": "I"} for kind in kinds}
 
     def protein_flank_lengths(self):
-        from .protein_inputs import protein_scan_flank_lengths
-        # The human pepsickle and MHCflurry processing references use 15 residues on each side.
-        lengths = [protein_scan_flank_lengths(model) or (15, 15) for _, model in self.components.values()]
-        return max(n for n, _ in lengths), max(c for _, c in lengths)
+        return _component_protein_flank_lengths(self.components)
 
     def protein_input_flank_lengths(self):
         return self.protein_flank_lengths()
@@ -1203,9 +1295,11 @@ class Class1Processing(BasePredictor):
         references = {
             "mhcflurry_processing": ("mhcflurry_processing_with_flanks" if flanked
                                      else "mhcflurry_processing_without_flanks"),
-            "pepsickle": ("pepsickle_human_nterm_cterm" if
-                          getattr(getattr(pep, "scoring", None), "__name__", None) == "score_nterm_cterm"
-                          else "pepsickle_human_cterm"),
+            "pepsickle": (
+                "pepsickle_human_nterm_cterm"
+                if _is_pepsickle_nterm_cterm(pep)
+                else "pepsickle_human_cterm"
+            ),
         }
         extensions = tuple(k for k in getattr(tap, "precursor_overhangs", (0, 1, 2, 3, 4)) if k)
         lam = (
@@ -1235,11 +1329,16 @@ class Class1Processing(BasePredictor):
             if lam is not None:
                 c_score = by_component["pepsickle_constitutive"][i].score
                 i_score = by_component["pepsickle_immunoproteasome"][i].score
-                blended = (
-                    ((1.0 - lam) * float(c_score) + lam * float(i_score))
-                    if (c_score is not None and i_score is not None)
-                    else None
-                )
+                if lam == 0.0:
+                    blended = float(c_score) if c_score is not None else None
+                elif lam == 1.0:
+                    blended = float(i_score) if i_score is not None else None
+                else:
+                    blended = (
+                        ((1.0 - lam) * float(c_score) + lam * float(i_score))
+                        if (c_score is not None and i_score is not None)
+                        else None
+                    )
                 if blended is not None:
                     scores["pepsickle"] = blended
                 extra_evidence.append(
@@ -1300,51 +1399,7 @@ class Class1Processing(BasePredictor):
         dict of str to list of mhctools.PeptideResult
             Scores for the requested windows at their original locations.
         """
-        scanners = self.protein_cleavage_models
-        if not scanners:
-            raise ValueError("Native cleavage windows require Pepsickle")
-        n, c = self.protein_flank_lengths()
-        windows = list(windows)
-        if not windows:
-            return {name: [] for name in sources}
-        for name, _, _ in windows:
-            if name not in sources:
-                raise ValueError(f"Unknown protein source {name!r}")
-        # With the X-free windows policy, an unselected part of an X-containing
-        # source can still contain X. Slice only affected sources to the
-        # complete declared input window while keeping clean proteins intact.
-        dirty = {name for name in {w[0] for w in windows} if "X" in sources[name].upper()}
-        if dirty:
-            inputs, requests = {}, []
-            for i, (name, offset, length) in enumerate(windows):
-                if name in dirty:
-                    key = f"__window_{i}"
-                    while key in inputs or key in sources:
-                        key = "_" + key
-                    start = max(0, offset - n)
-                    inputs[key] = sources[name][start:offset + length + c]
-                    requests.append((key, offset - start, length))
-                else:
-                    inputs[name] = sources[name]
-                    requests.append((name, offset, length))
-        else:
-            inputs = sources
-            requests = windows
-        cleavage_map = {
-            comp_name: scanner.predict_protein_windows(inputs, requests)
-            for comp_name, scanner in scanners.items()
-        }
-        first_cleavage = next(iter(cleavage_map.values()))
-        peptides = [row.preds[0].peptide for row in first_cleavage]
-        upstream = [sources[name][max(0, pos - n):pos] for name, pos, _ in windows]
-        downstream = [sources[name][pos + size:pos + size + c] for name, pos, size in windows]
-        cleavage_arg = cleavage_map["pepsickle"] if list(cleavage_map) == ["pepsickle"] else cleavage_map
-        combined = self.predict_components(peptides, upstream, downstream, cleavage=cleavage_arg)
-        results = {name: [] for name in sources}
-        for (name, pos, _), row in zip(windows, combined, strict=True):
-            results[name].append(PeptideResult(preds=tuple(
-                replace(pred, source_sequence_name=name, offset=pos) for pred in row.preds)))
-        return results
+        return _predict_pepsickle_cleavage_windows(self, sources, windows)
 
     def predict_with_flanks(self, peptides, n_flanks, c_flanks, *, precursor_evidence=None):
         return self.predict(peptides, n_flanks, c_flanks, precursor_evidence=precursor_evidence)

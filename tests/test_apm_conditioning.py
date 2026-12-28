@@ -914,3 +914,92 @@ def test_class1_processing_proteasome_blend_live_pepsickle_and_protein_scan():
     ], ignore_index=True)
     with pytest.warns(SpeciesMismatchWarning, match="pepsickle-in-vitro-2-human-only"):
         evaluate_selection_policy(TopiaryResult(mouse_rows), policy)
+
+
+def test_processing_calibration_functions_reject_nonfinite_and_bool():
+    """processing_score_from_z / processing_percentile_rank / standardize_processing_score reject NaN/inf/bool (#887)."""
+    from topiary import (
+        processing_percentile_rank,
+        processing_score_from_z,
+        standardize_processing_score,
+    )
+
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="finite"):
+            processing_score_from_z(bad)
+        with pytest.raises(ValueError, match="finite"):
+            processing_percentile_rank(bad, "deeptap_cla_k0")
+        with pytest.raises(ValueError, match="finite"):
+            standardize_processing_score(bad, "deeptap_cla_k0")
+
+
+def test_proteasome_blend_expression_short_circuits_endpoints_and_numpy_nan():
+    """proteasome_blend_expression short-circuits 0.0/1.0 (#888) and _extract_gene_tpm_map accepts np.float32(nan) (#889)."""
+    import numpy as np
+    from topiary.ranking import EvalContext
+
+    # #888: single-proteasome DataFrame works for constitutive (0.0) and immunoproteasome (1.0),
+    # and NaN in the 0-weighted partner does not corrupt the active partner.
+    const_only = pd.DataFrame([
+        {
+            "source_sequence_name": "p1",
+            "peptide_offset": 0,
+            "peptide": "SIINFEKLA",
+            "allele": "",
+            "kind": "proteasome_cleavage",
+            "prediction_method_name": PEPSICKLE_CONSTITUTIVE_METHOD,
+            "score": 0.72,
+        },
+    ])
+    c_vals = proteasome_blend_expression("constitutive").eval(EvalContext(const_only))
+    assert float(c_vals.iloc[0]) == pytest.approx(0.72)
+
+    immuno_only = pd.DataFrame([
+        {
+            "source_sequence_name": "p1",
+            "peptide_offset": 0,
+            "peptide": "SIINFEKLA",
+            "allele": "",
+            "kind": "proteasome_cleavage",
+            "prediction_method_name": PEPSICKLE_IMMUNOPROTEASOME_METHOD,
+            "score": 0.41,
+        },
+    ])
+    i_vals = proteasome_blend_expression("immunoproteasome").eval(EvalContext(immuno_only))
+    assert float(i_vals.iloc[0]) == pytest.approx(0.41)
+
+    with_nan_partner = pd.concat([
+        const_only,
+        pd.DataFrame([
+            {
+                "source_sequence_name": "p1",
+                "peptide_offset": 0,
+                "peptide": "SIINFEKLA",
+                "allele": "",
+                "kind": "proteasome_cleavage",
+                "prediction_method_name": PEPSICKLE_IMMUNOPROTEASOME_METHOD,
+                "score": float("nan"),
+            },
+        ]),
+    ], ignore_index=True)
+    assert float(
+        proteasome_blend_expression(0.0).eval(EvalContext(with_nan_partner)).iloc[0]
+    ) == pytest.approx(0.72)
+
+    # #889: np.float32("nan") is treated as unmeasured (None), matching float("nan").
+    st_np = infer_proteasome_state(
+        {
+            "PSMB5": np.float32(10.0),
+            "PSMB6": np.float32("nan"),
+            "PSMB8": np.float32(10.0),
+        }
+    )
+    st_py = infer_proteasome_state(
+        {
+            "PSMB5": 10.0,
+            "PSMB6": float("nan"),
+            "PSMB8": 10.0,
+        }
+    )
+    assert st_np.constitutive_tpm["PSMB6"] is None
+    assert st_np.immunoproteasome_weight == pytest.approx(st_py.immunoproteasome_weight)

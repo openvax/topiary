@@ -205,12 +205,17 @@ def cleavage_interval_coverage(
         sites, start, end, occurrence_id, source_sequence_name)
     n_bonds = end - start - 1
     keys = list(_MODEL_COLUMNS)
-    assessed = inside.groupby(keys, dropna=False)["source_bond"].nunique()
+    assessed = (
+        inside.groupby(keys, dropna=False)["source_bond"]
+        .nunique()
+        .rename("n_assessed")
+        .reset_index()
+    )
     out = chosen[keys].drop_duplicates().reset_index(drop=True)
+    out = out.merge(assessed, on=keys, how="left")
     out["n_internal_bonds"] = n_bonds
-    out["n_assessed"] = [
-        int(assessed.get(tuple(row), 0)) for row in out[keys].itertuples(index=False)]
+    out["n_assessed"] = out["n_assessed"].fillna(0).astype(int)
     out["n_unassessed"] = n_bonds - out["n_assessed"]
     out["fraction_assessed"] = (
         out["n_assessed"] / n_bonds if n_bonds else float("nan"))
-    return out
+    return out[[*keys, "n_internal_bonds", "n_assessed", "n_unassessed", "fraction_assessed"]]

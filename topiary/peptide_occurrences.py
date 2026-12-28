@@ -256,8 +256,10 @@ def _validate_partition_predictions(
             if dependence == "haplotype" and not actual <= allele_set | {""}:
                 raise ValueError("Haplotype output names an allele outside the configured genotype")
             # Composite and component processing/cleavage share a kind, never a method.
+            from .protein_predictions import MULTI_METHOD_OCCURRENCE_KINDS
+
             identity = ["allele"]
-            if kind in ("antigen_processing", "proteasome_cleavage") and "prediction_method_name" in rows:
+            if kind in MULTI_METHOD_OCCURRENCE_KINDS and "prediction_method_name" in rows:
                 identity.append("prediction_method_name")
             if rows.duplicated(identity).any() or (dependence == "haplotype" and len(rows) != 1):
                 raise ValueError(f"Conflicting or ambiguous {kind} predictions for {peptide}")
