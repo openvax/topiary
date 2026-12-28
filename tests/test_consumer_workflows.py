@@ -3258,8 +3258,15 @@ def half_life_models(tmp_path, monkeypatch):
         if not serum:
             values = [12.0 if p.startswith("S") else 1.0 for p in peptides]
         # Native outputs are supplied too, for the reviewed PlifePred2 API
-        # that withholds an unverified hours conversion by default.
-        return pd.DataFrame({"hours": values, "log10_seconds": values})
+        # that withholds an unverified hours conversion by default, and
+        # peptide / hours_if_log10_seconds match mhctools >= 4.52.10's
+        # sidecar DataFrame schema.
+        return pd.DataFrame({
+            "peptide": list(peptides),
+            "hours": values,
+            "log10_seconds": values,
+            "hours_if_log10_seconds": values,
+        })
 
     for cls in (PeptiVerse, PlifePred2):
         monkeypatch.setattr(cls, "_run_sidecar", synthetic_output)
