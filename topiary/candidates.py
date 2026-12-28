@@ -276,6 +276,11 @@ def combine_sources(sources, *, sample_name=None):
             extra=deepcopy(source.extra), filter_by=source.filter_by_str,
             sort_by=source.sort_by_str, columns=list(native.columns),
         )
+        # Source-specific context declarations may differ for the same model
+        # (for example per-allele vs haplotype presentation). They are retained
+        # in combined_sources provenance and on each row's
+        # source_prediction_mhc_dependence before stacking.
+        metadata.extra.pop("kind_support", None)
         results.append(TopiaryResult(frame, metadata=metadata, form="long"))
     if not results:
         return TopiaryResult(pd.DataFrame(columns=[

@@ -166,6 +166,8 @@ def _explode_mhcflurry_kinds(df: pd.DataFrame) -> pd.DataFrame:
                 continue
             row = dict(base)
             row["kind"] = kind
+            if kind == "antigen_processing":
+                row["allele"] = ""
             row["affinity"] = (
                 r[aff_col] if aff_col and aff_col in df.columns else None
             )

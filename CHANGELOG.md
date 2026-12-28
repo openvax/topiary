@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.47.6
+
+- Preserve valid amino-acid flank `"NAN"` (Asn-Ala-Asn) in `_flank_key()` instead of collapsing literal `"NAN"` strings to `""` (#891).
+- Clear `allele` on allele-free `antigen_processing` rows in `_explode_mhcflurry_kinds()` (`CachedPredictor.from_mhcflurry`) and on `mhc_dependence="none"` rows in `CachedPredictor.predict_contextual_peptides_dataframe()` so cached MHCflurry processing rows agree with live `mhctools.MHCflurry` and pass occurrence/protein validation (#892).
+- Normalize flank case/whitespace via `_flank_key()` when building `existing` keys in `CachedPredictor.predict_contextual_peptides_dataframe()` and stage fallback cache insertions transactionally on a detached copy so failed lookups never mutate `self._df` (#893).
+- Enforce `CachedPredictor._unique_version_pair()` before `_resolve_overlaps()` in `CachedPredictor.concat()` so `on_overlap="last"` / `"first"` / callable cannot silently discard shards from a different `(prediction_method_name, predictor_version)` (#894).
+- Harden `group_token()` / `_normalized_container()` in `topiary/wide.py` to normalize missing scalars (`NaN`, `None`, `pd.NA`) inside containers, route tuples/frozensets through container normalization before hashing (keeping `(True,)` distinct from `(1,)`), and sort mixed-type dict keys safely without `TypeError` (#895).
+- Deep-merge `extra["kind_support"]` (merging `mhc_class` `"I"` + `"II"` to `"both"` and rejecting conflicting `mhc_dependence`) and merge `topiary_model_keys` from both `extra` and `df.attrs` onto stacked `df.attrs` in `stack_results()` (#896).
+- Resolve version-qualified wide column prefixes through `df.attrs["topiary_model_keys"]` in `_observed_model_names()` so `TopiaryResult(wide)` and `to_tsv(wide, path)` retain model metadata (#897).
+- Combine persisted `filter_by_str` with new filters in `TopiaryResult.filter_by()` even when `filter_by_ast` is `None` (e.g. after `read_tsv()` / `read_csv()`) (#898).
+- Clone caller-supplied `Metadata` (including `models`, `sources`, and `extra`) at entry to `_write_delimited()` so writing never mutates caller metadata in place (#899).
+- Encode only referenced `Categorical` categories in `_encode_text_column()` so unused non-string categories do not crash delimited serialization (#900).
+
 ## 6.47.5
 
 - Reject ambiguous multi-sample tables in `load_gene_expression()` (and `BulkGeneExpressionLookup` / `load_bulk_gene_expression()` / `rollup_transcript_tpm_to_gene()`) across both transcript-level and gene-level inputs, including disjoint genes across samples, and add explicit `sample=` / `sample_column=` selection before any gene reduction while continuing to sum distinct transcripts within a single sample (#864).

@@ -418,7 +418,7 @@ def _flank_key(value):
     except (TypeError, ValueError):
         pass
     s = str(value).strip()
-    if not s or s.lower() == "nan":
+    if not s:
         return ""
     return s.upper()
 

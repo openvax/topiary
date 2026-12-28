@@ -776,3 +776,77 @@ class TestPredictorIntegration:
         # Can convert, write, read back
         wide = r.to_wide()
         assert wide.form == "wide"
+
+
+def test_stack_results_deep_merges_kind_support_and_model_keys_896():
+    import os
+    from topiary.io_pvacseq import read_pvacseq
+
+    data_dir = os.path.join(os.path.dirname(__file__), "data", "pvacseq", "osteosarc")
+    r_c1 = read_pvacseq(os.path.join(data_dir, "2025.04.27.mhc_class_i.all_epitopes.tsv"))
+    r_c2 = read_pvacseq(os.path.join(data_dir, "2025.04.27.mhc_class_ii.all_epitopes.tsv"))
+
+    stacked = stack_results([r_c1, r_c2])
+    ks = stacked.extra["kind_support"]
+    # Class I and Class II methods are both retained.
+    for method in r_c1.extra["kind_support"]:
+        assert method in ks
+    for method in r_c2.extra["kind_support"]:
+        assert method in ks
+    assert ks["pvacseq"]["pMHC_affinity"]["mhc_class"] == "both"
+
+    # Conflicting mhc_dependence raises loudly.
+    bad_a = TopiaryResult(
+        _sample_long_df(),
+        extra={"kind_support": {"m": {"pMHC_affinity": {"mhc_dependence": "single_allele", "mhc_class": "I"}}}},
+    )
+    bad_b = TopiaryResult(
+        _sample_long_df(),
+        extra={"kind_support": {"m": {"pMHC_affinity": {"mhc_dependence": "haplotype", "mhc_class": "I"}}}},
+    )
+    with pytest.raises(ValueError, match="Conflicting mhc_dependence"):
+        stack_results([bad_a, bad_b])
+
+    # Stacking wide results with version-qualified columns preserves topiary_model_keys through to_long().
+    long_multi = pd.DataFrame([
+        dict(
+            peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity",
+            score=0.9, value=50.0, percentile_rank=0.2, affinity=50.0,
+            prediction_method_name="netmhcpan", predictor_version="4.1",
+        ),
+        dict(
+            peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity",
+            score=0.88, value=55.0, percentile_rank=0.3, affinity=55.0,
+            prediction_method_name="netmhcpan", predictor_version="4.1b",
+        ),
+    ])
+    with pytest.warns(UserWarning, match="Multiple predictor versions"):
+        w1 = TopiaryResult(long_multi).to_wide()
+    with pytest.warns(UserWarning, match="Multiple predictor versions"):
+        w2 = TopiaryResult(
+            long_multi.assign(peptide="GILGFVFTL")
+        ).to_wide()
+    stacked_wide = stack_results([w1, w2])
+    assert stacked_wide.form == "wide"
+    assert "topiary_model_keys" in stacked_wide.extra
+    assert "topiary_model_keys" in stacked_wide.df.attrs
+    back_long = stacked_wide.to_long().df
+    assert set(back_long["prediction_method_name"]) == {"netmhcpan"}
+    assert set(back_long["predictor_version"]) == {"4.1", "4.1b"}
+
+
+def test_filter_by_preserves_persisted_filter_by_str_after_read_tsv_898(tmp_path):
+    from topiary import read_tsv, to_tsv
+
+    df = _sample_long_df().assign(peptide_offset=0)
+    r1 = TopiaryResult(df).filter_by("affinity <= 500")
+    assert r1.filter_by_str == "affinity <= 500"
+    path = tmp_path / "filtered.tsv"
+    to_tsv(r1, path)
+
+    r2 = read_tsv(path)
+    assert r2.filter_by_str == "affinity <= 500"
+    assert r2.filter_by_ast is None
+
+    r3 = r2.filter_by("affinity.rank <= 1.0")
+    assert r3.filter_by_str == "(affinity <= 500) & (affinity.rank <= 1.0)"
