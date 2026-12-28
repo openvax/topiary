@@ -8509,7 +8509,7 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     from topiary import (
         Column,
         SelectionPolicy,
-        attach_protein_synthesis,
+        attach_protein_synthesis_rate,
         evaluate_selection_policy,
         inv_rank_geomean,
         inv_rank_mean,
@@ -8615,11 +8615,11 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
         {"transcript_id": "ENSCAFT00000012345.1", "log2_translation_efficiency": float("nan"), "ensembl_release": 115},
     ])
 
-    enriched = attach_protein_synthesis(
+    enriched = attach_protein_synthesis_rate(
         TopiaryResult(pred_df),
         peptide_tx,
         transcript_tpm=tx_tpm,
-        transcript_log2_translation_efficiency=tx_log2_eff,
+        transcript_translation=tx_log2_eff,
         ensembl_release=115,
         include_counts=True,
     )
@@ -8627,7 +8627,7 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     to_tsv(enriched, out_tsv)
     reloaded = read_tsv(out_tsv)
 
-    # 1. protein_synthesis (Quantity 3): TE elevates HIGH_TE_PEP above MAGEA paralog sum;
+    # 1. protein_synthesis_rate (Quantity 3): TE elevates HIGH_TE_PEP above MAGEA paralog sum;
     #    HLA-A beats HLA-C via where(mhc_gene == 'C', 0.35, 1.0); both beat abundant MEDIOCRE_HI;
     #    canine 15-mer (missing mhcprime + NaN TE) stays scored via weight renormalization!
     consensus_policy = SelectionPolicy(

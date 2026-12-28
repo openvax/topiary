@@ -467,7 +467,7 @@ Everything below works in Python and in string form (`--filter-by`,
 - Transforms: `.logistic()`, `.ascending_cdf()`, `.descending_cdf()`, `.clip()`, `.hinge()`, `.log()`, `.log2()`, `.odds()`, `.inv_rank()`, `.fillna()`
 - Aggregations and consensus: `mean()`, `geomean()` (both supporting `weights=[...]`), `odds()`, `inv_rank()`, `inv_rank_geomean()`, `inv_rank_mean()`, `minimum()`, `maximum()`, `median()`
 - Allele metadata and conditionals: `mhc_gene`, `mhc_species`, `mhc_class`, `where(cond, true_expr, false_expr)`
-- `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `log2_translation_efficiency`, `natural_log_translation_efficiency`, `translation_efficiency_residual`, `relative_translation_weight`, `protein_synthesis`, `alt_protein_synthesis`, `relative_protein_synthesis`, `protein_abundance`) in arithmetic, filters, and ranking
+- `column(x)` and bare abundance columns (`peptide_tpm`, `alt_tpm`, `translation_rate`, `log2_translation_efficiency`, `ln_translation_efficiency`, `ln_translation_efficiency_residual`, `relative_translation_weight`, `protein_synthesis_rate`, `alt_protein_synthesis_rate`, `relative_protein_synthesis_rate`, `protein_abundance`) in arithmetic, filters, and ranking
 - Scope prefixes: `wt.affinity.score`, `wt.len`, `wt.count('C')`
 
 `--sort-direction` controls whether lower or higher values rank first. The
@@ -823,7 +823,7 @@ to outrank a genuine binder.
 Topiary provides species-general, zero-fitting, batch-invariant (no cohort
 z-scoring) DSL primitives for uncompressed probability and rank scoring,
 weighted multi-predictor consensus, and MHC locus weighting over the
-[standardized 4-quantity abundance vocabulary](expression.md#standardized-4-quantity-abundance-vocabulary-and-protein-synthesis):
+[standardized 4-quantity abundance vocabulary](expression.md#standardized-4-quantity-abundance-vocabulary-and-protein-synthesis-rate):
 
 | Python API | String DSL | Formula / behavior |
 |---|---|---|
@@ -843,16 +843,16 @@ overriding Python `==`, so nodes remain hashable). Passing a Python `bool` to
 `where()` raises a `TypeError` pointing to `.eq()`.
 
 All canonical abundance column families (`peptide_tpm`, `alt_tpm`,
-`translation_rate`, `log2_translation_efficiency`,
-`natural_log_translation_efficiency`, `translation_efficiency_residual`,
-`relative_translation_weight`, `protein_synthesis`, `alt_protein_synthesis`,
-`relative_protein_synthesis`, `protein_abundance`) work as bare identifiers and
-`Column(...)` nodes in both Python and `parse()`. Use
-`relative_protein_synthesis` / `relative_translation_weight` when weighting
-with `orfdata` RiboNN or SimpleTE (`units="compositional_regression_residual"`,
-transformed via `exp(score)`), and reserve `protein_synthesis` /
-`translation_rate` for calibrated linear rates, natural-log ratios (`exp`), or
-base-2 log ratios (`2^x`):
+`translation_rate`, `log2_translation_efficiency`, `ln_translation_efficiency`,
+`ln_translation_efficiency_residual`, `relative_translation_weight`,
+`protein_synthesis_rate`, `alt_protein_synthesis_rate`,
+`relative_protein_synthesis_rate`, `protein_abundance`) work as bare
+identifiers and `Column(...)` nodes in both Python and `parse()`. Use
+`relative_protein_synthesis_rate` / `relative_translation_weight` when
+weighting with `orfdata` RiboNN or SimpleTE
+(`units="ln_compositional_regression_residual"`, transformed via `exp(score)`),
+and reserve `protein_synthesis_rate` / `translation_rate` for calibrated linear
+rates, natural-log ratios (`exp`), or base-2 log ratios (`2^x`):
 
 ```python
 from topiary import (
@@ -867,14 +867,14 @@ from topiary import (
     where,
 )
 
-# Precomputed peptide-level nascent protein synthesis with Soft-AND consensus:
+# Precomputed peptide-level nascent protein synthesis rate with Soft-AND consensus:
 expr = (
     where(mhc_gene.eq("C"), 0.35, 1.0)
     * inv_rank_geomean(
         Presentation["mhcflurry"].rank,
         Presentation["mhcprime"].rank,
     )
-    * (1 + Column("protein_synthesis")).log2()
+    * (1 + Column("protein_synthesis_rate")).log2()
 )
 
 # Weighted EL + BA consensus with inline alt_tpm * translation_rate fallback:
@@ -897,7 +897,7 @@ dna_expr = (
     * Column("translation_rate").fillna(1.0)
 )
 
-# Steady-state MS proteomics mode (distinct from turnover-free protein_synthesis):
+# Steady-state MS proteomics mode (distinct from turnover-free protein_synthesis_rate):
 ms_expr = (
     where(mhc_gene.eq("C"), 0.35, 1.0)
     * Presentation["mhcflurry"].rank.inv_rank()
