@@ -858,3 +858,112 @@ class TestErrors:
         actual = read_pvacseq(renamed)
         assert len(actual) == len(expected)
         assert actual.metadata.extra["pvacseq_format"] == expected.metadata.extra["pvacseq_format"]
+
+
+def test_read_pvacseq_preserves_chromosome_x_while_coercing_score_x_sentinels(tmp_path):
+    """Chromosome == 'X' survives read_pvacseq while numeric 'X' sentinels coerce to NaN (#901)."""
+    import warnings
+
+    tsv = tmp_path / "chr_x_all_epitopes.tsv"
+    tsv.write_text(
+        "\t".join([
+            "Chromosome", "Start", "Stop", "Reference", "Variant",
+            "Transcript", "Gene Name", "HLA Allele", "MT Epitope Seq",
+            "WT Epitope Seq", "Variant Type", "Mutation Position",
+            "Median MT IC50 Score", "Median MT Percentile",
+            "NetMHCpan MT IC50 Score", "Gene Expression",
+            "Tumor RNA Depth", "Tumor RNA VAF",
+        ]) + "\n"
+        + "\t".join([
+            "X", "77682471", "77682471", "C", "T",
+            "ENST00000373344", "ATRX", "HLA-A*02:01", "SIINFEKLA",
+            "SIINFEKLV", "missense", "9",
+            "45.2", "0.3",
+            "X", "X",
+            "X", "X",
+        ]) + "\n"
+        + "\t".join([
+            "X", "44911036", "44911036", "G", "A",
+            "ENST00000377967", "KDM6A", "HLA-A*02:01", "GILGFVFTL",
+            "GILGFVFTA", "missense", "9",
+            "120.0", "1.1",
+            "115.0", "42.5",
+            "50", "0.4",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = read_pvacseq(tsv)
+
+    assert not caught
+    df = result.df
+    assert df["variant"].tolist() == ["X-77682471-C-T", "X-44911036-G-A"]
+    assert df["source_sequence_name"].tolist() == [
+        "ATRX:X-77682471-C-T",
+        "KDM6A:X-44911036-G-A",
+    ]
+    assert pd.isna(df.loc[0, "pvacseq_netmhcpan_ic50_mt"])
+    assert df.loc[1, "pvacseq_netmhcpan_ic50_mt"] == pytest.approx(115.0)
+    assert pd.isna(df.loc[0, "gene_expression"])
+    assert df.loc[1, "gene_expression"] == pytest.approx(42.5)
+    assert pd.isna(df.loc[0, "pvacseq_tumor_rna_depth"])
+    assert df.loc[1, "pvacseq_tumor_rna_depth"] == pytest.approx(50.0)
+    assert pd.isna(df.loc[0, "n_rna_overlapping"])
+    assert df.loc[1, "n_rna_overlapping"] == 50
+
+    # Unmapped prediction-like columns also coerce pVACseq's "X" sentinel to NaN.
+    tsv_unmapped = tmp_path / "chr_x_unmapped.tsv"
+    lines = tsv.read_text(encoding="utf-8").splitlines()
+    tsv_unmapped.write_text(
+        "\n".join([
+            lines[0] + "\tBrandNew MT Score",
+            lines[1] + "\tX",
+            lines[2] + "\t0.75",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="BrandNew MT Score"):
+        res_unmapped = read_pvacseq(tsv_unmapped)
+    assert res_unmapped.df["variant"].tolist() == ["X-77682471-C-T", "X-44911036-G-A"]
+    assert pd.isna(res_unmapped.df.loc[0, "BrandNew MT Score"])
+    assert res_unmapped.df.loc[1, "BrandNew MT Score"] == pytest.approx(0.75)
+
+
+def test_fragments_from_pvacseq_keeps_disjoint_mutation_intervals_distinct(tmp_path):
+    """Disjoint pVACseq mutation intervals ('2,7' vs '3,8') stay separate and link cleanly (#907)."""
+    from topiary import fragments_from_pvacseq, load_external_source
+
+    tsv = tmp_path / "disjoint_intervals.tsv"
+    tsv.write_text(
+        "\t".join([
+            "ID", "Gene", "Best Transcript", "AA Change", "Pos",
+            "Best Peptide", "Allele", "IC50 MT", "%ile MT",
+        ]) + "\n"
+        + "\t".join([
+            "chr7-140453136-A-T", "BRAF", "ENST00000288602", "V600E", "2,7",
+            "SIINFEKLA", "HLA-A*02:01", "50.0", "0.4",
+        ]) + "\n"
+        + "\t".join([
+            "chr7-140453136-A-T", "BRAF", "ENST00000288602", "V600E", "3,8",
+            "SIINFEKLA", "HLA-B*07:02", "80.0", "0.9",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    frags = fragments_from_pvacseq(tsv)
+    assert len(frags) == 2
+    assert {tuple(f.target_intervals or ()) for f in frags} == {
+        ((1, 2), (6, 7)),
+        ((2, 3), (7, 8)),
+    }
+    assert len({f.fragment_id for f in frags}) == 2
+
+    src = load_external_source(tsv)
+    assert len(src.fragments) == 2
+    assert src.predictions is not None
+    df = src.predictions.df
+    by_fid = {f.fragment_id: f.target_intervals for f in src.fragments}
+    assert by_fid[df.loc[0, "fragment_id"]] == [(1, 2), (6, 7)]
+    assert by_fid[df.loc[1, "fragment_id"]] == [(2, 3), (7, 8)]

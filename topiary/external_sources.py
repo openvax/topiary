@@ -20,26 +20,31 @@ pipeline instead of living as disconnected sidecar tables:
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import csv
 from dataclasses import dataclass
 import gzip
+import math
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from .cached import CachedPredictor
 from .io import Metadata, read_csv, read_tsv
-from .io_exacto import read_exacto_fragments
+from .io_exacto import EXACTO_SCHEMAS, read_exacto_fragments
 from .io_lens import detect_lens_version, fragments_from_lens, read_lens
 from .io_pvacseq import (
+    _pvacseq_fragment_key_for_row,
+    _pvacseq_target_intervals_key,
     detect_pvacseq_format,
     fragments_from_pvacseq,
     melt_pvacseq_algorithms,
     read_pvacseq,
 )
 from .protein_fragment import ProteinFragment, make_fragment_id
+from .ranking import stated_values
 from .result import TopiaryResult
 from .wide import concat_frames
 
@@ -112,10 +117,10 @@ def detect_external_source_format(path: str | Path) -> str:
         {"peptide", "antigen_source"} <= col_set
     ):
         return "lens"
-    if (
-        {"peptide_id", "mutant_peptide_sequence", "k"} <= col_set
-        or {"peptide_id", "rna_id", "rna_sequence", "orf_start", "orf_end"} <= col_set
-        or {"peptide_id", "primary_structure_sequence"} <= col_set
+    if any(
+        set(required) <= col_set
+        for schema_name, required in EXACTO_SCHEMAS.items()
+        if schema_name != "transcript_read_support"
     ):
         return "exacto"
     if (
@@ -142,21 +147,7 @@ def _fragment_key_for_row(row: dict, fmt: str) -> tuple:
         return str(val).strip()
 
     if fmt == "pvacseq":
-        transcript_id = _clean(row.get("transcript")) or _clean(row.get("transcript_id"))
-        start = row.get("mutation_start_in_peptide")
-        end = row.get("mutation_end_in_peptide")
-        start_int = None if start is None or pd.isna(start) else int(round(float(start)))
-        end_int = None if end is None or pd.isna(end) else int(round(float(end)))
-        return (
-            _clean(row.get("source_sequence_name")),
-            _clean(row.get("peptide")),
-            _clean(row.get("wt_peptide")),
-            _clean(row.get("variant")),
-            _clean(row.get("gene")),
-            transcript_id,
-            start_int,
-            end_int,
-        )
+        return _pvacseq_fragment_key_for_row(row)
     if fmt == "topiary":
         return (
             _clean(row.get("fragment_id")),
@@ -182,8 +173,6 @@ def _fragment_key_for_fragment(fragment: ProteinFragment, fmt: str) -> tuple:
     src_name = str(fragment.annotations.get("source_sequence_name") or "").strip()
     peptide = str(fragment.annotations.get("reported_peptide") or fragment.sequence).strip()
     if fmt == "pvacseq":
-        start = fragment.target_intervals[0][0] if fragment.target_intervals else None
-        end = fragment.target_intervals[0][1] if fragment.target_intervals else None
         return (
             src_name,
             peptide,
@@ -191,8 +180,7 @@ def _fragment_key_for_fragment(fragment: ProteinFragment, fmt: str) -> tuple:
             (fragment.variant or "").strip(),
             (fragment.gene or "").strip(),
             (fragment.transcript_id or "").strip(),
-            start,
-            end,
+            _pvacseq_target_intervals_key(fragment.target_intervals),
         )
     if fmt == "topiary":
         orig_fid = str(fragment.annotations.get("source_fragment_id") or "").strip()
@@ -250,8 +238,9 @@ def _fragments_from_topiary_result(
         f = _opt_float(val)
         return None if f is None else int(round(f))
 
-    fragments: list[ProteinFragment] = []
+    unique_rows: list[dict] = []
     seen: set[tuple] = set()
+    orig_fid_counts: Counter[str] = Counter()
     for row in long_df.to_dict("records"):
         peptide = _opt_str(row.get("peptide"))
         if not peptide:
@@ -260,6 +249,16 @@ def _fragments_from_topiary_result(
         if key in seen:
             continue
         seen.add(key)
+        unique_rows.append(row)
+        orig_fid = _opt_str(row.get("fragment_id"))
+        if orig_fid is not None:
+            orig_fid_counts[orig_fid] += 1
+
+    fragments: list[ProteinFragment] = []
+    used_fids: set[str] = set()
+    for row in unique_rows:
+        peptide = _opt_str(row.get("peptide"))
+        assert peptide is not None
 
         orig_fid = _opt_str(row.get("fragment_id"))
         src_name = _opt_str(row.get("source_sequence_name"))
@@ -293,10 +292,28 @@ def _fragments_from_topiary_result(
         if gene_expr is not None and gene_expr_prov is not None:
             prov["gene_expression"] = gene_expr_prov
 
-        fid = orig_fid or make_fragment_id(
-            src_name or variant or gene or "topiary",
-            f"{peptide}|{wt_peptide or ''}|{transcript_id or ''}",
-        )
+        if orig_fid is not None and orig_fid_counts[orig_fid] == 1 and orig_fid not in used_fids:
+            fid = orig_fid
+        else:
+            payload = "|".join((
+                orig_fid or "",
+                src_name or "",
+                peptide,
+                wt_peptide or "",
+                variant or "",
+                gene or "",
+                transcript_id or "",
+            ))
+            fid = make_fragment_id(
+                orig_fid or src_name or variant or gene or "topiary",
+                payload,
+            )
+            if fid in used_fids:
+                suffix = 2
+                while f"{fid}_{suffix}" in used_fids:
+                    suffix += 1
+                fid = f"{fid}_{suffix}"
+        used_fids.add(fid)
         fragments.append(
             ProteinFragment(
                 fragment_id=fid,
@@ -404,13 +421,126 @@ class ExternalSource:
     source_label: str
     path: str = ""
 
-    def to_cached_predictor(self) -> CachedPredictor:
-        """Wrap carried historical predictions in a :class:`~topiary.CachedPredictor`."""
+    def to_cached_predictor(
+        self,
+        prediction_method_name: Optional[str] = None,
+        predictor_version: Optional[str] = None,
+    ) -> CachedPredictor:
+        """Wrap carried historical predictions in a :class:`~topiary.CachedPredictor`.
+
+        Parameters
+        ----------
+        prediction_method_name : str, optional
+            Required when the source carries predictions from multiple models
+            (for example multi-model LENS or pVACseq ``all_epitopes`` reports).
+        predictor_version : str, optional
+            Filter to one stated version when multiple versions are present,
+            or stamp an explicit version when the external report format does
+            not record predictor versions (for example pVACseq reports).
+
+        Returns
+        -------
+        CachedPredictor
+            Single-model cache over the selected historical rows.
+
+        Raises
+        ------
+        ValueError
+            If the source carries no predictions, spans multiple models or
+            versions without selection, or lacks a stated ``predictor_version``
+            without one supplied. Use :class:`~topiary.HistoricalPredictor`
+            for multi-model or unversioned historical tables.
+        """
         if self.predictions is None or self.predictions.df.empty:
             raise ValueError(
                 f"ExternalSource ({self.format!r}) carries no historical predictions."
             )
-        return CachedPredictor(self.predictions.long_df)
+        df = self.predictions.long_df.copy()
+
+        method_stated = (
+            stated_values(df["prediction_method_name"])
+            if "prediction_method_name" in df.columns
+            else pd.Series(False, index=df.index)
+        )
+        available_methods = sorted({
+            str(m).strip()
+            for m in df.loc[method_stated, "prediction_method_name"]
+        })
+
+        if prediction_method_name is not None:
+            if not isinstance(prediction_method_name, str) or not prediction_method_name.strip():
+                raise ValueError(
+                    "prediction_method_name must be a non-empty string when provided."
+                )
+            selected_method = prediction_method_name.strip()
+            df = df[
+                method_stated
+                & (df["prediction_method_name"].astype("string").str.strip() == selected_method)
+            ].copy()
+            if df.empty:
+                raise ValueError(
+                    f"ExternalSource ({self.format!r}) has no predictions for "
+                    f"prediction_method_name={selected_method!r}; available models: "
+                    f"{available_methods}."
+                )
+        elif len(available_methods) > 1:
+            raise ValueError(
+                f"ExternalSource ({self.format!r}) carries predictions from multiple "
+                f"models ({available_methods}); CachedPredictor holds a single "
+                "(prediction_method_name, predictor_version) pair. Pass "
+                "prediction_method_name=... to select one model, or use "
+                "HistoricalPredictor for multi-model historical tables."
+            )
+        else:
+            selected_method = available_methods[0] if available_methods else "<unstated>"
+
+        ver_stated = (
+            stated_values(df["predictor_version"])
+            if "predictor_version" in df.columns
+            else pd.Series(False, index=df.index)
+        )
+        stated_versions = sorted({
+            str(v).strip()
+            for v in df.loc[ver_stated, "predictor_version"]
+        })
+
+        if predictor_version is not None:
+            if not isinstance(predictor_version, str) or not predictor_version.strip():
+                raise ValueError(
+                    "predictor_version must be a non-empty string when provided."
+                )
+            ver_clean = predictor_version.strip()
+            if not ver_stated.any():
+                df["predictor_version"] = ver_clean
+            elif ver_clean in stated_versions:
+                df = df[
+                    ver_stated
+                    & (df["predictor_version"].astype("string").str.strip() == ver_clean)
+                ].copy()
+            else:
+                raise ValueError(
+                    f"ExternalSource ({self.format!r}) has stated predictor_version(s) "
+                    f"{stated_versions} for {selected_method!r}, none matching "
+                    f"predictor_version={ver_clean!r}."
+                )
+        else:
+            if not ver_stated.any():
+                raise ValueError(
+                    f"ExternalSource ({self.format!r}) carries no stated "
+                    f"predictor_version for {selected_method!r} (required by "
+                    "CachedPredictor). Pass an explicit predictor_version=... to "
+                    "stamp historical rows, or use HistoricalPredictor for "
+                    "unversioned reports."
+                )
+            if len(stated_versions) > 1 or (~ver_stated).any():
+                raise ValueError(
+                    f"ExternalSource ({self.format!r}) has multiple or partially "
+                    f"missing predictor_version values ({stated_versions}) for "
+                    f"{selected_method!r}. Pass predictor_version=... to select one "
+                    "version, or use HistoricalPredictor."
+                )
+
+        return CachedPredictor(df)
 
     def evaluate(
         self,
@@ -512,7 +642,11 @@ def load_external_source(
 
     if fmt == "topiary":
         _, _, delimiter = _read_external_header(filepath)
-        raw = read_tsv(filepath) if delimiter == "\t" else read_csv(filepath)
+        raw = (
+            read_tsv(filepath, tag=tag)
+            if delimiter == "\t"
+            else read_csv(filepath, tag=tag)
+        )
         long_result = raw.to_long()
         fragments = _fragments_from_topiary_result(long_result, sample_name=sample_name)
         predictions = _attach_fragment_ids_to_predictions(
@@ -550,11 +684,73 @@ def load_external_source(
     )
 
 
+def _coerce_nonneg_int(val) -> Optional[int]:
+    if val is None or isinstance(val, (bool, np.bool_)):
+        return None
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        return iv if iv >= 0 else None
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if math.isfinite(fv) and fv >= 0 and fv.is_integer():
+            return int(fv)
+    return None
+
+
+def _resolve_occurrence_offset(
+    fragment: ProteinFragment,
+    peptide: str,
+    exacto_obs: Optional[dict],
+) -> Optional[int]:
+    """Locate *peptide* in ``fragment.sequence`` without guessing ambiguous hits."""
+    seq = fragment.sequence
+    pep_len = len(peptide)
+    if seq == peptide:
+        return 0
+    for candidate in (
+        fragment.annotations.get("peptide_offset"),
+        exacto_obs.get("peptide_start") if isinstance(exacto_obs, dict) else None,
+    ):
+        pos = _coerce_nonneg_int(candidate)
+        if (
+            pos is not None
+            and pos + pep_len <= len(seq)
+            and seq[pos:pos + pep_len] == peptide
+        ):
+            return pos
+    pos = seq.find(peptide)
+    if pos >= 0 and seq.find(peptide, pos + 1) < 0:
+        return pos
+    return None
+
+
 def _occurrences_from_fragments(fragments: list[ProteinFragment]) -> pd.DataFrame:
     """Build explicit peptide-occurrence records from external-report fragments."""
     rows: list[dict] = []
+    has_missing_offset = False
     for fragment in fragments:
-        peptide = str(fragment.annotations.get("reported_peptide") or fragment.sequence)
+        exacto_obs = fragment.annotations.get("exacto_observation")
+        reported = fragment.annotations.get("reported_peptide")
+        if isinstance(reported, str) and reported:
+            peptide = reported
+        elif isinstance(exacto_obs, dict):
+            obs_peptide = exacto_obs.get("peptide")
+            if isinstance(obs_peptide, str) and obs_peptide:
+                peptide = obs_peptide
+            else:
+                raise ValueError(
+                    "Exacto external source contains ORF/protein-only fragments "
+                    "without reported peptides (e.g. translations or "
+                    "primary_structures). Use "
+                    "TopiaryPredictor.predict_from_fragments(source.fragments) "
+                    "to scan sliding peptide windows."
+                )
+        else:
+            peptide = fragment.sequence
+
+        offset = _resolve_occurrence_offset(fragment, peptide, exacto_obs)
+        if offset is None:
+            has_missing_offset = True
         row: dict = {
             "prediction_id": fragment.fragment_id,
             "fragment_id": fragment.fragment_id,
@@ -562,7 +758,7 @@ def _occurrences_from_fragments(fragments: list[ProteinFragment]) -> pd.DataFram
                 fragment.annotations.get("source_sequence_name") or fragment.fragment_id
             ),
             "peptide": peptide,
-            "peptide_offset": 0,
+            "peptide_offset": offset if offset is not None else pd.NA,
             "source_type": fragment.source_type,
             "variant": fragment.variant,
             "effect": fragment.effect,
@@ -583,12 +779,20 @@ def _occurrences_from_fragments(fragments: list[ProteinFragment]) -> pd.DataFram
             row["wt_peptide"] = fragment.reference_sequence
         n_flank = fragment.annotations.get("n_flank")
         c_flank = fragment.annotations.get("c_flank")
+        if not isinstance(n_flank, str) and isinstance(exacto_obs, dict):
+            obs_n = exacto_obs.get("n_flank")
+            if isinstance(obs_n, str):
+                n_flank = obs_n
+        if not isinstance(c_flank, str) and isinstance(exacto_obs, dict):
+            obs_c = exacto_obs.get("c_flank")
+            if isinstance(obs_c, str):
+                c_flank = obs_c
         if isinstance(n_flank, str):
             row["n_flank"] = n_flank
         if isinstance(c_flank, str):
             row["c_flank"] = c_flank
-        if fragment.target_intervals is not None:
-            overlaps = fragment.peptide_overlaps_target(0, len(peptide))
+        if fragment.target_intervals is not None and offset is not None:
+            overlaps = fragment.peptide_overlaps_target(offset, offset + len(peptide))
             row["overlaps_target"] = overlaps
             if (fragment.source_type or "").startswith("variant"):
                 row["contains_mutant_residues"] = overlaps
@@ -605,7 +809,13 @@ def _occurrences_from_fragments(fragments: list[ProteinFragment]) -> pd.DataFram
                 continue
             row[str(key)] = val
         rows.append(row)
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    if has_missing_offset and "peptide_offset" in frame.columns:
+        frame["peptide_offset"] = pd.array(
+            [row["peptide_offset"] for row in rows],
+            dtype="Int64",
+        )
+    return frame
 
 
 def evaluate_external_source(
