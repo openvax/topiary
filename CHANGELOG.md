@@ -3,6 +3,7 @@
 ## 6.48.4
 
 - Harmonize Topiary with `isovar>=2.36.0,<3` (and `varcode>=15.21.9,<16`): migrate `scripts/osteosarc_rna_overlay.py`'s `POLICY` and the pinned historical `isovar 1.21.0` replay test in `tests/test_consumer_workflows.py` from removed `use_soft_clipped_bases=False` to Isovar 2.36.0's orthogonal `soft_clips="none"` (removing the obsolete `ISOVAR_1_122_0_DELTAS` splice-clip workaround now that strictly-aligned mode matches all 174 pinned osteosarc loci verbatim), subclass `isovar.ReadCollector` in the stub collector fixture, and update dependency floors, CI floor pins, distribution metadata checks, and docs (`openvax/isovar#1039`).
+- Fix `ty` type-checking compatibility under NumPy 2.6.0 stubs in `topiary/evidence.py` (`np.isfinite` on float64 NumPy array) and `topiary/io.py` (plain `int` indexing into categorical `Index`).
 
 ## 6.48.3
 
