@@ -1362,3 +1362,213 @@ def test_lookup_record_cache_isolation_and_fallback_invalidation():
     merged = cache._lookup_by_prefix("GILGFVFTL", "HLA-A*02:01", 9)
     assert len(merged) == 1
     assert merged[0]["affinity"] == 45.0
+
+
+def test_flank_key_preserves_valid_amino_acid_nan_flank_891():
+    from topiary._cached_identity import _flank_key
+
+    assert _flank_key("NAN") == "NAN"
+    assert _flank_key(" nan ") == "NAN"
+    assert _flank_key(None) == ""
+    assert _flank_key(float("nan")) == ""
+    assert _flank_key("") == ""
+
+    # Both n_flank="NAN" and true terminus n_flank="" coexist cleanly without colliding,
+    # and protein scanning finds its own cached "NAN"-flanked window.
+    rows = [
+        dict(
+            _row(peptide="SIINFEKL", affinity=40.0),
+            n_flank="NAN",
+            c_flank="GGG",
+            prediction_flanks_supplied=True,
+            prediction_n_flank_limit=15,
+            prediction_c_flank_limit=15,
+            prediction_mhc_dependence="single_allele",
+        ),
+        dict(
+            _row(peptide="SIINFEKL", affinity=120.0),
+            n_flank="",
+            c_flank="GGG",
+            prediction_flanks_supplied=True,
+            prediction_n_flank_limit=15,
+            prediction_c_flank_limit=15,
+            prediction_mhc_dependence="single_allele",
+        ),
+    ]
+    cache = CachedPredictor(_df(rows))
+    scanned = cache.predict_proteins_dataframe(
+        {"p_nan": "NANSIINFEKLGGG", "p_term": "SIINFEKLGGG"},
+        windows=[("p_nan", 3, 8), ("p_term", 0, 8)],
+    )
+    by_src = scanned.set_index("source_sequence_name")
+    assert by_src.loc["p_nan", "n_flank"] == "NAN"
+    assert by_src.loc["p_nan", "affinity"] == pytest.approx(40.0)
+    assert by_src.loc["p_term", "n_flank"] == ""
+    assert by_src.loc["p_term", "affinity"] == pytest.approx(120.0)
+
+
+def test_from_mhcflurry_antigen_processing_rows_are_allele_free_892(tmp_path):
+    from topiary import predict_peptide_occurrences
+
+    df = pd.DataFrame([
+        {
+            "peptide": "SIINFEKL",
+            "allele": "HLA-A*02:01",
+            "mhcflurry_affinity": 80.0,
+            "mhcflurry_affinity_percentile": 0.4,
+            "mhcflurry_presentation_score": 0.9,
+            "mhcflurry_presentation_percentile": 0.2,
+            "mhcflurry_processing_score": 0.65,
+        },
+        {
+            "peptide": "SIINFEKL",
+            "allele": "HLA-B*07:02",
+            "mhcflurry_affinity": 5000.0,
+            "mhcflurry_affinity_percentile": 20.0,
+            "mhcflurry_presentation_score": 0.1,
+            "mhcflurry_presentation_percentile": 15.0,
+            "mhcflurry_processing_score": 0.65,
+        },
+    ])
+    path = tmp_path / "mhcflurry_multi.csv"
+    df.to_csv(path, index=False)
+    cache = CachedPredictor.from_mhcflurry(path, predictor_version="2.2.0")
+
+    proc_rows = cache._df[cache._df["kind"] == "antigen_processing"]
+    assert len(proc_rows) == 1
+    assert proc_rows.iloc[0]["allele"] == ""
+    assert proc_rows.iloc[0]["score"] == pytest.approx(0.65)
+
+    # Passes predict_peptide_occurrences validation without allele-on-processing errors.
+    out = predict_peptide_occurrences(
+        [{"prediction_id": "p1", "peptide": "SIINFEKL"}],
+        cache,
+        use_flanks=False,
+    )
+    out_proc = out[out["kind"] == "antigen_processing"]
+    assert len(out_proc) == 1
+    assert out_proc.iloc[0]["allele"] == ""
+    assert out_proc.iloc[0]["score"] == pytest.approx(0.65)
+
+
+def test_contextual_fallback_normalizes_flanks_and_stages_transactionally_893():
+    from mhctools import Kind, PeptideResult, Prediction
+
+    # Partial-kind legacy cache has pMHC_affinity with uppercase flanks; fallback adds
+    # pMHC_presentation plus a different pMHC_affinity value.
+    seed = _df([
+        dict(
+            _row(
+                peptide="SIINFEKL",
+                kind="pMHC_affinity",
+                affinity=50.0,
+                predictor_name="mhcflurry",
+                predictor_version="2.2.0",
+            ),
+            value=50.0,
+            n_flank="AAA",
+            c_flank="GGG",
+        ),
+    ])
+
+    class _MultiKindFallback:
+        alleles = ["HLA-A*02:01"]
+        uses_flanking_sequences = True
+
+        def kind_support(self):
+            return {
+                Kind.pMHC_affinity: {"mhc_dependence": "single_allele", "mhc_class": "I"},
+                Kind.pMHC_presentation: {"mhc_dependence": "single_allele", "mhc_class": "I"},
+            }
+
+        def predict(self, peptides, n_flanks=None, c_flanks=None):
+            nf_list = n_flanks if n_flanks is not None else [""] * len(peptides)
+            cf_list = c_flanks if c_flanks is not None else [""] * len(peptides)
+            return [
+                PeptideResult(preds=(
+                    Prediction(
+                        peptide=p, allele="HLA-A*02:01", kind=Kind.pMHC_affinity,
+                        value=99.0, score=0.5, n_flank=nf.strip().upper(), c_flank=cf.strip().upper(),
+                        predictor_name="mhcflurry", predictor_version="2.2.0",
+                    ),
+                    Prediction(
+                        peptide=p, allele="HLA-A*02:01", kind=Kind.pMHC_presentation,
+                        score=0.85, n_flank=nf.strip().upper(), c_flank=cf.strip().upper(),
+                        predictor_name="mhcflurry", predictor_version="2.2.0",
+                    ),
+                ))
+                for p, nf, cf in zip(peptides, nf_list, cf_list)
+            ]
+
+        def predict_with_flanks(self, peptides, n_flanks, c_flanks):
+            return self.predict(peptides, n_flanks=n_flanks, c_flanks=c_flanks)
+
+        def predict_dataframe(self, peptides, n_flanks=None, c_flanks=None):
+            from mhctools.pred import peptide_results_dataframe
+            return peptide_results_dataframe(self.predict(peptides, n_flanks=n_flanks, c_flanks=c_flanks))
+
+    cache = CachedPredictor(seed, fallback=_MultiKindFallback())
+    out = cache.predict_contextual_peptides_dataframe(
+        ["SIINFEKL"], n_flanks=[" aaa "], c_flanks=[" ggg "],
+    )
+    by_kind = out.set_index("kind")
+    # Retained legacy affinity=50.0 (not duplicated/conflicted by fallback's 99.0) + added presentation.
+    assert by_kind.loc["pMHC_affinity", "affinity"] == pytest.approx(50.0)
+    assert by_kind.loc["pMHC_presentation", "score"] == pytest.approx(0.85)
+
+    # A post-insert coverage failure (fallback covers only one of two cached alleles)
+    # must NOT leave self._df mutated with partial fallback rows.
+    two_allele_seed = _df([
+        dict(
+            _row(
+                peptide="SIINFEKL",
+                allele="HLA-A*02:01",
+                kind="pMHC_affinity",
+                affinity=50.0,
+                predictor_name="mhcflurry",
+                predictor_version="2.2.0",
+            ),
+            value=50.0,
+            n_flank="AAA",
+            c_flank="GGG",
+        ),
+        dict(
+            _row(
+                peptide="SIINFEKL",
+                allele="HLA-B*07:02",
+                kind="pMHC_affinity",
+                affinity=200.0,
+                predictor_name="mhcflurry",
+                predictor_version="2.2.0",
+            ),
+            value=200.0,
+            n_flank="AAA",
+            c_flank="GGG",
+        ),
+    ])
+    tx_cache = CachedPredictor(two_allele_seed, fallback=_MultiKindFallback())
+    before_len = len(tx_cache._df)
+    with pytest.raises(CachedPredictorCoverageError):
+        tx_cache.predict_contextual_peptides_dataframe(
+            ["SIINFEKL"], n_flanks=["AAA"], c_flanks=["GGG"],
+        )
+    assert len(tx_cache._df) == before_len
+    assert set(tx_cache._df["kind"]) == {"pMHC_affinity"}
+
+
+@pytest.mark.parametrize("on_overlap", ["last", "first", lambda a, b: b])
+def test_concat_with_on_overlap_rejects_mixed_method_or_version_shards_894(on_overlap):
+    c1 = CachedPredictor(_df([
+        _row(peptide="SIINFEKL", predictor_name="netmhcpan", predictor_version="4.1", affinity=100.0),
+    ]))
+    c2_diff_ver = CachedPredictor(_df([
+        _row(peptide="SIINFEKL", predictor_name="netmhcpan", predictor_version="4.1b", affinity=120.0),
+    ]))
+    c3_diff_method = CachedPredictor(_df([
+        _row(peptide="SIINFEKL", predictor_name="mhcflurry", predictor_version="2.1", affinity=120.0),
+    ]))
+
+    with pytest.raises(ValueError, match="multiple.*prediction_method_name, predictor_version"):
+        CachedPredictor.concat([c1, c2_diff_ver], on_overlap=on_overlap)
+    with pytest.raises(ValueError, match="multiple.*prediction_method_name, predictor_version"):
+        CachedPredictor.concat([c1, c3_diff_method], on_overlap=on_overlap)

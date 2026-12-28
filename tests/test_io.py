@@ -1405,3 +1405,64 @@ def test_read_delimited_streams_magic_gzip_and_comment_only_files(tmp_path):
     empty_res = read_tsv(comment_only)
     assert empty_res.df.empty
     assert empty_res.metadata.topiary_version == "6.44.0"
+
+
+def test_observed_model_names_preserves_version_qualified_wide_models_897(tmp_path):
+    from topiary import TopiaryResult
+    from topiary.wide import to_wide
+
+    long_df = pd.DataFrame([
+        dict(
+            peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity",
+            score=0.9, value=50.0, percentile_rank=0.2, affinity=50.0,
+            prediction_method_name="netmhcpan", predictor_version="4.1",
+        ),
+        dict(
+            peptide="SIINFEKL", allele="HLA-A*02:01", kind="pMHC_affinity",
+            score=0.88, value=55.0, percentile_rank=0.3, affinity=55.0,
+            prediction_method_name="netmhcpan", predictor_version="4.1b",
+        ),
+    ])
+    with pytest.warns(UserWarning, match="Multiple predictor versions"):
+        wide = to_wide(long_df)
+    res = TopiaryResult(wide)
+    assert "netmhcpan" in res.models
+
+    path = tmp_path / "multi_version_wide.tsv"
+    to_tsv(wide, path)
+    reloaded = read_tsv(path)
+    assert "netmhcpan" in reloaded.models
+    assert reloaded.extra.get("topiary_model_keys") == wide.attrs["topiary_model_keys"]
+
+
+def test_write_delimited_does_not_mutate_caller_metadata_899(tmp_path):
+    meta = Metadata(sources=["s1"])
+    wide_df = pd.DataFrame({
+        "peptide": ["SIINFEKL"],
+        "allele": ["HLA-A*02:01"],
+        "netmhcpan_affinity_value": [100.0],
+    })
+    long_df = _sample_long_df()
+
+    p1 = tmp_path / "w.tsv"
+    p2 = tmp_path / "l.tsv"
+    to_tsv(wide_df, p1, metadata=meta)
+    assert meta.form is None
+    assert meta.models == {}
+    assert meta.extra == {}
+
+    to_tsv(long_df, p2, metadata=meta)
+    assert read_tsv(p1).metadata.form == "wide"
+    assert read_tsv(p2).metadata.form == "long"
+    assert meta.form is None
+
+
+def test_encode_text_column_ignores_unused_non_string_categories_900(tmp_path):
+    df = pd.DataFrame({
+        "peptide": ["SIINFEKL", "GILGFVFTL"],
+        "c": pd.Categorical(["a", "b"], categories=["a", "b", 1]),
+    })
+    path = tmp_path / "cat_unused.tsv"
+    to_tsv(df, path)
+    reloaded = read_tsv(path).df
+    assert reloaded["c"].tolist() == ["a", "b"]

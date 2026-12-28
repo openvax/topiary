@@ -10,6 +10,7 @@ both. Wildtype predictions use ``wt_value``, ``wt_score``, ``wt_rank``,
 ``attrs["topiary_model_keys"]`` records which model key is which.
 """
 
+from collections.abc import Mapping
 import functools
 from typing import Any
 import warnings
@@ -205,6 +206,12 @@ _GROUP_BOOLEAN_TAG = object()
 _GROUP_MISSING = ("__topiary_group_missing__",)
 
 
+def _token_sort_key(item):
+    if isinstance(item, tuple) and item and item[0] is _GROUP_BOOLEAN_TAG:
+        return ("bool", "1" if item[1] else "0")
+    return (type(item).__qualname__, repr(item))
+
+
 def _normalized_container(value):
     """A hashable, order-canonical copy of one container cell.
 
@@ -215,15 +222,28 @@ def _normalized_container(value):
     """
     if isinstance(value, (bool, np.bool_)):
         return (_GROUP_BOOLEAN_TAG, bool(value))
-    if isinstance(value, dict):
-        return ("mapping", tuple(sorted(
-            (str(key), _normalized_container(item))
+    try:
+        if pd.isna(value):
+            return _GROUP_MISSING
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, Mapping):
+        items = [
+            (_normalized_container(key), _normalized_container(item))
             for key, item in value.items()
-        )))
+        ]
+        return (
+            "mapping",
+            tuple(
+                sorted(
+                    items,
+                    key=lambda kv: (_token_sort_key(kv[0]), _token_sort_key(kv[1])),
+                )
+            ),
+        )
     if isinstance(value, (set, frozenset)):
-        return ("set", tuple(sorted(
-            (_normalized_container(item) for item in value), key=repr
-        )))
+        normalized_items = [_normalized_container(item) for item in value]
+        return ("set", tuple(sorted(normalized_items, key=_token_sort_key)))
     if isinstance(value, np.ndarray):
         value = value.tolist()
     if isinstance(value, (list, tuple)):
@@ -258,6 +278,8 @@ def group_token(value):
     if isinstance(value, (bool, np.bool_)):
         # Boolean provenance must not compare equal to numeric zero or one.
         return (_GROUP_BOOLEAN_TAG, bool(value))
+    if isinstance(value, (Mapping, set, frozenset, list, tuple, np.ndarray)):
+        return (_GROUP_TOKEN_TAG, _normalized_container(value))
     # pd.isna(None) is already True, so a separate `value is None` check
     # ahead of it would only re-decide a case this one already covers.
     try:

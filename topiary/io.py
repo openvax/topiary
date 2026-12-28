@@ -46,6 +46,7 @@ import gzip
 import json
 import math
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field as dataclass_field, replace
 from pathlib import Path
 from os import PathLike
@@ -343,11 +344,18 @@ def _observed_model_names(df):
 
     from .wide import _parse_wide_column
 
+    model_keys = df.attrs.get("topiary_model_keys") if hasattr(df, "attrs") else None
     models = set()
     for column in df.columns:
         parsed = _parse_wide_column(str(column))
         if parsed is not None and parsed[0]:
-            models.add(str(parsed[0]))
+            raw_key = str(parsed[0])
+            if isinstance(model_keys, Mapping) and raw_key in model_keys:
+                spec = model_keys[raw_key]
+                if isinstance(spec, (list, tuple)) and spec and spec[0]:
+                    models.add(str(spec[0]).strip())
+                    continue
+            models.add(raw_key)
     return models if models else None
 
 
@@ -834,13 +842,14 @@ def _encode_text_column(series: pd.Series, *, label: str = "Text") -> pd.Series:
         return series.fillna(_MISSING_TEXT)
     if isinstance(dtype, pd.CategoricalDtype):
         codes = series.cat.codes.to_numpy(copy=False)
-        encoded_cats = np.array(
-            [_encode_text(cat, label=label) for cat in series.cat.categories],
-            dtype=object,
-        )
         out = np.full(len(series), _MISSING_TEXT, dtype=object)
         valid = codes >= 0
         if bool(valid.any()):
+            used_codes = np.unique(codes[valid])
+            categories = series.cat.categories
+            encoded_cats = np.empty(len(categories), dtype=object)
+            for code in used_codes:
+                encoded_cats[code] = _encode_text(categories[code], label=label)
             out[valid] = encoded_cats[codes[valid]]
         return pd.Series(out, index=series.index, dtype="str")
     if pd.api.types.is_float_dtype(dtype):
@@ -989,6 +998,13 @@ def _write_delimited(df, path, sep, metadata, index):
 
     if metadata is None:
         metadata = Metadata()
+    else:
+        metadata = replace(
+            metadata,
+            models=OrderedDict(metadata.models),
+            sources=list(metadata.sources),
+            extra=OrderedDict(metadata.extra),
+        )
 
     if not metadata.topiary_version:
         metadata.topiary_version = __version__

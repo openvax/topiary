@@ -511,3 +511,27 @@ class TestFromWide:
         long = from_wide(wide)
         assert "kind" in long.columns
         assert len(long) == 1
+
+
+def test_group_token_handles_nested_nan_bool_tuples_and_mixed_dict_keys_895():
+    import numpy as np
+    from topiary.wide import group_token
+
+    # NaN inside dicts, lists, and tuples compares equal regardless of scalar spelling.
+    assert group_token({"x": float("nan")}) == group_token({"x": np.float64("nan")})
+    assert group_token({"x": float("nan")}) == group_token({"x": None})
+    assert group_token([1, float("nan")]) == group_token([1, np.nan])
+    assert group_token((float("nan"),)) == group_token((None,))
+
+    # Booleans stay distinct from integers inside hashable containers (tuples, frozensets).
+    assert group_token((True,)) != group_token((1,))
+    assert group_token((False,)) != group_token((0,))
+    assert group_token(frozenset({True})) != group_token(frozenset({1}))
+    assert group_token({True: "a"}) != group_token({1: "a"})
+
+    # Mixed-type dict keys sort deterministically without TypeError and stay distinct.
+    t1 = group_token({1: 2, "1": "a"})
+    t2 = group_token({"1": "a", 1: 2})
+    assert t1 == t2
+    assert hash(t1) == hash(t2)
+    assert group_token({1: "a"}) != group_token({"1": "a"})

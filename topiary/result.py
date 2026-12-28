@@ -380,12 +380,12 @@ class TopiaryResult:
                 default_methods=default_methods, group_keys=group_keys,
             )
 
-        if self.filter_by_ast is not None:
-            combined_ast = self.filter_by_ast & new_ast
-            combined_str = _combine_filter_str(self.filter_by_str, new_str)
-        else:
-            combined_ast = new_ast
-            combined_str = new_str
+        combined_ast = (
+            self.filter_by_ast & new_ast
+            if self.filter_by_ast is not None
+            else new_ast
+        )
+        combined_str = _combine_filter_str(self.filter_by_str, new_str)
 
         kwargs = self._field_kwargs()
         kwargs["form"] = "long"
@@ -540,6 +540,96 @@ def _with_self(result, others):
     return [result, *others]
 
 
+def _merge_mhc_class(existing: Any, incoming: Any) -> Any:
+    if existing == incoming:
+        return existing
+    if not existing or existing == "none":
+        return incoming
+    if not incoming or incoming == "none":
+        return existing
+    if {existing, incoming} <= {"I", "II", "both"}:
+        return "both"
+    raise ValueError(
+        f"Conflicting mhc_class values in stack_results kind_support: "
+        f"{existing!r} vs {incoming!r}"
+    )
+
+
+def _merge_kind_support(results: list[TopiaryResult]) -> dict[str, Any] | None:
+    """Deep-merge nested ``extra['kind_support']`` dicts across stacked results."""
+    merged: dict[str, Any] = {}
+    for r in results:
+        ks = r.extra.get("kind_support")
+        if not isinstance(ks, Mapping):
+            continue
+        for method, kind_map in ks.items():
+            if not isinstance(kind_map, Mapping):
+                merged[method] = kind_map
+                continue
+            target_kinds = merged.setdefault(method, {})
+            if not isinstance(target_kinds, dict):
+                target_kinds = {}
+                merged[method] = target_kinds
+            for kind, spec in kind_map.items():
+                if not isinstance(spec, Mapping):
+                    target_kinds[kind] = spec
+                    continue
+                if kind not in target_kinds or not isinstance(target_kinds[kind], dict):
+                    target_kinds[kind] = dict(spec)
+                    continue
+                existing = target_kinds[kind]
+                for field, value in spec.items():
+                    if field not in existing or existing[field] is None:
+                        existing[field] = value
+                    elif field == "mhc_class":
+                        existing[field] = _merge_mhc_class(existing[field], value)
+                    elif field == "mhc_dependence":
+                        if value is not None and existing[field] != value:
+                            raise ValueError(
+                                f"Conflicting mhc_dependence for ({method!r}, {kind!r}) "
+                                f"in stack_results: {existing[field]!r} vs {value!r}"
+                            )
+                    elif value is not None and existing[field] != value:
+                        raise ValueError(
+                            f"Conflicting kind_support[{method!r}][{kind!r}][{field!r}] "
+                            f"in stack_results: {existing[field]!r} vs {value!r}"
+                        )
+    return merged or None
+
+
+def _merge_topiary_model_keys(
+    results: list[TopiaryResult],
+    *,
+    form: str,
+) -> dict[str, list[str]] | None:
+    """Merge wide ``topiary_model_keys`` from both ``extra`` and ``df.attrs``."""
+    merged: dict[str, list[str]] = {}
+    for r in results:
+        sources_to_check: list[Any] = [r.extra.get("topiary_model_keys")]
+        if hasattr(r.df, "attrs"):
+            sources_to_check.append(r.df.attrs.get("topiary_model_keys"))
+        if form == "wide" and hasattr(r.wide_df, "attrs"):
+            sources_to_check.append(r.wide_df.attrs.get("topiary_model_keys"))
+        for mapping in sources_to_check:
+            if not isinstance(mapping, Mapping):
+                continue
+            for key, spec in mapping.items():
+                if isinstance(spec, (list, tuple)) and len(spec) >= 2:
+                    normalized = [str(spec[0]), str(spec[1])]
+                elif isinstance(spec, (list, tuple)) and len(spec) == 1:
+                    normalized = [str(spec[0]), ""]
+                else:
+                    continue
+                key_str = str(key)
+                if key_str in merged and merged[key_str] != normalized:
+                    raise ValueError(
+                        f"Conflicting topiary_model_keys definition for {key_str!r} "
+                        f"in stack_results: {merged[key_str]!r} vs {normalized!r}"
+                    )
+                merged[key_str] = normalized
+    return merged or None
+
+
 def stack_results(results: Iterable[TopiaryResult]) -> TopiaryResult:
     """Stack independent TopiaryResults as more result rows.
 
@@ -595,7 +685,18 @@ def stack_results(results: Iterable[TopiaryResult]) -> TopiaryResult:
 
     merged_extra: OrderedDict[str, Any] = OrderedDict()
     for r in results:
-        merged_extra.update(r.extra)
+        for k, v in r.extra.items():
+            if k in ("kind_support", "topiary_model_keys"):
+                continue
+            merged_extra[k] = v
+
+    merged_kind_support = _merge_kind_support(results)
+    if merged_kind_support is not None:
+        merged_extra["kind_support"] = merged_kind_support
+
+    merged_model_keys = _merge_topiary_model_keys(results, form=form)
+    if merged_model_keys is not None:
+        merged_extra["topiary_model_keys"] = merged_model_keys
 
     topiary_version = None
     for r in results:
@@ -648,6 +749,12 @@ def stack_results(results: Iterable[TopiaryResult]) -> TopiaryResult:
         raise ValueError(f"Cannot stack TopiaryResults with form {form!r}")
 
     df = concat_frames(frames)
+    if merged_models:
+        df.attrs["topiary_models"] = dict(merged_models)
+    if merged_model_keys is not None:
+        df.attrs["topiary_model_keys"] = {
+            k: list(v) for k, v in merged_model_keys.items()
+        }
 
     return TopiaryResult(
         df,

@@ -904,9 +904,9 @@ class CachedPredictor:
             raise ValueError("Allele-dependent cache queries require configured alleles")
         requests = list(zip(peptides, n_contexts, c_contexts, parsed_inputs))
 
-        def contextual_rows(peptide, n_flank, c_flank, peptide_input):
+        def contextual_rows(cache, peptide, n_flank, c_flank, peptide_input):
             rows = pd.DataFrame(
-                self._selected_cache_rows(peptide, len(peptide)), columns=self._df.columns)
+                cache._selected_cache_rows(peptide, len(peptide)), columns=cache._df.columns)
             target = peptide_input if peptide_input is not None else peptide
             return rows.loc[[
                 prediction_flanks_match(row, n_flank=n_flank, c_flank=c_flank)
@@ -914,17 +914,17 @@ class CachedPredictor:
                 for row in rows.to_dict("records")
             ]]
 
-        def lookup():
+        def lookup(cache):
             output, missing = [], []
             for peptide, n_flank, c_flank, peptide_input in requests:
-                contextual = contextual_rows(peptide, n_flank, c_flank, peptide_input)
+                contextual = contextual_rows(cache, peptide, n_flank, c_flank, peptide_input)
                 for kind, spec in support.items():
                     dependence = spec["mhc_dependence"]
                     expected = alleles if dependence == "single_allele" else [None]
                     candidates = contextual.loc[contextual.kind.eq(kind)]
                     for allele in expected:
                         scope = prediction_mhc_scope(allele, dependence=dependence, allele_set=alleles)
-                        matching = candidates.loc[[self._row_mhc_scope(row)[1] == scope
+                        matching = candidates.loc[[cache._row_mhc_scope(row)[1] == scope
                                                    for row in candidates.to_dict("records")]]
                         if matching.empty:
                             missing.append((peptide, n_flank, c_flank, peptide_input))
@@ -933,6 +933,8 @@ class CachedPredictor:
                         if len(_distinct_cache_rows(matching[values])) > 1:
                             raise ValueError(f"Ambiguous cached predictions for {peptide}/{kind}/{scope}")
                         selected = matching.iloc[0].to_dict()
+                        if dependence == "none":
+                            selected["allele"] = ""
                         # Source annotations may retain flanks even when the
                         # recorded inference explicitly omitted them. Report
                         # the queried inference context without rewriting the store.
@@ -954,7 +956,7 @@ class CachedPredictor:
                     deduped_missing.append(entry)
             return output, deduped_missing
 
-        output, missing = lookup()
+        output, missing = lookup(self)
         if missing and self.fallback is not None:
             if not callable(getattr(self.fallback, "kind_support", None)):
                 raise TypeError("Contextual fallback must declare kind_support")
@@ -976,14 +978,19 @@ class CachedPredictor:
             records = []
             for index, (peptide, n_flank, c_flank, peptide_input) in enumerate(missing):
                 rec: dict[str, Any] = dict(
-                    prediction_id=str(index), peptide=peptide,
-                    n_flank=n_flank, c_flank=c_flank,
+                    prediction_id=str(index),
+                    peptide=peptide,
+                    n_flank=_flank_key(n_flank) if supplied else None,
+                    c_flank=_flank_key(c_flank) if supplied else None,
                 )
                 if peptide_input is not None:
                     rec["peptide_input"] = peptide_input
                 records.append(rec)
             fresh = predict_peptide_occurrences(records, self.fallback, use_flanks=supplied)
-            self._verify_fallback_version(fresh)
+            # Stage updates on a detached copy so validation/coverage failures
+            # never leave self._df mutated with conflicting or partial rows.
+            trial = copy(self)
+            trial._verify_fallback_version(fresh)
             normalized = self._normalize(fresh)
             conflicts = conflicting_predictions(normalized)
             if not conflicts.empty:
@@ -992,9 +999,9 @@ class CachedPredictor:
             # the explicit metadata emitted by fresh inference. Retain
             # that measurement too, rather than introducing a second answer.
             def _norm_flank(val):
-                if not supplied or val is None or (pd.api.types.is_scalar(val) and pd.isna(val)):
+                if not supplied:
                     return None
-                return val
+                return _flank_key(val)
 
             existing = {
                 (
@@ -1006,7 +1013,7 @@ class CachedPredictor:
                     row.get("peptide_inference_identity", ""),
                 )
                 for peptide, n_flank, c_flank, peptide_input in missing
-                for row in contextual_rows(peptide, n_flank, c_flank, peptide_input).to_dict("records")
+                for row in contextual_rows(self, peptide, n_flank, c_flank, peptide_input).to_dict("records")
             }
             novel = normalized.loc[[
                 (
@@ -1020,11 +1027,22 @@ class CachedPredictor:
                 for row in normalized.to_dict("records")
             ]]
             if not novel.empty:
-                self._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
-                self._index, self._prefix_index = self._build_index(self._df)
-                self._records = None
-                self._alleles_cache = None
-            output, missing = lookup()
+                trial._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
+                trial._index, trial._prefix_index = self._build_index(trial._df)
+                trial._records = None
+                trial._alleles_cache = None
+            output, missing = lookup(trial)
+            if missing:
+                raise CachedPredictorCoverageError(
+                    f"CachedPredictor: no complete kind/allele/context coverage for {missing[:5]!r}"
+                )
+            self._df = trial._df
+            self._index = trial._index
+            self._prefix_index = trial._prefix_index
+            self._records = trial._records
+            self._alleles_cache = trial._alleles_cache
+            self.prediction_method_name = trial.prediction_method_name
+            self.predictor_version = trial.predictor_version
         if missing:
             raise CachedPredictorCoverageError(
                 f"CachedPredictor: no complete kind/allele/context coverage for {missing[:5]!r}"
@@ -1875,8 +1893,11 @@ class CachedPredictor:
             else caches[0]._df.iloc[:0].copy()
         )
         key_cols = list(PREDICTION_KEY_COLUMNS)
-        # Check before any overlap policy can discard the conflicting source.
+        # Check single-predictor identity and (method, version) invariants
+        # before any overlap policy can discard the conflicting source.
         prediction_model_identity(combined)
+        if not combined.empty:
+            cls._unique_version_pair(combined)
 
         # A repeated key is only a problem when the rows disagree, which
         # is the constructor's rule too, from the same function. concat
