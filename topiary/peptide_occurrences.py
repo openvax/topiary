@@ -472,6 +472,7 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         # Validate flank requirements across all leaf steps before invoking any step.
         step_specs = [_validate_occurrence_model(step) for step in leaf_steps]
         checked = _prepare_occurrence_context(frame)
+        checked, _, has_peptide_input = _normalize_occurrence_peptide_inputs(checked)
         has_flanks_all = (
             checked.n_flank.map(lambda value: isinstance(value, str))
             & checked.c_flank.map(lambda value: isinstance(value, str))
@@ -493,13 +494,13 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
             return step_frames[0]
         combined = concat_frames(non_empty)
         id_cols = ["prediction_id", "peptide", "peptide_offset"] + [
-            column for column in ("sample_name", "candidate_sample") if column in frame
+            column for column in ("sample_name", "candidate_sample") if column in checked
         ]
-        if "peptide_inference_identity" in combined and "peptide_inference_identity" in frame:
+        if has_peptide_input and "peptide_inference_identity" in combined:
             id_cols.append("peptide_inference_identity")
         # Restore stable occurrence order across panel steps.
-        if all(col in frame and col in combined for col in id_cols):
-            positions = pd.MultiIndex.from_frame(frame[id_cols]).get_indexer(
+        if all(col in checked and col in combined for col in id_cols):
+            positions = pd.MultiIndex.from_frame(checked[id_cols]).get_indexer(
                 pd.MultiIndex.from_frame(combined[id_cols])
             )
             if (positions >= 0).all():
@@ -622,7 +623,10 @@ def _attach_comparators(output, occurrences, positions, model, use_flanks):
     # its original row position for this private pass, retaining public IDs.
     comparators["prediction_id"] = comparators.index.astype(str)
     comparators["peptide"] = comparators.wt_peptide
-    comparators = comparators.drop(columns=["peptide_length", "alt_tpm"], errors="ignore")
+    comparators = comparators.drop(
+        columns=["peptide_length", "alt_tpm", "peptide_input", "peptide_inference_identity"],
+        errors="ignore",
+    )
     for column in ("n_flank", "c_flank", "peptide_offset"):
         comparators[column] = comparators.get("wt_" + column)
     if "wt_source_sequence" in comparators:

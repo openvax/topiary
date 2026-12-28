@@ -133,7 +133,7 @@ def prediction_matches_protein_context(
         raise ValueError("Protein context requires a nonempty peptide")
     offset = int(offset)
     length = len(peptide)
-    if sequence[offset:offset + length] != peptide:
+    if sequence[offset:offset + length].upper() != peptide.upper():
         return False
     # Administered chemical form / PeptideInput context is distinct from
     # tumor-source protein scan windows; neither may substitute for the other.

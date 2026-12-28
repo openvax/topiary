@@ -187,7 +187,7 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
             if not math.isfinite(offset_val) or offset_val < 0 or not offset_val.is_integer():
                 raise ValueError("Protein fallback offsets must be nonnegative integers")
             offset_int = int(offset_val)
-        if sequences[name][offset_int:offset_int + len(peptide)] != peptide:
+        if sequences[name][offset_int:offset_int + len(peptide)].upper() != peptide.upper():
             raise ValueError("Protein fallback peptide does not match its source coordinate")
         for column in ("peptide_length", "length"):
             if column in row and (isinstance(row[column], bool) or row[column] != len(peptide)):

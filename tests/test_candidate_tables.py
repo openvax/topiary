@@ -455,3 +455,141 @@ def test_rank_conflict_examples_bound_groups_and_show_distinct_scores():
         assert "candidate_score=missing" in example
         assert "candidate_score=51.0" in example
         assert example.endswith("1 more distinct score")
+
+
+def test_combine_sources_keeps_shared_observation_id_across_mhc_dependences():
+    """prediction_mhc_dependence is a measurement axis, not observation identity (#913)."""
+    from topiary import predict_peptide_occurrences
+
+    class _MixedDependenceModel:
+        alleles = ["HLA-A*02:01"]
+        uses_flanking_sequences = False
+
+        def kind_support(self):
+            return {
+                "pMHC_affinity": {"mhc_dependence": "single_allele"},
+                "antigen_processing": {"mhc_dependence": "none"},
+            }
+
+        def predict_dataframe(self, peptides, **kwargs):
+            rows = []
+            for p in peptides:
+                rows.append(dict(
+                    peptide=p, allele="HLA-A*02:01", kind="pMHC_affinity",
+                    value=25.0, score=0.9, percentile_rank=0.5,
+                    prediction_method_name="mhc", predictor_version="1",
+                ))
+                rows.append(dict(
+                    peptide=p, allele="", kind="antigen_processing",
+                    value=None, score=0.8, percentile_rank=None,
+                    prediction_method_name="proc", predictor_version="1",
+                ))
+            return pd.DataFrame(rows)
+
+    raw = predict_peptide_occurrences(
+        [{"prediction_id": "occ1", "peptide": "SIINFEKL", "peptide_offset": 0}],
+        _MixedDependenceModel(),
+        use_flanks=False,
+    )
+    combined_res = combine_sources({"run1": raw}, sample_name="S1")
+    assert combined_res.df["source_observation_id"].nunique() == 1
+
+    ranked = rank_candidates(
+        combined_res, "0.5 * affinity.score + 0.5 * peptide_view(processing.score)"
+    )
+    assert len(ranked) == 1
+    assert ranked.at[0, "ranking_status"] == "ranked"
+    assert float(ranked.at[0, "candidate_score"]) == pytest.approx(0.85)
+
+
+def test_panel_and_canonical_allele_set_in_rescore_and_named_peptides():
+    """Panel steps resolve per-kind alleles in rescore_candidates and TopiaryPredictor (#920)."""
+    from mhctools import Panel
+    from topiary import TopiaryPredictor
+
+    class _AffStep:
+        alleles = ["HLA-A*02:01", "HLA-B*07:02"]
+        default_peptide_lengths = [8]
+        uses_flanking_sequences = False
+
+        def kind_support(self):
+            return {"pMHC_affinity": {"mhc_dependence": "single_allele", "mhc_class": "I"}}
+
+        def predict(self, peptides, **kwargs):
+            return []
+
+        def predict_dataframe(self, peptides, **kwargs):
+            return pd.DataFrame([
+                dict(
+                    peptide=p, allele=a, kind="pMHC_affinity", value=40.0, score=0.8,
+                    percentile_rank=0.4, prediction_method_name="aff_step", predictor_version="1",
+                )
+                for p in peptides for a in self.alleles
+            ])
+
+    class _HapStep:
+        alleles = ["HLA-A*02:01", "HLA-B*07:02"]
+        default_peptide_lengths = [8]
+        uses_flanking_sequences = False
+
+        def kind_support(self):
+            return {"pMHC_presentation": {"mhc_dependence": "haplotype", "mhc_class": "I"}}
+
+        def predict(self, peptides, **kwargs):
+            from mhctools import Kind, PeptideResult, Prediction
+
+            return [
+                PeptideResult(
+                    preds=(
+                        Prediction(
+                            peptide=p,
+                            allele="HLA-A*02:01",
+                            kind=Kind.pMHC_presentation,
+                            score=0.9,
+                            percentile_rank=0.1,
+                            predictor_name="hap_step",
+                            predictor_version="1",
+                        ),
+                    )
+                )
+                for p in peptides
+            ]
+
+        def predict_dataframe(self, peptides, **kwargs):
+            return pd.DataFrame([
+                dict(
+                    peptide=p, allele="HLA-A*02:01", kind="pMHC_presentation",
+                    value=0.9, score=0.9, percentile_rank=0.1,
+                    prediction_method_name="hap_step", predictor_version="1",
+                )
+                for p in peptides
+            ])
+
+    panel = Panel([("aff", _AffStep()), ("hap", _HapStep())])
+    # 1. rescore_candidates with Panel([aff, hap]) and shorthand allele_set "A0201,B0702".
+    src_df = source(peptides=["SIINFEKL"], allele="HLA-A*02:01", values=[50.0]).df.assign(
+        allele_set="A0201,B0702"
+    )
+    comb = combine_sources({"s1": src_df}, sample_name="S1")
+    rescored = rescore_candidates(comb, panel, prefix="fresh", use_flanks=False)
+    assert float(rescored.df["fresh__aff_step__pMHC_affinity__value"].iloc[0]) == pytest.approx(40.0)
+    assert float(rescored.df["fresh__hap_step__pMHC_presentation__value"].iloc[0]) == pytest.approx(0.9)
+    run_features = rescored.extra["candidate_rescoring"]["fresh"]["features"]
+    assert run_features["fresh__aff_step__pMHC_affinity__value"]["configured_alleles"] == [
+        "HLA-A*02:01", "HLA-B*07:02"
+    ]
+    assert run_features["fresh__hap_step__pMHC_presentation__value"]["configured_alleles"] == [
+        "HLA-A*02:01", "HLA-B*07:02"
+    ]
+
+    # 2. TopiaryPredictor(models=Panel([hap_step])).predict_from_named_peptides sets allele_set.
+    pred_panel = TopiaryPredictor(models=Panel([("hap", _HapStep())])).predict_from_named_peptides(
+        {"p1": "SIINFEKL"}
+    )
+    pred_direct = TopiaryPredictor(models=_HapStep()).predict_from_named_peptides(
+        {"p1": "SIINFEKL"}
+    )
+    assert "allele_set" in pred_panel.columns
+    assert pred_panel["allele_set"].tolist() == pred_direct["allele_set"].tolist() == [
+        "HLA-A*02:01,HLA-B*07:02"
+    ]

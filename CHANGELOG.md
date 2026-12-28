@@ -1,5 +1,19 @@
 # Changelog
 
+## 6.48.3
+
+- Add `"prediction_mhc_dependence"` to `_MEASUREMENT_FIELDS` in `combine_sources()` so multi-kind occurrences (e.g., per-allele `pMHC_affinity` + allele-free `antigen_processing`) keep a shared `source_observation_id` for `rank_candidates()` / `peptide_view()` (#913).
+- Normalize reference protein sequences to uppercase in `SelfProteome._build_index()` and uppercase query peptides in `_check_indel_neighbors()` so soft-masked / lowercase FASTAs and indel queries agree with `encode_amino_acids()` without silent false negatives (#914).
+- Normalize `species` via `pyensembl.normalize_species_name()` in `SelfProteome.from_ensembl(..., include="protected_tissues")` so `"homo_sapiens"` is accepted consistently with `"human"` (#915).
+- Share `_mhc_scope_series()` across `_maybe_predict_self_nearest()` and `_maybe_predict_wt_peptides()` so haplotype `self_nearest_*` predictions join by declared genotype scope rather than raw deconvolved `allele` (#916).
+- Drop `"peptide_input"` and `"peptide_inference_identity"` from comparator requests in `_attach_comparators()` so primary PTM metadata never crashes or corrupts unmodified `wt_peptide` scoring (#917).
+- Derive `mutation_start_in_peptide` / `mutation_end_in_peptide` in `_add_legacy_mutation_columns()` from each fragment's actual `target_intervals` so pure-WT peptides between disjoint phased mutations stay null and overlapping peptides report only overlapping mutation bounds (#918).
+- Normalize occurrence context and `peptide_input` on `checked` before reordering `Panel` outputs in `predict_peptide_occurrences()`, preventing multi-PTM `InvalidIndexError` crashes and restoring occurrence order when `peptide_offset` is omitted (#919).
+- Add shared `iter_panel_leaf_steps()` / `model_alleles_for_kind()` and canonical `allele_set` comparison across `rescore_candidates()` and `TopiaryPredictor._attach_allele_set()` so `Panel` models and non-canonical `allele_set` strings work seamlessly for haplotype and single-allele predictors (#920).
+- Filter `X`-containing `wt_peptide`s when `protein_x_policy="windows"` before calling whole-peptide epitope models in `_maybe_predict_wt_peptides()` (#921).
+- Forward `windows=` to `_slice_candidate_occurrences()` in `_predict_raw()` when all models are whole-peptide epitope models so `only_novel_epitopes=True` skips non-novel windows before inference (#922).
+- Compare peptides case-insensitively in `predict_protein_windows()`, `validate_protein_predictions()`, and `prediction_matches_protein_context()` so lowercase / soft-masked protein inputs do not crash uppercasing predictors (#923).
+
 ## 6.48.2
 
 - Share `_component_protein_flank_lengths()`, `_predict_pepsickle_cleavage_windows()`, and `_is_pepsickle_nterm_cterm()` between `Class1Processing` and `MouseClass1Processing`: `MouseClass1Processing` now declares `(15, 15)` flanks when Pepsickle is active (matching `Class1Processing` and its 15-aa GRCm39 calibration), slices `X`-containing proteins to clean windows under `protein_x_policy="windows"`, detects real `Pepsickle(..., scoring="nterm_cterm")` functions cleanly, and accepts scalar `int` `peptide_lengths` in `predict_proteins()` (#883, #884, #885).

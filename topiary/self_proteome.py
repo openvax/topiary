@@ -403,11 +403,12 @@ class SelfProteome:
 
         ~L + L×20 ≈ 200 hash-set lookups for a 9-mer.  Fast.
         """
-        L = len(peptide)
+        query = peptide.upper()
+        L = len(query)
         # Try deletions first (cheaper: L lookups vs L×20 for insertions)
         ref_set_del = self._reference_set(L - 1) if L > 1 else set()
         for i in range(L):
-            candidate = peptide[:i] + peptide[i + 1:]
+            candidate = query[:i] + query[i + 1:]
             if candidate in ref_set_del:
                 return self._indel_row(
                     peptide, candidate, L - 1, "deletion", metric,
@@ -416,7 +417,7 @@ class SelfProteome:
         ref_set_ins = self._reference_set(L + 1)
         for i in range(L + 1):
             for aa in AA21_AMINO_ACIDS:
-                candidate = peptide[:i] + aa + peptide[i:]
+                candidate = query[:i] + aa + query[i:]
                 if candidate in ref_set_ins:
                     return self._indel_row(
                         peptide, candidate, L + 1, "insertion", metric,
@@ -906,7 +907,9 @@ def _resolve_protected_tissues(species, tissues, tissue_gene_ids, min_ntpm):
         return keep, f"protected_tissues+gene_ids-sha256:{digest}"
 
     # Default path — pirlygenes tissue data (human only).
-    if species != "human":
+    from pyensembl import normalize_species_name
+
+    if normalize_species_name(species) != "homo_sapiens":
         raise ValueError(
             f"include='protected_tissues' without tissue_gene_ids= "
             f"defaults to pirlygenes/HPA expression data, which is "
@@ -1113,6 +1116,9 @@ def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
         else:
             gene_id, transcript_id, _protein_id, seq = record
             base_offset = 0
+        # Normalize soft-masked / lowercase protein residues to uppercase so
+        # _reference_peptides, _reference_set, and _reference_arrays agree.
+        seq = str(seq).upper()
         digest_item = (
             [gene_id, transcript_id, seq]
             if base_offset == 0

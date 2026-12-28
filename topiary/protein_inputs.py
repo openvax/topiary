@@ -306,7 +306,7 @@ def predict_protein_windows(model, named_sequences, windows, *, peptide_lengths=
         from mhctools import PeptideResult, peptide_results_dataframe
 
         for (peptide, _, _), result in zip(inputs, results):
-            if not result.preds or any(p.peptide != peptide for p in result.preds):
+            if not result.preds or any(p.peptide.upper() != peptide.upper() for p in result.preds):
                 raise ValueError(
                     "Selected protein prediction returned an incorrect peptide"
                 )
