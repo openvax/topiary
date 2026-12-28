@@ -8509,7 +8509,7 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     from topiary import (
         Column,
         SelectionPolicy,
-        attach_protein_synthesis,
+        attach_protein_synthesis_rate,
         evaluate_selection_policy,
         inv_rank_geomean,
         inv_rank_mean,
@@ -8521,8 +8521,8 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
         where,
     )
 
-    # Multi-predictor table: shared MAGEA paralog peptide (HLA-A & HLA-C), single-tx high-TE peptide,
-    # abundant mediocre binder, discordant rescue candidate, and canine 15-mer missing mhcprime + 5' UTR TE.
+    # Multi-predictor table: shared MAGEA paralog peptide (HLA-A & HLA-C), single-tx high translation efficiency peptide,
+    # abundant mediocre binder, discordant rescue candidate, and canine 15-mer missing mhcprime + 5' UTR translation efficiency.
     pred_df = pd.DataFrame([
         {
             "peptide": "YEFLWGPRAL", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
@@ -8606,20 +8606,20 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
         {"Name": "ENST00000390002.1", "TPM": 600.0, "ensembl_release": 115},
         {"Name": "ENSCAFT00000012345.1", "TPM": 20.0, "ensembl_release": 115},
     ])
-    tx_te = pd.DataFrame([
-        {"transcript_id": "ENST00000370274.4", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000370275.3", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000370276.2", "predicted_te": 0.0, "ensembl_release": 115},
-        {"transcript_id": "ENST00000390001.2", "predicted_te": 2.5, "ensembl_release": 115},
-        {"transcript_id": "ENST00000390002.1", "predicted_te": 0.5, "ensembl_release": 115},
-        {"transcript_id": "ENSCAFT00000012345.1", "predicted_te": float("nan"), "ensembl_release": 115},
+    tx_log2_eff = pd.DataFrame([
+        {"transcript_id": "ENST00000370274.4", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370275.3", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000370276.2", "log2_translation_efficiency": 0.0, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390001.2", "log2_translation_efficiency": 2.5, "ensembl_release": 115},
+        {"transcript_id": "ENST00000390002.1", "log2_translation_efficiency": 0.5, "ensembl_release": 115},
+        {"transcript_id": "ENSCAFT00000012345.1", "log2_translation_efficiency": float("nan"), "ensembl_release": 115},
     ])
 
-    enriched = attach_protein_synthesis(
+    enriched = attach_protein_synthesis_rate(
         TopiaryResult(pred_df),
         peptide_tx,
         transcript_tpm=tx_tpm,
-        transcript_te=tx_te,
+        transcript_translation=tx_log2_eff,
         ensembl_release=115,
         include_counts=True,
     )
@@ -8627,9 +8627,9 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     to_tsv(enriched, out_tsv)
     reloaded = read_tsv(out_tsv)
 
-    # 1. protein_synthesis (Quantity 3): TE elevates HIGH_TE_PEP above MAGEA paralog sum;
+    # 1. protein_synthesis_rate (Quantity 3): high translation efficiency elevates HIGH_TE_PEP above MAGEA paralog sum;
     #    HLA-A beats HLA-C via where(mhc_gene == 'C', 0.35, 1.0); both beat abundant MEDIOCRE_HI;
-    #    canine 15-mer (missing mhcprime + NaN TE) stays scored via weight renormalization!
+    #    canine 15-mer (missing mhcprime + NaN translation efficiency) stays scored via weight renormalization!
     consensus_policy = SelectionPolicy(
         "consensus-synthesis",
         repr(
@@ -8650,7 +8650,7 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     assert ranked_pairs.index(("YEFLWGPRAL", "HLA-A*02:01")) < ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02"))
     assert ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02")) < ranked_pairs.index(("MEDIOCRE_HI", "HLA-A*02:01"))
 
-    # 2. Switching to peptide_tpm (Quantity 1, no TE) reverses #1 and #2 (MAGEA 30 TPM > HIGH_TE 10 TPM)
+    # 2. Switching to peptide_tpm (Quantity 1, no translation efficiency weighting) reverses #1 and #2 (MAGEA 30 TPM > HIGH_TE 10 TPM)
     tpm_policy = SelectionPolicy(
         "consensus-peptide-tpm",
         repr(

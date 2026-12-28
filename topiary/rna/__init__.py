@@ -8,7 +8,7 @@ Distinct mRNA quantification levels in Topiary's abundance vocabulary:
 - ``peptide_tpm``: peptide-level coding-transcript sum
   ``sum_{t: p in ORF(t)} TPM(t)`` across expressed encoding coding isoforms and
   paralogs (excluding retained-intron, NMD, and non-coding biotypes; see
-  :func:`topiary.compute_protein_synthesis`).
+  :func:`topiary.predict_protein_synthesis_rate`).
 - ``alt_tpm``: mutant allele-specific mRNA abundance in linear TPM.
 """
 

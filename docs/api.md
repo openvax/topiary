@@ -786,18 +786,26 @@ wt.count('C')                 # wildtype cysteine count (reads from wt_peptide)
 | `.log1p()` | `log(1 + x)`, accurate for small x |
 | `.exp()` | Exponential |
 | `.sqrt()` | Square root |
+| `.odds(max_p=0.9999)` | Uncompressed probability odds `p / (1 - p)` with `p = clip(0, max_p)` |
+| `.inv_rank(floor=0.01)` | Stabilized inverse percentile rank `1 / (max(rank, 0) + floor)` |
+| `.fillna(value)` | Replace missing (`NaN`) values with a scalar fallback |
 | `abs(expr)` | Absolute value |
 | `expr ** n` | Power |
 | `+`, `-`, `*`, `/` | Arithmetic between expressions and scalars |
 
 ## Aggregation functions
 
-Combine multiple expressions, skipping NaN values:
+Combine multiple expressions, skipping NaN values (with optional per-row weight renormalization via `weights=[...]`):
 
 | Function | Description |
 |----------|-------------|
-| `mean(a, b, ...)` | Arithmetic mean |
-| `geomean(a, b, ...)` | Geometric mean (skips non-positive) |
+| `mean(a, b, ..., weights=None)` | Arithmetic mean (optional NaN-skipping `weights`) |
+| `geomean(a, b, ..., weights=None)` | Geometric mean (skips non-positive; optional NaN-skipping `weights`) |
+| `odds(expr, max_p=0.9999)` | Standalone probability odds transform `p / (1 - p)` |
+| `inv_rank(expr, floor=0.01)` | Standalone stabilized inverse percentile rank `1 / (max(rank, 0) + floor)` |
+| `inv_rank_geomean(*ranks, floor=0.01, weights=None)` | Soft-AND multi-rank consensus `geomean(1 / (r_i + floor))` |
+| `inv_rank_mean(*ranks, floor=0.01, weights=None)` | Soft-OR multi-rank rescue `mean(1 / (r_i + floor))` |
+| `where(cond, true_expr, false_expr)` | Vectorized conditional over scalar or `DSLNode` branches (pairs with `mhc_gene`, `mhc_species`, `mhc_class`) |
 | `minimum(a, b, ...)` | Minimum value |
 | `maximum(a, b, ...)` | Maximum value |
 | `median(a, b, ...)` | Median (mean of middle two for even count) |
@@ -1166,6 +1174,26 @@ or an OncoRef human cancer-type cohort prior (`load_cohort_proxy_expression("SKC
 `field_provenance["gene_expression"] = "approximated"`) onto `ProteinFragment`s. `predict_from_fragments()`
 surfaces `gene_expression_provenance` and `gene_expression_source` alongside `gene_expression`, so DSL
 filters and rankings can keep observed patient RNA distinct from cohort proxy priors.
+
+## Protein synthesis rate and abundance vocabulary
+
+Zero-GPU helpers implementing the cross-repo 4-quantity abundance vocabulary
+(mRNA `peptide_tpm`, turnover-free per-mRNA translation efficiency / linear
+`translation_rate` / `relative_translation_weight`, nascent
+`protein_synthesis_rate` / `relative_protein_synthesis_rate`, and steady-state
+MS proteomics `protein_abundance`; see
+[RNA expression annotation](expression.md#standardized-4-quantity-abundance-vocabulary-and-protein-synthesis-rate)):
+
+| Function / Constant | Purpose |
+|---------------------|---------|
+| `predict_protein_synthesis_rate(peptide_transcripts, transcript_tpm=None, *, transcript_translation=None, translation_units=None, translation_column=None, alpha=None, ...)` | Sums coding-transcript TPM and applies explicit `ln_` / `log2_` / `linear_` translation scaling per transcript before peptide aggregation, with Ensembl release and transcript-version checks. |
+| `attach_protein_synthesis_rate(predictions, peptide_transcripts, transcript_tpm=None, *, transcript_translation=None, translation_units=None, ...)` | Non-mutating attachment of peptide-level synthesis rate columns onto a `DataFrame` or `TopiaryResult`. |
+| `load_orfdata_translation_table(species="human", *, assembly=None, ensembl_release=None, panel=None, ...)` | Loads precomputed Ensembl reference translation tables via `orfdata.load_translation_table()` with scope/units validation (`exp(score)` for `ln_compositional_regression_residual`). |
+| `predict_orfdata_translation_weights(transcripts, *, species="human", panel=None, ...)` | Scores spliced transcripts with `orfdata`'s CPU translation model into `ln_translation_efficiency_residual` and `relative_translation_weight = exp(score)`. |
+| `normalize_transcript_id(value)` | Strips Ensembl version suffixes while preserving GENCODE `_PAR_Y` suffixes. |
+| `hla_c_locus_weight(c_weight=0.35)` | Builds `where(mhc_gene.eq("C"), c_weight, 1.0)`. |
+| `odds_synthesis_expression(...)` / `inv_rank_synthesis_expression(...)` | Composable odds-space and inverse-rank consensus DSL builders defaulting to `protein_synthesis_rate` in RNA mode and `translation_rate.fillna(1.0)` in DNA-only mode. |
+| `ABUNDANCE_VOCABULARY_COLUMNS`, `SUPPORTED_TRANSLATION_UNITS`, `LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS`, `LN_TRANSLATION_EFFICIENCY_UNITS`, `LOG2_TRANSLATION_EFFICIENCY_UNITS`, `LINEAR_TRANSLATION_RATE_UNITS`, `RELATIVE_TRANSLATION_WEIGHT_UNITS`, `LINEAR_MEAN_RIBOSOME_LOAD_UNITS` | Canonical column and unit constants shared across OpenVax / PIRL-UNC consumers. |
 
 ## External reports (`LENS`, `pVACseq`, `Exacto`)
 

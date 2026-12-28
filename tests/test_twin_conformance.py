@@ -1157,24 +1157,24 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             "peptide": "ELITE_A", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcflurry", "predictor_version": "2.5.0",
             "score": 0.99, "percentile_rank": 0.05,
-            "peptide_tpm": 15.0, "translation_rate": 2.8, "predicted_te": 1.5,
-            "protein_synthesis": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
+            "peptide_tpm": 15.0, "translation_rate": 2.8, "log2_translation_efficiency": 1.5,
+            "protein_synthesis_rate": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
         },
         {
             "source_sequence_name": "S1", "peptide_offset": 0,
             "peptide": "ELITE_A", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcprime", "predictor_version": "1.0",
             "score": 0.96, "percentile_rank": 0.15,
-            "peptide_tpm": 15.0, "translation_rate": 2.8, "predicted_te": 1.5,
-            "protein_synthesis": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
+            "peptide_tpm": 15.0, "translation_rate": 2.8, "log2_translation_efficiency": 1.5,
+            "protein_synthesis_rate": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
         },
         {
             "source_sequence_name": "S1", "peptide_offset": 0,
             "peptide": "ELITE_A", "allele": "HLA-A*02:01", "kind": "pMHC_affinity",
             "prediction_method_name": "mhcflurry", "predictor_version": "2.5.0",
             "score": 0.97, "percentile_rank": 0.10,
-            "peptide_tpm": 15.0, "translation_rate": 2.8, "predicted_te": 1.5,
-            "protein_synthesis": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
+            "peptide_tpm": 15.0, "translation_rate": 2.8, "log2_translation_efficiency": 1.5,
+            "protein_synthesis_rate": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
         },
         # Elite HLA-C (down-weighted 0.35x)
         {
@@ -1182,16 +1182,16 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             "peptide": "ELITE_C", "allele": "HLA-C*03:04", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcflurry", "predictor_version": "2.5.0",
             "score": 0.99, "percentile_rank": 0.05,
-            "peptide_tpm": 15.0, "translation_rate": 2.8, "predicted_te": 1.5,
-            "protein_synthesis": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
+            "peptide_tpm": 15.0, "translation_rate": 2.8, "log2_translation_efficiency": 1.5,
+            "protein_synthesis_rate": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
         },
         {
             "source_sequence_name": "S2", "peptide_offset": 0,
             "peptide": "ELITE_C", "allele": "HLA-C*03:04", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcprime", "predictor_version": "1.0",
             "score": 0.96, "percentile_rank": 0.15,
-            "peptide_tpm": 15.0, "translation_rate": 2.8, "predicted_te": 1.5,
-            "protein_synthesis": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
+            "peptide_tpm": 15.0, "translation_rate": 2.8, "log2_translation_efficiency": 1.5,
+            "protein_synthesis_rate": 42.0, "alt_tpm": 12.0, "protein_abundance": 100.0,
         },
         # Canine 15-mer with missing mhcprime AND missing translation_rate (NaN)
         {
@@ -1199,8 +1199,8 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             "peptide": "CANINE_NA_TE_15", "allele": "DLA-88*508:01", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcflurry", "predictor_version": "2.5.0",
             "score": 0.92, "percentile_rank": 0.4,
-            "peptide_tpm": 25.0, "translation_rate": float("nan"), "predicted_te": float("nan"),
-            "protein_synthesis": 25.0, "alt_tpm": 25.0, "protein_abundance": float("nan"),
+            "peptide_tpm": 25.0, "translation_rate": float("nan"), "log2_translation_efficiency": float("nan"),
+            "protein_synthesis_rate": 25.0, "alt_tpm": 25.0, "protein_abundance": float("nan"),
         },
         # Mouse H2-Kb
         {
@@ -1208,11 +1208,11 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             "peptide": "MOUSE_LOW", "allele": "H2-Kb", "kind": "pMHC_presentation",
             "prediction_method_name": "mhcflurry", "predictor_version": "2.5.0",
             "score": 0.60, "percentile_rank": 1.8,
-            "peptide_tpm": 0.0, "translation_rate": 0.5, "predicted_te": -1.0,
-            "protein_synthesis": 0.0, "alt_tpm": 0.0, "protein_abundance": 0.0,
+            "peptide_tpm": 0.0, "translation_rate": 0.5, "log2_translation_efficiency": -1.0,
+            "protein_synthesis_rate": 0.0, "alt_tpm": 0.0, "protein_abundance": 0.0,
         },
     ])
-    no_rate_frame = frame.drop(columns=["translation_rate", "predicted_te"]).copy()
+    no_rate_frame = frame.drop(columns=["translation_rate", "log2_translation_efficiency"]).copy()
 
     # Twin door 1: scalar allele helpers vs Series derive_* vs DSL accessors
     alleles = frame["allele"].drop_duplicates().reset_index(drop=True)
