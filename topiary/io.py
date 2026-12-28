@@ -849,7 +849,8 @@ def _encode_text_column(series: pd.Series, *, label: str = "Text") -> pd.Series:
             categories = series.cat.categories
             encoded_cats = np.empty(len(categories), dtype=object)
             for code in used_codes:
-                encoded_cats[code] = _encode_text(categories[code], label=label)
+                idx = int(code)
+                encoded_cats[idx] = _encode_text(categories[idx], label=label)
             out[valid] = encoded_cats[codes[valid]]
         return pd.Series(out, index=series.index, dtype="str")
     if pd.api.types.is_float_dtype(dtype):

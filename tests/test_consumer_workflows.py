@@ -2914,7 +2914,9 @@ def isovar_fragments_from_reads(monkeypatch):
             transcripts=(),
         )
 
-        class Collector:
+        from isovar import ReadCollector
+
+        class Collector(ReadCollector):
             def read_evidence_generator(self, variants, alignment_file):
                 assert list(variants) == [variant]
                 yield variant, evidence
@@ -3836,9 +3838,16 @@ def test_shared_osteosarc_reads_reconstruct_and_rank_identically(tmp_path):
         # pass the index explicitly; adjacency is not a shared-cache contract.
         subset = extract_reads(paths[case["bam"]], native_source.regions(padding=100),
                                index=paths[case["bam"] + ".bai"], cache=cache)
+        # Historical isovar 1.21.0 fixture recorded use_soft_clipped_bases=False;
+        # translate to isovar>=2.36.0's orthogonal soft_clips="none" policy.
+        rc_kwargs = dict(translated["read_collector"])
+        if "use_soft_clipped_bases" in rc_kwargs:
+            rc_kwargs["soft_clips"] = (
+                "raw" if rc_kwargs.pop("use_soft_clipped_bases") else "none"
+            )
         with subset.open() as bam:
             upstream, = isovar.run_isovar(
-                native, bam, read_collector=isovar.ReadCollector(**translated["read_collector"]),
+                native, bam, read_collector=isovar.ReadCollector(**rc_kwargs),
                 protein_sequence_creator=isovar.ProteinSequenceCreator(**translated["protein_sequence_creator"]))
         from .osteosarc_all_helpers import (
             ISOVAR_1105_PROVENANCE_KEYS,

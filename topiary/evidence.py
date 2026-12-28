@@ -374,16 +374,16 @@ def _strip_booleans(values) -> pd.Series:
 def _counts(values) -> pd.Series:
     """Non-negative finite integer counts, with booleans and unstated entries left as NA."""
     numeric = pd.to_numeric(_strip_booleans(values), errors="coerce")
-    numeric = numeric.where(
-        np.isfinite(numeric) & (numeric >= 0) & (numeric < float(2**63))
-    )
+    finite = np.isfinite(numeric.to_numpy(dtype="float64", na_value=np.nan))
+    numeric = numeric.where(finite & (numeric >= 0) & (numeric < float(2**63)))
     return numeric.round().astype("Int64")
 
 
 def _fractions(values) -> pd.Series:
     """Fractions in [0, 1]; anything else (including booleans) reads as absent."""
     numeric = pd.to_numeric(_strip_booleans(values), errors="coerce")
-    return numeric.where(np.isfinite(numeric) & (numeric >= 0) & (numeric <= 1))
+    finite = np.isfinite(numeric.to_numpy(dtype="float64", na_value=np.nan))
+    return numeric.where(finite & (numeric >= 0) & (numeric <= 1))
 
 
 def _aligned(values, index, argument):
