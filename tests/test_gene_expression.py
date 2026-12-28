@@ -480,3 +480,236 @@ def test_literal_missing_tokens_normalized_and_require_transcript_rollup_697(tmp
     assert res_tx.df.to_dict("records") == [
         {"gene_id": "ENSG00000141510", "gene_symbol": "", "value": 10.0}
     ]
+
+
+def test_multisample_expression_tables_rejected_without_explicit_selection_864(tmp_path):
+    from topiary.rna import load_bulk_gene_expression
+
+    # Transcript-level multi-sample table (exact #864 repro).
+    tx_multi = tmp_path / "tx_multi.tsv"
+    tx_multi.write_text(
+        "sample_id\ttranscript_id\tgene_id\tTPM\n"
+        "A\tENST00000000001\tENSG00000000001\t2\n"
+        "B\tENST00000000001\tENSG00000000001\t98\n"
+    )
+    with pytest.raises(ValueError, match="Ambiguous multi-sample.*sample_id"):
+        load_gene_expression(tx_multi)
+    with pytest.raises(ValueError, match="Ambiguous multi-sample.*sample_id"):
+        load_bulk_gene_expression(tx_multi)
+
+    # Explicit sample selection works cleanly on both load_gene_expression and bulk lookup.
+    res_a = load_gene_expression(tx_multi, sample="A")
+    res_b = load_gene_expression(tx_multi, sample="B")
+    assert res_a.sample_id == "A"
+    assert res_b.sample_id == "B"
+    assert res_a.rolled_up_from_transcripts is True
+    assert res_a.df.to_dict("records") == [
+        {"gene_id": "ENSG00000000001", "gene_symbol": "", "value": 2.0}
+    ]
+    assert res_b.df.to_dict("records") == [
+        {"gene_id": "ENSG00000000001", "gene_symbol": "", "value": 98.0}
+    ]
+    bulk_a = load_bulk_gene_expression(tx_multi, sample="A")
+    entry_a = bulk_a.lookup(gene_id="ENSG00000000001")
+    assert entry_a is not None and entry_a.tpm == pytest.approx(2.0)
+
+    # Gene-level multi-sample table (same gene and disjoint genes).
+    gene_same = tmp_path / "gene_same.tsv"
+    gene_same.write_text(
+        "sample_id\tgene_id\tTPM\n"
+        "A\tENSG00000000001\t2\n"
+        "B\tENSG00000000001\t98\n"
+    )
+    with pytest.raises(ValueError, match="Ambiguous multi-sample"):
+        load_gene_expression(gene_same)
+    with pytest.raises(ValueError, match="Ambiguous multi-sample"):
+        load_bulk_gene_expression(gene_same)
+
+    gene_disjoint = tmp_path / "gene_disjoint.tsv"
+    gene_disjoint.write_text(
+        "sample_id\tgene_id\tTPM\n"
+        "A\tENSG00000000001\t2\n"
+        "B\tENSG00000000002\t98\n"
+    )
+    with pytest.raises(ValueError, match="Ambiguous multi-sample"):
+        load_gene_expression(gene_disjoint)
+    disjoint_b = load_gene_expression(gene_disjoint, sample="B")
+    assert disjoint_b.df.to_dict("records") == [
+        {"gene_id": "ENSG00000000002", "gene_symbol": "", "value": 98.0}
+    ]
+
+    # Single-sample transcript table continues summing distinct isoforms additively.
+    tx_single = tmp_path / "tx_single.tsv"
+    tx_single.write_text(
+        "sample_id\ttranscript_id\tgene_id\tTPM\n"
+        "A\tENST00000000001\tENSG00000000001\t2\n"
+        "A\tENST00000000002\tENSG00000000001\t98\n"
+    )
+    single_res = load_gene_expression(tx_single)
+    assert single_res.sample_id == "A"
+    assert single_res.rolled_up_from_transcripts is True
+    assert single_res.df.to_dict("records") == [
+        {"gene_id": "ENSG00000000001", "gene_symbol": "", "value": 100.0}
+    ]
+
+    # Selecting a patient with multiple biopsies/samples still rejects remaining ambiguity.
+    nested = tmp_path / "nested_samples.tsv"
+    nested.write_text(
+        "patient_id\tsample_id\tgene_id\tTPM\n"
+        "P1\tS1\tENSG00000000001\t10\n"
+        "P1\tS2\tENSG00000000001\t20\n"
+    )
+    with pytest.raises(ValueError, match="Ambiguous multi-sample.*sample_id"):
+        load_gene_expression(nested, sample="P1", sample_column="patient_id")
+    assert load_gene_expression(nested, sample="S2").df["value"].tolist() == [20.0]
+
+    # Missing sample ID mixed with a stated sample is rejected, and unknown sample raises.
+    mixed_missing = tmp_path / "mixed_missing.tsv"
+    mixed_missing.write_text(
+        "sample_id\tgene_id\tTPM\n"
+        "A\tENSG00000000001\t10\n"
+        "\tENSG00000000002\t20\n"
+    )
+    with pytest.raises(ValueError, match="missing a sample ID"):
+        load_gene_expression(mixed_missing)
+    with pytest.raises(ValueError, match="not found"):
+        load_gene_expression(tx_multi, sample="NO_SUCH_SAMPLE")
+
+
+def test_unexpected_row_field_widths_rejected_before_column_interpretation_865(tmp_path):
+    # First-row extra field in TSV (exact #865 repro).
+    first_extra_tsv = tmp_path / "first_extra.tsv"
+    first_extra_tsv.write_text(
+        "gene_id\tTPM\n"
+        "ENSG00000000001\t12\t98\n"
+        "ENSG00000000002\t7\t19\n"
+    )
+    with pytest.raises(ValueError, match=r"line 2: expected 2 column\(s\).*found 3 field\(s\)"):
+        load_gene_expression(first_extra_tsv)
+
+    # Later-row extra field with leading comments reports physical line number.
+    later_extra = tmp_path / "later_extra.tsv"
+    later_extra.write_text(
+        "# export metadata\n"
+        "gene_id\tTPM\n"
+        "ENSG00000000001\t12\n"
+        "ENSG00000000002\t7\t19\n"
+    )
+    with pytest.raises(ValueError, match=r"line 4: expected 2 column\(s\).*found 3 field\(s\)"):
+        load_gene_expression(later_extra)
+
+    # Short row (missing field) and trailing delimiter are rejected.
+    short_row = tmp_path / "short.tsv"
+    short_row.write_text("gene_id\tgene_symbol\tTPM\nENSG00000000001\tTP53\n")
+    with pytest.raises(ValueError, match=r"line 2: expected 3 column\(s\).*found 2 field\(s\)"):
+        load_gene_expression(short_row)
+
+    trailing_tab = tmp_path / "trailing.tsv"
+    trailing_tab.write_text("gene_id\tTPM\nENSG00000000001\t12\t\n")
+    with pytest.raises(ValueError, match=r"line 2: expected 2 column\(s\).*found 3 field\(s\)"):
+        load_gene_expression(trailing_tab)
+
+    # Quoted delimiters in CSV/TSV parse cleanly when widths match, and reject extra fields.
+    quoted_csv_ok = tmp_path / "quoted_ok.csv"
+    quoted_csv_ok.write_text(
+        'gene_id,"note, info",TPM\n'
+        'ENSG00000000001,"has, comma",12.5\n'
+        'ENSG00000000002,plain,7.5\n'
+    )
+    ok_res = load_gene_expression(quoted_csv_ok)
+    assert ok_res.df["value"].tolist() == [12.5, 7.5]
+
+    quoted_csv_bad = tmp_path / "quoted_bad.csv"
+    quoted_csv_bad.write_text(
+        'gene_id,"note, info",TPM\n'
+        'ENSG00000000001,"has, comma",12.5,99.0\n'
+    )
+    with pytest.raises(ValueError, match=r"line 2: expected 3 column\(s\).*found 4 field\(s\)"):
+        load_gene_expression(quoted_csv_bad)
+
+    quoted_tsv_ok = tmp_path / "quoted_ok.tsv"
+    quoted_tsv_ok.write_text(
+        'gene_id\tnote\tTPM\n'
+        'ENSG00000000001\t"has\ttab"\t12.5\n'
+    )
+    assert load_gene_expression(quoted_tsv_ok).df["value"].tolist() == [12.5]
+
+    quoted_tsv_bad = tmp_path / "quoted_bad.tsv"
+    quoted_tsv_bad.write_text(
+        'gene_id\t"note, info"\tTPM\n'
+        'ENSG00000000001\t"a,b"\t12.5\t99.0\n'
+    )
+    with pytest.raises(ValueError, match=r"line 2: expected 3 column\(s\).*found 4 field\(s\)"):
+        load_gene_expression(quoted_tsv_bad)
+
+    # Compressed malformed inputs (.gz, .bz2, .xz) are rejected identically.
+    gz_bad = tmp_path / "bad.csv.gz"
+    with gzip.open(gz_bad, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id,TPM\nENSG00000000001,12,98\n")
+    with pytest.raises(ValueError, match=r"line 2: expected 2 column\(s\).*found 3 field\(s\)"):
+        load_gene_expression(gz_bad)
+
+    bz2_bad = tmp_path / "bad.tsv.bz2"
+    with bz2.open(bz2_bad, "wt", encoding="utf-8") as fh:
+        fh.write("gene_id\tTPM\nENSG00000000001\t12\nENSG00000000002\t7\t19\n")
+    with pytest.raises(ValueError, match=r"line 3: expected 2 column\(s\).*found 3 field\(s\)"):
+        load_gene_expression(bz2_bad)
+
+
+def test_cufflinks_fpkm_tracking_status_filtering_symbols_and_isoform_rollup_924(tmp_path):
+    from topiary.rna import load_cufflinks_dataframe, load_expression
+    from .data import data_path
+
+    # Synthetic isoforms.fpkm_tracking covering OK, LOWDATA, FAIL, HIDATA, "-", and multi-isoform sum.
+    iso_path = tmp_path / "isoforms.fpkm_tracking"
+    iso_path.write_text(
+        "tracking_id\tclass_code\tnearest_ref_id\tgene_id\tgene_short_name\ttss_id\t"
+        "locus\tlength\tcoverage\tFPKM\tFPKM_conf_lo\tFPKM_conf_hi\tFPKM_status\n"
+        "ENST00000000001\t-\t-\tENSG000001\tTP53\t-\tchr17:1-100\t1000\t10\t3.5\t2\t5\tOK\n"
+        "ENST00000000002\t-\t-\tENSG000001\tTP53\t-\tchr17:1-100\t800\t5\t6.5\t4\t9\tOK\n"
+        "ENST00000000003\t-\t-\tENSG000001\tTP53\t-\tchr17:1-100\t800\t5\t999.0\t0\t0\tFAIL\n"
+        "ENST00000000004\t-\t-\tENSG000002\tKRAS\t-\tchr12:1-100\t900\t5\t500.0\t0\t0\tHIDATA\n"
+        "ENST00000000005\t-\t-\tENSG000003\t-\t-\tchr1:1-100\t500\t1\t1.25\t0\t2\tLOWDATA\n"
+    )
+    iso_res = load_gene_expression(iso_path, require_unit="fpkm")
+    assert iso_res.source_format == "cufflinks"
+    assert iso_res.unit == "fpkm"
+    assert iso_res.rolled_up_from_transcripts is True
+    assert iso_res.id_column == "tracking_id"
+    assert iso_res.df.to_dict("records") == [
+        {"gene_id": "ENSG000001", "gene_symbol": "TP53", "value": 10.0},
+        {"gene_id": "ENSG000003", "gene_symbol": "", "value": 1.25},
+    ]
+
+    # Twin conformance on real genes.fpkm_tracking fixture against load_cufflinks_dataframe & load_expression.
+    genes_path = data_path("genes.fpkm_tracking")
+    genes_res = load_gene_expression(genes_path, require_unit="fpkm")
+    assert genes_res.source_format == "cufflinks"
+    assert genes_res.rolled_up_from_transcripts is False
+    cuff_df = load_cufflinks_dataframe(genes_path)
+    expr_df = load_expression(genes_path)
+    assert dict(zip(genes_res.df["gene_id"], genes_res.df["value"])) == pytest.approx(
+        dict(zip(cuff_df["id"], cuff_df["fpkm"]))
+    )
+    assert dict(zip(genes_res.df["gene_id"], genes_res.df["value"])) == pytest.approx(
+        dict(zip(expr_df["tracking_id"], expr_df["FPKM"]))
+    )
+    by_gene_sym = dict(zip(genes_res.df["gene_id"], genes_res.df["gene_symbol"]))
+    assert by_gene_sym["ENSG00000240361"] == "OR4G11P"
+    assert by_gene_sym["CUFF.5"] == ""  # "-" treated as missing
+    assert "CUFF.6" not in by_gene_sym  # FAIL dropped
+    assert "CUFF.8" not in by_gene_sym  # HIDATA dropped
+    assert "CUFF.7" in by_gene_sym  # LOWDATA retained
+
+    # Real isoforms.fpkm_tracking fixture rolls up isoforms additively and drops FAIL.
+    iso_fixture = data_path("isoforms.fpkm_tracking")
+    iso_fixture_res = load_gene_expression(iso_fixture, require_unit="fpkm")
+    assert iso_fixture_res.source_format == "cufflinks"
+    assert iso_fixture_res.rolled_up_from_transcripts is True
+    iso_by_gene = {
+        r["gene_id"]: (r["gene_symbol"], r["value"])
+        for r in iso_fixture_res.df.to_dict("records")
+    }
+    assert "CUFF.38259" not in iso_by_gene  # FAIL dropped
+    assert iso_by_gene["CUFF.1"] == ("FAM138A", pytest.approx(0.0222016))
+    assert iso_by_gene["CUFF.7604"] == ("", pytest.approx(0.194033))

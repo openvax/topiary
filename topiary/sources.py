@@ -34,7 +34,6 @@ import inspect
 import json
 import logging
 import math
-import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -764,8 +763,15 @@ def fragments_from_oncoref_bundle(
                 or occ.get("symbol")
                 or gene_id
             )
-            raw_tid = str(occ.get("transcript_id") or rec_id)
-            transcript_id = raw_tid.split(".", 1)[0] if raw_tid else ""
+            raw_tid = occ.get("transcript_id")
+            if raw_tid is not None and str(raw_tid).strip():
+                from pyensembl import normalize_ensembl_id
+
+                transcript_id = normalize_ensembl_id(
+                    str(raw_tid).strip(), preserve_par_y=True
+                )
+            else:
+                transcript_id = rec_id
             dedup_key = (rec_id, gene_id, transcript_id, seq)
             if dedup_key in seen:
                 continue
@@ -1288,7 +1294,6 @@ _ONCOREF_SPECIES_ALIASES = {
     "canis lupus familiaris": "dog",
 }
 _ORIGIN_SUFFIXES = frozenset({"G", "Dev", "Pl", "O"})
-_ENSEMBL_VERSION_RE = re.compile(r"\.\d+(?=$|_PAR_Y$)")
 
 
 def canonical_cta_species(species: str) -> str | None:
@@ -1511,7 +1516,9 @@ def format_cta_filter_label(
 
 def _normalize_gene_id(gene_id: Any) -> str:
     """Strip numeric Ensembl version suffixes while preserving ``_PAR_Y`` suffixes."""
-    return _ENSEMBL_VERSION_RE.sub("", str(gene_id))
+    from pyensembl import normalize_ensembl_id
+
+    return normalize_ensembl_id(str(gene_id), preserve_par_y=True)
 
 
 def _extract_gene_ids(series):

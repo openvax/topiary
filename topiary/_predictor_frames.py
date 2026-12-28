@@ -192,19 +192,34 @@ def _attach_expression_data(df, expression_data):
                     level, name_prefix or "unnamed", n_dupes,
                     join_col, join_col,
                 )
-                numeric_cols = list(merge_df.select_dtypes(include="number").columns)
+                numeric_cols = [
+                    c for c in merge_df.select_dtypes(include="number").columns
+                    if c != join_col
+                ]
                 non_numeric = [
                     c for c in merge_df.columns
                     if c != join_col and c not in numeric_cols
                 ]
-                agg: dict = {c: "sum" for c in numeric_cols}
-                for c in non_numeric:
-                    agg[c] = (
-                        lambda s, col_name=c: _unique_non_null(
-                            s, level=level, join_col=join_col, col_name=col_name,
+                grouped = merge_df.groupby(join_col, sort=False)
+                agg_parts: list[pd.DataFrame] = []
+                if numeric_cols:
+                    agg_parts.append(grouped[numeric_cols].sum(min_count=1))
+                if non_numeric:
+                    non_numeric_agg: dict = {
+                        c: (
+                            lambda s, col_name=c: _unique_non_null(
+                                s, level=level, join_col=join_col, col_name=col_name,
+                            )
                         )
-                    )
-                merge_df = merge_df.groupby(join_col, sort=False).agg(agg).reset_index()
+                        for c in non_numeric
+                    }
+                    agg_parts.append(grouped[non_numeric].agg(non_numeric_agg))
+                if agg_parts:
+                    combined = pd.concat(agg_parts, axis=1)
+                    col_order = [c for c in merge_df.columns if c != join_col]
+                    merge_df = combined[col_order].reset_index()
+                else:
+                    merge_df = merge_df.drop_duplicates(subset=[join_col]).reset_index(drop=True)
             # Prefix value columns with name_prefix if provided.
             # Column names are lowercased so that e.g. Salmon's "TPM"
             # becomes "gene_tpm", matching the documented ranking syntax.

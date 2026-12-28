@@ -189,6 +189,41 @@ def load_expression(filepath, id_col=None, val_cols=None):
     return result
 
 
+_GTF_FIXED_COLUMNS = frozenset(
+    ("seqname", "source", "feature", "start", "end", "score", "strand", "frame")
+)
+_GTF_MISSING_TOKENS = frozenset(("", ".", "na", "n/a", "nan", "none", "null", "<na>"))
+
+
+def _gtf_numeric_attribute_columns(
+    df: pd.DataFrame,
+    *,
+    id_col: str,
+    feature_col: str,
+) -> list[str]:
+    """Select GTF attribute columns whose non-missing values parse as numeric."""
+    selected: list[str] = []
+    excluded = _GTF_FIXED_COLUMNS | {id_col, feature_col}
+    for col in df.columns:
+        if col in excluded:
+            continue
+        series = df[col]
+        if pd.api.types.is_numeric_dtype(series.dtype):
+            if series.notna().any():
+                selected.append(col)
+            continue
+        non_null = series.dropna()
+        if non_null.empty:
+            continue
+        cleaned = non_null.astype(str).str.strip()
+        present = cleaned[~cleaned.str.lower().isin(_GTF_MISSING_TOKENS)]
+        if present.empty:
+            continue
+        if pd.to_numeric(present, errors="coerce").notna().all():
+            selected.append(col)
+    return selected
+
+
 def load_gtf_expression(filepath, id_col=None, val_cols=None, feature_col="feature"):
     """Load transcript-level expression values from a StringTie GTF file.
 
@@ -237,10 +272,16 @@ def load_gtf_expression(filepath, id_col=None, val_cols=None, feature_col="featu
                 f"GTF file {filepath} has neither TPM nor FPKM columns"
             )
     elif isinstance(val_cols, str):
-        val_cols = [val_cols] if val_cols != "*" else [
-            c for c in df.select_dtypes(include="number").columns
-            if c != id_col
-        ]
+        if val_cols == "*":
+            val_cols = _gtf_numeric_attribute_columns(
+                df, id_col=id_col, feature_col=feature_col
+            )
+            if not val_cols:
+                raise ValueError(
+                    f"No numeric expression attribute columns found in GTF {filepath}"
+                )
+        else:
+            val_cols = [val_cols]
 
     _check_columns(df, filepath, id_col, val_cols)
 

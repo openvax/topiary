@@ -420,6 +420,12 @@ class BulkGeneExpressionLookup:
         Override identifier column name.
     value_column : str, optional
         Override expression value column name.
+    sample : str, optional
+        Explicit sample identifier to select from a long-format multi-sample
+        table. Tables with multiple distinct samples raise ``ValueError``
+        unless ``sample`` is supplied.
+    sample_column : str, optional
+        Explicit sample identifier column name.
     genome : pyensembl.Genome, optional
         Reference genome for mapping transcript IDs during roll-up.
     require_unit : str, collection of str, or None, optional
@@ -440,6 +446,8 @@ class BulkGeneExpressionLookup:
         *,
         id_column: Optional[str] = None,
         value_column: Optional[str] = None,
+        sample: Optional[str] = None,
+        sample_column: Optional[str] = None,
         genome=None,
         require_unit: Optional[str | Collection[str]] = ("tpm", "ntpm"),
         require_transcript_rollup: bool = False,
@@ -454,6 +462,8 @@ class BulkGeneExpressionLookup:
             require_unit=require_unit,
             id_column=id_column,
             value_column=value_column,
+            sample=sample,
+            sample_column=sample_column,
             genome=genome,
             allow_unmapped=allow_unmapped,
             require_transcript_rollup=require_transcript_rollup,
@@ -629,6 +639,8 @@ def load_bulk_gene_expression(
     *,
     id_column: Optional[str] = None,
     value_column: Optional[str] = None,
+    sample: Optional[str] = None,
+    sample_column: Optional[str] = None,
     genome=None,
     require_unit: Optional[str | Collection[str]] = ("tpm", "ntpm"),
     require_transcript_rollup: bool = False,
@@ -649,6 +661,8 @@ def load_bulk_gene_expression(
         path,
         id_column=id_column,
         value_column=value_column,
+        sample=sample,
+        sample_column=sample_column,
         genome=genome,
         require_unit=require_unit,
         require_transcript_rollup=require_transcript_rollup,
@@ -663,6 +677,8 @@ def rollup_transcript_tpm_to_gene(
     genome=None,
     id_column: Optional[str] = None,
     value_column: Optional[str] = None,
+    sample: Optional[str] = None,
+    sample_column: Optional[str] = None,
     allow_unmapped: bool = False,
 ) -> Path:
     """Roll up a transcript-level TPM table to a ``gene_id\\tgene_symbol\\ttpm`` TSV.
@@ -678,6 +694,8 @@ def rollup_transcript_tpm_to_gene(
         Reference genome used to map bare Ensembl transcript IDs to genes.
     id_column, value_column : str, optional
         Optional column overrides.
+    sample, sample_column : str, optional
+        Optional sample selection for multi-sample long-format tables.
     allow_unmapped : bool, optional
         When ``False`` (default), fail loudly if any transcript cannot be mapped.
 
@@ -690,6 +708,8 @@ def rollup_transcript_tpm_to_gene(
         input_path,
         id_column=id_column,
         value_column=value_column,
+        sample=sample,
+        sample_column=sample_column,
         genome=genome,
         require_transcript_rollup=True,
         allow_unmapped=allow_unmapped,

@@ -428,6 +428,56 @@ def test_fragments_from_oncoref_bundle_preserves_aa21_selenocysteine():
     assert frags[0].annotations["oncoref_bundle_id"] == "reference-aa21-test"
 
 
+def test_fragments_from_oncoref_bundle_preserves_par_y_and_dotted_record_id_927():
+    bundle = _MockSequenceBundle(
+        identity="reference-par-y-test",
+        manifest={"species": "human", "bundle_id": "reference-par-y-test"},
+        _records=[
+            {
+                "record_id": "ENSP00000369423_X",
+                "sequence": "MERRRLWGSIQSRYISMSVWTSPRRLVELAGQS",
+                "shared_sequence": "allow",
+                "occurrences": [
+                    {
+                        "gene_id": "ENSG00000182378",
+                        "gene_symbol": "PLCXD1",
+                        "transcript_id": "ENST00000369423.7",
+                        "shared_sequence": "allow",
+                        "direct_target_candidate": True,
+                    },
+                    {
+                        "gene_id": "ENSG00000182378_PAR_Y",
+                        "gene_symbol": "PLCXD1",
+                        "transcript_id": "ENST00000369423.7_PAR_Y",
+                        "shared_sequence": "allow",
+                        "direct_target_candidate": True,
+                    },
+                ],
+            },
+            {
+                "record_id": "rec.001.v2",
+                "sequence": "MTTTTVVVVWWWWYYYYAAAABBBBCCCCDDDD",
+                "shared_sequence": "allow",
+                "occurrences": [
+                    {
+                        "gene_id": "CUSTOM_GENE",
+                        "gene_symbol": "CUSTOM",
+                        "shared_sequence": "allow",
+                        "direct_target_candidate": True,
+                    }
+                ],
+            },
+        ],
+    )
+    frags = fragments_from_oncoref_bundle(bundle)
+    by_gene_id = {f.gene_id: f.transcript_id for f in frags}
+    assert by_gene_id == {
+        "ENSG00000182378": "ENST00000369423",
+        "ENSG00000182378_PAR_Y": "ENST00000369423_PAR_Y",
+        "CUSTOM_GENE": "rec.001.v2",
+    }
+
+
 def test_fragments_from_named_sequences_and_fasta_for_viral_targets(tmp_path):
     named = fragments_from_named_sequences(
         {"HPV16_E6": "MHQKRTAMFQDPQERPRKLPQLCTELQTTI", "HPV16_E7": "MHGDTPTLHEYMLDLQPETTDLYCYEQLND"},
