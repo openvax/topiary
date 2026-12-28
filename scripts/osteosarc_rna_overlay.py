@@ -26,7 +26,7 @@ BAM = RNA + "STAR/25.03.23.rna.ucla.2025.01.resection.tcga.d32.protocolAligned.s
 SOURCES = {"t2.genes.results": RSEM + "genes.results",
            "t2.isoforms.results": RSEM + "isoforms.results"}
 POLICY = dict(use_secondary_alignments=False, use_duplicate_reads=False,
-              min_mapping_quality=20, use_soft_clipped_bases=False,
+              min_mapping_quality=20, soft_clips="none",
               merge_overlapping_fragments=True)
 COORDS = ["chromosome_name", "start", "stop", "reference", "variant"]
 
