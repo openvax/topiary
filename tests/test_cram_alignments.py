@@ -14,7 +14,8 @@ from topiary.cli.args import CommandLineError, _validate_input_modes, create_arg
 from topiary.cli.targets import run_unified_target_pipeline, validate_target_space_args
 
 
-def _build_detached_cram_fixture(tmp_path: Path):
+@pytest.fixture
+def detached_cram_fixture(tmp_path: Path):
     """Build a self-contained synthetic 1-gene Genome plus matching indexed BAM and detached CRAM.
 
     The CRAM is written against a temporary FASTA that is immediately deleted and
@@ -117,15 +118,20 @@ def _build_detached_cram_fixture(tmp_path: Path):
 
     variant = Variant("1", mut_pos, "G", "A", genome=genome)
     variants = VariantCollection([variant])
-    return variants, bam_path, cram_path, detached_fasta
+    try:
+        yield variants, bam_path, cram_path, detached_fasta
+    finally:
+        genome.db.close()
 
 
-def test_cram_alignments_work_across_python_api_and_cli(tmp_path, monkeypatch):
+def test_cram_alignments_work_across_python_api_and_cli(
+    tmp_path, monkeypatch, detached_cram_fixture,
+):
     """Detached CRAM + reference FASTA matches BAM across API, workers=2, reconstruct, and CLI."""
     monkeypatch.setenv("REF_PATH", "")
     monkeypatch.setenv("REF_CACHE", "")
 
-    variants, bam_path, cram_path, ref_fasta = _build_detached_cram_fixture(tmp_path)
+    variants, bam_path, cram_path, ref_fasta = detached_cram_fixture
 
     # Confirm the old "rb" open without reference_filename cannot decode the detached CRAM
     # (htslib either raises or yields zero reads on the broken @SQ UR: path).
@@ -297,14 +303,16 @@ def test_cram_alignments_work_across_python_api_and_cli(tmp_path, monkeypatch):
     assert auto_df["peptide"].tolist() == bam_df["peptide"].tolist()
 
 
-def test_cli_normal_cram_uses_its_own_reference_and_preserves_tumor(tmp_path, monkeypatch):
+def test_cli_normal_cram_uses_its_own_reference_and_preserves_tumor(
+    tmp_path, monkeypatch, detached_cram_fixture,
+):
     import topiary.cli.args as cli
     from topiary.cli.script import main
     from topiary import read_fragments, read_tsv
 
     monkeypatch.setenv("REF_PATH", "")
     monkeypatch.setenv("REF_CACHE", "")
-    variants, tumor, control, reference = _build_detached_cram_fixture(tmp_path)
+    variants, tumor, control, reference = detached_cram_fixture
     monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: variants)
     table, fragments = tmp_path / "rows.tsv.gz", tmp_path / "fragments.tsv"
     assert main([
@@ -392,13 +400,13 @@ def test_cram_reference_validation_fails_loudly(tmp_path):
     (140, 180, 12, "no_alt_reads"),
     (240, 280, 0, "no_usable_reads"),
 ])
-def test_sv_scan_limit_and_completed_scan(tmp_path, start, end, total, status):
+def test_sv_scan_limit_and_completed_scan(detached_cram_fixture, start, end, total, status):
     from isovar import run_isovar
     from varcode import StructuralVariant
 
     from topiary import describe_isovar_result, fragments_from_isovar_result
 
-    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    variants, bam, _, _ = detached_cram_fixture
     deletion = StructuralVariant("1", start, "DEL", end, genome=variants[0].genome)
     outcomes = []
     for cap in (1, 100_000):
@@ -428,10 +436,10 @@ def test_sv_scan_limit_and_completed_scan(tmp_path, start, end, total, status):
             assert complete[key] == (total if category in ("total", "other") else 0)
 
 
-def test_sv_evidence_guide_mixed_variants(tmp_path):
+def test_sv_evidence_guide_mixed_variants(detached_cram_fixture):
     from varcode import StructuralVariant
 
-    variants, bam, _, _ = _build_detached_cram_fixture(tmp_path)
+    variants, bam, _, _ = detached_cram_fixture
     deletion = StructuralVariant("1", 140, "DEL", 180, genome=variants[0].genome)
     example = (Path(__file__).parents[1] / "docs/sv-interest.md").read_text()
     snippets = [block.split("```", 1)[0] for block in example.split("```python\n")[1:]]

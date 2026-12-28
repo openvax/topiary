@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.47.4
+
+- Replace the incomplete/corrupted `_DIWV` table in `topiary/properties.py` with the complete 400-entry Guruprasad et al. (1990) Table 2 (matching ExPASy ProtParam and Biopython `ProtParamData.DIWV`) and default non-standard dipeptides to the neutral `1.0` weight instead of `0.0` (#875).
+- Fix `_MASS["G"]` in `topiary/properties.py` from monoisotopic `75.03` Da to IUPAC average `75.07` Da so all 20 amino-acid residue masses use a consistent IUPAC average scale (#876).
+- Centralize null- and empty-Series handling in `topiary/properties.py` (`_series_property`) so `add_peptide_properties()` handles missing cells (such as `wt_peptide=None` on frameshift/fusion rows) with `NaN` / nullable `boolean` `pd.NA` and returns properly typed empty columns on empty DataFrames instead of crashing (#877), and cast numeric output to `float` in `PeptideProperty.eval()` so boolean property DSL singletons (`DifficultNterm`, `DifficultCterm`, etc.) evaluate cleanly under pandas 3.
+- Close temporary local PyEnsembl SQLite handles via pytest fixtures in `tests/test_isovar_library_counts.py`, `tests/test_cram_alignments.py`, and `tests/test_all_isoforms.py` so Python 3.13/3.14 teardown `gc.collect()` never trips `ResourceWarning`.
+
 ## 6.47.3
 
 - Validate `--cancer-type` host-species compatibility against `--species` / `--genome` during `validate_target_space_args()` preflight before variant loading so non-human genomes (e.g. `GRCm39`) reject immediately without downloading or indexing a genome (#879, #939).

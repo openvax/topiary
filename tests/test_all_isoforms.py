@@ -50,7 +50,8 @@ def _translate_cds(dna: str) -> str:
     return "".join(aas[:-1])
 
 
-def _build_multi_isoform_genome(tmp_path: Path):
+@pytest.fixture
+def multi_isoform_genome(tmp_path: Path):
     """Build a synthetic 1-gene Genome with 4 overlapping coding transcripts:
 
     - T1 (longest CDS, top priority): Exon1 + Exon2A -> distinct window A (downstream poly-L)
@@ -150,12 +151,15 @@ def _build_multi_isoform_genome(tmp_path: Path):
     )
     genome.index()
     variant = Variant("1", 149, "G", "A", genome=genome)
-    return genome, VariantCollection([variant])
+    try:
+        yield genome, VariantCollection([variant])
+    finally:
+        genome.db.close()
 
 
-def test_all_isoforms_deduplicates_windows_and_preserves_top_first(tmp_path):
+def test_all_isoforms_deduplicates_windows_and_preserves_top_first(multi_isoform_genome):
     """all_isoforms=True emits distinct windows, collapses duplicates, and keeps index 0 identical."""
-    _genome, variants = _build_multi_isoform_genome(tmp_path)
+    _genome, variants = multi_isoform_genome
     effects = variants.effects()
 
     top_only = fragments_from_effects(effects, padding_around_mutation=11)
@@ -202,9 +206,9 @@ def test_all_isoforms_deduplicates_windows_and_preserves_top_first(tmp_path):
     assert expr_frags[1].transcript_expression == 5.0
 
 
-def test_all_isoforms_composes_across_variants_predictor_and_cli(tmp_path):
+def test_all_isoforms_composes_across_variants_predictor_and_cli(tmp_path, multi_isoform_genome):
     """fragments_from_variants, TopiaryPredictor, and CLI --all-isoforms recover all isoforms."""
-    _genome, variants = _build_multi_isoform_genome(tmp_path)
+    _genome, variants = multi_isoform_genome
 
     dna_top = fragments_from_variants(variants, padding_around_mutation=11)
     dna_all = fragments_from_variants(variants, padding_around_mutation=11, all_isoforms=True)
@@ -243,12 +247,12 @@ def test_all_isoforms_composes_across_variants_predictor_and_cli(tmp_path):
     assert out_frags.exists()
 
 
-def test_all_isoforms_applies_to_rna_alt_and_always_fallbacks(tmp_path, monkeypatch):
+def test_all_isoforms_applies_to_rna_alt_and_always_fallbacks(monkeypatch, multi_isoform_genome):
     """Both reference_fallback='rna_alt' and 'always' emit all distinct isoforms when assembly fails."""
     from isovar import NormalRNAEvidence
 
     normal = NormalRNAEvidence("control.bam", "ref_observed", 0, 6, 1)
-    _genome, variants = _build_multi_isoform_genome(tmp_path)
+    _genome, variants = multi_isoform_genome
     variant = variants[0]
     top_effect = variant.effects().top_priority_effect()
 
