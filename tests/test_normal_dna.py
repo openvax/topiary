@@ -225,3 +225,78 @@ def test_cli_reads_normal_symbolic_alleles_separately_from_baseline(tmp_path):
     assert row["normal_dna_status"] == "equivalent"
     assert json.loads(row["normal_dna"])["calls"][0]["sv_type"] == "DUP"
     assert row["fragment_count"] == "0"
+
+
+def test_variant_report_preserves_long_cis_neighbors_and_ignores_distant_variants(tmp_path):
+    """VariantReport passes cis partners spanning enclosing normal alleles and ignores distant calls (#930)."""
+    from varcode import VCFPhaseResolver, load_vcf
+    from topiary import VariantReport
+
+    # 300-bp reference DNA; two phased tumor variants at pos 100 (120-bp DEL, 100..219)
+    # and pos 225 (SNV, C>G) compose identically to a single normal allele spanning 100..225.
+    ref_seq = "A" * 99 + ("A" + "C" * 119) + "TTTTT" + "C" + "G" * 74
+    ref_provider = reference(ref_seq)
+    normal_ref = ref_seq[99:225]  # 1-based 100..225 (len 126)
+    normal_alt = "A" + "TTTTT" + "G"  # deletion of 101..219 + C>G at 225
+
+    tumor_vcf = _write_vcf(
+        tmp_path / "tumor_long_cis.vcf",
+        [
+            f"1\t100\tv_del\t{ref_seq[99:219]}\tA\t.\tPASS\t.\tGT:PS\t0|1:100",
+            "1\t225\tv_snv\tC\tG\t.\tPASS\t.\tGT:PS\t0|1:100",
+        ],
+        sample="T",
+    )
+    normal_vcf = _write_vcf(
+        tmp_path / "normal_long_cis.vcf",
+        [f"1\t100\tn_comb\t{normal_ref}\t{normal_alt}\t.\tPASS\t.\tGT\t0/1"],
+        sample="N",
+    )
+    tumor_calls = load_vcf(tumor_vcf, genome=81)
+    v_del, v_snv = list(tumor_calls)
+    phase = VCFPhaseResolver(tumor_calls, sample="T")
+    germline = load_normal_dna_calls(normal_vcf, near_variants=[v_del, v_snv], sample="N")
+
+    # Direct compare_normal_dna with 70 distant variants on the same contig must not trip candidate_limit.
+    distant = [allele(1000 + i, "A", "T") for i in range(70)]
+    direct_del = compare_normal_dna(
+        v_del, germline, sequence_provider=ref_provider,
+        tumor_neighbors=[v_snv, *distant], phase_resolver=phase,
+    )
+    direct_snv = compare_normal_dna(
+        v_snv, germline, sequence_provider=ref_provider,
+        tumor_neighbors=[v_del, *distant], phase_resolver=phase,
+    )
+    assert direct_del["status"] == "equivalent"
+    assert direct_snv["status"] == "equivalent"
+
+    # VariantReport must agree with direct compare_normal_dna for both variants.
+    report = VariantReport(normal_dna=germline, sequence_provider=ref_provider)
+    report.start(tumor_calls, phase_resolver=phase)
+    statuses = {row["variant_start"]: row["normal_dna_status"] for row in report.rows()}
+    assert statuses == {v_del.start: "equivalent", v_snv.start: "equivalent"}
+
+    # Two phased SNVs > 100 bp apart (pos 100 and pos 250) inside one enclosing normal allele (100..250).
+    ref_seq2 = "A" * 99 + "C" + "T" * 149 + "G" + "A" * 50
+    normal_ref2 = ref_seq2[99:250]  # 1-based 100..250
+    normal_alt2 = "A" + "T" * 149 + "C"
+    tumor_vcf2 = _write_vcf(
+        tmp_path / "tumor_two_snvs.vcf",
+        [
+            "1\t100\ts1\tC\tA\t.\tPASS\t.\tGT:PS\t0|1:100",
+            "1\t250\ts2\tG\tC\t.\tPASS\t.\tGT:PS\t0|1:100",
+        ],
+        sample="T",
+    )
+    normal_vcf2 = _write_vcf(
+        tmp_path / "normal_two_snvs.vcf",
+        [f"1\t100\tn2\t{normal_ref2}\t{normal_alt2}\t.\tPASS\t.\tGT\t0/1"],
+        sample="N",
+    )
+    tumor_calls2 = load_vcf(tumor_vcf2, genome=81)
+    phase2 = VCFPhaseResolver(tumor_calls2, sample="T")
+    germline2 = load_normal_dna_calls(normal_vcf2, near_variants=list(tumor_calls2), sample="N")
+    report2 = VariantReport(normal_dna=germline2, sequence_provider=reference(ref_seq2))
+    report2.start(tumor_calls2, phase_resolver=phase2)
+    statuses2 = {row["variant_start"]: row["normal_dna_status"] for row in report2.rows()}
+    assert statuses2 == {100: "equivalent", 250: "equivalent"}

@@ -190,9 +190,18 @@ def compare_normal_dna(
     enclosing = [i for i in selected if nearby[i].start <= variant.start
                  and variant.end <= nearby[i].end and nearby[i].end > nearby[i].start]
     if enclosing:
+        enclosing_alleles = [nearby[i] for i in enclosing]
         neighbors = [variant]
         for other in tumor_neighbors:
-            if other is not variant and other.contig == variant.contig:
+            if (
+                other is not None
+                and other is not variant
+                and other.contig == variant.contig
+                and any(
+                    allele.start <= other.start and other.end <= allele.end
+                    for allele in enclosing_alleles
+                )
+            ):
                 neighbors.append(other)
                 if len(neighbors) > max_candidates:
                     return dict(result, reason="candidate_limit")

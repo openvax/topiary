@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import math
 from collections import defaultdict
 
 from .alleles import _canonical_allele_or_missing
@@ -613,6 +614,10 @@ def _evidence_records(data, *, observation):
             if row["allele_assignment"] != "unknown" and not row["allele"]:
                 raise ValueError("An assigned observation allele must be supplied explicitly")
         else:
+            for metric_key in ("value", "score", "percentile_rank"):
+                metric_val = row.get(metric_key)
+                if isinstance(metric_val, float) and not math.isfinite(metric_val):
+                    row[metric_key] = None
             dependence = row.get("prediction_mhc_dependence") or mhc_dependence(row["kind"], rows=pd.DataFrame([row]))
             if dependence not in {"single_allele", "haplotype", "none"}:
                 raise ValueError("Unknown prediction MHC dependence")

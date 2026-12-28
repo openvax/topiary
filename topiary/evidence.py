@@ -357,17 +357,33 @@ READ_EVIDENCE_COLUMNS = (
 )
 
 
+def _strip_booleans(values) -> pd.Series:
+    """Replace boolean entries with NA so True/False never coerce to 1/0."""
+    series = values if isinstance(values, pd.Series) else pd.Series(values)
+    if series.empty:
+        return series
+    if pd.api.types.is_bool_dtype(series):
+        return pd.Series([np.nan] * len(series), index=series.index, dtype="float64")
+    if series.dtype == object:
+        is_bool = series.map(lambda value: isinstance(value, (bool, np.bool_)))
+        if is_bool.any():
+            return series.where(~is_bool, np.nan)
+    return series
+
+
 def _counts(values) -> pd.Series:
-    """Non-negative integer counts, with unstated entries left as NA."""
-    numeric = pd.to_numeric(values, errors="coerce")
-    numeric = numeric.where(numeric >= 0)
+    """Non-negative finite integer counts, with booleans and unstated entries left as NA."""
+    numeric = pd.to_numeric(_strip_booleans(values), errors="coerce")
+    numeric = numeric.where(
+        np.isfinite(numeric) & (numeric >= 0) & (numeric < float(2**63))
+    )
     return numeric.round().astype("Int64")
 
 
 def _fractions(values) -> pd.Series:
-    """Fractions in [0, 1]; anything else is not a VAF and reads as absent."""
-    numeric = pd.to_numeric(values, errors="coerce")
-    return numeric.where((numeric >= 0) & (numeric <= 1))
+    """Fractions in [0, 1]; anything else (including booleans) reads as absent."""
+    numeric = pd.to_numeric(_strip_booleans(values), errors="coerce")
+    return numeric.where(np.isfinite(numeric) & (numeric >= 0) & (numeric <= 1))
 
 
 def _aligned(values, index, argument):
@@ -410,26 +426,32 @@ def _vaf_from(stated, alt, depth, index):
     """The canonical variant allele fraction for one assay.
 
     Prefers the fraction the source stated over one recomputed from the
-    counts. They agree to rounding where topiary derived the counts *from*
-    the fraction, and where it did not, the source's own number is the
-    one it stands behind.
+    counts, falling back per row wherever a row's stated fraction is missing.
+    They agree to rounding where topiary derived the counts *from* the
+    fraction, and where it did not, the source's own number is the one it
+    stands behind.
 
     Absent wherever neither a stated fraction nor a usable alt/depth pair
     exists, so "no variant reads" and "nobody measured" stay apart.
     """
+    fraction = None
     if stated is not None:
-        fraction = _fractions(stated)
+        fraction = _fractions(stated).astype("float64")
         fraction.index = index
-        if fraction.notna().any():
+        if fraction.notna().all():
             return fraction
-    if alt is None or depth is None:
-        return pd.Series([np.nan] * len(index), index=index, dtype="float64")
-    counts, total = _counts(alt), _counts(depth)
-    counts.index, total.index = index, index
-    usable = counts.notna() & total.notna() & (total > 0)
-    return (
-        counts.astype("Float64") / total.astype("Float64")
-    ).where(usable).astype("float64")
+    if alt is not None and depth is not None:
+        counts, total = _counts(alt), _counts(depth)
+        counts.index, total.index = index, index
+        usable = counts.notna() & total.notna() & (total > 0)
+        computed = (
+            counts.astype("Float64") / total.astype("Float64")
+        ).where(usable).astype("float64")
+    else:
+        computed = pd.Series([np.nan] * len(index), index=index, dtype="float64")
+    if fraction is not None:
+        return fraction.where(fraction.notna(), computed)
+    return computed
 
 
 def other_allele_count(overlapping, alt, ref):
@@ -708,13 +730,16 @@ def attach_dna_evidence(
     out = df.copy()
     empty = pd.Series([pd.NA] * len(out), index=out.index, dtype="Int64")
 
-    if alt is not None:
-        counted_alt = _counts(alt)
-        counted_alt.index = out.index
+    if alt is not None or ref is not None:
+        if alt is not None:
+            counted_alt = _counts(alt)
+            counted_alt.index = out.index
+        else:
+            counted_alt = empty
         if ref is not None:
             counted_ref = _counts(ref)
             counted_ref.index = out.index
-        elif depth is not None:
+        elif alt is not None and depth is not None:
             total = _counts(depth)
             total.index = out.index
             counted_ref = (total - counted_alt).clip(lower=0)
@@ -735,15 +760,20 @@ def attach_dna_evidence(
         overlapping = empty
 
     # Emit a column only where the source could answer it. A frame that
-    # carries `n_dna_alt` full of nulls says "measured nothing"; one that
-    # omits the column says "cannot measure this", and
-    # available_evidence_columns is only a useful signal if that
-    # distinction is kept at the column level as well as the value level.
-    if derivation is not None and counted_alt.notna().any():
-        out["n_dna_alt"] = counted_alt
-        out["n_dna_ref"] = counted_ref
+    # carries `n_dna_alt` or `n_dna_ref` full of nulls says "measured nothing";
+    # one that omits the column says "cannot measure this", and
+    # available_evidence_columns is only a useful signal if that distinction
+    # is kept at the column level as well as the value level.
+    has_alt = counted_alt.notna()
+    has_ref = counted_ref.notna()
+    has_allele_count = has_alt | has_ref
+    if derivation is not None and has_allele_count.any():
+        if has_alt.any():
+            out["n_dna_alt"] = counted_alt
+        if has_ref.any():
+            out["n_dna_ref"] = counted_ref
         out["dna_evidence_method"] = pd.Series(
-            [derivation if pd.notna(a) else pd.NA for a in counted_alt],
+            [derivation if present else pd.NA for present in has_allele_count],
             index=out.index, dtype="object",
         )
         # Only where something actually determines it. A depth x VAF
@@ -1085,22 +1115,35 @@ def _single_sample_evidence_rows(
 ):
     """Collapse repeated prediction rows to one evidence row per sample."""
     identity_columns = [*group_keys, "sample_name"]
+    count_set = set(count_columns)
     rows = []
     for key, group in _groupby(df, identity_columns):
         identity = _identity(identity_columns, key)
         row = dict(identity)
+        validated_counts: dict[str, list[int]] = {}
         for column in count_columns:
-            _validated_stated_counts(group[column], column, identity)
+            _, validated_counts[column] = _validated_stated_counts(
+                group[column], column, identity
+            )
         for column in evidence_columns:
-            stated_mask = stated_values(group[column])
-            stated = group.loc[stated_mask, column]
-            distinct = stated.drop_duplicates()
-            if len(distinct) > 1:
-                raise ValueError(
-                    f"Contradictory {column!r} values within one sample for "
-                    f"{identity}: {distinct.tolist()!r}."
-                )
-            row[column] = distinct.iloc[0] if len(distinct) else pd.NA
+            if column in count_set:
+                distinct_counts = sorted(set(validated_counts[column]))
+                if len(distinct_counts) > 1:
+                    raise ValueError(
+                        f"Contradictory {column!r} values within one sample for "
+                        f"{identity}: {distinct_counts!r}."
+                    )
+                row[column] = distinct_counts[0] if distinct_counts else pd.NA
+            else:
+                stated_mask = stated_values(group[column])
+                stated = group.loc[stated_mask, column]
+                distinct = stated.drop_duplicates()
+                if len(distinct) > 1:
+                    raise ValueError(
+                        f"Contradictory {column!r} values within one sample for "
+                        f"{identity}: {distinct.tolist()!r}."
+                    )
+                row[column] = distinct.iloc[0] if len(distinct) else pd.NA
         rows.append(row)
     return pd.DataFrame(rows, columns=[*identity_columns, *evidence_columns])
 

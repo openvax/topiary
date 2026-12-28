@@ -192,3 +192,27 @@ def test_allele_free_occurrences_link_to_queries_without_fabricating_predictions
     assert set(relations.peptide_occurrence_id) == set(result.df.iloc[:3].peptide_occurrence_id)
     assert result.df.iloc[2:].candidate_id.isna().all()
     assert result.df.iloc[2:].value.isna().all()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"orf_start": float("inf"), "orf_end": 10},
+        {"orf_start": 0, "orf_end": float("inf")},
+        {"reading_frame": float("inf")},
+        {"peptide_start": float("inf"), "peptide_end": 8},
+        {"peptide_start": 0, "peptide_end": float("inf")},
+    ],
+)
+def test_reconcile_evidence_rejects_nonfinite_coordinates_with_value_error(fields):
+    """Non-finite ORF and peptide coordinates raise ValueError, never OverflowError (#934)."""
+    row = dict(
+        sample_name="p",
+        peptide="SIINFEKL",
+        allele="HLA-A*02:01",
+        value=50.0,
+        orf_id="local",
+        **fields,
+    )
+    with pytest.raises(ValueError):
+        reconcile_evidence(combine_sources({"one": pd.DataFrame([row])}))

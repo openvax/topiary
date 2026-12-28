@@ -1,5 +1,16 @@
 # Changelog
 
+## 6.47.8
+
+- Derive `candidate_index` inside a single traversal of `iter_transcript_outcomes()` in `dna_initiation_assessments()` instead of matching transient wrapper `id()`s across two traversals, fixing `KeyError` on `HaplotypeEffect` and `StructuralVariantEffect` (#928).
+- Guard `compare_effect_products()` against genomic-variantless effects (`variant=None`, such as `--protein-change` `Substitution`s), returning an explicit `unassessed` record (`reason="no_genomic_variant"`) instead of crashing with `AttributeError` (#929).
+- Filter `tumor_neighbors` to enclosing normal-allele intervals before checking `max_candidates` in `compare_normal_dna()`, and bisect `VariantReport.rows()` over the exact span of enclosing normal calls instead of `variant.start ± DEFAULT_COMPARISON_FLANK` capped before interval filtering (#930).
+- Handle `ref`-only and partial `alt`/`ref` inputs cleanly in `attach_dna_evidence()`: omit all-NA `n_dna_alt` / `n_dna_ref` columns, preserve `ref`-only counts, and stamp `dna_evidence_method` on every row carrying either `alt` or `ref` (#931).
+- Fall back per row in `_vaf_from()` from stated VAF to `alt / depth` so missing VAF cells on partially populated frames still compute from counts (#932).
+- Deduplicate canonical coerced integer counts from `_validated_stated_counts()` in `_single_sample_evidence_rows()` (`aggregate_evidence_across_samples()`) so equal mixed-type counts (`5`, `"5"`, `5.0`) within one sample agree instead of raising a false contradiction (#933).
+- Guard non-finite floats (`±inf`) and booleans across `_counts()` / `_fractions()` in `topiary/evidence.py`, coordinate checks in `reconcile_evidence()`, and prediction metrics in `_evidence_records()` / `SelfProteome.binding_evidence()` (#934).
+- Stop misattributing `rna_alt_expression_method` onto `field_provenance["transcript_expression"]` in `fragments_from_dataframe()` (keeping `rna_alt_expression` and `rna_alt_expression_method` in `annotations`) (#935).
+
 ## 6.47.7
 
 - Stop passing global `na_values=["X"]` in `read_pvacseq()` so `Chromosome == "X"` variants retain their chromosome and coordinate variant ID (`X-<start>-<ref>-<alt>`), while numeric score, expression, evidence, and unmapped prediction columns still coerce pVACseq's `"X"` sentinel to `NaN` (#901).

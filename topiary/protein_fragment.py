@@ -1601,9 +1601,6 @@ def fragments_from_dataframe(df, *, sequence_column=None):
         # A derivation qualifies counts; a row without counts claims none.
         method = provenance_for_method(record.get("rna_evidence_method")) if counts else None
         provenance = {name: method for name in counts} if method else {}
-        expression_method = provenance_for_method(record.get("rna_alt_expression_method"))
-        if expression_method:
-            provenance["transcript_expression"] = expression_method
         annotations = {
             key: record[key] for key in _FRAME_ANNOTATIONS
             if record.get(key) is not None

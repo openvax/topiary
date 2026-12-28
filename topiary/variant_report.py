@@ -406,7 +406,12 @@ class VariantReport:
         """
         if self._inputs is None:
             raise ValueError("Supply this report to a variant workflow first.")
-        from .normal_dna import compare_normal_dna, DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_CANDIDATES
+        from .normal_dna import (
+            compare_normal_dna,
+            DEFAULT_COMPARISON_FLANK,
+            DEFAULT_MAX_BASES,
+            DEFAULT_MAX_CANDIDATES,
+        )
 
         tumor = defaultdict(list)
         if self.normal_dna is not None:
@@ -426,12 +431,25 @@ class VariantReport:
             if self._dna_orfs:
                 call["orf_outcomes"] = self._orf_outcomes.get(variant, [])
             if self.normal_dna is not None:
-                neighbors = ()
-                if variant is not None:
-                    calls = tumor[variant.contig]
-                    lo = bisect_left(calls, variant.start - DEFAULT_COMPARISON_FLANK, key=lambda v: v.start)
-                    hi = bisect_right(calls, variant.start + DEFAULT_COMPARISON_FLANK, key=lambda v: v.start)
-                    neighbors = calls[lo:min(hi, lo + DEFAULT_MAX_CANDIDATES + 1)]
+                neighbors: Any = ()
+                if variant is not None and variant.end - variant.start + 1 <= DEFAULT_MAX_BASES:
+                    flank = DEFAULT_COMPARISON_FLANK
+                    window_bp = self.normal_dna.metadata.get("window_bp")
+                    if window_bp is not None:
+                        flank = min(flank, window_bp)
+                    nearby = self.normal_dna.variants_in_window(
+                        variant.contig, max(1, variant.start - flank), variant.end + flank,
+                    )
+                    if 0 < len(nearby) <= DEFAULT_MAX_CANDIDATES:
+                        enclosing = [
+                            n for n in nearby
+                            if n.start <= variant.start and variant.end <= n.end and n.end > n.start
+                        ]
+                        if enclosing:
+                            calls = tumor[variant.contig]
+                            lo = bisect_left(calls, min(n.start for n in enclosing), key=lambda v: v.start)
+                            hi = bisect_right(calls, max(n.end for n in enclosing), key=lambda v: v.start)
+                            neighbors = (calls[j] for j in range(lo, hi))
                 comparison = compare_normal_dna(
                     variant, self.normal_dna, sequence_provider=self.sequence_provider,
                     tumor_neighbors=neighbors, phase_resolver=self._phase_resolver,

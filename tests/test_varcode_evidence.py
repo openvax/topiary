@@ -331,3 +331,70 @@ def test_realized_effect_candidate_provenance_and_unsupported_candidate_type():
 
     with pytest.raises(TypeError, match="Unsupported Varcode candidate"):
         varcode_candidate_provenance(object())
+
+
+def test_dna_initiation_assessments_handles_regenerated_candidates_on_sv_and_haplotype():
+    """Single-traversal indexing avoids KeyError when candidates regenerate fresh wrappers (#928)."""
+    from varcode import Variant
+    from varcode.effects.effect_classes import (
+        HaplotypeEffect,
+        StructuralVariantEffect,
+        Substitution,
+    )
+    from topiary.initiation import dna_initiation_assessments
+
+    tx = SimpleNamespace(
+        id="ENST_SYN",
+        gene_id="ENSG_SYN",
+        gene=SimpleNamespace(transcripts=[]),
+        protein_sequence="MASIINFEKL",
+        complete=True,
+    )
+    v1 = Variant("1", 10, "A", "G", genome=81)
+    v2 = Variant("1", 13, "C", "T", genome=81)
+    sub1 = Substitution(variant=None, transcript=tx, aa_mutation_start_offset=2, aa_ref="S", aa_alt="A")
+    sub2 = Substitution(variant=None, transcript=tx, aa_mutation_start_offset=3, aa_ref="I", aa_alt="V")
+
+    sv = StructuralVariantEffect(variant=v1, transcript=tx, primary_effects=[sub1, sub2])
+    assert [id(c) for c in sv.candidates] != [id(c) for c in sv.candidates]
+    sv_records = dna_initiation_assessments(sv)
+    assert [r["candidate_index"] for r in sv_records] == [0, 1]
+    assert [r["path_index"] for r in sv_records] == [0, 1]
+    assert all(r["status"] == "unavailable" for r in sv_records)
+
+    mt = SimpleNamespace(
+        cdna_sequence=None,
+        protein_sequence="MASIINFEKL",
+        is_structural=False,
+        annotator_name=None,
+        effects=[sub1, sub2],
+        sub_effects=[sub1, sub2],
+    )
+    hap = HaplotypeEffect(variants=[v1, v2], transcript=tx, mutant_transcript=mt)
+    hap_records = dna_initiation_assessments(hap)
+    assert len(hap_records) >= 1
+    assert hap_records[0]["candidate_index"] == 0
+
+
+def test_compare_effect_products_returns_unassessed_for_variantless_protein_change():
+    """compare_effect_products handles --protein-change effects with variant=None (#929)."""
+    from varcode.effects.effect_classes import Substitution
+    from topiary.varcode_evidence import compare_effect_products
+
+    tx = SimpleNamespace(
+        id="ENST_PC",
+        gene_id="ENSG_PC",
+        gene=SimpleNamespace(transcripts=[]),
+        protein_sequence="MASIINFEKL",
+        complete=True,
+    )
+    effect = Substitution(
+        variant=None,
+        transcript=tx,
+        aa_mutation_start_offset=2,
+        aa_ref="S",
+        aa_alt="A",
+    )
+    assert compare_effect_products(effect) == [
+        {"transcript_id": "ENST_PC", "status": "unassessed", "reason": "no_genomic_variant"}
+    ]

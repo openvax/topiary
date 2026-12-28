@@ -158,12 +158,36 @@ def test_missing_indel_lengths_cannot_produce_complete_negative(search):
 
 
 @pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
-@pytest.mark.parametrize("rank", [None, float('nan'), -1, 101, True])
-def test_invalid_rank_is_unknown_not_a_negative(evidence, rank):
+@pytest.mark.parametrize("rank", [None, float("nan"), float("inf"), float("-inf"), -1, 101, True])
+def test_invalid_rank_is_unknown_not_a_negative(evidence, rank, tmp_path):
     result = evidence(reference(), [QUERY], alleles=["A0201"], max_mismatches=1,
                       predictions=[prediction(QUERY, 1), prediction(NEAR, rank)], **MODEL)
     assert result.df.self_mimic_status.tolist() == ["unassessed"]
     assert not result.df.self_mimic_complete.any()
+    assert result.df.self_nearest_candidates.iloc[0][0]["binding_status"] == "invalid_metric"
+    if rank in (float("inf"), float("-inf")):
+        out = tmp_path / "inf_rank.tsv"
+        result.to_tsv(out)
+        restored = read_tsv(out)
+        assert restored.df.self_mimic_status.tolist() == ["unassessed"]
+
+
+@pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
+def test_infinite_raw_value_is_invalid_metric_not_json_crash(evidence):
+    """float('inf') in value metric routes to invalid_metric / unassessed (#934)."""
+    result = evidence(
+        reference(),
+        [QUERY],
+        alleles=["A0201"],
+        max_mismatches=1,
+        predictions=[prediction(QUERY, 1, value=5.0), prediction(NEAR, 2, value=float("inf"))],
+        binding_metric="value",
+        value_unit="nM",
+        lower_is_better=True,
+        **MODEL,
+    )
+    assert result.df.self_mimic_status.tolist() == ["unassessed"]
+    assert result.df.self_nearest_candidates.iloc[0][0]["binding_status"] == "invalid_metric"
 
 
 @pytest.mark.parametrize("evidence", SELF_BINDING_PATHS)
