@@ -635,10 +635,12 @@ def fragments_from_lens(
         })
 
         target_intervals = None
+        peptide_offset = None
         if sequence_mode == "context" and seq != peptide:
             pos = seq.find(peptide)
             if pos >= 0 and seq.find(peptide, pos + 1) < 0:
                 target_intervals = [(pos, pos + len(peptide))]
+                peptide_offset = pos
 
         n_overlap = _lens_int(first.get("n_rna_overlapping"))
         n_alt = _lens_int(first.get("n_rna_alt"))
@@ -667,6 +669,8 @@ def fragments_from_lens(
             annotations["reported_alleles"] = alleles
         if sequence_mode == "context":
             annotations["reported_peptide"] = peptide
+            if peptide_offset is not None:
+                annotations["peptide_offset"] = peptide_offset
 
         for col, raw_val in first.items():
             if _is_prediction_col(str(col)):

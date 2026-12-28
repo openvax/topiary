@@ -1,5 +1,16 @@
 # Changelog
 
+## 6.47.7
+
+- Stop passing global `na_values=["X"]` in `read_pvacseq()` so `Chromosome == "X"` variants retain their chromosome and coordinate variant ID (`X-<start>-<ref>-<alt>`), while numeric score, expression, evidence, and unmapped prediction columns still coerce pVACseq's `"X"` sentinel to `NaN` (#901).
+- Add optional `prediction_method_name` and `predictor_version` parameters to `ExternalSource.to_cached_predictor()` so multi-model LENS and unversioned pVACseq reports can select one model or stamp an explicit historical version, while raising clear errors pointing to `HistoricalPredictor` when ambiguous or unversioned (#902).
+- Resolve each reported peptide's actual offset inside `fragment.sequence` in `_occurrences_from_fragments()` (and record `peptide_offset` in `fragments_from_lens(..., sequence_mode="context")`) so `evaluate_external_source()` computes `overlaps_target` and `contains_mutant_residues` in the right coordinate system for LENS context-mode fragments and Exacto fragments (#903).
+- Assign unique per-peptide `fragment_id` values in `_fragments_from_topiary_result()` whenever multiple distinct peptides share a parent `fragment_id`, keeping the original ID in `annotations["source_fragment_id"]` so `unique_fragments()` and `predict_from_fragments()` never collide (#904).
+- Derive Exacto format detection in `detect_external_source_format()` directly from `EXACTO_SCHEMAS` (excluding companion `transcript_read_support`) so `primary_structures` and `translations` TSVs auto-detect cleanly (#905).
+- Expose `reported_peptide`, `peptide_offset`, `n_flank`, and `c_flank` in `read_exacto_fragments()` and read `exacto_observation` in `_occurrences_from_fragments()` so `evaluate_external_source(..., policy="rescore")` scores Exacto `peptide_variants` + `primary_structures` k-mers with flanks instead of the full parent ORF, and rejects ORF-only Exacto tables with a clear error pointing to `TopiaryPredictor.predict_from_fragments()` (#906).
+- Unify pVACseq fragment keying on full normalized `target_intervals` (`_pvacseq_fragment_key_for_row` / `_pvacseq_target_intervals_key`) across `fragments_from_pvacseq()` and `_attach_fragment_ids_to_predictions()` so disjoint mutation intervals (`"2,7"` vs `"3,8"`) never mismatch or collapse (#907).
+- Forward `tag=tag` to `read_tsv()` / `read_csv()` in `load_external_source(..., format="topiary", tag=...)` (#908).
+
 ## 6.47.6
 
 - Preserve valid amino-acid flank `"NAN"` (Asn-Ala-Asn) in `_flank_key()` instead of collapsing literal `"NAN"` strings to `""` (#891).

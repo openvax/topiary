@@ -367,11 +367,28 @@ def read_exacto_fragments(path, **kwargs):
                 "records": [deepcopy(r) for r in support["records"]
                             if r["transcript_model_id"] == row["exacto_transcript_model_id"]],
             }
+        annotations: dict[str, Any] = {
+            "exacto": evidence,
+            "exacto_observation": row,
+            "sequence_source": row["sequence_source"],
+            "tumor_specificity": None,
+        }
+        peptide = row.get("peptide")
+        if isinstance(peptide, str) and peptide:
+            annotations["reported_peptide"] = peptide
+            peptide_start = row.get("peptide_start")
+            if peptide_start is not None and pd.notna(peptide_start):
+                annotations["peptide_offset"] = int(peptide_start)
+            n_flank = row.get("n_flank")
+            c_flank = row.get("c_flank")
+            if isinstance(n_flank, str):
+                annotations["n_flank"] = n_flank
+            if isinstance(c_flank, str):
+                annotations["c_flank"] = c_flank
         fragments.append(ProteinFragment(
             fragment_id=make_fragment_id("exacto", row["sequence"], qualifiers=[identity]),
             sample_name=row["sample_name"], source_type=row["source_type"], sequence=row["sequence"],
             target_intervals=None if intervals is None else [tuple(pair) for pair in intervals],
-            annotations={"exacto": evidence, "exacto_observation": row,
-                         "sequence_source": row["sequence_source"], "tumor_specificity": None},
+            annotations=annotations,
         ))
     return fragments

@@ -243,6 +243,39 @@ _ALL_ANNOTATIONS = {
     "Mutation Position":     "mutation_position",
 }
 
+# Annotation columns whose native pVACseq values are numeric and may contain
+# pVACseq's "X" sentinel for unscored/missing entries.
+_NUMERIC_ANNOTATIONS = frozenset({
+    "gene_expression",
+    "transcript_expression",
+    "pvacseq_tumor_rna_vaf",
+    "pvacseq_tumor_rna_depth",
+    "pvacseq_tumor_dna_vaf",
+    "pvacseq_tumor_dna_depth",
+    "pvacseq_normal_depth",
+    "pvacseq_normal_vaf",
+    "pvacseq_num_passing_transcripts",
+    "pvacseq_num_included_peptides",
+    "pvacseq_num_passing_peptides",
+})
+
+
+def _coerce_pvacseq_annotation(series: pd.Series, dst: str):
+    if dst in _NUMERIC_ANNOTATIONS and not series.empty:
+        return pd.to_numeric(series, errors="coerce").to_numpy()
+    return series.to_numpy()
+
+
+def _coerce_pvacseq_unmapped(series: pd.Series):
+    """Coerce pVACseq's 'X' sentinel on unmapped prediction-like columns."""
+    if series.empty or pd.api.types.is_numeric_dtype(series):
+        return series.to_numpy()
+    cleaned = series.where(series.astype("string").ne("X"), pd.NA)
+    numeric = pd.to_numeric(cleaned, errors="coerce")
+    if numeric.notna().sum() == cleaned.notna().sum():
+        return numeric.to_numpy()
+    return cleaned.to_numpy()
+
 _SUMMARY_ALGORITHMS = frozenset({"Median", "Best", "Corresponding"})
 _AFFINITY_FIELD_SHORT = {
     "value": "ic50",
@@ -531,7 +564,7 @@ def _parse_aggregated(df):
 
     for src, dst in _AGG_ANNOTATIONS.items():
         if src in df.columns:
-            out[dst] = df[src].values
+            out[dst] = _coerce_pvacseq_annotation(df[src], dst)
 
     # The same evidence columns the all_epitopes path emits. pVACseq's
     # aggregated report supplies "Allele Expr" itself, so that value is
@@ -587,7 +620,7 @@ def _parse_all_epitopes(df, algorithm_columns, unmapped_columns):
 
     for src, dst in _ALL_ANNOTATIONS.items():
         if src in df.columns:
-            out[dst] = df[src].values
+            out[dst] = _coerce_pvacseq_annotation(df[src], dst)
 
     # RNA read-level evidence. pVACseq reports a depth and a variant
     # allele fraction, so the alt/ref split is arithmetic rather than
@@ -631,7 +664,7 @@ def _parse_all_epitopes(df, algorithm_columns, unmapped_columns):
                 f"pVACtools column {source_column!r} would overwrite existing "
                 f"annotation of the same name; rename the source column."
             )
-        out[source_column] = df[source_column].values
+        out[source_column] = _coerce_pvacseq_unmapped(df[source_column])
 
     return out
 
@@ -830,10 +863,12 @@ def read_pvacseq(path, *, tag=None) -> TopiaryResult:
     path = Path(path)
     from .io import _is_gzip_file
 
-    # "X" is pVACseq's sentinel for "this algorithm didn't score this
-    # peptide × allele"; pandas already treats "NA" as NaN by default.
+    # Do not pass global na_values=["X"]: Chromosome=="X" is a valid
+    # chromosome on X-linked variants (ATRX, KDM6A, STAG2, DDX3X, MAGEA*,
+    # CTAG1B, ...). Numeric score, evidence, and expression columns already
+    # coerce pVACseq's "X" sentinel to NaN via pd.to_numeric(..., errors="coerce").
     compression = "gzip" if _is_gzip_file(path) else "infer"
-    df = pd.read_csv(path, sep="\t", na_values=["X"], compression=compression)
+    df = pd.read_csv(path, sep="\t", compression=compression)
     fmt = detect_pvacseq_format(df.columns)
     if fmt is None:
         raise ValueError(
@@ -1034,12 +1069,16 @@ def _pvacseq_target_intervals(row: dict, peptide_len: int) -> list[tuple[int, in
             parsed = json.loads(raw_json)
         except json.JSONDecodeError:
             parsed = None
-        if isinstance(parsed, list) and parsed:
+        if isinstance(parsed, list):
+            if not parsed:
+                return []
             intervals = []
             for pair in parsed:
                 if (
                     isinstance(pair, (list, tuple))
                     and len(pair) == 2
+                    and not isinstance(pair[0], bool)
+                    and not isinstance(pair[1], bool)
                     and isinstance(pair[0], int)
                     and isinstance(pair[1], int)
                     and 0 <= pair[0] <= pair[1] <= peptide_len
@@ -1052,6 +1091,41 @@ def _pvacseq_target_intervals(row: dict, peptide_len: int) -> list[tuple[int, in
     if start is not None and end is not None and 0 <= start <= end <= peptide_len:
         return [(start, end)]
     return None
+
+
+def _pvacseq_target_intervals_key(
+    intervals: list[tuple[int, int]] | tuple[tuple[int, int], ...] | None,
+) -> tuple[tuple[int, int], ...] | None:
+    if intervals is None:
+        return None
+    return tuple((int(start), int(end)) for start, end in intervals)
+
+
+def _pvacseq_fragment_key_for_row(row: dict) -> tuple:
+    peptide = _pvacseq_scalar(row.get("peptide"))
+    peptide_str = peptide if isinstance(peptide, str) else ""
+    wt_peptide = _pvacseq_scalar(row.get("wt_peptide"))
+    wt_str = wt_peptide if isinstance(wt_peptide, str) else ""
+    transcript_id = _pvacseq_scalar(row.get("transcript")) or _pvacseq_scalar(
+        row.get("transcript_id")
+    )
+    src_name = _pvacseq_scalar(row.get("source_sequence_name"))
+    variant = _pvacseq_scalar(row.get("variant"))
+    gene = _pvacseq_scalar(row.get("gene"))
+    intervals = (
+        _pvacseq_target_intervals(row, len(peptide_str))
+        if peptide_str
+        else None
+    )
+    return (
+        str(src_name) if src_name is not None else "",
+        peptide_str,
+        wt_str,
+        str(variant) if variant is not None else "",
+        str(gene) if gene is not None else "",
+        str(transcript_id) if transcript_id is not None else "",
+        _pvacseq_target_intervals_key(intervals),
+    )
 
 
 def fragments_from_pvacseq(
@@ -1146,32 +1220,29 @@ def fragments_from_pvacseq(
         peptide = _pvacseq_scalar(row.get("peptide"))
         if not isinstance(peptide, str):
             continue
-        wt_peptide = _pvacseq_scalar(row.get("wt_peptide"))
-        transcript_id = _pvacseq_scalar(row.get("transcript")) or _pvacseq_scalar(
-            row.get("transcript_id")
-        )
-        key = (
-            _pvacseq_scalar(row.get("source_sequence_name")) or "",
-            peptide,
-            wt_peptide if isinstance(wt_peptide, str) else "",
-            _pvacseq_scalar(row.get("variant")) or "",
-            _pvacseq_scalar(row.get("gene")) or "",
-            transcript_id or "",
-            _pvacseq_int(row.get("mutation_start_in_peptide")),
-            _pvacseq_int(row.get("mutation_end_in_peptide")),
-        )
+        key = _pvacseq_fragment_key_for_row(row)
         grouped_rows.setdefault(key, []).append(row)
 
     fragments: list[ProteinFragment] = []
     for key, rows in grouped_rows.items():
         first = rows[0]
-        src_name, peptide, wt_peptide, variant, gene, transcript_id, _, _ = key
+        (
+            src_name,
+            peptide,
+            wt_peptide,
+            variant,
+            gene,
+            transcript_id,
+            target_intervals_key,
+        ) = key
         alleles = sorted({
             a
             for r in rows
             if isinstance((a := _pvacseq_scalar(r.get("allele"))), str)
         })
-        target_intervals = _pvacseq_target_intervals(first, len(peptide))
+        target_intervals = (
+            None if target_intervals_key is None else list(target_intervals_key)
+        )
 
         n_overlap = _pvacseq_int(first.get("n_rna_overlapping"))
         n_alt = _pvacseq_int(first.get("n_rna_alt"))
