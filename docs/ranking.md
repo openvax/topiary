@@ -849,7 +849,7 @@ All canonical abundance column families (`peptide_tpm`, `alt_tpm`,
 `relative_protein_synthesis_rate`, `protein_abundance`) work as bare
 identifiers and `Column(...)` nodes in both Python and `parse()`. Use
 `relative_protein_synthesis_rate` / `relative_translation_weight` when
-weighting with `orfdata` RiboNN or SimpleTE
+weighting with `orfdata` RiboNN or its CPU translation model
 (`units="ln_compositional_regression_residual"`, transformed via `exp(score)`),
 and reserve `protein_synthesis_rate` / `translation_rate` for calibrated linear
 rates, natural-log ratios (`exp`), or base-2 log ratios (`2^x`):

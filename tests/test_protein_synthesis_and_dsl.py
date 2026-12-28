@@ -56,7 +56,7 @@ from topiary import (
     inv_rank_geomean,
     inv_rank_mean,
     inv_rank_synthesis_expression,
-    load_orfdata_translation_rate,
+    load_orfdata_translation_table,
     mean,
     mhc_class,
     mhc_gene,
@@ -470,10 +470,10 @@ def test_predict_protein_synthesis_rate_paralog_sum_log2_and_linear_rate():
         {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000370276.2", "biotype": "protein_coding"},
         {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000499999.1", "biotype": "retained_intron"},
         {"peptide": "YEFLWGPRAL", "transcript_id": "ENST00000488888.1", "biotype": "nonsense_mediated_decay"},
-        # Divergent-TE isoforms: 10 * 2^2 + 10 * 2^-2 = 42.5 != 20.0
+        # Divergent translation efficiency isoforms: 10 * 2^2 + 10 * 2^-2 = 42.5 != 20.0
         {"peptide": "ELAGIGILTV", "transcript_id": "ENST00000100001.1", "biotype": "protein_coding"},
         {"peptide": "ELAGIGILTV", "transcript_id": "ENST00000100002.1", "biotype": "protein_coding"},
-        # Canine unannotated 5' UTR (NaN TE): neutral 1.0x in synthesis, explicit NaN in translation_rate
+        # Canine unannotated 5' UTR (NaN translation efficiency): neutral 1.0x in synthesis, explicit NaN in translation_rate
         {"peptide": "CANINEPEP", "transcript_id": "ENSCAFT00000000001.1", "biotype": "protein_coding"},
         {"peptide": "CANINEPEP", "transcript_id": "ENSCAFT00000000002.1", "biotype": "protein_coding"},
         # PAR_Y preservation
@@ -678,15 +678,15 @@ def test_predict_protein_synthesis_rate_release_checks_and_attach_container_pres
     assert res_obj.df.loc[0, PROTEIN_SYNTHESIS_RATE_COLUMN] == pytest.approx(30.0)
 
 
-def test_load_orfdata_translation_rate_adapter(monkeypatch):
+def test_load_orfdata_translation_table_adapter(monkeypatch):
     import sys
 
     fake_missing = SimpleNamespace(__version__="0.81.1")
     monkeypatch.setitem(sys.modules, "orfdata", fake_missing)
     with pytest.raises(NotImplementedError, match="orfdata#282"):
-        load_orfdata_translation_rate("human")
+        load_orfdata_translation_table("human")
 
-    # Log2 TE table from orfdata -> derives linear translation_rate and preserves NaN
+    # Log2 translation efficiency table from orfdata -> derives linear translation_rate and preserves NaN
     te_table = pd.DataFrame([
         {"ensembl_transcript_id": "ENST00000367770.8", "mean_predicted_te": 1.0, "ensembl_release": 115},
         {"ensembl_transcript_id": "ENSCAFT00000012345.1", "mean_predicted_te": float("nan"), "ensembl_release": 115},
@@ -696,13 +696,13 @@ def test_load_orfdata_translation_rate_adapter(monkeypatch):
         load_translation_efficiency=lambda **kwargs: te_table,
     )
     monkeypatch.setitem(sys.modules, "orfdata", fake_te)
-    loaded = load_orfdata_translation_rate("human", ensembl_release=115, alpha=1.0)
+    loaded = load_orfdata_translation_table("human", ensembl_release=115, alpha=1.0)
     assert loaded["transcript_id"].tolist() == ["ENST00000367770", "ENSCAFT00000012345"]
     assert loaded[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(2.0)
     assert math.isnan(loaded[TRANSLATION_RATE_COLUMN].iloc[1])
 
     with pytest.raises(ValueError, match="does not match requested release"):
-        load_orfdata_translation_rate("human", ensembl_release=93)
+        load_orfdata_translation_table("human", ensembl_release=93)
 
     # Linear rate table from orfdata -> passed through directly
     rate_table = pd.DataFrame([
@@ -713,7 +713,7 @@ def test_load_orfdata_translation_rate_adapter(monkeypatch):
         load_translation_rate=lambda **kwargs: rate_table,
     )
     monkeypatch.setitem(sys.modules, "orfdata", fake_linear)
-    loaded_lin = load_orfdata_translation_rate("human")
+    loaded_lin = load_orfdata_translation_table("human")
     assert loaded_lin[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(3.5)
 
 
@@ -1052,8 +1052,8 @@ def test_predict_protein_synthesis_rate_preserves_explicit_nan_tpm():
     assert res.loc["ABSENT_ONLY", PROTEIN_SYNTHESIS_RATE_COLUMN] == pytest.approx(0.0)
 
 
-def test_load_orfdata_translation_rate_case_insensitive_and_alpha(monkeypatch):
-    """load_orfdata_translation_rate handles mixed-case rate columns and propagates alpha (#873)."""
+def test_load_orfdata_translation_table_case_insensitive_and_alpha(monkeypatch):
+    """load_orfdata_translation_table handles mixed-case rate columns and propagates alpha (#873)."""
     import sys
 
     mixed_rate = pd.DataFrame([
@@ -1064,12 +1064,12 @@ def test_load_orfdata_translation_rate_case_insensitive_and_alpha(monkeypatch):
         "orfdata",
         SimpleNamespace(__version__="0.90.0", load_translation_rate=lambda **kwargs: mixed_rate),
     )
-    loaded = load_orfdata_translation_rate("human")
+    loaded = load_orfdata_translation_table("human")
     assert loaded[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(3.5)
 
     # Non-default alpha on linear-only table must fail loudly instead of silently ignoring alpha
     with pytest.raises(ValueError, match="alpha=0.5"):
-        load_orfdata_translation_rate("human", alpha=0.5)
+        load_orfdata_translation_table("human", alpha=0.5)
 
     # When both linear rate and log2 efficiency exist, non-default alpha recomputes 2^(alpha * score)
     # and propagates alpha cleanly into predict_protein_synthesis_rate() without double-scaling
@@ -1081,7 +1081,7 @@ def test_load_orfdata_translation_rate_case_insensitive_and_alpha(monkeypatch):
         "orfdata",
         SimpleNamespace(__version__="0.90.0", load_translation_rate=lambda **kwargs: both_cols),
     )
-    loaded_alpha = load_orfdata_translation_rate("human", alpha=0.5)
+    loaded_alpha = load_orfdata_translation_table("human", alpha=0.5)
     assert loaded_alpha[TRANSLATION_RATE_COLUMN].iloc[0] == pytest.approx(2.0)
     synth_alpha = predict_protein_synthesis_rate(
         {"PEP": ["ENST00000367770"]},
@@ -1194,7 +1194,7 @@ def test_ln_compositional_regression_residual_and_ln_vs_log2_bases():
     assert PROTEIN_SYNTHESIS_RATE_COLUMN not in rel.columns
     assert TRANSLATION_RATE_COLUMN not in rel.columns
 
-    # Natural-log ratio models (UTR-LM TE heads, Cao-RF, MTtrans RP): self-describing DataFrame -> exp(alpha * score)
+    # Natural-log ratio models (UTR-LM translation efficiency heads, Cao-RF, MTtrans RP): self-describing DataFrame -> exp(alpha * score)
     ln_df = pd.DataFrame([
         {
             "transcript_id": "ENST00000100001.1",
@@ -1331,7 +1331,7 @@ def test_ln_compositional_regression_residual_and_ln_vs_log2_bases():
 def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missingness(
     monkeypatch, tmp_path
 ):
-    """Connect load_orfdata_translation_rate to orfdata.load_translation_table (#936, #946)."""
+    """Connect load_orfdata_translation_table to orfdata.load_translation_table (#936, #946)."""
     import sys
 
     class FakeTranslationTable:
@@ -1368,7 +1368,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
     monkeypatch.setitem(sys.modules, "orfdata", fake_orfdata)
 
     # Mean summary (auto-resolving unique pinned GRCh38/115 release for human)
-    mean_df = load_orfdata_translation_rate("human")
+    mean_df = load_orfdata_translation_table("human")
     assert calls[-1]["assembly"] == "GRCh38"
     assert calls[-1]["ensembl_release"] == 115
     assert calls[-1]["include_tissues"] is False
@@ -1387,7 +1387,7 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
     assert mean_df.attrs["assembly"] == "GRCh38"
 
     # Explicit tissue panel selection (both bare 'HepG2' and 'te_K562')
-    hepg2_df = load_orfdata_translation_rate(
+    hepg2_df = load_orfdata_translation_table(
         "human", assembly="GRCh38", ensembl_release=115, panel="HepG2"
     )
     assert calls[-1]["include_tissues"] is True
@@ -1395,22 +1395,22 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
     assert hepg2_df.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
     assert hepg2_df.attrs["panel"] == "HepG2"
 
-    k562_df = load_orfdata_translation_rate(
+    k562_df = load_orfdata_translation_table(
         "human", assembly="GRCh38", ensembl_release=115, cell_type="te_K562"
     )
     assert k562_df.loc[0, LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.120)
     assert k562_df.attrs["panel"] == "K562"
 
     with pytest.raises(ValueError, match="Unknown orfdata translation panel"):
-        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115, panel="NoSuchCell")
+        load_orfdata_translation_table("human", assembly="GRCh38", ensembl_release=115, panel="NoSuchCell")
 
     with pytest.raises(ValueError, match="ln_compositional_regression_residual"):
-        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115, alpha=0.5)
+        load_orfdata_translation_table("human", assembly="GRCh38", ensembl_release=115, alpha=0.5)
 
     # Local Parquet slice path round-trip
     parquet_path = tmp_path / "grch38_r115_slice.parquet"
     _grch38_r115_orfdata_slice(include_tissues=True).to_parquet(parquet_path)
-    from_path = load_orfdata_translation_rate(
+    from_path = load_orfdata_translation_table(
         "human", assembly="GRCh38", ensembl_release=115, panel="HepG2", path=parquet_path
     )
     assert from_path.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
@@ -1441,10 +1441,10 @@ def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missing
         assert synth.loc["SCORED_PEP", LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(
             -0.0860
         )
-        assert synth.loc["SCORED_PEP", "n_translation_rate_matched_transcripts"] == 1
+        assert synth.loc["SCORED_PEP", "n_translation_matched_transcripts"] == 1
         assert synth.loc["UNSCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN] == pytest.approx(10.0)
         assert math.isnan(synth.loc["UNSCORED_PEP", RELATIVE_TRANSLATION_WEIGHT_COLUMN])
-        assert synth.loc["UNSCORED_PEP", "n_translation_rate_missing_transcripts"] == 1
+        assert synth.loc["UNSCORED_PEP", "n_translation_missing_transcripts"] == 1
         assert synth.loc["UNSCORED_PEP", "unavailable_reasons"] == "missing_5utr"
 
     # Explicit compatible translation_units="relative_translation_weight" on normalized table works too
@@ -1573,14 +1573,14 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
             load_translation_table=fake_dog_loader,
         ),
     )
-    loaded_dog = load_orfdata_translation_rate("dog")
+    loaded_dog = load_orfdata_translation_table("dog")
     assert loaded_dog.attrs["transfer"] is True
     assert loaded_dog.attrs["assembly"] == "ROS_Cfam_1.0"
     assert loaded_dog.attrs["units"] == LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
     assert loaded_dog.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(0.15))
     assert loaded_dog.loc[0, "human_mean_predicted_te"] == pytest.approx(0.10)
     with pytest.raises(ValueError, match="no native tissue predictions"):
-        load_orfdata_translation_rate("dog", panel="HepG2")
+        load_orfdata_translation_table("dog", panel="HepG2")
 
     # Unknown score units and linear Mean Ribosome Load rejected loudly
     bad_units = _grch38_r115_orfdata_slice(include_tissues=False, units="arbitrary_zscore")
@@ -1595,7 +1595,7 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
         ),
     )
     with pytest.raises(ValueError, match="Unsupported translation score units"):
-        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+        load_orfdata_translation_table("human", assembly="GRCh38", ensembl_release=115)
     with pytest.raises(ValueError, match="Unsupported translation score units"):
         predict_protein_synthesis_rate(
             {"PEP": ["ENST00000290219.11"]},
@@ -1616,7 +1616,7 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
             ),
         )
         with pytest.raises(ValueError, match="Mean Ribosome Load"):
-            load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+            load_orfdata_translation_table("human", assembly="GRCh38", ensembl_release=115)
 
     # Natural-log ratio table (UTR-LM / Cao-RF / MTtrans) loads via exp(alpha * score)
     ln_units = _grch38_r115_orfdata_slice(
@@ -1633,7 +1633,7 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
             ),
         ),
     )
-    loaded_ln = load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+    loaded_ln = load_orfdata_translation_table("human", assembly="GRCh38", ensembl_release=115)
     assert loaded_ln.loc[0, LN_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(math.log(2.0))
     assert loaded_ln.loc[0, TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
 
@@ -1652,7 +1652,7 @@ def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection
             ),
         ),
     )
-    loaded_exp = load_orfdata_translation_rate(
+    loaded_exp = load_orfdata_translation_table(
         "human", assembly="GRCh38", ensembl_release=115, panel="HepG2"
     )
     assert loaded_exp.loc[0, LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.050)
@@ -1718,7 +1718,7 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     assert hepg2_w.loc[0, LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(-0.20)
     assert hepg2_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.20))
 
-    with pytest.raises(ValueError, match="Unknown SimpleTE panel"):
+    with pytest.raises(ValueError, match="Unknown orfdata CPU translation model panel"):
         predict_orfdata_translation_weights(tx_rows, species="human", panel="MissingCell")
     with pytest.raises(ValueError, match="human and mouse"):
         predict_orfdata_translation_weights(tx_rows, species="dog")
@@ -1748,7 +1748,7 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
         odds_synthesis_expression(rate_column=RELATIVE_TRANSLATION_WEIGHT_COLUMN)
 
 
-def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_installed(
+def test_load_orfdata_translation_table_with_real_orfdata_translation_table_when_installed(
     tmp_path,
 ):
     """Exercise real orfdata>=0.85.0 load_translation_table() offline via a local Parquet slice (#936, #946)."""
@@ -1762,7 +1762,7 @@ def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_
     parquet_path = tmp_path / "real_grch38_r115_summary.parquet"
     slice_df.to_parquet(parquet_path, index=False)
 
-    loaded = load_orfdata_translation_rate(
+    loaded = load_orfdata_translation_table(
         species="human",
         assembly="GRCh38",
         ensembl_release=115,

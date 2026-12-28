@@ -14,13 +14,13 @@ PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``isovar``,
 
    - ``ln_translation_efficiency_residual`` (``units="ln_compositional_regression_residual"``,
      also accepting ``orfdata 0.85.x`` ``"compositional_regression_residual"``;
-     RiboNN and SimpleTE natural-log CLR residual from ``CenikLab/TE_model`` /
-     ``propr``) transforms via ``exp(score)`` into dimensionless
-     ``relative_translation_weight``.
+     RiboNN and ``orfdata``'s CPU translation model natural-log CLR residual from
+     ``CenikLab/TE_model`` / ``propr``) transforms via ``exp(score)`` into
+     dimensionless ``relative_translation_weight``.
    - ``ln_translation_efficiency`` (``units="ln_translation_efficiency"``;
-     natural-log ratio ``ln(RPF / mRNA)`` from UTR-LM TE heads, Cao-RF, and
-     MTtrans Ribo-seq tasks) transforms via ``exp(alpha * score)`` into
-     ``translation_rate``.
+     natural-log ratio ``ln(RPF / mRNA)`` from UTR-LM translation efficiency
+     heads, Cao-RF, and MTtrans Ribo-seq tasks) transforms via
+     ``exp(alpha * score)`` into ``translation_rate``.
    - ``log2_translation_efficiency`` (``units="log2_translation_efficiency"``;
      classical base-2 ratio ``log2(RPF / mRNA)`` from paired Ribo-seq / Xtail /
      DeltaTE / RiboDiff) transforms via ``2^(alpha * score)`` into
@@ -29,8 +29,8 @@ PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``isovar``,
      ``"linear_rate"``; independently calibrated linear proteins translated per
      mRNA from paired Ribo-seq ``RPF / mRNA`` or pulse-SILAC).
    - ``linear_mean_ribosome_load`` (also rejecting ``"mean_ribosome_load"``;
-     Optimus 5-Prime, FramePool, UTR-LM MRL head) is linear ribosomes/mRNA and
-     is rejected from log exponentiation.
+     Optimus 5-Prime, FramePool, UTR-LM mean ribosome load head) is linear
+     ribosomes/mRNA and is rejected from log exponentiation.
 
    Missing estimates (such as unannotated 5' UTRs) stay ``NaN`` in tables and
    opt into neutrality with ``Column(...).fillna(1.0)`` in expressions.
@@ -728,9 +728,9 @@ def _normalize_translation_units(
         raise ValueError(
             f"Unsupported translation score units {cleaned!r} for {context}: "
             "Mean Ribosome Load (average ribosomes per mRNA from polysome profiling, "
-            "e.g., Optimus 5-Prime, FramePool, or UTR-LM MRL heads) is already on a "
-            "linear ribosome-count scale and must not be exponentiated as a log "
-            "translation efficiency."
+            "e.g., Optimus 5-Prime, FramePool, or UTR-LM mean ribosome load heads) "
+            "is already on a linear ribosome-count scale and must not be exponentiated "
+            "as a log translation efficiency."
         )
     allowed = SUPPORTED_TRANSLATION_UNITS if allow_relative_weight else SUPPORTED_ORFDATA_TRANSLATION_UNITS
     canonical = _UNIT_ALIASES.get(cleaned)
@@ -862,7 +862,7 @@ def predict_protein_synthesis_rate(
     guess base-*e* vs. base-2 vs. linear transforms:
 
     - **Self-describing tables** (such as ``orfdata.load_translation_table()``,
-      :func:`load_orfdata_translation_rate`, or
+      :func:`load_orfdata_translation_table`, or
       :func:`predict_orfdata_translation_weights`) carry their own ``units``
       metadata and dispatch automatically with ``transcript_translation=table``.
     - **Untagged DataFrames** with one canonical column
@@ -876,20 +876,20 @@ def predict_protein_synthesis_rate(
     Supported scales:
 
     1. ``"ln_compositional_regression_residual"`` (also accepting ``orfdata 0.85.x``
-       ``"compositional_regression_residual"``; RiboNN and SimpleTE natural-log
-       CLR residuals): applies ``exp(score)`` per transcript (or reuses
-       precomputed ``relative_translation_weight`` when present) and emits
-       ``peptide_tpm``, ``relative_translation_weight``,
+       ``"compositional_regression_residual"``; RiboNN and ``orfdata`` CPU
+       translation model natural-log CLR residuals): applies ``exp(score)`` per
+       transcript (or reuses precomputed ``relative_translation_weight`` when
+       present) and emits ``peptide_tpm``, ``relative_translation_weight``,
        ``ln_translation_efficiency_residual``, and
        ``relative_protein_synthesis_rate`` (weighted TPM, never labeled as
        absolute copies per cell per hour).
     2. ``"relative_translation_weight"``: pre-exponentiated dimensionless
        weights emitting ``relative_translation_weight`` and
        ``relative_protein_synthesis_rate``.
-    3. ``"ln_translation_efficiency"`` (UTR-LM TE heads, Cao-RF, MTtrans
-       Ribo-seq ``ln(RPF / mRNA)``): applies ``exp(alpha * score)`` and emits
-       ``peptide_tpm``, ``translation_rate``, ``ln_translation_efficiency``,
-       and ``protein_synthesis_rate``.
+    3. ``"ln_translation_efficiency"`` (UTR-LM translation efficiency heads,
+       Cao-RF, MTtrans Ribo-seq ``ln(RPF / mRNA)``): applies
+       ``exp(alpha * score)`` and emits ``peptide_tpm``, ``translation_rate``,
+       ``ln_translation_efficiency``, and ``protein_synthesis_rate``.
     4. ``"log2_translation_efficiency"`` (classical paired Ribo-seq
        ``log2(RPF / mRNA)`` from Ingolia / Xtail / DeltaTE / RiboDiff):
        applies ``2^(alpha * score)`` and emits ``peptide_tpm``,
@@ -901,8 +901,8 @@ def predict_protein_synthesis_rate(
        ``translation_rate``, ``log2_translation_efficiency`` (``NaN``), and
        ``protein_synthesis_rate``.
     6. ``"linear_mean_ribosome_load"`` / ``"mean_ribosome_load"`` (Optimus
-       5-Prime, FramePool, UTR-LM MRL head): rejected loudly so linear
-       ribosomes/mRNA are never exponentiated.
+       5-Prime, FramePool, UTR-LM mean ribosome load head): rejected loudly so
+       linear ribosomes/mRNA are never exponentiated.
 
     Missingness and scope rules:
 
@@ -1343,8 +1343,8 @@ def predict_protein_synthesis_rate(
                 synth_out_col: synthesis_sum,
                 "n_encoding_coding_transcripts": n_coding,
                 "n_expressed_coding_transcripts": n_expressed,
-                "n_translation_rate_matched_transcripts": rate_matched,
-                "n_translation_rate_missing_transcripts": rate_missing,
+                "n_translation_matched_transcripts": rate_matched,
+                "n_translation_missing_transcripts": rate_missing,
             }
         else:
             # DNA-only mode: peptide_tpm and synthesis rate stay NaN (no RNA measured).
@@ -1375,8 +1375,8 @@ def predict_protein_synthesis_rate(
                 synth_out_col: float("nan"),
                 "n_encoding_coding_transcripts": n_coding,
                 "n_expressed_coding_transcripts": 0,
-                "n_translation_rate_matched_transcripts": rate_matched,
-                "n_translation_rate_missing_transcripts": rate_missing,
+                "n_translation_matched_transcripts": rate_matched,
+                "n_translation_missing_transcripts": rate_missing,
             }
 
         if has_reason_column or reason_map:
@@ -1393,8 +1393,8 @@ def predict_protein_synthesis_rate(
         synth_out_col,
         "n_encoding_coding_transcripts",
         "n_expressed_coding_transcripts",
-        "n_translation_rate_matched_transcripts",
-        "n_translation_rate_missing_transcripts",
+        "n_translation_matched_transcripts",
+        "n_translation_missing_transcripts",
     ]
     if has_reason_column or reason_map:
         cols.append("unavailable_reasons")
@@ -1607,7 +1607,7 @@ def _resolve_panel_name(panel: str | None, cell_type: str | None) -> str:
     return cleaned
 
 
-def load_orfdata_translation_rate(
+def load_orfdata_translation_table(
     species: str = "human",
     *,
     assembly: str | None = None,
@@ -1639,9 +1639,10 @@ def load_orfdata_translation_rate(
       Does **not** apply ``2^(alpha * score)`` or claim an independently
       calibrated absolute ``translation_rate``. Pass the returned DataFrame
       directly to ``predict_protein_synthesis_rate(..., transcript_translation=table)``.
-    - For ``units="ln_translation_efficiency"`` (UTR-LM TE heads, Cao-RF,
-      MTtrans Ribo-seq tasks): preserves ``ln_translation_efficiency`` and
-      computes ``translation_rate = exp(alpha * score)``.
+    - For ``units="ln_translation_efficiency"`` (UTR-LM translation efficiency
+      heads, Cao-RF, MTtrans Ribo-seq tasks): preserves
+      ``ln_translation_efficiency`` and computes
+      ``translation_rate = exp(alpha * score)``.
     - For ``units="log2_translation_efficiency"`` (classical paired Ribo-seq
       ``log2(RPF / mRNA)``): preserves ``log2_translation_efficiency`` and
       computes ``translation_rate = 2^(alpha * score)``.
@@ -2131,8 +2132,9 @@ def predict_orfdata_translation_weights(
     native_map = {"homo_sapiens": "human", "mus_musculus": "mouse"}
     if norm_species not in native_map:
         raise ValueError(
-            f"SimpleTE supports human and mouse transcripts (got species={species!r}); "
-            "use load_orfdata_translation_rate() for dog transfer tables."
+            f"orfdata CPU translation model supports human and mouse transcripts "
+            f"(got species={species!r}); use load_orfdata_translation_table() "
+            "for dog transfer tables."
         )
     native_sp = native_map[norm_species]
     selected_panel = _resolve_panel_name(panel, None)
@@ -2222,7 +2224,7 @@ def predict_orfdata_translation_weights(
             score_col = next((c for c in mean_candidates if c in pred_df.columns), None)
             if score_col is None:
                 raise ValueError(
-                    "SimpleTE prediction frame missing mean score column "
+                    "orfdata CPU translation model prediction frame missing mean score column "
                     f"(tried {mean_candidates}); available: {list(pred_df.columns)}"
                 )
             panel_label = "mean"
@@ -2247,7 +2249,8 @@ def predict_orfdata_translation_weights(
                     )
                 ]
                 raise ValueError(
-                    f"Unknown SimpleTE panel {selected_panel!r}; available panels: {avail}."
+                    f"Unknown orfdata CPU translation model panel {selected_panel!r}; "
+                    f"available panels: {avail}."
                 )
         scored_vals = pd.to_numeric(pred_df[score_col], errors="coerce").to_numpy(dtype="float64")
         for out_idx, val in zip(valid_indices, scored_vals, strict=True):

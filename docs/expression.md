@@ -196,8 +196,8 @@ inverse transform is never ambiguous:
 | Canonical columns | Biophysical quantity | Scale and notes |
 |---|---|---|
 | `tpm`, `gene_tpm`, `transcript_tpm`, `peptide_tpm`, `alt_tpm` | mRNA abundance in linear TPM | `gene_tpm` is gene-level, `transcript_tpm` is single-transcript, `alt_tpm` is mutant allele-specific, and `peptide_tpm = sum_{t: p in ORF(t)} TPM(t)` sums across coding isoforms and paralogs (excluding retained-intron, NMD, and non-coding biotypes). |
-| `ln_translation_efficiency_residual` and `relative_translation_weight` | Relative translation ranking weight from ORFdata RiboNN / SimpleTE (`units="ln_compositional_regression_residual"`) | RiboNN (Zheng et al., *Nature Biotechnology* 2026) and `CenikLab/TE_model` define translation efficiency as a compositional linear regression residual in natural-log centered log-ratio (CLR) coordinates (`orfdata 0.85.x` stamps `"compositional_regression_residual"`, which Topiary accepts on read). Topiary computes `relative_translation_weight(t) = exp(ln_translation_efficiency_residual(t))` per transcript before aggregation and keeps it distinct from calibrated `translation_rate`. |
-| `ln_translation_efficiency`, `log2_translation_efficiency`, and `translation_rate` (linear) | Proteins translated per mRNA (turnover-free) | Models trained on natural-log ratios `ln(RPF / mRNA)` (UTR-LM TE heads, Cao-RF, MTtrans Ribo-seq tasks; `units="ln_translation_efficiency"`) transform via `exp(alpha * score)`. Classical paired Ribo-seq `log2(RPF / mRNA)` (`units="log2_translation_efficiency"`) transforms via `2^(alpha * score)`. Direct linear Ribo-seq `RPF / mRNA` or pulse-SILAC uses `units="linear_translation_rate"`. Linear Mean Ribosome Load (`units="linear_mean_ribosome_load"` / `"mean_ribosome_load"`) is rejected from log exponentiation. Missing values stay `NaN` in tables and opt into neutrality with `.fillna(1.0)` in expressions. |
+| `ln_translation_efficiency_residual` and `relative_translation_weight` | Relative translation ranking weight from ORFdata RiboNN / CPU translation model (`units="ln_compositional_regression_residual"`) | RiboNN (Zheng et al., *Nature Biotechnology* 2026) and `CenikLab/TE_model` define translation efficiency as a compositional linear regression residual in natural-log centered log-ratio (CLR) coordinates (`orfdata 0.85.x` stamps `"compositional_regression_residual"`, which Topiary accepts on read). Topiary computes `relative_translation_weight(t) = exp(ln_translation_efficiency_residual(t))` per transcript before aggregation and keeps it distinct from calibrated `translation_rate`. |
+| `ln_translation_efficiency`, `log2_translation_efficiency`, and `translation_rate` (linear) | Proteins translated per mRNA (turnover-free) | Models trained on natural-log ratios `ln(RPF / mRNA)` (UTR-LM translation efficiency heads, Cao-RF, MTtrans Ribo-seq tasks; `units="ln_translation_efficiency"`) transform via `exp(alpha * score)`. Classical paired Ribo-seq `log2(RPF / mRNA)` (`units="log2_translation_efficiency"`) transforms via `2^(alpha * score)`. Direct linear Ribo-seq `RPF / mRNA` or pulse-SILAC uses `units="linear_translation_rate"`. Linear Mean Ribosome Load (`units="linear_mean_ribosome_load"` / `"mean_ribosome_load"`) is rejected from log exponentiation. Missing values stay `NaN` in tables and opt into neutrality with `.fillna(1.0)` in expressions. |
 | `protein_synthesis_rate`, `alt_protein_synthesis_rate`, `relative_protein_synthesis_rate` | Nascent protein synthesis rate (turnover-free) vs. weighted TPM | `protein_synthesis_rate(p) = sum_{t: p in ORF(t)} TPM(t) * translation_rate(t)` for calibrated/log-ratio inputs; `relative_protein_synthesis_rate(p) = sum_{t: p in ORF(t)} TPM(t) * exp(ln_translation_efficiency_residual(t))` (weighted TPM, not absolute copies per cell per hour) for ORFdata compositional regression residuals. Both stay `NaN` in DNA-only tables without mRNA TPM. |
 | `protein_abundance` | Steady-state protein mass or copies per cell (includes turnover) | Direct mass-spectrometry proteomics (`protein_synthesis_rate * protein_half_life`). Missing non-detections remain `NaN` and are distinct from `0.0`. |
 
@@ -212,8 +212,8 @@ transcript-level linear TPM across all encoding coding transcripts and take a
 single `transcript_translation=` input paired with explicit scale semantics so
 base-*e*, base-2, and linear inputs can never be conflated:
 
-- **Self-describing tables (`orfdata` RiboNN / SimpleTE and tagged frames)**:
-  load reference tables via `load_orfdata_translation_rate()` (backed by
+- **Self-describing tables (`orfdata` RiboNN / CPU translation model and tagged frames)**:
+  load reference tables via `load_orfdata_translation_table()` (backed by
   `orfdata.load_translation_table()` in `orfdata>=0.85.0`) or score spliced
   transcripts via `predict_orfdata_translation_weights()`, then pass
   `transcript_translation=table` directly with no redundant scale argument.
@@ -241,13 +241,13 @@ base-*e*, base-2, and linear inputs can never be conflated:
 from topiary import (
     attach_protein_synthesis_rate,
     evaluate_scores,
-    load_orfdata_translation_rate,
+    load_orfdata_translation_table,
     odds_synthesis_expression,
 )
 
 # ORFdata RiboNN reference table (units="ln_compositional_regression_residual"):
 # self-describing table passed directly via transcript_translation=.
-weights = load_orfdata_translation_rate(
+weights = load_orfdata_translation_table(
     species="human",
     assembly="GRCh38",
     ensembl_release=115,
@@ -295,7 +295,7 @@ Key behaviors:
 - Zero GPU runtime dependencies: Topiary does not depend on PyTorch, RiboNN,
   or ViennaRNA. Precomputed Ensembl transcript tables from
   [ORFdata](https://github.com/openvax/orfdata) (`openvax/orfdata#282`) can be
-  loaded via `load_orfdata_translation_rate()` once installed, or supplied
+  loaded via `load_orfdata_translation_table()` once installed, or supplied
   directly as any DataFrame or mapping.
 
 See [ranking expressions](ranking.md#protein-synthesis-odds-space-and-multi-rank-scoring)

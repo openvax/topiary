@@ -8521,8 +8521,8 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
         where,
     )
 
-    # Multi-predictor table: shared MAGEA paralog peptide (HLA-A & HLA-C), single-tx high-TE peptide,
-    # abundant mediocre binder, discordant rescue candidate, and canine 15-mer missing mhcprime + 5' UTR TE.
+    # Multi-predictor table: shared MAGEA paralog peptide (HLA-A & HLA-C), single-tx high translation efficiency peptide,
+    # abundant mediocre binder, discordant rescue candidate, and canine 15-mer missing mhcprime + 5' UTR translation efficiency.
     pred_df = pd.DataFrame([
         {
             "peptide": "YEFLWGPRAL", "allele": "HLA-A*02:01", "kind": "pMHC_presentation",
@@ -8627,9 +8627,9 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     to_tsv(enriched, out_tsv)
     reloaded = read_tsv(out_tsv)
 
-    # 1. protein_synthesis_rate (Quantity 3): TE elevates HIGH_TE_PEP above MAGEA paralog sum;
+    # 1. protein_synthesis_rate (Quantity 3): high translation efficiency elevates HIGH_TE_PEP above MAGEA paralog sum;
     #    HLA-A beats HLA-C via where(mhc_gene == 'C', 0.35, 1.0); both beat abundant MEDIOCRE_HI;
-    #    canine 15-mer (missing mhcprime + NaN TE) stays scored via weight renormalization!
+    #    canine 15-mer (missing mhcprime + NaN translation efficiency) stays scored via weight renormalization!
     consensus_policy = SelectionPolicy(
         "consensus-synthesis",
         repr(
@@ -8650,7 +8650,7 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     assert ranked_pairs.index(("YEFLWGPRAL", "HLA-A*02:01")) < ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02"))
     assert ranked_pairs.index(("YEFLWGPRAL", "HLA-C*07:02")) < ranked_pairs.index(("MEDIOCRE_HI", "HLA-A*02:01"))
 
-    # 2. Switching to peptide_tpm (Quantity 1, no TE) reverses #1 and #2 (MAGEA 30 TPM > HIGH_TE 10 TPM)
+    # 2. Switching to peptide_tpm (Quantity 1, no translation efficiency weighting) reverses #1 and #2 (MAGEA 30 TPM > HIGH_TE 10 TPM)
     tpm_policy = SelectionPolicy(
         "consensus-peptide-tpm",
         repr(
