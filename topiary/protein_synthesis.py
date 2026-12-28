@@ -1880,10 +1880,14 @@ def predict_orfdata_translation_weights(
     reasons: list[str | None] = []
     valid_indices: list[int] = []
     cleaned_batch_rows: list[dict[str, Any]] = []
-    for pos, (_, row) in enumerate(rows_df.iterrows()):
-        seq_raw = row["tx_sequence"]
-        utr5_raw = row["utr5_size"]
-        cds_raw = row["cds_size"]
+    for pos, (seq_raw, utr5_raw, cds_raw) in enumerate(
+        zip(
+            rows_df["tx_sequence"].tolist(),
+            rows_df["utr5_size"].tolist(),
+            rows_df["cds_size"].tolist(),
+            strict=True,
+        )
+    ):
         if not isinstance(seq_raw, str) or not seq_raw.strip():
             reasons.append("missing_sequence")
             continue
