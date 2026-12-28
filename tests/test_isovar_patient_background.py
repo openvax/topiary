@@ -411,3 +411,72 @@ def test_reader_does_not_import_isovar(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", guard)
     assert len(read_isovar_patient_background_pairs(patient_background_export())) == 1
+
+
+def test_patient_background_handles_unsorted_removed_indel_edits_and_rejects_overlap():
+    """Unsorted removed_edits with an upstream indel revert in reverse observed order (#912)."""
+    export = patient_background_export()
+    export["baseline_policy"] = "supplied_somatic_haplotype"
+    pair = export["events"][0]["pairs"][0]
+    pair["baseline_policy"] = "supplied_somatic_haplotype"
+
+    # Reference cDNA (len 15): ATG AAA GCC TTT TGA -> MKAF*
+    # Upstream co-somatic insertion at cdna [103, 104] "A" -> "AAAA" (+3 nt -> +1 codon)
+    # Downstream nominated SNV at cdna [109, 110] "T" -> "G" (TTT -> GTT, F -> V)
+    # Mutant cDNA (len 18): ATG AAA AAA GCC GTT TGA -> MKKAV*
+    ref_nt = "ATGAAAGCCTTTTGA"
+    mut_nt = "ATGAAAAAAGCCGTTTGA"
+    evidence_sets = export["evidence_sets"]
+    pair["mutant"]["nucleotide_sequence"] = mut_nt
+    pair["mutant"]["coding_interval"] = [0, len(mut_nt)]
+    pair["mutant"]["protein_sequence"] = "MKKAV"
+    pair["mutant"]["coding_support"] = _coding_support(
+        evidence_sets, "mutant-indel", [0, len(mut_nt)], [1] * len(mut_nt),
+    )
+    pair["baseline"]["nucleotide_sequence"] = ref_nt
+    pair["baseline"]["coding_interval"] = [0, len(ref_nt)]
+    pair["baseline"]["available_coding_interval"] = [0, len(ref_nt)]
+    pair["baseline"]["protein_sequence"] = "MKAF"
+    pair["baseline"]["reference_allele_coding_support"] = _coding_support(
+        evidence_sets, "baseline-indel", [0, len(ref_nt)], [0] * len(ref_nt),
+    )
+    pair["reference"]["nucleotide_sequence"] = ref_nt
+    pair["reference"]["cdna_interval"] = [100, 100 + len(ref_nt)]
+
+    downstream_nominated = dict(
+        origin="nominated_variant",
+        cdna_interval=[109, 110],
+        observed_interval=[12, 13],
+        reference_bases="T",
+        alt_bases="G",
+    )
+    upstream_indel = dict(
+        origin="co_somatic_variant",
+        cdna_interval=[103, 104],
+        observed_interval=[3, 7],
+        reference_bases="A",
+        alt_bases="AAAA",
+    )
+    # Deliberately list the downstream edit before the upstream indel.
+    pair["removed_edits"] = [downstream_nominated, upstream_indel]
+    result = read_isovar_patient_background_pairs(export)
+    assert len(result) == 1
+    assert result.df.at[0, "patient_background_protein_comparison"] == "amino_acid_divergent"
+
+    # Overlapping observed_intervals in removed_edits must be rejected.
+    bad_overlap = deepcopy(export)
+    bad_pair = bad_overlap["events"][0]["pairs"][0]
+    bad_pair["removed_edits"][0]["observed_interval"] = [5, 6]
+    with pytest.raises(ValueError, match="Overlapping Isovar observed edits"):
+        read_isovar_patient_background_pairs(bad_overlap)
+
+
+def test_patient_background_duplicate_pair_keeps_bool_distinct_from_int():
+    """Duplicate pair comparison must not treat True == 1 as identical (#912)."""
+    export = patient_background_export()
+    event = export["events"][0]
+    second = deepcopy(event["pairs"][0])
+    second["mutant"]["ends_with_stop_codon"] = 1
+    event["pairs"].append(second)
+    with pytest.raises(ValueError, match="Conflicting Isovar pair_id"):
+        read_isovar_patient_background_pairs(export)

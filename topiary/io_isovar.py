@@ -278,6 +278,15 @@ def _attach_rna_alt_metadata(base: ProteinFragment, extracted: dict) -> ProteinF
     )
 
 
+def _resolve_expression_value(expression, identifier: Optional[str]):
+    """Resolve scalar or Mapping expression for a single unambiguous identifier."""
+    if expression is None:
+        return None
+    if isinstance(expression, Mapping):
+        return expression.get(identifier) if identifier else None
+    return expression
+
+
 def _build_fallback_base_fragments(
     isovar_result,
     *,
@@ -309,8 +318,8 @@ def _build_fallback_base_fragments(
                 annotate_noncanonical_coding=annotate_noncanonical_coding,
                 cryptic_splice_policy=cryptic_splice_policy,
             )
-        gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
-        tx_expr_dict = transcript_expression if isinstance(transcript_expression, dict) else None
+        gene_expr_dict = gene_expression if isinstance(gene_expression, Mapping) else None
+        tx_expr_dict = transcript_expression if isinstance(transcript_expression, Mapping) else None
         built = fragments_from_effects(
             effects,
             padding_around_mutation,
@@ -318,8 +327,8 @@ def _build_fallback_base_fragments(
             transcript_expression=tx_expr_dict,
             all_isoforms=True,
         )
-        scalar_gene = None if isinstance(gene_expression, dict) else gene_expression
-        scalar_tx = None if isinstance(transcript_expression, dict) else transcript_expression
+        scalar_gene = None if isinstance(gene_expression, Mapping) else gene_expression
+        scalar_tx = None if isinstance(transcript_expression, Mapping) else transcript_expression
         if scalar_gene is not None or scalar_tx is not None:
             built = [
                 _replace_dataclass(
@@ -349,15 +358,11 @@ def _build_fallback_base_fragments(
     ):
         return []
 
-    gene_expr_val = (
-        gene_expression.get(getattr(predicted_effect, "gene_id", None))
-        if isinstance(gene_expression, dict)
-        else gene_expression
+    gene_expr_val = _resolve_expression_value(
+        gene_expression, getattr(predicted_effect, "gene_id", None)
     )
-    tx_expr_val = (
-        transcript_expression.get(getattr(predicted_effect, "transcript_id", None))
-        if isinstance(transcript_expression, dict)
-        else transcript_expression
+    tx_expr_val = _resolve_expression_value(
+        transcript_expression, getattr(predicted_effect, "transcript_id", None)
     )
     base = fragment_from_effect(
         predicted_effect,
@@ -554,22 +559,16 @@ def _fragment_from_extracted(
         if rna_alt_frag is not None or reference_fallback == "rna_alt":
             return rna_alt_frag
         # reference_fallback == "always" with 0 alt RNA reads -> plain varcode translation.
-        predicted_effect = getattr(isovar_result, "predicted_effect", None)
-        if predicted_effect is None:
-            return None
-        from ._predictor_frames import _effect_protein_interval, fragment_from_effect
-
-        if (
-            not getattr(predicted_effect, "mutant_protein_sequence", None)
-            or _effect_protein_interval(predicted_effect) is None
-        ):
-            return None
-        fragment = fragment_from_effect(
-            predicted_effect,
-            pad,
+        bases = _build_fallback_base_fragments(
+            isovar_result,
             gene_expression=gene_expression,
             transcript_expression=transcript_expression,
+            padding_around_mutation=pad,
+            all_isoforms=False,
         )
+        if not bases:
+            return None
+        fragment = bases[0]
         fragment.annotations.update(extracted["normal_rna"])
         return fragment
 
@@ -660,6 +659,16 @@ def _fragment_from_extracted(
         else "variant:rna_assembled"
     )
 
+    unambiguous_tx_id = (
+        transcript_ids[0] if len(set(transcript_ids)) == 1 else None
+    )
+    resolved_gene_expression = _resolve_expression_value(
+        gene_expression, extracted["gene_id"]
+    )
+    resolved_transcript_expression = _resolve_expression_value(
+        transcript_expression, unambiguous_tx_id
+    )
+
     return ProteinFragment(
         fragment_id=make_fragment_id(variant_label or "isovar", amino_acids),
         source_type=source_type,
@@ -675,8 +684,8 @@ def _fragment_from_extracted(
         # first after sorting is a reproducible choice, not a ranking.
         transcript_id=transcript_ids[0] if transcript_ids else None,
         transcript_name=transcript_names[0] if transcript_names else None,
-        gene_expression=gene_expression,
-        transcript_expression=transcript_expression,
+        gene_expression=resolved_gene_expression,
+        transcript_expression=resolved_transcript_expression,
         field_provenance=provenance,
         annotations=annotations,
         **counts,
@@ -944,6 +953,8 @@ def nc_orf_fragments_from_isovar_result(
                 qualifiers=(orf_id, cand.get("model_id"), cand.get("transcript_id"), str(target_intervals)),
             )
 
+        cand_gene_id = cand.get("gene_id") or extracted["gene_id"]
+        cand_tx_id = cand.get("transcript_id")
         fragments.append(
             ProteinFragment(
                 fragment_id=fragment_id,
@@ -953,9 +964,11 @@ def nc_orf_fragments_from_isovar_result(
                 target_intervals=target_intervals,
                 variant=variant_label,
                 gene=cand.get("gene_name"),
-                transcript_id=cand.get("transcript_id"),
-                gene_expression=gene_expression,
-                transcript_expression=transcript_expression,
+                transcript_id=cand_tx_id,
+                gene_expression=_resolve_expression_value(gene_expression, cand_gene_id),
+                transcript_expression=_resolve_expression_value(
+                    transcript_expression, cand_tx_id
+                ),
                 field_provenance=provenance,
                 annotations=annotations,
                 **counts,
@@ -2873,7 +2886,7 @@ def fragments_from_variants(
             annotate_noncanonical_coding=annotate_noncanonical_coding,
             cryptic_splice_policy=cryptic_splice_policy,
         )
-        gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
+        gene_expr_dict = gene_expression if isinstance(gene_expression, Mapping) else None
         out_fragments = fragments_from_effects(
             effects,
             padding_around_mutation,
@@ -3063,7 +3076,7 @@ def fragments_from_variants(
             library_counts=library_counts,
         )
 
-    gene_expr_dict = gene_expression if isinstance(gene_expression, dict) else None
+    gene_expr_dict = gene_expression if isinstance(gene_expression, Mapping) else None
     fragments = []
     unsupported = []
     unsupported_results = []
@@ -3087,6 +3100,7 @@ def fragments_from_variants(
             gene_expr_dict.get(extracted["gene_id"])
             if gene_expr_dict else None
         )
+        gene_expr_arg = gene_expr_dict if gene_expr_dict is not None else gene_expr
         emitted_any = False
         # A result whose filter disposition is unknown is not shown to pass.
         rna_alt_enabled = reference_fallback in ("rna_alt", "always")
@@ -3097,7 +3111,7 @@ def fragments_from_variants(
                 result_fragments = _rna_alt_fallback_fragments(
                     result,
                     extracted,
-                    gene_expression=gene_expr_dict if gene_expr_dict is not None else gene_expr,
+                    gene_expression=gene_expr_arg,
                     transcript_expression=transcript_expression,
                     min_rna_alt_reads=min_rna_alt_reads,
                     padding_around_mutation=fallback_pad,
@@ -3112,8 +3126,8 @@ def fragments_from_variants(
                 result_fragments = []
                 fragment = _fragment_from_extracted(
                     result, extracted,
-                    gene_expression=gene_expr,
-                    transcript_expression=None,
+                    gene_expression=gene_expr_arg,
+                    transcript_expression=transcript_expression,
                     min_flank_aa=min_flank_aa,
                     reference_fallback="rna_alt" if rna_alt_enabled else "never",
                     min_rna_alt_reads=min_rna_alt_reads,
@@ -3124,7 +3138,8 @@ def fragments_from_variants(
                     result_fragments.append(fragment)
             else:
                 result_fragments = _fragments_for_reading_frames(
-                    result, distinct_proteins, gene_expr, None, min_flank_aa, assessments,
+                    result, distinct_proteins, gene_expr_arg, transcript_expression,
+                    min_flank_aa, assessments,
                 )
             for fragment in result_fragments:
                 fragment.annotations.update(reconstruction_annotations)
@@ -3136,8 +3151,8 @@ def fragments_from_variants(
             fallback_frags = _rna_alt_fallback_fragments(
                 result,
                 extracted,
-                gene_expression=gene_expr_dict if (all_isoforms and gene_expr_dict is not None) else gene_expr,
-                transcript_expression=transcript_expression if all_isoforms else None,
+                gene_expression=gene_expr_arg,
+                transcript_expression=transcript_expression,
                 min_rna_alt_reads=min_rna_alt_reads,
                 padding_around_mutation=fallback_pad,
                 all_isoforms=all_isoforms,
@@ -3155,8 +3170,8 @@ def fragments_from_variants(
         if include_nc_orf_candidates:
             for nc_fragment in nc_orf_fragments_from_isovar_result(
                 result,
-                gene_expression=gene_expr,
-                transcript_expression=None,
+                gene_expression=gene_expr_arg,
+                transcript_expression=transcript_expression,
             ):
                 nc_fragment.annotations.update(reconstruction_annotations)
                 fragments.append(nc_fragment)
@@ -3251,8 +3266,8 @@ def _resolve_effects(
 
 
 def _attach_optional_gene_expression(fragments, gene_expression):
-    """Attach non-dict expression lookups (bulk or cohort proxy) uniformly."""
-    if gene_expression is None or isinstance(gene_expression, dict):
+    """Attach non-mapping expression lookups (bulk or cohort proxy) uniformly."""
+    if gene_expression is None or isinstance(gene_expression, Mapping):
         return fragments
     from .rna.proxy_expression import attach_expression_to_fragments
 

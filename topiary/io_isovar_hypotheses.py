@@ -589,8 +589,18 @@ def _validate_patient_background_edits(
             or any(edit["origin"] in removable for edit in retained)
         ):
             raise ValueError("Inconsistent Isovar removed and retained edits")
+        ordered_removed = sorted(
+            removed,
+            key=lambda edit: (edit["observed_interval"], edit["cdna_interval"]),
+        )
+        obs_cursor = 0
+        for edit in ordered_removed:
+            begin, end = edit["observed_interval"]
+            if begin < obs_cursor:
+                raise ValueError("Overlapping Isovar observed edits")
+            obs_cursor = end
         reverted = mutant_nucleotide
-        for edit in reversed(removed):
+        for edit in reversed(ordered_removed):
             begin, end = edit["observed_interval"]
             reverted = reverted[:begin] + edit["reference_bases"] + reverted[end:]
         if reverted != background_nucleotide:
@@ -618,17 +628,20 @@ class _PatientBackgroundEventContext:
 def _parse_patient_background_pair(
     pair: Any,
     context: _PatientBackgroundEventContext,
-    pair_ids: dict[str, tuple[str, Mapping[str, Any]]],
+    pair_ids: dict[str, tuple[str, str]],
 ) -> dict[str, Any] | None:
     """Validate one patient-background pair and return its row dict or ``None`` if duplicate."""
     if not isinstance(pair, Mapping):
         raise ValueError("Isovar patient-background pair must be a mapping")
     pair_id = _named(pair["pair_id"], "pair_id")
+    # Compare the complete wire record, including metadata not projected
+    # into columns. JSON keeps true distinct from 1 and ignores key order.
+    record = (context.event_id, json.dumps(pair, sort_keys=True, allow_nan=False))
     if pair_id in pair_ids:
-        if pair_ids[pair_id] != (context.event_id, pair):
+        if pair_ids[pair_id] != record:
             raise ValueError(f"Conflicting Isovar pair_id: {pair_id!r}")
         return None
-    pair_ids[pair_id] = (context.event_id, pair)
+    pair_ids[pair_id] = record
     if pair["baseline_policy"] != context.policy:
         raise ValueError("Inconsistent Isovar patient-background baseline_policy")
     state = pair["state"]
@@ -874,7 +887,7 @@ def read_isovar_patient_background_pairs(
 
     rows: list[dict[str, Any]] = []
     event_ids: set[str] = set()
-    pair_ids: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    pair_ids: dict[str, tuple[str, str]] = {}
     try:
         for event in export["events"]:
             rows.extend(_parse_patient_background_event(

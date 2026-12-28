@@ -260,6 +260,51 @@ def test_fusion_support_stays_with_each_sample_and_breakpoint(tmp_path):
     }
 
 
+def test_fusion_gene_expression_matches_partners_uniformly_across_doors(tmp_path):
+    from topiary.rna import (
+        PATIENT_BULK_RNA_SOURCE,
+        attach_expression_to_fragments,
+        load_bulk_gene_expression,
+        load_gene_expression,
+    )
+
+    # Arriba / generic row with no gene_id: only symbols EIF3K (5') and CYP39A1 (3').
+    symbol_tsv = tmp_path / "symbol_tpm.tsv"
+    symbol_tsv.write_text("gene_symbol\ttpm\nEIF3K\t42.0\nCYP39A1\t18.0\n", encoding="utf-8")
+    symbol_lookup = load_bulk_gene_expression(symbol_tsv)
+    symbol_table = load_gene_expression(symbol_tsv)
+    symbol_dict = {"EIF3K": 42.0, "CYP39A1": 18.0}
+
+    for source in (symbol_dict, symbol_lookup, symbol_table):
+        direct, = fragments_from_fusions(ROW, gene_expression=source)
+        attached, = attach_expression_to_fragments(fragments_from_fusions(ROW), source)
+        for frag in (direct, attached):
+            assert frag.gene_expression == pytest.approx(42.0)
+            assert frag.provenance_of("gene_expression") == "measured"
+            assert frag.annotations["gene_expression_source"] == PATIENT_BULK_RNA_SOURCE
+
+    # STAR-Fusion row where only the 3' partner Ensembl ID is present in the lookup.
+    star_with_ids = dict(
+        STAR,
+        LeftGene="EIF3K^ENSG00000178982.12",
+        RightGene="CYP39A1^ENSG00000146233.10",
+    )
+    partner2_tsv = tmp_path / "partner2_tpm.tsv"
+    partner2_tsv.write_text(
+        "gene_id\ttpm\nENSG00000146233\t18.5\n", encoding="utf-8",
+    )
+    partner2_lookup = load_bulk_gene_expression(partner2_tsv)
+    partner2_dict = {"ENSG00000146233": 18.5}
+
+    for source in (partner2_dict, partner2_lookup):
+        direct, = fragments_from_fusions(star_with_ids, gene_expression=source)
+        attached, = attach_expression_to_fragments(fragments_from_fusions(star_with_ids), source)
+        for frag in (direct, attached):
+            assert frag.gene_expression == pytest.approx(18.5)
+            assert frag.provenance_of("gene_expression") == "measured"
+            assert frag.annotations["gene_expression_source"] == PATIENT_BULK_RNA_SOURCE
+
+
 RNA_REPLAY_TWINS = (
     lambda results, path, bam: fragments_from_isovar(results, sample_name="T", source_label=str(bam)),
     lambda results, path, bam: fragments_from_isovar(path / "hypotheses.json"),

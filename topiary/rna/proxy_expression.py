@@ -774,6 +774,8 @@ class _MappingGeneExpressionLookup:
         norm_id = _normalize_gene_id(gene_id)
         if norm_id and norm_id in self._by_gene_id:
             return self._by_gene_id[norm_id]
+        if norm_id and norm_id in self._by_symbol:
+            return dataclasses.replace(self._by_symbol[norm_id], matched_by="gene_id")
         norm_sym = _normalize_symbol(gene_name)
         if norm_sym and norm_sym in self._by_symbol:
             return self._by_symbol[norm_sym]
@@ -800,6 +802,33 @@ def coerce_gene_expression_lookup(expression):
         "expression must be a CohortProxyExpressionLookup, BulkGeneExpressionLookup, "
         f"GeneExpressionTable, or mapping of gene -> TPM; got {type(expression).__name__}."
     )
+
+
+def _lookup_fragment_expression(
+    lookup,
+    fragment: ProteinFragment,
+) -> Optional[GeneExpressionLookupEntry]:
+    """Look up whole-gene expression for a fragment, checking fusion partners in 5' -> 3' order."""
+    annotations = fragment.annotations
+    partner_keys = (
+        ("fusion_gene_id1", "fusion_gene1"),
+        ("fusion_gene_id2", "fusion_gene2"),
+    )
+    if any(annotations.get(key) for pair in partner_keys for key in pair):
+        entry = lookup.lookup(gene_id=None, gene_name=fragment.gene)
+        if entry is not None:
+            return entry
+        for id_key, name_key in partner_keys:
+            partner_id = annotations.get(id_key)
+            partner_name = annotations.get(name_key)
+            if partner_id or partner_name:
+                entry = lookup.lookup(gene_id=partner_id, gene_name=partner_name)
+                if entry is not None:
+                    return entry
+        if fragment.gene_id:
+            return lookup.lookup(gene_id=fragment.gene_id, gene_name=None)
+        return None
+    return lookup.lookup(gene_id=fragment.gene_id, gene_name=fragment.gene)
 
 
 def attach_expression_to_fragments(
@@ -829,9 +858,11 @@ def attach_expression_to_fragments(
     Parameters
     ----------
     fragments : iterable of ProteinFragment
-        Input fragments (typically DNA-only or CTA fragments).
+        Input fragments (typically DNA-only, fusion, or CTA fragments).
     expression : CohortProxyExpressionLookup, BulkGeneExpressionLookup, GeneExpressionTable, or Mapping
-        Whole-gene expression source to join by ``(fragment.gene_id, fragment.gene)``.
+        Whole-gene expression source to join by ``(fragment.gene_id, fragment.gene)``
+        (or by 5' then 3' fusion partner genes when ``fusion_gene*`` annotations
+        are present).
     overwrite : bool, optional
         If ``False`` (default), fragments that already carry a non-null
         ``gene_expression`` value are returned unchanged so existing patient
@@ -852,7 +883,7 @@ def attach_expression_to_fragments(
         if fragment.gene_expression is not None and not overwrite:
             out.append(fragment)
             continue
-        entry = lookup.lookup(gene_id=fragment.gene_id, gene_name=fragment.gene)
+        entry = _lookup_fragment_expression(lookup, fragment)
         if entry is None:
             out.append(fragment)
             continue
