@@ -188,7 +188,13 @@ def reconcile_evidence(result):
         for key in ("orf_start", "orf_end", "reading_frame"):
             value = descriptor[key]
             if value is not None:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or value < 0:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or int(value) != value
+                    or value < 0
+                ):
                     raise ValueError(f"{key} must be a nonnegative integer")
                 descriptor[key] = int(value)
         if descriptor["reading_frame"] not in (None, 0, 1, 2):
@@ -227,7 +233,13 @@ def reconcile_evidence(result):
             if (start is None) != (end is None):
                 raise ValueError("peptide_start and peptide_end must be supplied together")
             if start is not None:
-                if any(isinstance(v, bool) or not isinstance(v, (int, float)) or int(v) != v for v in (start, end)):
+                if any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(v)
+                    or int(v) != v
+                    for v in (start, end)
+                ):
                     raise ValueError("Peptide coordinates must be integers")
                 start, end = int(start), int(end)
                 if start < 0 or end - start != len(peptide):

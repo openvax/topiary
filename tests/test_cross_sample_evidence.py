@@ -418,3 +418,23 @@ def test_arrow_backed_counts_are_accepted():
     pooled = aggregate_evidence_across_samples(df, group_keys=GROUP_KEYS)
 
     assert pooled.loc[0, "n_rna_alt"] == 41
+
+
+def test_equal_mixed_type_counts_within_sample_do_not_conflict():
+    """Equal mixed-type counts (5 vs '5' vs 5.0) in one sample deduplicate cleanly (#933)."""
+    df = pd.DataFrame([
+        _row("pre", n_rna_alt=5),
+        _row("pre", n_rna_alt="5"),
+        _row("pre", n_rna_alt=5.0),
+        _row("post", n_rna_alt="7"),
+    ])
+    pooled = aggregate_evidence_across_samples(df, group_keys=GROUP_KEYS)
+    assert pooled.loc[0, "n_samples"] == 2
+    assert pooled.loc[0, "n_rna_alt"] == 12
+
+    conflict_df = pd.DataFrame([
+        _row("pre", n_rna_alt=5),
+        _row("pre", n_rna_alt="6"),
+    ])
+    with pytest.raises(ValueError, match="Contradictory 'n_rna_alt'"):
+        aggregate_evidence_across_samples(conflict_df, group_keys=GROUP_KEYS)

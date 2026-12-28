@@ -74,18 +74,24 @@ def dna_initiation_assessments(effect, *, extra_scorers=()):
         One record per outcome in Varcode order. Multiple hypotheses can
         belong to one candidate. Missing products retain an explicit reason.
     """
-    from varcode import compare_initiation, iter_candidate_paths, iter_transcript_outcomes
+    from varcode import compare_initiation, iter_transcript_outcomes
     from varcode.genomic_layout import SequenceUnavailable
 
-    # One candidate can expand to multiple paired products. Match the
-    # enclosing wrappers, never the (potentially identical) protein strings.
-    indices = {tuple(map(id, path)): i for i, (_, path) in enumerate(iter_candidate_paths(effect))}
+    # iter_transcript_outcomes walks iter_candidate_paths once and yields
+    # all outcomes for each candidate consecutively with the same path tuple.
+    # Retaining prev_path avoids a second traversal that regenerates fresh
+    # wrapper objects on HaplotypeEffect and StructuralVariantEffect (#928).
     records = []
+    candidate_index = -1
+    prev_path = None
     for index, (outcome, path) in enumerate(iter_transcript_outcomes(effect)):
+        if prev_path is None or path is not prev_path:
+            candidate_index += 1
+            prev_path = path
         node = outcome.effect if outcome else (path[-1].effect if path else effect)
         phase = outcome.hypothesis.phase if outcome else next((c.phase for c in path if c.phase), ())
         record = dict(
-            path_index=index, candidate_index=indices[tuple(map(id, path))],
+            path_index=index, candidate_index=candidate_index,
             transcript_id=getattr(node, "transcript_id", None),
             partner_id=getattr(getattr(node, "partner_transcript", None), "id", None),
             effect_type=type(node).__name__,

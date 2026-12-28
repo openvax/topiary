@@ -633,3 +633,36 @@ def test_variant_id_includes_canonical_target_mask_and_preserves_archived_ids():
     assert create(None, germline_sequence="AGDEFGHIK") != create(None, germline_sequence="AFDEFGHIK")
     old = first.to_dict() | {"fragment_id": "v__925f5e5e"}
     assert ProteinFragment.from_dict(old).fragment_id == old["fragment_id"]
+
+
+def test_fragments_from_dataframe_does_not_misattribute_rna_alt_expression_method():
+    """rna_alt_expression_method describes rna_alt_expression, never transcript_expression (#935)."""
+    import pandas as pd
+    from topiary import fragments_from_dataframe
+
+    # pVACseq aggregated shape: gene_expression + source_reported rna_alt_expression, no transcript_expression.
+    agg_df = pd.DataFrame([{
+        "peptide": "SIINFEKLA",
+        "gene": "BRAF",
+        "gene_expression": 25.0,
+        "rna_alt_expression": 12.5,
+        "rna_alt_expression_method": "source_reported",
+    }])
+    agg_frag, = fragments_from_dataframe(agg_df)
+    assert agg_frag.transcript_expression is None
+    assert "transcript_expression" not in agg_frag.field_provenance
+    assert agg_frag.annotations["rna_alt_expression"] == pytest.approx(12.5)
+    assert agg_frag.annotations["rna_alt_expression_method"] == "source_reported"
+
+    # pVACseq all_epitopes shape: measured transcript_expression alongside tpm_x_dna_vaf proxy.
+    all_df = pd.DataFrame([{
+        "peptide": "SIINFEKLA",
+        "gene": "BRAF",
+        "transcript_expression": 25.0,
+        "rna_alt_expression": 12.5,
+        "rna_alt_expression_method": "tpm_x_dna_vaf",
+    }])
+    all_frag, = fragments_from_dataframe(all_df)
+    assert all_frag.transcript_expression == pytest.approx(25.0)
+    assert "transcript_expression" not in all_frag.field_provenance
+    assert all_frag.annotations["rna_alt_expression_method"] == "tpm_x_dna_vaf"

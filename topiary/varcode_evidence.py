@@ -233,7 +233,14 @@ def compare_effect_products(effect, *, normals=None, germline=None, patient_germ
     if tx is None:
         return [dict(status="unassessed", reason="no_transcript")]
     if not any(c.outcomes for c in effect.candidates):
-        edits = getattr(effect, "variants", None) or (effect.variant,)
+        raw_variants = getattr(effect, "variants", None)
+        edits = (
+            tuple(raw_variants)
+            if raw_variants
+            else ((effect.variant,) if getattr(effect, "variant", None) is not None else ())
+        )
+        if not edits or any(v is None for v in edits):
+            return [dict(transcript_id=tx.id, status="unassessed", reason="no_genomic_variant")]
         options = dict(phase_resolver=phase_resolver, cryptic_policy=cryptic_splice_policy,
                        annotate_noncanonical_coding=annotate_noncanonical_coding)
         if germline is None:

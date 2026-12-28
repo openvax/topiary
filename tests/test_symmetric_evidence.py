@@ -443,3 +443,72 @@ def test_a_wrong_length_sequence_is_refused():
     df = pd.DataFrame({"x": [1, 2]})
     with pytest.raises(ValueError, match="3 values for 2 rows"):
         attach_dna_evidence(df, depth=[1, 2, 3])
+
+
+def test_attach_dna_evidence_alt_only_ref_only_and_partial_rows():
+    """attach_dna_evidence omits all-NA columns, keeps ref-only input, and labels method on ref rows (#931)."""
+    from topiary import aggregate_evidence_across_samples, available_evidence_columns
+    from topiary.evidence import DNA_ALIGNMENT
+
+    df = pd.DataFrame({"x": [1, 2]})
+
+    # alt-only: no all-NA n_dna_ref column emitted.
+    alt_only = attach_dna_evidence(df, alt=[5, 10])
+    assert "n_dna_alt" in alt_only.columns
+    assert "n_dna_ref" not in alt_only.columns
+    assert "n_dna_ref" not in available_evidence_columns(alt_only)
+    assert alt_only["dna_evidence_method"].tolist() == [DNA_ALIGNMENT, DNA_ALIGNMENT]
+
+    # ref-only: ref counts survive with dna_evidence_method populated and no all-NA n_dna_alt.
+    ref_only = attach_dna_evidence(df, ref=[10, 20])
+    assert "n_dna_alt" not in ref_only.columns
+    assert ref_only["n_dna_ref"].tolist() == [10, 20]
+    assert ref_only["dna_evidence_method"].tolist() == [DNA_ALIGNMENT, DNA_ALIGNMENT]
+
+    # Partial alt with complete ref: row 1 still carries dna_evidence_method so pooling succeeds.
+    partial = attach_dna_evidence(
+        pd.DataFrame({"peptide": ["SIINFEKL", "SIINFEKL"], "allele": ["HLA-A*02:01", "HLA-A*02:01"], "sample_name": ["S1", "S2"]}),
+        alt=[5, None],
+        ref=[10, 20],
+        subject="reads",
+    )
+    assert partial["dna_evidence_method"].tolist() == [DNA_ALIGNMENT, DNA_ALIGNMENT]
+    pooled = aggregate_evidence_across_samples(partial, group_keys=["peptide", "allele"])
+    assert pooled.loc[0, "n_dna_ref"] == 30
+    assert pooled.loc[0, "dna_evidence_method"] == DNA_ALIGNMENT
+
+
+def test_vaf_from_falls_back_per_row_when_stated_vaf_is_partial():
+    """Missing cells in a partially stated VAF still fall back per row to alt / depth (#932)."""
+    import numpy as np
+
+    df = pd.DataFrame({"x": [1, 2]})
+    partial = attach_dna_evidence(df, alt=[10, 5], depth=[20, 20], vaf=[0.5, np.nan])
+    all_missing = attach_dna_evidence(df, alt=[10, 5], depth=[20, 20], vaf=[np.nan, np.nan])
+    assert partial["dna_vaf"].tolist() == pytest.approx([0.5, 0.25])
+    assert partial.loc[1, "dna_vaf"] == pytest.approx(all_missing.loc[1, "dna_vaf"])
+
+
+def test_attach_evidence_treats_inf_and_booleans_as_absent_without_overflow():
+    """float('inf') and booleans do not overflow or coerce to counts/VAFs (#934)."""
+    import numpy as np
+
+    df = pd.DataFrame({"x": [1, 2, 3, 4]})
+    rna = attach_rna_evidence(df, overlapping=[10.0, float("inf"), True, False])
+    assert rna["n_rna_overlapping"].iloc[0] == 10
+    assert rna["n_rna_overlapping"].iloc[1:].isna().all()
+
+    dna = attach_dna_evidence(
+        df,
+        alt=[True, 5, float("inf"), False],
+        depth=[10, 20, 10, 10],
+        vaf=[True, np.nan, float("inf"), False],
+    )
+    assert pd.isna(dna.loc[0, "n_dna_alt"])
+    assert dna.loc[1, "n_dna_alt"] == 5
+    assert pd.isna(dna.loc[2, "n_dna_alt"])
+    assert pd.isna(dna.loc[3, "n_dna_alt"])
+    assert pd.isna(dna.loc[0, "dna_vaf"])
+    assert dna.loc[1, "dna_vaf"] == pytest.approx(0.25)
+    assert pd.isna(dna.loc[2, "dna_vaf"])
+    assert pd.isna(dna.loc[3, "dna_vaf"])
