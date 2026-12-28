@@ -308,3 +308,39 @@ def test_attach_expression_rejects_conflicting_non_numeric_duplicate_rows():
                 df,
                 {"gene": [("gene", "gene_id", rows)], "transcript": [], "variant": []},
             )
+
+
+def test_attach_expression_preserves_duplicate_all_nan_and_numeric_join_col_926():
+    import numpy as np
+    from topiary._predictor_frames import _transcript_expression_dict_from_data
+
+    # Duplicate all-NaN rows must remain NaN (not 0.0), matching _transcript_expression_dict_from_data.
+    tx_df = pd.DataFrame({
+        "transcript_id": ["ENST00000288602", "ENST00000288602", "ENST00000269305", "ENST00000269305"],
+        "TPM": [np.nan, np.nan, np.nan, 15.0],
+    })
+    tx_dict = _transcript_expression_dict_from_data({
+        "transcript": [("tx", "transcript_id", tx_df)]
+    })
+    assert pd.isna(tx_dict["ENST00000288602"])
+    assert tx_dict["ENST00000269305"] == pytest.approx(15.0)
+
+    pred_df = pd.DataFrame({
+        "peptide": ["SIINFEKL", "ELAGIGILTV"],
+        "transcript_id": ["ENST00000288602", "ENST00000269305"],
+    })
+    attached = _attach_expression_data(
+        pred_df,
+        {"gene": [], "transcript": [("tx", "transcript_id", tx_df)], "variant": []},
+    )
+    assert pd.isna(attached.iloc[0]["tx_tpm"])
+    assert attached.iloc[1]["tx_tpm"] == pytest.approx(15.0)
+
+    # Numeric join_col with duplicate keys must not collide with numeric_cols aggregation.
+    num_pred = pd.DataFrame({"peptide": ["A", "B"], "gene_id": [101, 102]})
+    num_expr = pd.DataFrame({"gene_id": [101, 101, 102], "TPM": [4.0, 6.0, 12.0]})
+    num_attached = _attach_expression_data(
+        num_pred,
+        {"gene": [("gene", "gene_id", num_expr)], "transcript": [], "variant": []},
+    )
+    assert num_attached["gene_tpm"].tolist() == [10.0, 12.0]

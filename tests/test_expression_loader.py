@@ -269,3 +269,22 @@ def test_load_expression_rejects_duplicate_or_id_value_columns(tmp_path):
         load_expression(str(path), id_col="gene_id", val_cols=["TPM", "TPM"])
     with pytest.raises(ValueError, match="cannot be the same as ID column"):
         load_expression(str(path), id_col="gene_id", val_cols=["gene_id"])
+
+
+def test_load_gtf_expression_wildcard_selects_expression_attributes_not_coordinates_925():
+    from topiary.rna import load_gtf_expression
+
+    path = os.path.join(DATA_DIR, "B16-StringTie-chr1-subset.gtf")
+    for df in (
+        load_gtf_expression(path, val_cols="*"),
+        load_expression(path, val_cols="*"),
+    ):
+        cols = list(df.columns)
+        assert cols[0] == "reference_id"
+        assert set(cols[1:]) == {"cov", "FPKM", "TPM"}
+        for coord_col in ("seqname", "source", "feature", "start", "end", "score", "strand", "frame"):
+            assert coord_col not in cols
+        assert len(df) == 3
+        assert df["TPM"].notna().all()
+        assert df["FPKM"].notna().all()
+        assert df["cov"].notna().all()

@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.47.5
+
+- Reject ambiguous multi-sample tables in `load_gene_expression()` (and `BulkGeneExpressionLookup` / `load_bulk_gene_expression()` / `rollup_transcript_tpm_to_gene()`) across both transcript-level and gene-level inputs, including disjoint genes across samples, and add explicit `sample=` / `sample_column=` selection before any gene reduction while continuing to sum distinct transcripts within a single sample (#864).
+- Validate rectangular row field widths against header column counts via quote-aware streaming (`csv.reader` / whitespace splitting over plain and `.gz`/`.bz2`/`.xz` inputs) before column interpretation in `load_gene_expression()`, preventing first-row or later-row extra/short fields from silently shifting gene IDs and values; also make `infer_delimiter()` quote-aware (#865).
+- Route Cufflinks `.fpkm_tracking` loading in `load_gene_expression()` through `filter_cufflinks_status()` (dropping `FAIL`/`HIDATA` rows consistently with `load_cufflinks_dataframe()` and `load_expression()`), recognize `gene_short_name` (treating `"-"` as missing), and detect isoform-level `tracking_id` tables (`isoforms.fpkm_tracking`) for additive gene-level roll-up (#924).
+- Fix `load_gtf_expression(..., val_cols="*")` (and `load_expression(gtf_path, val_cols="*")`) to exclude fixed structural GTF columns (`seqname`, `source`, `feature`, `start`, `end`, `score`, `strand`, `frame`) and select numeric-convertible expression attribute columns (`TPM`, `FPKM`, `cov`) (#925).
+- Fix `_attach_expression_data()` in `topiary/_predictor_frames.py` to exclude `join_col` from `numeric_cols` (avoiding crashes on numeric join keys) and sum duplicate rows with `min_count=1` so duplicate all-`NaN` rows stay `NaN` consistently with `_transcript_expression_dict_from_data()` (#926).
+- Normalize `occ.get("transcript_id")` in `fragments_from_oncoref_bundle()` (and `_normalize_gene_id()` in `topiary/sources.py`) with `pyensembl.normalize_ensembl_id(..., preserve_par_y=True)` while leaving non-Ensembl dotted `record_id` fallbacks intact (#927).
+
 ## 6.47.4
 
 - Replace the incomplete/corrupted `_DIWV` table in `topiary/properties.py` with the complete 400-entry Guruprasad et al. (1990) Table 2 (matching ExPASy ProtParam and Biopython `ProtParamData.DIWV`) and default non-standard dipeptides to the neutral `1.0` weight instead of `0.0` (#875).

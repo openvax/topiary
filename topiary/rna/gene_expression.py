@@ -26,8 +26,9 @@ from typing import Any, Optional
 import pandas as pd
 from pyensembl import normalize_ensembl_id, parse_gencode_fasta_id
 
-from .common import detect_compression, open_text_auto, strip_compression_suffix
-from .expression_loader import _infer_sep, detect_format
+from .common import open_text_auto, strip_compression_suffix
+from .cufflinks import STATUS_COLUMN as _CUFFLINKS_STATUS_COLUMN, filter_cufflinks_status
+from .expression_loader import detect_format
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,9 @@ class GeneExpressionTable:
         Resolved primary identifier column name in the input table.
     value_column : str, optional
         Resolved expression value column name in the input table.
+    sample_id : str, optional
+        Resolved single sample identifier when the input table contained a
+        sample column or ``sample=`` was explicitly selected (default ``""``).
     """
 
     df: pd.DataFrame
@@ -68,6 +72,7 @@ class GeneExpressionTable:
     unmapped_tpm_mass: float = 0.0
     id_column: str = ""
     value_column: str = ""
+    sample_id: str = ""
 
 
 _LOG_UNIT_RE = re.compile(
@@ -142,7 +147,7 @@ _COUNTS_UNIT_RE = re.compile(
 )
 
 _NON_NEGATIVE_UNITS = frozenset({"tpm", "ntpm", "fpkm", "rpkm", "cpm", "counts"})
-_MISSING_TEXT_TOKENS = frozenset({"na", "n/a", "nan", "none", "null", "<na>", "."})
+_MISSING_TEXT_TOKENS = frozenset({"na", "n/a", "nan", "none", "null", "<na>", ".", "-"})
 
 _ENSEMBL_TRANSCRIPT_ID_RE = re.compile(
     r"^ENS[A-Z]*T\d+(?:\.(?:0|[1-9][0-9]*))?(?:_PAR_Y)?$"
@@ -159,9 +164,26 @@ _GENE_SYMBOL_CANDIDATES = (
     "symbol",
     "ref_gene_name",
     "gene_name",
+    "gene_short_name",
     "hgnc_symbol",
     "gene",
 )
+_SAMPLE_ID_CANDIDATES = (
+    "sample_id",
+    "sample",
+    "sample_name",
+    "patient_id",
+    "patient",
+    "specimen_id",
+    "specimen",
+    "aliquot_id",
+    "case_id",
+    "donor_id",
+    "biospecimen_id",
+    "run_id",
+    "library_id",
+)
+_CUFFLINKS_TRACKING_ID_CANDIDATES = ("tracking_id",)
 _TRANSCRIPT_ID_CANDIDATES = (
     "transcript_id",
     "target_id",
@@ -354,7 +376,154 @@ def detect_expression_format(filepath: str | Path, columns: Sequence[str]) -> st
         "IsoPct" in col_set or "effective_length" in lower_set
     ):
         return "rsem_transcript"
+    if {"tracking_id", "FPKM", _CUFFLINKS_STATUS_COLUMN}.issubset(col_set):
+        return "cufflinks"
     return "generic"
+
+
+def _detect_table_delimiter(path: Path) -> str:
+    """Detect delimiter from the first non-comment lines without mis-splitting quotes.
+
+    Handles both well-formed and ragged tables (such as rows with extra fields
+    on row 1) so downstream rectangular width validation reports the malformed
+    row instead of falling back to the wrong delimiter or shifting columns.
+    """
+    sample_lines: list[str] = []
+    with open_text_auto(path) as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            sample_lines.append(line)
+            if len(sample_lines) >= 5:
+                break
+    if not sample_lines:
+        raise ValueError(f"Expression file {path} contains no header or data lines")
+
+    stripped_name = strip_compression_suffix(path.name.lower())
+    header_line = sample_lines[0]
+    ordered_delims = (",", "\t") if stripped_name.endswith(".csv") else ("\t", ",")
+
+    # When the extension matches a known format and the header splits on that
+    # delimiter, honor it directly so ragged rows with embedded secondary
+    # punctuation (e.g. commas inside TSV values) still validate against the
+    # true delimiter.
+    ext_delim: Optional[str] = None
+    if stripped_name.endswith(".csv"):
+        ext_delim = ","
+    elif stripped_name.endswith((".tsv", ".tab", ".sf", ".quant", ".results")):
+        ext_delim = "\t"
+    if ext_delim is not None:
+        try:
+            if len(next(csv.reader([header_line], delimiter=ext_delim))) > 1:
+                return ext_delim
+        except csv.Error:
+            pass
+
+    # Pass 1: delimiter giving a consistent field count > 1 across sampled lines.
+    for delim in ordered_delims:
+        try:
+            counts = [len(next(csv.reader([line], delimiter=delim))) for line in sample_lines]
+        except csv.Error:
+            continue
+        if counts[0] > 1 and all(c == counts[0] for c in counts):
+            return delim
+
+    # Pass 2: header splits into > 1 fields (catches ragged rows like extra
+    # fields on row 1 without silently falling back to another delimiter).
+    for delim in ordered_delims:
+        try:
+            header_count = len(next(csv.reader([header_line], delimiter=delim)))
+        except csv.Error:
+            continue
+        if header_count > 1:
+            return delim
+
+    # Pass 3: whitespace-delimited tables (e.g. space-aligned Cufflinks files).
+    if len(header_line.strip().split()) > 1:
+        return r"\s+"
+
+    return ordered_delims[0]
+
+
+def _check_duplicate_headers(header: Sequence[str], path: Path) -> None:
+    seen_exact: set[str] = set()
+    dups: list[str] = []
+    for raw_col in header:
+        cleaned = raw_col.strip()
+        if cleaned in seen_exact:
+            dups.append(cleaned)
+        else:
+            seen_exact.add(cleaned)
+    if dups:
+        raise ValueError(f"Duplicate exact column header(s) {dups} in {path}")
+
+
+def _iter_non_comment_lines(handle, line_tracker: list[int]):
+    for physical_line_num, line in enumerate(handle, start=1):
+        if line.startswith("#") or not line.strip():
+            continue
+        line_tracker[0] = physical_line_num
+        yield line
+
+
+def _read_validated_delimited_table(path: Path) -> pd.DataFrame:
+    """Read a delimited table as verbatim strings while validating every row's width."""
+    sep = _detect_table_delimiter(path)
+    line_tracker = [0]
+    header: list[str] = []
+    rows: list[list[str]] = []
+
+    with open_text_auto(path) as handle:
+        if sep in ("\t", ","):
+            reader = csv.reader(
+                _iter_non_comment_lines(handle, line_tracker),
+                delimiter=sep,
+            )
+            try:
+                raw_header = next(reader, None)
+                if raw_header is None:
+                    raise ValueError(
+                        f"Expression file {path} contains no header or data lines"
+                    )
+                header = list(raw_header)
+                if header and header[0].startswith("\ufeff"):
+                    header[0] = header[0].lstrip("\ufeff")
+                _check_duplicate_headers(header, path)
+                expected_width = len(header)
+                for row in reader:
+                    if len(row) != expected_width:
+                        raise ValueError(
+                            f"Malformed expression table {path} at line {line_tracker[0]}: "
+                            f"expected {expected_width} column(s) matching header {header!r}, "
+                            f"found {len(row)} field(s)."
+                        )
+                    rows.append(row)
+            except csv.Error as exc:
+                raise ValueError(
+                    f"Malformed delimited expression table {path} at line {line_tracker[0]}: {exc}"
+                ) from exc
+        else:
+            for physical_line_num, line in enumerate(handle, start=1):
+                if line.startswith("#") or not line.strip():
+                    continue
+                tokens = line.lstrip("\ufeff").strip().split() if not header else line.strip().split()
+                if not header:
+                    header = tokens
+                    _check_duplicate_headers(header, path)
+                    continue
+                if len(tokens) != len(header):
+                    raise ValueError(
+                        f"Malformed expression table {path} at line {physical_line_num}: "
+                        f"expected {len(header)} column(s) matching header {header!r}, "
+                        f"found {len(tokens)} field(s)."
+                    )
+                rows.append(tokens)
+
+    if not header:
+        raise ValueError(f"Expression file {path} contains no header or data lines")
+    if not rows:
+        return pd.DataFrame({col: pd.Series([], dtype="str") for col in header})
+    return pd.DataFrame(rows, columns=header, dtype="str")
 
 
 def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
@@ -367,43 +536,143 @@ def _read_raw_table(path: Path) -> tuple[pd.DataFrame, str]:
         if "feature" in gtf_df.columns:
             gtf_df = gtf_df[gtf_df["feature"] == "transcript"].copy()
         return gtf_df, "stringtie_gtf"
-    sep = _infer_sep(str(path))
-    detected_compression = detect_compression(path)
-    compression = detected_compression or "infer"
-    # Detect duplicate exact headers loudly from the raw first header line
-    # before pandas deduplicates identical names with .1 suffixes.
-    if sep in ("\t", ","):
-        with open_text_auto(path) as handle:
-            for line in handle:
-                if line.startswith("#") or not line.strip():
-                    continue
-                header_cells = [
-                    cell.strip() for cell in next(csv.reader([line], delimiter=sep))
-                ]
-                seen_exact: set[str] = set()
-                dups: list[str] = []
-                for h in header_cells:
-                    if h in seen_exact:
-                        dups.append(h)
-                    else:
-                        seen_exact.add(h)
-                if dups:
-                    raise ValueError(
-                        f"Duplicate exact column header(s) {dups} in {path}"
-                    )
-                break
-    # Read with dtype=str and keep_default_na=False so numeric-looking IDs
-    # ("0012", "1" alongside blank "") never coerce to int/float and collide.
-    df = pd.read_csv(
-        path,
-        sep=sep,
-        comment="#",
-        dtype=str,
-        keep_default_na=False,
-        compression=compression,
-    )
+    df = _read_validated_delimited_table(path)
     source_format = detect_expression_format(path, df.columns.tolist())
     return df, source_format
+
+
+def _is_cufflinks_isoform_table(
+    filepath: Path,
+    df: pd.DataFrame,
+    tracking_col: str,
+    gene_id_col: Optional[str],
+) -> bool:
+    """Return True when a Cufflinks ``.fpkm_tracking`` table holds isoform-level rows."""
+    tracking_vals = [_clean_text_cell(v) for v in df[tracking_col].tolist()]
+    if any(_is_transcript_value(v) for v in tracking_vals if v):
+        return True
+    if gene_id_col is not None and gene_id_col != tracking_col:
+        gene_vals = [_clean_text_cell(v) for v in df[gene_id_col].tolist()]
+        for tid, gid in zip(tracking_vals, gene_vals):
+            if tid and gid and tid != gid:
+                return True
+    if df.empty:
+        return "isoform" in strip_compression_suffix(filepath.name.lower())
+    return False
+
+
+def _resolve_and_filter_sample(
+    df: pd.DataFrame,
+    *,
+    columns: Sequence[str],
+    reserved_columns: Collection[str],
+    sample: Optional[str],
+    sample_column: Optional[str],
+    filepath: Path,
+) -> tuple[pd.DataFrame, str]:
+    """Validate single-sample semantics or select an explicitly requested sample."""
+    if sample is not None:
+        if not isinstance(sample, str) or not sample.strip():
+            raise ValueError("sample must be a non-empty string when provided")
+        sample = sample.strip()
+
+    reserved = set(reserved_columns)
+    candidate_cols = [
+        c
+        for c in columns
+        if c not in reserved and c.strip().lower() in _SAMPLE_ID_CANDIDATES
+    ]
+
+    explicit_col: Optional[str] = None
+    if sample_column is not None:
+        explicit_col = resolve_column(
+            columns, sample_column, role="sample column", path=filepath
+        )
+        assert explicit_col is not None
+        if explicit_col in reserved:
+            raise ValueError(
+                f"Sample column {explicit_col!r} cannot be the same as an ID or "
+                f"value column in {filepath}"
+            )
+
+    selected_sample_id = ""
+    if sample is not None:
+        if explicit_col is not None:
+            target_col = explicit_col
+        elif not candidate_cols:
+            raise ValueError(
+                f"sample={sample!r} was requested, but no sample column was found in "
+                f"{filepath}. Available columns: {list(columns)}. Pass sample_column "
+                "explicitly if your table uses another header."
+            )
+        elif len(candidate_cols) == 1:
+            target_col = candidate_cols[0]
+        else:
+            matching = [
+                col
+                for col in candidate_cols
+                if any(_clean_text_cell(v) == sample for v in df[col].tolist())
+            ]
+            if len(matching) == 1:
+                target_col = matching[0]
+            elif len(matching) > 1:
+                raise ValueError(
+                    f"Ambiguous sample={sample!r} in {filepath}: matches multiple "
+                    f"sample columns {matching}. Pass sample_column explicitly."
+                )
+            else:
+                available_by_col = {
+                    col: list(dict.fromkeys(_clean_text_cell(v) for v in df[col].tolist() if _clean_text_cell(v)))[:5]
+                    for col in candidate_cols
+                }
+                raise ValueError(
+                    f"Sample {sample!r} not found in sample column(s) {candidate_cols} "
+                    f"of {filepath}. Available samples: {available_by_col}"
+                )
+
+        cleaned_col = [_clean_text_cell(v) for v in df[target_col].tolist()]
+        mask = [v == sample for v in cleaned_col]
+        if not any(mask):
+            available = list(dict.fromkeys(v for v in cleaned_col if v))
+            examples = ", ".join(repr(s) for s in available[:5])
+            suffix = ", ..." if len(available) > 5 else ""
+            raise ValueError(
+                f"Sample {sample!r} not found in column {target_col!r} of {filepath}. "
+                f"Available samples ({len(available)}): {examples}{suffix}"
+            )
+        df = df.loc[mask].copy()
+        selected_sample_id = sample
+
+    cols_to_check: list[str] = []
+    if explicit_col is not None:
+        cols_to_check.append(explicit_col)
+    for col in candidate_cols:
+        if col not in cols_to_check:
+            cols_to_check.append(col)
+
+    for col in cols_to_check:
+        cleaned = [_clean_text_cell(v) for v in df[col].tolist()]
+        distinct = list(dict.fromkeys(v for v in cleaned if v))
+        if len(distinct) > 1:
+            examples = ", ".join(repr(s) for s in distinct[:5])
+            suffix = ", ..." if len(distinct) > 5 else ""
+            raise ValueError(
+                f"Ambiguous multi-sample expression table {filepath}: column {col!r} "
+                f"contains {len(distinct)} distinct samples ({examples}{suffix}). "
+                "This single-sample API does not pool across samples; pass "
+                "sample=<sample_id> (and optionally sample_column=...) or filter the "
+                "table to a single sample before loading."
+            )
+        if len(distinct) == 1 and any(v == "" for v in cleaned):
+            raise ValueError(
+                f"Ambiguous sample column {col!r} in {filepath}: mixes sample "
+                f"{distinct[0]!r} with rows missing a sample ID. Pass "
+                f"sample={distinct[0]!r} explicitly or clean missing sample IDs."
+            )
+        if len(distinct) == 1 and not selected_sample_id:
+            selected_sample_id = distinct[0]
+
+    return df, selected_sample_id
 
 
 def _is_transcript_value(value: str) -> bool:
@@ -558,6 +827,8 @@ def load_gene_expression(
     require_unit: Optional[str | Collection[str]] = "tpm",
     id_column: Optional[str] = None,
     value_column: Optional[str] = None,
+    sample: Optional[str] = None,
+    sample_column: Optional[str] = None,
     genome: Any = None,
     allow_unmapped: bool = False,
     require_transcript_rollup: bool = False,
@@ -583,6 +854,14 @@ def load_gene_expression(
     value_column : str, optional
         Explicit expression value column name. Exact spelling matches first;
         ambiguous case-only collisions raise ``ValueError``.
+    sample : str, optional
+        Explicit sample identifier to select from a long-format multi-sample
+        table before any gene/transcript reduction. When omitted, tables with
+        multiple distinct sample IDs raise ``ValueError`` rather than pooling
+        across samples.
+    sample_column : str, optional
+        Explicit sample identifier column name (auto-detected from common
+        headers such as ``sample_id``, ``sample``, ``patient_id`` when omitted).
     genome : pyensembl.Genome, optional
         Reference genome used to map bare or versioned Ensembl transcript IDs
         to ``(gene_id, gene_symbol)`` via :meth:`~pyensembl.Genome.transcript_to_gene_map`
@@ -601,7 +880,7 @@ def load_gene_expression(
     GeneExpressionTable
         Canonical gene-level expression table with columns
         ``["gene_id", "gene_symbol", "value"]`` and resolved ``id_column`` /
-        ``value_column`` provenance.
+        ``value_column`` / ``sample_id`` provenance.
     """
     filepath = Path(path)
     df, source_format = _read_raw_table(filepath)
@@ -621,6 +900,32 @@ def load_gene_expression(
     name_col = resolve_column(
         columns, None, candidates=_GENERIC_TRANSCRIPT_NAME_CANDIDATES, role="ID column", path=filepath
     )
+    tracking_col = (
+        resolve_column(
+            columns,
+            None,
+            candidates=_CUFFLINKS_TRACKING_ID_CANDIDATES,
+            role="tracking ID column",
+            path=filepath,
+        )
+        if source_format == "cufflinks"
+        else None
+    )
+    cufflinks_is_isoform = (
+        source_format == "cufflinks"
+        and tracking_col is not None
+        and _is_cufflinks_isoform_table(filepath, df, tracking_col, gene_id_col)
+    )
+
+    sample_col_names = {
+        c for c in columns if c.strip().lower() in _SAMPLE_ID_CANDIDATES
+    }
+    if sample_column is not None:
+        resolved_explicit_sample_col = resolve_column(
+            columns, sample_column, role="sample column", path=filepath
+        )
+        assert resolved_explicit_sample_col is not None
+        sample_col_names.add(resolved_explicit_sample_col)
 
     if id_column is not None:
         selected_id_col = resolve_column(
@@ -629,6 +934,8 @@ def load_gene_expression(
         assert selected_id_col is not None
     elif source_format == "stringtie_gtf" and "reference_id" in columns:
         selected_id_col = "reference_id"
+    elif cufflinks_is_isoform and tracking_col is not None:
+        selected_id_col = tracking_col
     elif explicit_tx_col is not None:
         selected_id_col = explicit_tx_col
     elif source_format in ("salmon", "piscem") and name_col is not None:
@@ -640,7 +947,9 @@ def load_gene_expression(
     elif name_col is not None:
         selected_id_col = name_col
     else:
-        non_val = [c for c in columns if c != val_col]
+        non_val = [c for c in columns if c != val_col and c not in sample_col_names]
+        if not non_val:
+            non_val = [c for c in columns if c != val_col]
         if not non_val:
             raise ValueError(f"No identifier column found in {filepath}")
         selected_id_col = non_val[0]
@@ -650,7 +959,29 @@ def load_gene_expression(
             f"ID column and value column resolved to the same column {val_col!r} in {filepath}"
         )
 
-    is_transcript_table = _looks_transcript_level(
+    reserved_cols = [
+        c
+        for c in (val_col, selected_id_col, explicit_tx_col, gene_id_col, gene_symbol_col, tracking_col)
+        if c is not None
+    ]
+    df, resolved_sample_id = _resolve_and_filter_sample(
+        df,
+        columns=columns,
+        reserved_columns=reserved_cols,
+        sample=sample,
+        sample_column=sample_column,
+        filepath=filepath,
+    )
+
+    if source_format == "cufflinks" and _CUFFLINKS_STATUS_COLUMN in df.columns:
+        df = df.copy()
+        df[_CUFFLINKS_STATUS_COLUMN] = df[_CUFFLINKS_STATUS_COLUMN].astype(str).str.strip()
+        df = filter_cufflinks_status(df, str(filepath))
+
+    is_transcript_table = (
+        cufflinks_is_isoform
+        and (id_column is None or selected_id_col == tracking_col)
+    ) or _looks_transcript_level(
         source_format,
         df,
         selected_id_col,
@@ -806,6 +1137,7 @@ def load_gene_expression(
             unmapped_tpm_mass=unmapped_mass,
             id_column=tx_col,
             value_column=val_col,
+            sample_id=resolved_sample_id,
         )
 
     # Gene-level table: preserve rows that have EITHER gene_id OR gene_symbol,
@@ -866,4 +1198,5 @@ def load_gene_expression(
         rolled_up_from_transcripts=False,
         id_column=selected_id_col,
         value_column=val_col,
+        sample_id=resolved_sample_id,
     )

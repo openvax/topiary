@@ -13,9 +13,9 @@
 """Shared delimiter-inference and column-validation helpers for RNA loaders."""
 
 import bz2
+import csv
 import gzip
 import lzma
-import re
 from typing import Literal, Optional
 
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -84,12 +84,17 @@ def infer_delimiter(filename, comment_char="#", n_lines=3):
                 break
     if not lines:
         raise ValueError("No data lines in %s to infer delimiter" % filename)
-    candidate_delimiters = [r"\t", ",", r"\s+"]
-    for candidate_delimiter in candidate_delimiters:
-        counts = [len(re.split(candidate_delimiter, line)) for line in lines]
+    for delimiter, sep_token in (("\t", r"\t"), (",", ",")):
+        try:
+            counts = [len(next(csv.reader([line], delimiter=delimiter))) for line in lines]
+        except csv.Error:
+            continue
         first_line_count = counts[0]
         if all(c == first_line_count for c in counts) and first_line_count > 1:
-            return candidate_delimiter
+            return sep_token
+    ws_counts = [len(line.strip().split()) for line in lines]
+    if ws_counts[0] > 1 and all(c == ws_counts[0] for c in ws_counts):
+        return r"\s+"
     raise ValueError("Could not determine delimiter for %s" % filename)
 
 
