@@ -1033,3 +1033,501 @@ def test_normalize_transcript_id_and_extract_ensembl_release_edge_cases():
             ensembl_release=np.bool_(True),  # type: ignore[arg-type]
         )
     assert _extract_ensembl_release(pd.DataFrame({"ensembl_release": [115.0]}), label="x") == 115
+
+
+# ---------------------------------------------------------------------------
+# #936 & #946: orfdata load_translation_table / SimpleTE + exp(score) synthesis
+# ---------------------------------------------------------------------------
+
+
+def _grch38_r115_orfdata_slice(*, include_tissues: bool = True, units: str = "compositional_regression_residual") -> pd.DataFrame:
+    """Offline slice matching orfdata 0.85.0 TranslationTable GRCh38 Ensembl 115 schema."""
+    rows = [
+        {
+            "transcript_id": "ENST00000290219",
+            "transcript_version": 11,
+            "gene_id": "ENSG00000100001",
+            "is_canonical": True,
+            "utr5_len": 120,
+            "missing_5utr": False,
+            "cds_len": 900,
+            "utr3_len": 300,
+            "mean_predicted_te": -0.0860,
+            "std_predicted_te": 0.035,
+            "unavailable_reason": pd.NA,
+            "species": "homo_sapiens",
+            "assembly": "GRCh38",
+            "ensembl_release": 115,
+            "model": "ribonn",
+            "model_version": "zenodo:17258709",
+            "modality": "predicted",
+            "units": units,
+            "transfer": False,
+        },
+        {
+            "transcript_id": "ENST00000007722",
+            "transcript_version": 11,
+            "gene_id": "ENSG00000100002",
+            "is_canonical": True,
+            "utr5_len": 0,
+            "missing_5utr": True,
+            "cds_len": 600,
+            "utr3_len": 150,
+            "mean_predicted_te": float("nan"),
+            "std_predicted_te": float("nan"),
+            "unavailable_reason": "missing_5utr",
+            "species": "homo_sapiens",
+            "assembly": "GRCh38",
+            "ensembl_release": 115,
+            "model": "ribonn",
+            "model_version": "zenodo:17258709",
+            "modality": "predicted",
+            "units": units,
+            "transfer": False,
+        },
+    ]
+    df = pd.DataFrame(rows)
+    if include_tissues:
+        df["te_HepG2"] = [-0.050, float("nan")]
+        df["te_K562"] = [-0.120, float("nan")]
+    return df
+
+
+def test_compositional_regression_residual_uses_exp_before_aggregation_vs_log2():
+    """#946 regression check: 10*exp(ln(2)) + 5*exp(0) == 25.0 vs log2 21.17."""
+    from topiary import (
+        RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+        TE_RESIDUAL_COLUMN,
+    )
+
+    links = {"PEP_EXP": ["ENST00000100001.1", "ENST00000100002.1"]}
+    tpm = {"ENST00000100001.1": 10.0, "ENST00000100002.1": 5.0}
+    scores = {"ENST00000100001.1": math.log(2.0), "ENST00000100002.1": 0.0}
+
+    rel = compute_protein_synthesis(
+        links,
+        transcript_tpm=tpm,
+        transcript_te_residual=scores,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert rel.loc["PEP_EXP", PEPTIDE_TPM_COLUMN] == pytest.approx(15.0)
+    assert rel.loc["PEP_EXP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(25.0)
+    assert rel.loc["PEP_EXP", RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(25.0 / 15.0)
+    assert rel.loc["PEP_EXP", TE_RESIDUAL_COLUMN] == pytest.approx((10.0 * math.log(2.0)) / 15.0)
+    assert PROTEIN_SYNTHESIS_COLUMN not in rel.columns
+    assert TRANSLATION_RATE_COLUMN not in rel.columns
+
+    # Preserve existing genuine log2 behavior (2**s -> ~21.17)
+    log2_res = compute_protein_synthesis(
+        links,
+        transcript_tpm=tpm,
+        transcript_te=scores,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert log2_res.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+        10.0 * (2.0 ** math.log(2.0)) + 5.0
+    )
+    assert log2_res.loc["PEP_EXP", PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(21.17, abs=0.01)
+
+    # DNA-only mode leaves relative_protein_synthesis and peptide_tpm NaN,
+    # applying exp(s) per transcript before averaging weights.
+    dna_only = compute_protein_synthesis(
+        links,
+        transcript_tpm=None,
+        transcript_te_residual=scores,
+    ).set_index("peptide")
+    assert math.isnan(dna_only.loc["PEP_EXP", PEPTIDE_TPM_COLUMN])
+    assert math.isnan(dna_only.loc["PEP_EXP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN])
+    assert dna_only.loc["PEP_EXP", RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(1.5)
+    assert dna_only.loc["PEP_EXP", TE_RESIDUAL_COLUMN] == pytest.approx(0.5 * math.log(2.0))
+
+
+def test_load_orfdata_translation_table_grch38_slice_versions_panels_and_missingness(
+    monkeypatch, tmp_path
+):
+    """Connect load_orfdata_translation_rate to orfdata.load_translation_table (#936, #946)."""
+    import sys
+    from topiary import (
+        COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
+        RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+        TE_RESIDUAL_COLUMN,
+    )
+
+    class FakeTranslationTable:
+        def __init__(self, frame: pd.DataFrame, *, species: str, assembly: str, ensembl_release: int):
+            self.species = species
+            self.assembly = assembly
+            self.ensembl_release = ensembl_release
+            self.frame = frame.set_index("transcript_id", drop=False)
+
+    calls: list[dict] = []
+
+    def fake_load_translation_table(**kwargs):
+        calls.append(dict(kwargs))
+        if kwargs.get("path") is not None:
+            frame = pd.read_parquet(kwargs["path"])
+        else:
+            frame = _grch38_r115_orfdata_slice(include_tissues=bool(kwargs.get("include_tissues")))
+        return FakeTranslationTable(
+            frame,
+            species=kwargs["species"],
+            assembly=kwargs["assembly"],
+            ensembl_release=kwargs["ensembl_release"],
+        )
+
+    fake_orfdata = SimpleNamespace(
+        __version__="0.85.0",
+        translation_releases=lambda: [
+            {"species": "homo_sapiens", "assembly": "GRCh38", "ensembl_release": 115},
+            {"species": "mus_musculus", "assembly": "GRCm39", "ensembl_release": 115},
+            {"species": "canis_lupus_familiaris", "assembly": "ROS_Cfam_1.0", "ensembl_release": 115},
+        ],
+        load_translation_table=fake_load_translation_table,
+    )
+    monkeypatch.setitem(sys.modules, "orfdata", fake_orfdata)
+
+    # Mean summary (auto-resolving unique pinned GRCh38/115 release for human)
+    mean_df = load_orfdata_translation_rate("human")
+    assert calls[-1]["assembly"] == "GRCh38"
+    assert calls[-1]["ensembl_release"] == 115
+    assert calls[-1]["include_tissues"] is False
+    assert mean_df["versioned_transcript_id"].tolist() == [
+        "ENST00000290219.11",
+        "ENST00000007722.11",
+    ]
+    assert mean_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
+    assert mean_df.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.0860))
+    assert math.isnan(mean_df.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
+    assert mean_df.loc[1, "unavailable_reason"] == "missing_5utr"
+    assert mean_df.attrs["units"] == COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
+    assert mean_df.attrs["panel"] == "mean"
+    assert mean_df.attrs["ensembl_release"] == 115
+    assert mean_df.attrs["assembly"] == "GRCh38"
+
+    # Explicit tissue panel selection (both bare 'HepG2' and 'te_K562')
+    hepg2_df = load_orfdata_translation_rate(
+        "human", assembly="GRCh38", ensembl_release=115, panel="HepG2"
+    )
+    assert calls[-1]["include_tissues"] is True
+    assert hepg2_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.050)
+    assert hepg2_df.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
+    assert hepg2_df.attrs["panel"] == "HepG2"
+
+    k562_df = load_orfdata_translation_rate(
+        "human", assembly="GRCh38", ensembl_release=115, cell_type="te_K562"
+    )
+    assert k562_df.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.120)
+    assert k562_df.attrs["panel"] == "K562"
+
+    with pytest.raises(ValueError, match="Unknown orfdata translation panel"):
+        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115, panel="NoSuchCell")
+
+    with pytest.raises(ValueError, match="compositional_regression_residual"):
+        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115, alpha=0.5)
+
+    # Local Parquet slice path round-trip
+    parquet_path = tmp_path / "grch38_r115_slice.parquet"
+    _grch38_r115_orfdata_slice(include_tissues=True).to_parquet(parquet_path)
+    from_path = load_orfdata_translation_rate(
+        "human", assembly="GRCh38", ensembl_release=115, panel="HepG2", path=parquet_path
+    )
+    assert from_path.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.050))
+
+    # End-to-end compute_protein_synthesis + attach_protein_synthesis with version check
+    links = {
+        "SCORED_PEP": ["ENST00000290219.11"],
+        "UNSCORED_PEP": ["ENST00000007722.11"],
+    }
+    tpm = {"ENST00000290219.11": 10.0, "ENST00000007722.11": 10.0}
+    synth = compute_protein_synthesis(
+        links,
+        transcript_tpm=tpm,
+        transcript_relative_weight=mean_df,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert synth.loc["SCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+        10.0 * math.exp(-0.0860)
+    )
+    assert synth.loc["SCORED_PEP", RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(
+        math.exp(-0.0860)
+    )
+    assert synth.loc["SCORED_PEP", "n_translation_rate_matched_transcripts"] == 1
+    assert synth.loc["UNSCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(10.0)
+    assert math.isnan(synth.loc["UNSCORED_PEP", RELATIVE_TRANSLATION_WEIGHT_COLUMN])
+    assert synth.loc["UNSCORED_PEP", "n_translation_rate_missing_transcripts"] == 1
+    assert synth.loc["UNSCORED_PEP", "unavailable_reasons"] == "missing_5utr"
+
+    # Without RNA, synthesis stays NaN
+    no_rna = compute_protein_synthesis(
+        links,
+        transcript_tpm=None,
+        transcript_relative_weight=mean_df,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert math.isnan(no_rna.loc["SCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN])
+    assert math.isnan(no_rna.loc["UNSCORED_PEP", RELATIVE_PROTEIN_SYNTHESIS_COLUMN])
+
+    # Transcript version mismatch MUST fail before stripping Ensembl versions
+    with pytest.raises(ValueError, match="Transcript version mismatch"):
+        compute_protein_synthesis(
+            {"BAD_VER": ["ENST00000290219.10"]},
+            transcript_tpm={"ENST00000290219.10": 10.0},
+            transcript_relative_weight=mean_df,
+            ensembl_release=115,
+        )
+
+    # Assembly mismatch fails loudly
+    with pytest.raises(ValueError, match="Assembly mismatch"):
+        compute_protein_synthesis(
+            links,
+            transcript_tpm=tpm,
+            transcript_relative_weight=mean_df,
+            assembly="GRCh37",
+            ensembl_release=115,
+        )
+
+    # Passing compositional_regression_residual table into log2 transcript_te or calibrated
+    # transcript_translation_rate is rejected loudly.
+    with pytest.raises(ValueError, match="compositional_regression_residual"):
+        compute_protein_synthesis(links, transcript_tpm=tpm, transcript_te=mean_df)
+    with pytest.raises(ValueError, match="compositional_regression_residual"):
+        compute_protein_synthesis(links, transcript_tpm=tpm, transcript_translation_rate=mean_df)
+
+    # attach_protein_synthesis attaches relative_* columns cleanly onto TopiaryResult & DataFrame
+    pred_df = _make_pred_df([
+        {"peptide": "SCORED_PEP", "allele": "HLA-A*02:01", "score": 0.95, "percentile_rank": 0.2},
+        {"peptide": "UNSCORED_PEP", "allele": "HLA-A*02:01", "score": 0.95, "percentile_rank": 0.2},
+    ])
+    attached = attach_protein_synthesis(
+        TopiaryResult(pred_df),
+        links,
+        transcript_tpm=tpm,
+        transcript_relative_weight=mean_df,
+        ensembl_release=115,
+        include_counts=True,
+    )
+    assert isinstance(attached, TopiaryResult)
+    assert attached.df.loc[0, RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+        10.0 * math.exp(-0.0860)
+    )
+    assert attached.df.loc[1, "unavailable_reasons"] == "missing_5utr"
+    expr = odds_synthesis_expression(abundance_column=RELATIVE_PROTEIN_SYNTHESIS_COLUMN)
+    assert repr(parse(repr(expr))) == repr(expr)
+    scores = evaluate_scores(attached.df, expr)
+    assert scores.iloc[0] < scores.iloc[1]  # weight ~0.918 < neutral 1.0
+
+
+def test_load_orfdata_translation_table_dog_transfer_and_unknown_units_rejection(monkeypatch):
+    """Dog transfer tables preserve transfer metadata; unknown score units fail loudly (#936, #946)."""
+    import sys
+    from topiary import RELATIVE_TRANSLATION_WEIGHT_COLUMN
+
+    dog_df = pd.DataFrame([
+        {
+            "transcript_id": "ENSCAFT00000010001",
+            "transcript_version": 2,
+            "gene_id": "ENSCAFG00000010001",
+            "is_canonical": True,
+            "utr5_len": 40,
+            "missing_5utr": False,
+            "cds_len": 600,
+            "utr3_len": 200,
+            "mean_predicted_te": 0.15,
+            "std_predicted_te": float("nan"),
+            "human_mean_predicted_te": 0.10,
+            "mouse_mean_predicted_te": 0.20,
+            "unavailable_reason": pd.NA,
+            "species": "canis_lupus_familiaris",
+            "assembly": "ROS_Cfam_1.0",
+            "ensembl_release": 115,
+            "model": "ribonn",
+            "model_version": "zenodo:17258709",
+            "modality": "predicted",
+            "units": "compositional_regression_residual",
+            "transfer": True,
+        }
+    ])
+
+    def fake_dog_loader(**kwargs):
+        if kwargs.get("include_tissues"):
+            raise ValueError("Cross-species transfer has no native tissue predictions")
+        return SimpleNamespace(frame=dog_df.set_index("transcript_id", drop=False))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.85.0",
+            translation_releases=lambda: [
+                {"species": "canis_lupus_familiaris", "assembly": "ROS_Cfam_1.0", "ensembl_release": 115},
+            ],
+            load_translation_table=fake_dog_loader,
+        ),
+    )
+    loaded_dog = load_orfdata_translation_rate("dog")
+    assert loaded_dog.attrs["transfer"] is True
+    assert loaded_dog.attrs["assembly"] == "ROS_Cfam_1.0"
+    assert loaded_dog.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(0.15))
+    assert loaded_dog.loc[0, "human_mean_predicted_te"] == pytest.approx(0.10)
+    with pytest.raises(ValueError, match="no native tissue predictions"):
+        load_orfdata_translation_rate("dog", panel="HepG2")
+
+    # Unknown score units rejected in both load_orfdata_translation_rate and compute_protein_synthesis
+    bad_units = _grch38_r115_orfdata_slice(include_tissues=False, units="arbitrary_zscore")
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.85.0",
+            load_translation_table=lambda **kwargs: SimpleNamespace(
+                frame=bad_units.set_index("transcript_id", drop=False)
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="Unsupported orfdata translation score units"):
+        load_orfdata_translation_rate("human", assembly="GRCh38", ensembl_release=115)
+    with pytest.raises(ValueError, match="Unsupported units"):
+        compute_protein_synthesis(
+            {"PEP": ["ENST00000290219.11"]},
+            transcript_tpm={"ENST00000290219.11": 10.0},
+            transcript_te_residual=bad_units,
+        )
+
+
+def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expressions(monkeypatch):
+    """Offline SimpleTE adapter scores spliced transcripts into exp(score) weights (#936, #946)."""
+    import sys
+    from topiary import (
+        RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+        TE_RESIDUAL_COLUMN,
+        predict_orfdata_translation_weights,
+    )
+
+    class FakeSimpleTE:
+        name = "simple"
+        model_version = "3"
+        training_revision = "c765f17b584a"
+
+        def predict(self, transcripts: pd.DataFrame, *, species: str | None = None) -> pd.DataFrame:
+            return pd.DataFrame(
+                {"mean_te": [-0.3449] * len(transcripts), "HepG2": [-0.20] * len(transcripts)},
+                index=transcripts["transcript_id"],
+            )
+
+    def fake_exclusion(seq, start, end, species):
+        return "missing_5utr" if start < 1 else None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "orfdata",
+        SimpleNamespace(
+            __version__="0.85.0",
+            load_simple_te=lambda sp, **kw: FakeSimpleTE(),
+            ribonn_exclusion=fake_exclusion,
+        ),
+    )
+
+    tx_rows = pd.DataFrame([
+        {
+            "transcript_id": "ENST00000290219.11",
+            "tx_sequence": "AAACCCATGGCTGCTTAAGGG",
+            "utr5_size": 6,
+            "cds_size": 12,
+        },
+        {
+            "transcript_id": "ENST00000007722.11",
+            "tx_sequence": "ATGGCTGCTTAAGGG",
+            "utr5_size": 0,
+            "cds_size": 12,
+        },
+    ])
+
+    mean_w = predict_orfdata_translation_weights(
+        tx_rows, species="human", assembly="GRCh38", ensembl_release=115
+    )
+    assert mean_w.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.3449)
+    assert mean_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.3449))
+    assert math.isnan(mean_w.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
+    assert mean_w.loc[1, "unavailable_reason"] == "missing_5utr"
+    assert mean_w.attrs["training_revision"] == "c765f17b584a"
+    assert mean_w.attrs["model_version"] == "3"
+
+    hepg2_w = predict_orfdata_translation_weights(tx_rows, species="human", panel="HepG2")
+    assert hepg2_w.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.20)
+    assert hepg2_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.20))
+
+    with pytest.raises(ValueError, match="Unknown SimpleTE panel"):
+        predict_orfdata_translation_weights(tx_rows, species="human", panel="MissingCell")
+    with pytest.raises(ValueError, match="human and mouse"):
+        predict_orfdata_translation_weights(tx_rows, species="dog")
+
+    synth = compute_protein_synthesis(
+        {"P1": ["ENST00000290219.11"], "P2": ["ENST00000007722.11"]},
+        transcript_tpm={"ENST00000290219.11": 20.0, "ENST00000007722.11": 20.0},
+        transcript_relative_weight=mean_w,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert synth.loc["P1", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+        20.0 * math.exp(-0.3449)
+    )
+    assert synth.loc["P2", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(20.0)
+
+    # DNA-only DSL builders support rate_column="relative_translation_weight"
+    dna_odds = odds_synthesis_expression(
+        dna_only=True, rate_column=RELATIVE_TRANSLATION_WEIGHT_COLUMN
+    )
+    dna_inv = inv_rank_synthesis_expression(
+        dna_only=True, rate_column=RELATIVE_TRANSLATION_WEIGHT_COLUMN
+    )
+    assert RELATIVE_TRANSLATION_WEIGHT_COLUMN in repr(dna_odds)
+    assert repr(parse(repr(dna_odds))) == repr(dna_odds)
+    assert repr(parse(repr(dna_inv))) == repr(dna_inv)
+    with pytest.raises(ValueError, match="rate_column applies only when dna_only=True"):
+        odds_synthesis_expression(rate_column=RELATIVE_TRANSLATION_WEIGHT_COLUMN)
+
+
+def test_load_orfdata_translation_rate_with_real_orfdata_translation_table_when_installed(
+    tmp_path,
+):
+    """Exercise real orfdata>=0.85.0 load_translation_table() offline via a local Parquet slice (#936, #946)."""
+    import orfdata
+    from topiary import (
+        RELATIVE_PROTEIN_SYNTHESIS_COLUMN,
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+        TE_RESIDUAL_COLUMN,
+    )
+
+    if not hasattr(orfdata, "load_translation_table"):
+        pytest.skip(f"orfdata {getattr(orfdata, '__version__', 'unknown')} predates load_translation_table")
+
+    slice_df = _grch38_r115_orfdata_slice(include_tissues=False)
+    slice_df["unavailable_reason"] = slice_df["unavailable_reason"].astype("string")
+    parquet_path = tmp_path / "real_grch38_r115_summary.parquet"
+    slice_df.to_parquet(parquet_path, index=False)
+
+    loaded = load_orfdata_translation_rate(
+        species="human",
+        assembly="GRCh38",
+        ensembl_release=115,
+        path=parquet_path,
+    )
+    assert loaded.loc[0, "versioned_transcript_id"] == "ENST00000290219.11"
+    assert loaded.loc[0, TE_RESIDUAL_COLUMN] == pytest.approx(-0.0860)
+    assert loaded.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(-0.0860))
+    assert math.isnan(loaded.loc[1, RELATIVE_TRANSLATION_WEIGHT_COLUMN])
+    assert loaded.loc[1, "unavailable_reason"] == "missing_5utr"
+
+    synth = compute_protein_synthesis(
+        {"SCORED": ["ENST00000290219.11"], "UNSCORED": ["ENST00000007722.11"]},
+        transcript_tpm={"ENST00000290219.11": 10.0, "ENST00000007722.11": 10.0},
+        transcript_relative_weight=loaded,
+        ensembl_release=115,
+    ).set_index("peptide")
+    assert synth.loc["SCORED", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(
+        10.0 * math.exp(-0.0860)
+    )
+    assert synth.loc["UNSCORED", RELATIVE_PROTEIN_SYNTHESIS_COLUMN] == pytest.approx(10.0)
+    assert synth.loc["UNSCORED", "unavailable_reasons"] == "missing_5utr"

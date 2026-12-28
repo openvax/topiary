@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.48.0
+
+- Connect `load_orfdata_translation_rate()` to `orfdata>=0.85.0`'s released `load_translation_table()` API with explicit species, assembly, Ensembl release, and tissue panel selection (`panel=` / `cell_type=`), preserving `transcript_version`, `versioned_transcript_id`, `unavailable_reason`, `missing_5utr`, and cross-species `transfer` metadata while keeping compatibility with older `orfdata` installs (#936).
+- Add `predict_orfdata_translation_weights()` wrapping `orfdata.load_simple_te()` / `SimpleTE.predict()` for spliced mRNA batches with pre-batch exclusion checks so unscored transcripts retain explicit `NaN` scores and `unavailable_reason` (#936, #946).
+- Use `exp(score)` per transcript before peptide aggregation for `orfdata` `units="compositional_regression_residual"` predictions via explicit `transcript_te_residual=` and `transcript_relative_weight=` inputs on `compute_protein_synthesis()` and `attach_protein_synthesis()`, emitting `te_residual`, `relative_translation_weight`, and `relative_protein_synthesis` (weighted TPM) distinct from calibrated linear `translation_rate` / `protein_synthesis` and log2 `transcript_te` (`2^(alpha * TE)`), rejecting unknown score units and mismatched transcript versions / assemblies / species before stripping versions (#936, #946).
+- Add `rate_column=` to `odds_synthesis_expression()` and `inv_rank_synthesis_expression()` for DNA-only `relative_translation_weight` expressions, and document the distinction between relative ranking weights and calibrated protein production rates in `docs/expression.md` and `docs/ranking.md` (#946).
+
 ## 6.47.8
 
 - Derive `candidate_index` inside a single traversal of `iter_transcript_outcomes()` in `dna_initiation_assessments()` instead of matching transient wrapper `id()`s across two traversals, fixing `KeyError` on `HaplotypeEffect` and `StructuralVariantEffect` (#928).
