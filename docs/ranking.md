@@ -842,10 +842,15 @@ categorical contract as `Column` (`.eq()`, `.ne()`, `.isin()` rather than
 overriding Python `==`, so nodes remain hashable). Passing a Python `bool` to
 `where()` raises a `TypeError` pointing to `.eq()`.
 
-All four canonical abundance column families (`peptide_tpm`, `alt_tpm`,
-`translation_rate`, `predicted_te`, `protein_synthesis`,
-`alt_protein_synthesis`, `protein_abundance`) work as bare identifiers and
-`Column(...)` nodes in both Python and `parse()`:
+All canonical abundance column families (`peptide_tpm`, `alt_tpm`,
+`translation_rate`, `predicted_te`, `te_residual`,
+`relative_translation_weight`, `protein_synthesis`, `alt_protein_synthesis`,
+`relative_protein_synthesis`, `protein_abundance`) work as bare identifiers and
+`Column(...)` nodes in both Python and `parse()`. Use
+`relative_protein_synthesis` / `relative_translation_weight` when weighting
+with `orfdata` RiboNN or SimpleTE (`units="compositional_regression_residual"`,
+transformed via `exp(score)`), and reserve `protein_synthesis` /
+`translation_rate` for calibrated rates or genuine log2 TE ratios:
 
 ```python
 from topiary import (
