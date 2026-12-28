@@ -548,3 +548,44 @@ def test_mixed_inputs_reuse_one_prediction_for_identical_retained_context(cached
     # A result table must remain suitable for a cache: repeated identical model
     # inputs cannot acquire contradictory measurements from separate batches.
     CachedPredictor(result)
+
+@pytest.mark.parametrize("sequence", ["masiinfekl", "maSiInFeKl"])
+def test_lowercase_protein_windows_and_validation_accept_uppercasing_model(sequence):
+    from topiary import (
+        predict_protein_windows,
+        prediction_matches_protein_context,
+        validate_protein_predictions,
+    )
+
+    class UppercasingProteinModel(ProteinModel):
+        def predict_with_flanks(self, peptides, n_flanks, c_flanks):
+            return super().predict_with_flanks(
+                [p.upper() for p in peptides], n_flanks, c_flanks
+            )
+
+    model = UppercasingProteinModel(lengths=(9,))
+    sequences = {"p": sequence}
+    windows = [("p", 0, 9), ("p", 1, 9)]
+
+    result = predict_protein_windows(model, sequences, windows, peptide_lengths=[9])
+    assert result["peptide"].tolist() == [
+        sequence[0:9].upper(),
+        sequence[1:10].upper(),
+    ]
+    assert result["peptide_offset"].tolist() == [0, 1]
+
+    validated = validate_protein_predictions(
+        result, sequences, model, peptide_lengths=[9], windows=windows
+    )
+    assert len(validated) == 2
+    for row in validated.to_dict("records"):
+        assert prediction_matches_protein_context(row, sequence, row["peptide_offset"])
+
+    wrong = validated.assign(peptide="ELAGIGILT")
+    with pytest.raises(ValueError, match="does not match its source coordinate"):
+        validate_protein_predictions(
+            wrong, sequences, model, peptide_lengths=[9], windows=windows
+        )
+    assert not prediction_matches_protein_context(
+        wrong.iloc[0].to_dict(), sequence, 0
+    )
