@@ -20,7 +20,8 @@ from topiary import (
 )
 
 
-def _build_bam_with_unmapped_reads(tmp_path: Path):
+@pytest.fixture
+def bam_with_unmapped_reads(tmp_path: Path):
     """Build a synthetic single-gene Genome and BAM with 12 mapped alt reads + 8 unmapped reads.
 
     Having N_total=20 != N_aligned=12 verifies that Topiary preserves Isovar's
@@ -106,14 +107,19 @@ def _build_bam_with_unmapped_reads(tmp_path: Path):
     pysam.index(str(bam_path))
 
     variant = Variant("1", mut_pos, "G", "A", genome=genome)
-    return VariantCollection([variant]), bam_path
+    try:
+        yield VariantCollection([variant]), bam_path
+    finally:
+        genome.db.close()
 
 
-def test_isovar_flagstat_library_counts_propagate_across_all_doors_and_dsl(tmp_path):
+def test_isovar_flagstat_library_counts_propagate_across_all_doors_and_dsl(
+    tmp_path, bam_with_unmapped_reads,
+):
     """flagstat N_total vs N_aligned RPM/FPM agree across run_isovar, RNACandidateSet, TSV, and DSL."""
     import isovar
 
-    variants, bam_path = _build_bam_with_unmapped_reads(tmp_path)
+    variants, bam_path = bam_with_unmapped_reads
     counts = isovar.LibraryCounts.from_flagstat(bam_path, sample_id="PT01")
     assert counts.total_reads == 20
     assert counts.effective_aligned_reads == 12
@@ -212,11 +218,11 @@ def test_isovar_flagstat_library_counts_propagate_across_all_doors_and_dsl(tmp_p
     assert len(kept_aligned) == len(kept)
 
 
-def test_library_counts_validation_fails_loudly(tmp_path):
+def test_library_counts_validation_fails_loudly(bam_with_unmapped_reads):
     """Passing library_counts without alignment_file or with conflicting kwargs raises loudly."""
     import isovar
 
-    _variants, bam_path = _build_bam_with_unmapped_reads(tmp_path)
+    _variants, bam_path = bam_with_unmapped_reads
     counts = isovar.LibraryCounts.from_flagstat(bam_path, sample_id="PT01")
     other = isovar.LibraryCounts.from_flagstat(bam_path, sample_id="PT02")
 

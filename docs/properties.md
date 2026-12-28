@@ -47,7 +47,7 @@ wt_props = peptide_properties("AAAAAAA", include=["charge", "hydrophobicity"], p
 | `charge` | Net charge at pH 7.4 (K,R = +1; D,E = -1; H = +0.1) |
 | `hydrophobicity` | Mean Kyte-Doolittle hydropathy score |
 | `aromaticity` | Count of aromatic residues (F, W, Y) |
-| `molecular_weight` | Molecular weight in Daltons |
+| `molecular_weight` | IUPAC average molecular weight in Daltons |
 
 ### `"manufacturability"` — peptide synthesis feasibility
 
@@ -56,7 +56,7 @@ Includes all core properties, plus:
 | Column | Description | Priority |
 |--------|-------------|----------|
 | `cysteine_count` | Number of cysteine residues (disulfide bond risk) | Highest |
-| `instability_index` | Guruprasad dipeptide instability (>40 = unstable) | High |
+| `instability_index` | Guruprasad et al. (1990) dipeptide instability index (400-entry ProtParam DIWV table; >40 = unstable) | High |
 | `max_7mer_hydrophobicity` | Peak hydropathy in any 7-residue window (aggregation hotspot) | High |
 | `cterm_7mer_hydrophobicity` | Mean hydropathy of C-terminal 7 residues | Medium |
 | `difficult_nterm` | N-terminal Q, E, or C (problematic for synthesis) | Medium |
@@ -131,6 +131,11 @@ df = add_peptide_properties(df, peptide_column="wt_peptide", prefix="wt_",
 # Compare: is the mutant more hydrophobic than wildtype?
 Column("hydrophobicity") - Column("wt_hydrophobicity")
 ```
+
+Null cells in `peptide_column` (such as missing `wt_peptide` on frameshift or
+fusion rows) produce `NaN` for numeric and count properties and `pd.NA`
+(nullable `boolean`) for boolean flags; empty DataFrames return empty columns
+with the matching dtypes.
 
 ## Available properties
 

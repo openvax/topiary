@@ -810,7 +810,9 @@ class PeptideProperty(DSLNode):
         result = pd.Series(np.nan, index=ctx.group_index, dtype=float)
         if valid.any():
             computed = self.compute_fn(peptides[valid].astype(str))
-            result.loc[valid] = pd.to_numeric(computed, errors="coerce").to_numpy()
+            result.loc[valid] = pd.to_numeric(computed, errors="coerce").to_numpy(
+                dtype=float, na_value=np.nan
+            )
         return result
 
     def __repr__(self):

@@ -31,6 +31,24 @@ def _genome_has_object_caches(genome) -> bool:
     return raw.get("_db") is not None
 
 
+_OPEN_TEMP_GENOMES: list = []
+
+
+def register_temp_genome(genome):
+    """Track a temporary test pyensembl.Genome so its SQLite handle closes before GC."""
+    _OPEN_TEMP_GENOMES.append(genome)
+    return genome
+
+
+def _close_registered_temp_genomes() -> None:
+    while _OPEN_TEMP_GENOMES:
+        genome = _OPEN_TEMP_GENOMES.pop()
+        db = getattr(genome, "__dict__", {}).get("_db")
+        close = getattr(db, "close", None)
+        if callable(close):
+            close()
+
+
 def _release_loaded_pyensembl_caches() -> None:
     """Evict heavy PyEnsembl in-memory caches between test modules (#939).
 
@@ -40,6 +58,7 @@ def _release_loaded_pyensembl_caches() -> None:
     transcript FASTA dict (or all sequence caches when multiple releases are
     resident simultaneously) and trims glibc arenas on Linux.
     """
+    _close_registered_temp_genomes()
     pyensembl = sys.modules.get("pyensembl")
     if pyensembl is None:
         return
