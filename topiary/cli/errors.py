@@ -15,8 +15,8 @@ Commandline arguments related to error handling
 """
 
 
-def add_error_args(arg_parser):
-    error_group = arg_parser.add_argument_group(
+def add_error_args(arg_parser, *, group=None):
+    error_group = group or arg_parser.add_argument_group(
         title="Errors", description="Options for error handling"
     )
 
@@ -34,8 +34,7 @@ def add_error_args(arg_parser):
         "--skip-variant-errors",
         default=False,
         action="store_true",
-        help="Skip variants which cause runtime errors of any kind "
-             "(canonical Topiary flag; varcode's --skip-errors has the same effect)",
+        help="Skip variants which cause runtime errors of any kind.",
     )
 
     return error_group

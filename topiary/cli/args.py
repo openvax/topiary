@@ -14,12 +14,15 @@
 Common commandline arguments used by scripts
 """
 
+import argparse
 from importlib import import_module
 import logging
+import math
 from pathlib import Path
 import re
 from typing import Any
 
+from isovar.cli import add_nc_orf_catalog_arg
 from mhctools.cli import add_mhc_args, mhc_alleles_from_args, predictors_from_args as mhctools_predictors_from_args
 from varcode import DEFAULT_GERMLINE_OVERLAP
 from varcode.cli import add_variant_args, collection_raise_on_error_from_args, variant_collection_from_args
@@ -42,7 +45,8 @@ from .sequence import add_sequence_args
 from .errors import add_error_args
 from .outputs import add_output_args, validate_output_column_args
 from .targets import (
-    add_target_space_args,
+    add_rna_and_external_args,
+    add_variant_audit_args,
     has_target_space_input,
     mhc_source_optional,
     run_unified_target_pipeline,
@@ -127,10 +131,10 @@ def __dir__():
     return sorted(set(globals()) | set(LAZY_RUNTIME_IMPORTS))
 
 
-def _add_input_args(arg_parser):
+def _add_direct_input_args(arg_parser):
     input_group = arg_parser.add_argument_group(
         title="Direct Inputs",
-        description="Peptide/sequence inputs (bypass variant pipeline)",
+        description="Direct peptide, protein, gene, and CTA sequence inputs (bypass variant pipeline)",
     )
     input_group.add_argument(
         "--peptide-csv",
@@ -170,66 +174,9 @@ def _add_input_args(arg_parser):
              "included, END is excluded). "
              "E.g. --regions spike:319-541 nucleocapsid:0-50",
     )
-    input_group.add_argument(
-        "--exclude-fasta",
-        default=None,
-        nargs="*",
-        help="FASTA file(s) of reference sequences to exclude against. "
-             "Predicted peptides matching the reference are removed.",
-    )
-    input_group.add_argument(
-        "--exclude-mode",
-        choices=["substring", "exact"],
-        default="substring",
-        help="How to match against the exclusion set. "
-             "'substring' (default): exclude if any reference k-mer "
-             "appears inside the predicted peptide (e.g. an 8-mer from "
-             "heart tissue inside a 9-mer CTA peptide → excluded). "
-             "'exact': exclude only if the entire predicted peptide "
-             "matches a reference k-mer at the same length.",
-    )
-    input_group.add_argument(
-        "--exclude-ensembl",
-        default=False,
-        action="store_true",
-        help="Exclude peptides found in the Ensembl proteome "
-             "(default: the source species/release; human GRCh38 for unannotated inputs).",
-    )
-    input_group.add_argument(
-        "--exclude-non-cta",
-        default=False,
-        action="store_true",
-        help="Exclude peptides from non-CTA (cancer-testis antigen) proteins. "
-             "Requires oncoref.",
-    )
-    input_group.add_argument(
-        "--exclude-tissues",
-        default=None,
-        nargs="*",
-        help="Exclude peptides from genes expressed in these tissues "
-             "(e.g. heart_muscle lung brain). Human only. Requires pirlygenes.",
-    )
-    input_group.add_argument(
-        "--exclude-species",
-        help="Species for built-in exclusions, independent of antigen origin and MHC. "
-             "Explicitly selecting it starts a separate reference context; pair it "
-             "with --exclude-ensembl-release (required for non-human species).",
-    )
-    input_group.add_argument(
-        "--exclude-ensembl-release", type=int,
-        help="Ensembl release for built-in exclusions. Defaults to the source release "
-             "unless --exclude-species selects an independent reference context.",
-    )
 
-    # -- built-in sequence sources --
     gene_selection_help = (
         "Prefers complete protein-coding translations, then standard amino acids, then length."
-    )
-    input_group.add_argument(
-        "--ensembl-proteome",
-        default=False,
-        action="store_true",
-        help="Predict across all Ensembl protein sequences.",
     )
     input_group.add_argument(
         "--gene-names",
@@ -248,6 +195,13 @@ def _add_input_args(arg_parser):
         default=None,
         nargs="*",
         help="Ensembl transcript IDs to predict.",
+    )
+    input_group.add_argument(
+        "--ensembl-proteome",
+        default=False,
+        action="store_true",
+        help="Predict across Ensembl protein sequences in-process "
+             "(for large multi-model / multi-allele sweeps, use 'topiary predict-proteome').",
     )
     input_group.add_argument(
         "--cta",
@@ -305,73 +259,63 @@ def _add_input_args(arg_parser):
         default=None,
         help="OncoRef target-filter stringency preset (default: all).",
     )
-    input_group.add_argument(
-        "--species",
-        help="Species of the antigen sequence source, independent of MHC alleles "
-             "(default: human for direct inputs, actual annotation for variants). "
-             "Non-human built-in sources require --ensembl-release. For variants, "
-             "an explicit value must match their annotations.",
-    )
-    input_group.add_argument(
-        "--ensembl-release",
-        default=None,
-        type=int,
-        help=(
-            "Source Ensembl release number. For variant inputs, an explicit value "
-            "must match their annotations. Without it, direct human inputs use the release the "
-            "installed pyensembl exposes as ensembl_grch38, whose data must "
-            "already be installed; pass one to pin an analysis."
-        ),
-    )
-
     return input_group
 
 
-def _add_variant_context_args(arg_parser):
+def _add_self_proteome_args(arg_parser):
     group = arg_parser.add_argument_group(
-        title="Variant Context",
-        description="Cis phasing and varcode 14.7+ annotator options",
+        title="Self-Proteome Exclusion & Nearest-Self",
+        description="Hard reference-proteome peptide exclusion and non-destructive nearest-self annotation (self_nearest_* columns)",
     )
     group.add_argument(
-        "--phase-sample",
+        "--exclude-fasta",
         default=None,
-        help="Sample name in the input --vcf (or --phase-vcf) used to build "
-             "varcode.VCFPhaseResolver for cis-haplotype phasing.",
+        nargs="*",
+        help="FASTA file(s) of reference sequences to exclude against. "
+             "Predicted peptides matching the reference are removed.",
     )
     group.add_argument(
-        "--phase-vcf",
-        default=None,
-        help="Optional separate phased VCF file for varcode.VCFPhaseResolver "
-             "(defaults to the somatic --vcf; requires --phase-sample).",
+        "--exclude-mode",
+        choices=["substring", "exact"],
+        default="substring",
+        help="How to match against the exclusion set. "
+             "'substring' (default): exclude if any reference k-mer "
+             "appears inside the predicted peptide (e.g. an 8-mer from "
+             "heart tissue inside a 9-mer CTA peptide → excluded). "
+             "'exact': exclude only if the entire predicted peptide "
+             "matches a reference k-mer at the same length.",
     )
     group.add_argument(
-        "--annotate-noncanonical-coding",
+        "--exclude-ensembl",
         default=False,
         action="store_true",
-        help="Enable complete-CDS coding consequence annotation for noncanonical "
-             "biotypes (e.g. NMD, IG/TR, polymorphic pseudogene) via varcode.",
+        help="Exclude peptides found in the Ensembl proteome "
+             "(default: the source species/release; human GRCh38 for unannotated inputs).",
     )
     group.add_argument(
-        "--cryptic-splice",
+        "--exclude-non-cta",
         default=False,
         action="store_true",
-        help="Enable cryptic splice-site prediction (including VCF INFO/SpliceAI "
-             "annotations composed with cis phasing) via varcode.CrypticSplicePolicy.",
+        help="Exclude peptides from non-CTA (cancer-testis antigen) proteins. "
+             "Requires oncoref.",
     )
     group.add_argument(
-        "--cryptic-splice-min-delta",
-        type=float,
+        "--exclude-tissues",
         default=None,
-        help="Minimum SpliceAI delta score for --cryptic-splice (0..1, default "
-             "0.2 when --cryptic-splice is set; implies --cryptic-splice).",
+        nargs="*",
+        help="Exclude peptides from genes expressed in these tissues "
+             "(e.g. heart_muscle lung brain). Human only. Requires pirlygenes.",
     )
-    return group
-
-
-def _add_nearest_self_args(arg_parser):
-    group = arg_parser.add_argument_group(
-        title="Nearest-Self Annotation",
-        description="Non-destructive nearest-self proteome annotation (self_nearest_* columns)",
+    group.add_argument(
+        "--exclude-species",
+        help="Species for built-in exclusions, independent of antigen origin and MHC. "
+             "Explicitly selecting it starts a separate reference context; pair it "
+             "with --exclude-ensembl-release (required for non-human species).",
+    )
+    group.add_argument(
+        "--exclude-ensembl-release", type=int,
+        help="Ensembl release for built-in exclusions. Defaults to the source release "
+             "unless --exclude-species selects an independent reference context.",
     )
     group.add_argument(
         "--nearest-self-oncoref",
@@ -407,6 +351,95 @@ def _add_nearest_self_args(arg_parser):
     return group
 
 
+def _add_reference_and_translation_args(
+    arg_parser,
+    *,
+    include_species: bool = True,
+    include_variant_context: bool = True,
+    include_protein_changes: bool = True,
+    include_sequence_options: bool = True,
+    include_target_translation: bool = True,
+):
+    group = arg_parser.add_argument_group(
+        title="Reference, Phasing & Variant Translation",
+        description="Species/release pinning, cis phasing, ncORF/splice/isoform translation, and mutation padding",
+    )
+    if include_species:
+        group.add_argument(
+            "--species",
+            help="Species of the antigen sequence source, independent of MHC alleles "
+                 "(default: human for direct inputs, actual annotation for variants). "
+                 "Non-human built-in sources require --ensembl-release. For variants, "
+                 "an explicit value must match their annotations.",
+        )
+        group.add_argument(
+            "--ensembl-release",
+            default=None,
+            type=int,
+            help=(
+                "Source Ensembl release number. For variant inputs, an explicit value "
+                "must match their annotations. Without it, direct human inputs use the release the "
+                "installed pyensembl exposes as ensembl_grch38, whose data must "
+                "already be installed; pass one to pin an analysis."
+            ),
+        )
+    if include_protein_changes:
+        add_protein_change_args(arg_parser, group=group)
+    if include_variant_context:
+        group.add_argument(
+            "--phase-sample",
+            default=None,
+            help="Sample name in the input --vcf (or --phase-vcf) used to build "
+                 "varcode.VCFPhaseResolver for cis-haplotype phasing.",
+        )
+        group.add_argument(
+            "--phase-vcf",
+            default=None,
+            help="Optional separate phased VCF file for varcode.VCFPhaseResolver "
+                 "(defaults to the somatic --vcf; requires --phase-sample).",
+        )
+        group.add_argument(
+            "--annotate-noncanonical-coding",
+            default=False,
+            action="store_true",
+            help="Enable complete-CDS coding consequence annotation for noncanonical "
+                 "biotypes (e.g. NMD, IG/TR, polymorphic pseudogene) via varcode.",
+        )
+        group.add_argument(
+            "--cryptic-splice",
+            default=False,
+            action="store_true",
+            help="Enable cryptic splice-site prediction (including VCF INFO/SpliceAI "
+                 "annotations composed with cis phasing) via varcode.CrypticSplicePolicy.",
+        )
+        group.add_argument(
+            "--cryptic-splice-min-delta",
+            type=float,
+            default=None,
+            help="Minimum SpliceAI delta score for --cryptic-splice (0..1, default "
+                 "0.2 when --cryptic-splice is set; implies --cryptic-splice).",
+        )
+    if include_target_translation:
+        add_nc_orf_catalog_arg(
+            group, default=None,
+            help_text="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
+                      "Isovar annotation, pass bundled to emit candidates or none to disable.",
+        )
+        group.add_argument(
+            "--all-isoforms",
+            action="store_true",
+            default=False,
+            help=(
+                "Emit one fragment per distinct coding isoform protein window "
+                "(deduplicated by mutant sequence/window) in DNA-only or "
+                "--reference-fallback mode instead of selecting a single top transcript per variant."
+            ),
+        )
+    if include_sequence_options:
+        add_sequence_args(arg_parser, group=group)
+    return group
+
+
 class CommandLineError(ValueError):
     """The command line itself is malformed: flags missing or in conflict.
 
@@ -438,10 +471,13 @@ _TOPIARY_EXTRA_CLI_PREDICTORS = frozenset({"mouse-class1-processing"})
 
 
 def _extend_topiary_predictor_action(arg_parser):
-    """Register Topiary-specific composite predictor names on ``--predictor``."""
+    """Register Topiary composite predictors, condense the --predictor help wall, and hide deprecated upstream shims (#973)."""
     from argparse import ArgumentTypeError
 
     for action in arg_parser._actions:
+        if any(opt in action.option_strings for opt in ("--mhc-epitope-lengths", "--mixmhcpred-python")):
+            action.help = argparse.SUPPRESS
+            continue
         if action.dest != "mhc_predictor":
             continue
         base_type = action.type
@@ -467,12 +503,24 @@ def _extend_topiary_predictor_action(arg_parser):
             return out
 
         action.type = _parse_with_topiary_predictors
+        all_names: list[str] = []
         if isinstance(action.help, str) and "Available:" in action.help:
             prefix, avail = action.help.rsplit("Available:", 1)
-            names = sorted(
+            all_names = sorted(
                 {s.strip() for s in avail.split(",") if s.strip()} | set(_TOPIARY_EXTRA_CLI_PREDICTORS)
             )
-            action.help = f"{prefix}Available: {', '.join(names)}"
+            common_candidates = (
+                "mhcflurry", "mhcprime", "netmhcpan42", "bigmhc", "caphla",
+                "hlapollo", "mixmhcpred", "netmhciipan43", "hlaiipred",
+                "class1-presentation", "class1-processing", "pepsickle",
+                "deeptap", "eramer", "weirdo", "random",
+            )
+            common_names = [name for name in common_candidates if name in all_names]
+            action.help = (
+                f"{prefix.strip()} Common: {', '.join(common_names)}. "
+                f"Run 'topiary list-predictors' for all {len(all_names)} predictors."
+            )
+        setattr(action, "_all_predictors", tuple(all_names))
         if callable(base_completer):
             def _complete_with_topiary_predictors(prefix="", _base_c=base_completer, **kwargs):
                 base_hits = list(_base_c(prefix=prefix, **kwargs))
@@ -483,13 +531,98 @@ def _extend_topiary_predictor_action(arg_parser):
                 return sorted(set(base_hits) | set(extra_hits))
 
             setattr(action, "completer", _complete_with_topiary_predictors)
-        break
+
+
+def _suppress_duplicate_varcode_flags(arg_parser):
+    """Hide varcode's --skip-errors in --help since Topiary exposes --skip-variant-errors (still accepted if passed)."""
+    for action in arg_parser._actions:
+        if "--skip-errors" in action.option_strings:
+            action.help = argparse.SUPPRESS
+
+
+def available_cli_predictors(parser=None) -> tuple[str, ...]:
+    """Return every predictor name accepted by ``--predictor`` without importing heavy ML libraries."""
+    p = parser if parser is not None else arg_parser
+    for action in p._actions:
+        if action.dest == "mhc_predictor":
+            cached = getattr(action, "_all_predictors", None)
+            if cached:
+                return tuple(cached)
+    return ()
+
+
+def format_predictor_catalog(names: tuple[str, ...] | list[str]) -> str:
+    """Format available predictors into biologist-readable categories for ``topiary list-predictors``."""
+    groups: dict[str, list[str]] = {
+        "MHC Class I": [],
+        "MHC Class II": [],
+        "Antigen Processing & Composites": [],
+        "Immunogenicity, Foreignness & PK": [],
+        "Legacy & Version Aliases": [],
+    }
+    processing_set = {
+        "class1-processing", "mouse-class1-processing", "mhcflurry-processing",
+        "pepsickle", "deeptap", "eramer", "tap-smm", "tap-smm-human", "tap-smm-mouse",
+        "netcleave", "netcleave-i", "netcleave-ii", "netchop",
+    }
+    immuno_pk_set = {
+        "bigmhc-im", "calis", "cavaco", "deepimmuno", "prime", "tlimmuno2",
+        "weirdo", "peptiverse", "peptiverse-cpp", "plifepred2", "random",
+    }
+    class2_active = {
+        "netmhciipan43", "netmhciipan43-ba", "netmhciipan43-el",
+        "hlaiipred", "mixmhc2pred", "prepibind", "prepibind-ms",
+        "prepibind-ic50-500", "prepibind-ic50-1000",
+    }
+    class1_active = {
+        "mhcflurry", "mhcflurry-affinity", "mhcprime", "class1-presentation",
+        "netmhcpan42", "netmhcpan42-ba", "netmhcpan42-el", "netmhcstabpan",
+        "bigmhc", "bigmhc-el", "caphla", "caphla-ba", "caphla-el",
+        "hlapollo", "mixmhcpred",
+    }
+    for name in sorted(set(names)):
+        if name in processing_set:
+            groups["Antigen Processing & Composites"].append(name)
+        elif name in immuno_pk_set:
+            groups["Immunogenicity, Foreignness & PK"].append(name)
+        elif name in class2_active:
+            groups["MHC Class II"].append(name)
+        elif name in class1_active:
+            groups["MHC Class I"].append(name)
+        else:
+            groups["Legacy & Version Aliases"].append(name)
+
+    lines = [f"Available Topiary predictors ({len(set(names))} total):"]
+    for heading, items in groups.items():
+        if items:
+            lines.append(f"\n{heading} ({len(items)}):")
+            lines.append("  " + ", ".join(items))
+    return "\n".join(lines)
+
+
+def _parse_proteasome_regime_or_weight(raw: str) -> tuple[str | None, float | None]:
+    """Parse ``--proteasome-regime`` accepting a regime name or float weight in [0, 1]."""
+    cleaned = str(raw).strip().lower()
+    if cleaned in ("constitutive", "mixed", "immunoproteasome"):
+        return cleaned, None
+    try:
+        val = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --proteasome-regime {raw!r}; expected 'constitutive', 'mixed', "
+            "'immunoproteasome', or a numeric weight in [0, 1]."
+        ) from exc
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise ValueError(
+            f"--proteasome-regime numeric weight must be finite and in [0, 1], got {raw!r}."
+        )
+    return None, val
 
 
 def _add_class1_processing_args(arg_parser):
     group = arg_parser.add_argument_group(
-        title="Class I Processing Options",
-        description="Configure class1-processing (human) or mouse-class1-processing (murine) composites",
+        title="Class I Processing Composite",
+        description="Configure --predictor class1-processing (human) or mouse-class1-processing (murine)",
     )
     group.add_argument(
         "--class1-processing-mode",
@@ -523,23 +656,12 @@ def _add_class1_processing_args(arg_parser):
     )
     group.add_argument(
         "--proteasome-regime",
-        choices=["constitutive", "mixed", "immunoproteasome"],
         default=None,
+        metavar="{constitutive,mixed,immunoproteasome,0..1}",
         help=(
-            "Named constitutive vs. immunoproteasome cleavage blend regime for "
-            "--predictor class1-processing with Pepsickle active (constitutive=0.0, "
-            "mixed=0.5, immunoproteasome=1.0)."
-        ),
-    )
-    group.add_argument(
-        "--immunoproteasome-weight",
-        type=float,
-        default=None,
-        metavar="LAMBDA",
-        help=(
-            "Explicit immunoproteasome blend weight lambda in [0, 1] for "
-            "--predictor class1-processing with Pepsickle active (0=constitutive, "
-            "1=immunoproteasome)."
+            "Constitutive vs. immunoproteasome cleavage blend for --predictor class1-processing "
+            "with Pepsickle active: pass a named regime ('constitutive'=0.0, 'mixed'=0.5, "
+            "'immunoproteasome'=1.0) or an explicit numeric weight in [0, 1]."
         ),
     )
     group.add_argument(
@@ -578,19 +700,24 @@ def create_arg_parser(
 ):
     arg_parser = HelpArgumentParser(
         prog="topiary",
+        usage=(
+            "%(prog)s [OPTIONS]\n"
+            "       %(prog)s {predict-proteome,list-predictors,list-columns} [OPTIONS]"
+        ),
         description=(
-            "Predict, filter, and rank MHC-presented peptides from "
-            "sequence or variant inputs."
+            "Predict, filter, and rank MHC-presented peptides from variants, RNA, fusions, or sequences.\n\n"
+            "Subcommands:\n"
+            "  topiary predict-proteome ...  Whole-proteome / cell-line / multi-species scans (Parquet + runplz cloud DAG)\n"
+            "  topiary list-predictors       List all available MHC and antigen-processing predictors\n"
+            "  topiary list-columns          List available output columns"
         ),
         epilog=(
             "Examples:\n"
-            "  topiary --mhc-predictor random --mhc-alleles A0201 "
-            "--peptide-csv peptides.csv --output-csv predictions.csv\n"
-            "  topiary --mhc-cache-file predictions.tsv "
-            "--mhc-cache-format topiary_output --peptide-csv peptides.csv\n"
-            "  topiary predict-proteome --species human --ensembl-release 115 "
-            "--alleles HLA-A*02:01 --model-preset class1-core --output-dir ./archive\n\n"
-            "Run 'topiary --help' or 'topiary predict-proteome --help' to see all options."
+            "  topiary --predictor random --mhc-alleles HLA-A*02:01 --peptide-csv peptides.csv --output predictions.tsv\n"
+            "  topiary --vcf tumor.vcf --bam tumor.bam --predictor mhcflurry --mhc-alleles HLA-A*02:01 --output neoantigens.tsv\n"
+            "  topiary --mhc-cache-file predictions.tsv --peptide-csv peptides.csv\n"
+            "  topiary predict-proteome --species human --ensembl-release 115 --allele-panels broad-human --output-dir ./archive\n\n"
+            "Run 'topiary predict-proteome --help', 'topiary list-predictors', or 'topiary list-columns' for subcommand details."
         ),
     )
     arg_parser.add_argument(
@@ -599,33 +726,45 @@ def create_arg_parser(
         version=f"topiary {__version__}",
         help="Print the installed Topiary version and exit",
     )
-    if expression:
-        add_expression_args(arg_parser)
+    # 1. Genomic variants, germline, reference & translation options
+    if variants:
+        add_variant_args(arg_parser, include_germline=True)
+        _suppress_duplicate_varcode_flags(arg_parser)
+    if any((direct_inputs, variants, protein_changes, sequence_options)):
+        _add_reference_and_translation_args(
+            arg_parser,
+            include_species=bool(direct_inputs),
+            include_variant_context=bool(variants),
+            include_protein_changes=bool(protein_changes),
+            include_sequence_options=bool(sequence_options),
+            include_target_translation=bool(direct_inputs),
+        )
+    # 2. RNA, fusions, external reports & direct sequence/CTA inputs
+    if direct_inputs:
+        add_rna_and_external_args(arg_parser)
+        _add_direct_input_args(arg_parser)
+    # 3. MHC predictors, Class I processing composite & cached predictions
     if mhc:
-        # --mhc-predictor is optional so a run can be answered entirely from
-        # --mhc-cache-file / --mhc-cache-directory; predict_epitopes_from_args
-        # checks that at least one MHC source was given.
         add_mhc_args(arg_parser, predictor_required=False)
         _extend_topiary_predictor_action(arg_parser)
         _add_class1_processing_args(arg_parser)
         add_cached_predictor_args(arg_parser)
-    if variants:
-        add_variant_args(arg_parser, include_germline=True)
-        _add_variant_context_args(arg_parser)
-    if protein_changes:
-        add_protein_change_args(arg_parser)
+    # 4. Expression, self-proteome exclusion/nearest-self, filtering & ranking
+    if expression:
+        add_expression_args(arg_parser)
+    if direct_inputs:
+        _add_self_proteome_args(arg_parser)
     if filters:
         add_filter_args(arg_parser)
-    if sequence_options:
-        add_sequence_args(arg_parser)
-    if error_options:
-        add_error_args(arg_parser)
-    if output:
-        add_output_args(arg_parser)
+    # 5. Variant audit, translation initiation, output & error handling
     if direct_inputs:
-        _add_input_args(arg_parser)
-        _add_nearest_self_args(arg_parser)
-        add_target_space_args(arg_parser)
+        add_variant_audit_args(arg_parser)
+    if output:
+        out_group = add_output_args(arg_parser)
+        if error_options:
+            add_error_args(arg_parser, group=out_group)
+    elif error_options:
+        add_error_args(arg_parser)
     return arg_parser
 
 
@@ -1271,8 +1410,7 @@ def _class1_processing_kwargs_from_args(args, names):
     weights_spec = getattr(args, "class1_processing_weights", None)
     include_eramer = bool(getattr(args, "class1_include_eramer", False))
     include_pepsickle = bool(getattr(args, "class1_include_pepsickle", False))
-    proteasome_regime = getattr(args, "proteasome_regime", None)
-    immuno_weight = getattr(args, "immunoproteasome_weight", None)
+    raw_proteasome_regime = getattr(args, "proteasome_regime", None)
     apm_expression = getattr(args, "apm_expression", None)
     apm_source = getattr(args, "apm_expression_source", None)
 
@@ -1282,8 +1420,7 @@ def _class1_processing_kwargs_from_args(args, names):
     proteasome_flags = [
         flag
         for flag, present in (
-            ("--proteasome-regime", proteasome_regime is not None),
-            ("--immunoproteasome-weight", immuno_weight is not None),
+            ("--proteasome-regime", raw_proteasome_regime is not None),
             ("--apm-expression", apm_expression is not None),
         )
         if present
@@ -1306,8 +1443,7 @@ def _class1_processing_kwargs_from_args(args, names):
         flag
         for flag, present in (
             ("--class1-processing-weights", weights_spec is not None),
-            ("--proteasome-regime", proteasome_regime is not None),
-            ("--immunoproteasome-weight", immuno_weight is not None),
+            ("--proteasome-regime", raw_proteasome_regime is not None),
             ("--apm-expression", apm_expression is not None),
         )
         if present
@@ -1329,6 +1465,11 @@ def _class1_processing_kwargs_from_args(args, names):
             f"{', '.join(shared_used)} cannot be shared when both class1-processing and "
             "mouse-class1-processing are selected."
         )
+
+    proteasome_regime = None
+    immuno_weight = None
+    if raw_proteasome_regime is not None:
+        proteasome_regime, immuno_weight = _parse_proteasome_regime_or_weight(raw_proteasome_regime)
 
     from ..apm_conditioning import infer_proteasome_state
 
@@ -1534,12 +1675,12 @@ def predict_epitopes_from_args(args):
     ):
         unified_mode = True
     scorers = ()
-    weights_dir = getattr(args, "titer_weights_dir", None)
-    if getattr(args, "titer", False) or weights_dir is not None:
+    init_mode = getattr(args, "translation_initiation", None)
+    if init_mode == "titer":
         from orfdata.models import titer_site_scorer
 
-        scorers = (titer_site_scorer(weights_dir=weights_dir),)
-    assess_initiation = getattr(args, "assess_initiation", False)
+        scorers = (titer_site_scorer(),)
+    assess_initiation = init_mode is not None
     if getattr(args, "output_variants", None) or assess_initiation or scorers:
         from ..variant_report import VariantReport
 
@@ -1733,9 +1874,15 @@ def predict_epitopes_from_args(args):
                 only_passing=not args.include_filtered, parse_structural_variants=True,
                 distinct=False, metadata=baseline.metadata,
             )
-        if getattr(args, "compare_normal_dna", False) and variants is not None:
+        if (
+            getattr(args, "output_variants", None)
+            and getattr(args, "germline_vcf", None)
+            and variants is not None
+        ):
             from ..normal_dna import DEFAULT_COMPARISON_FLANK, DEFAULT_MAX_BASES, load_normal_dna_calls
 
+            # Automatically compare calls against matched-normal DNA whenever
+            # --germline-vcf and --output-variants are both supplied (#973).
             # Neither the annotation baseline nor the patient transcript
             # comparison retains reference calls and uncalled alleles.
             scope = getattr(args, "germline_window_bp", None)

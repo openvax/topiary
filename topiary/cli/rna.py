@@ -59,6 +59,14 @@ def add_expression_args(arg_parser):
             "Loads all numeric columns by default."
         ),
     )
+    expr_group.add_argument(
+        "--cancer-type",
+        default=None,
+        help=(
+            "Human OncoRef cancer code or alias (e.g. SKCM, melanoma, SARC_OS) "
+            "for cohort surrogate expression (approximated)."
+        ),
+    )
     return expr_group
 
 

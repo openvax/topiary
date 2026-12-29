@@ -434,7 +434,7 @@ def test_cli_repeatable_isovar_fusions_and_external_inputs(tmp_path):
         (["--isovar-kinds", "variant", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--isovar-kinds requires --input-isovar"),
         (["--external-policy", "rescore", "--fasta", "x.fa", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--external-policy requires --external-input"),
         (["--input-isovar", "a.json", "--external-input", "b.tsv"], "not both"),
-        (["--external-input", str(LENS_SAMPLE), "--external-policy", "rescore"], "MHC"),
+        (["--external-input", str(LENS_SAMPLE), "--external-policy", "rescore"], "--mhc-predictor"),
         (["--fasta", "x.fa", "--input-isovar", "a.json", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--input-isovar"),
         (["--input-isovar", "a.json", "--vcf", "somatic.vcf", "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01"], "--vcf"),
         (["--external-format", "lens", "--external-input", str(LENS_SAMPLE)], "unrecognized arguments"),
