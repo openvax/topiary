@@ -21,6 +21,10 @@ import pandas as pd
 from pyensembl import normalize_species_name
 
 from ..alleles import canonical_allele_name
+from .alleles import AlleleClassification, classify_alleles_for_planning
+
+DEFAULT_CLASS1_LENGTHS: tuple[int, ...] = (8, 9, 10, 11, 12)
+DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
 
 VALID_BACKENDS: tuple[str, ...] = (
     "auto",
@@ -72,12 +76,67 @@ MODEL_PRESETS: dict[str, tuple[str, ...]] = {
         "merops",
     ),
     "class2-core": ("netmhciipan43-el", "netmhciipan43-ba"),
+    "class2-open": (
+        "deepmhciipro-el",
+        "deepmhciipro-ba",
+        "caphla-el",
+        "aegis",
+        "hlaiipred",
+        "merops",
+    ),
     "class2-full": (
         "netmhciipan43-el",
         "netmhciipan43-ba",
         "deepmhciipro-el",
         "deepmhciipro-ba",
         "caphla-el",
+        "aegis",
+        "hlaiipred",
+        "mixmhc2pred",
+        "graph-pmhc",
+        "merops",
+    ),
+    "proteome-open": (
+        "mhcflurry",
+        "mhcflurry-no-flank",
+        "mhcprime",
+        "spearmint",
+        "caphla-el",
+        "caphla-ba",
+        "deepmhciipro-el",
+        "deepmhciipro-ba",
+        "aegis",
+        "pepsickle",
+        "deeptap",
+        "eramer",
+        "human-tapsmm",
+        "merops",
+    ),
+    "proteome-full": (
+        "mhcflurry",
+        "mhcflurry-no-flank",
+        "mhcprime",
+        "spearmint",
+        "netmhcpan42-el",
+        "netmhcpan42-ba",
+        "netmhcstabpan",
+        "bigmhc-el",
+        "bigmhc-im",
+        "caphla-el",
+        "caphla-ba",
+        "hlapollo",
+        "netmhciipan43-el",
+        "netmhciipan43-ba",
+        "deepmhciipro-el",
+        "deepmhciipro-ba",
+        "aegis",
+        "mixmhc2pred",
+        "pepsickle",
+        "netcleave-i",
+        "deeptap",
+        "eramer",
+        "human-tapsmm",
+        "merops",
     ),
     "processing-full": (
         "pepsickle",
@@ -187,6 +246,82 @@ CANONICAL_PREDICTOR_COLUMNS: dict[str, tuple[str, ...]] = {
     "netmhciipan43-ba": ("netmhciipan_ba", "netmhciipan_ba_pr"),
     "deepmhciipro-el": ("deepmhciipro_el", "deepmhciipro_el_pr"),
     "deepmhciipro-ba": ("deepmhciipro_ba",),
+    "spearmint": ("spearmint_score", "spearmint_pr"),
+    "netmhcstabpan": ("netmhcstabpan_score", "netmhcstabpan_pr"),
+    "mixmhcpred": ("mixmhcpred_score", "mixmhcpred_pr"),
+    "mhcflurry-processing": ("mhcflurry_proc",),
+    "netcleave-ii": ("netcleave_ii",),
+    "aegis": ("aegis_score", "aegis_pr"),
+    "hlaiipred": ("hlaiipred_score", "hlaiipred_pr"),
+    "mixmhc2pred": ("mixmhc2pred_score", "mixmhc2pred_pr"),
+    "prepibind-ms": ("prepibind_ms_score",),
+    "graph-pmhc": ("graph_pmhc_score", "graph_pmhc_pr"),
+}
+
+#: Human-readable biological role labels shown in plans, CLI tables, and dashboards.
+_BIOLOGICAL_ROLES: dict[str, str] = {
+    "mhcflurry": "MHC-I presentation + affinity + processing (15-aa flanks)",
+    "mhcflurry-no-flank": "MHC-I presentation + affinity (flank-blind)",
+    "mhcflurry-affinity": "MHC-I binding affinity (flank-blind)",
+    "mhcflurry-processing": "Antigen processing (15-aa flanks)",
+    "mhcprime": "MHC-I presentation (conformer)",
+    "bigmhc-el": "MHC-I eluted ligand presentation",
+    "bigmhc-im": "MHC-I immunogenicity",
+    "caphla-el": "MHC-I & II eluted ligand presentation",
+    "caphla-ba": "MHC-I & II binding affinity",
+    "hlapollo": "MHC-I presentation (10-aa flanks)",
+    "mixmhcpred": "MHC-I presentation",
+    "spearmint": "MHC-I complex stability",
+    "netmhcpan": "MHC-I presentation & binding affinity",
+    "netmhcpan42-el": "MHC-I eluted ligand presentation",
+    "netmhcpan42-ba": "MHC-I binding affinity",
+    "netmhcpan41-el": "MHC-I eluted ligand presentation",
+    "netmhcpan41-ba": "MHC-I binding affinity",
+    "netmhcstabpan": "MHC-I complex stability",
+    "netmhciipan": "MHC-II presentation & binding affinity",
+    "netmhciipan43-el": "MHC-II eluted ligand presentation",
+    "netmhciipan43-ba": "MHC-II binding affinity",
+    "deepmhciipro-el": "MHC-II eluted ligand presentation (3-aa flanks)",
+    "deepmhciipro-ba": "MHC-II binding affinity (3-aa flanks)",
+    "aegis": "MHC-II eluted ligand presentation",
+    "hlaiipred": "MHC-II presentation",
+    "mixmhc2pred": "MHC-II presentation (3-aa flanks)",
+    "prepibind-ms": "MHC-II presentation (15-mer)",
+    "graph-pmhc": "MHC-II presentation (5-aa flanks)",
+    "pepsickle": "Proteasome cleavage (4 modes, 8-aa flanks)",
+    "netcleave-i": "Proteasome C-terminal cleavage (3-aa C-flank)",
+    "netcleave-ii": "Endolysosomal cleavage (3-aa C-flank)",
+    "deeptap": "TAP transport (precursors <= 17 aa)",
+    "eramer": "ERAP1 N-terminal trimming (precursors <= 16 aa)",
+    "human-tapsmm": "TAP transport matrix (human, precursors <= 16 aa)",
+    "mouse-tapsmm": "TAP transport matrix (mouse, precursors <= 16 aa)",
+    "merops": "Cathepsin L endolysosomal cleavage (4-aa flanks)",
+    "random": "Synthetic test predictor",
+}
+
+#: Species scope per predictor ("human" = human HLA alleles only; "all" = multi-species).
+_SUPPORTED_SPECIES: dict[str, str] = {
+    "mhcprime": "human",
+    "bigmhc-el": "human",
+    "bigmhc-im": "human",
+    "hlapollo": "human",
+    "mixmhcpred": "human",
+    "spearmint": "human",
+    "aegis": "human",
+    "hlaiipred": "human",
+    "mixmhc2pred": "human",
+    "prepibind-ms": "human",
+    "graph-pmhc": "human",
+}
+
+_WARNS_ON_HLA_C: frozenset[str] = frozenset({"netmhcstabpan"})
+
+#: Predictors that support joint sample allele-set (haplotype) presentation scoring
+#: in addition to independent per-allele scoring, mapped to max alleles per genotype.
+_HAPLOTYPE_MAX_ALLELES: dict[str, int] = {
+    "mhcflurry": 6,
+    "mhcflurry-no-flank": 6,
+    "class1-presentation": 6,
 }
 
 
@@ -208,6 +343,11 @@ class PredictorCapability:
     wave_profile: str = "proc_cpu"
     requires_calibration: bool = False
     use_flanks: bool = True
+    biological_role: str = ""
+    supported_species: str = "all"
+    warns_on_hla_c: bool = False
+    supports_haplotype_mode: bool = False
+    max_haplotype_alleles: int | None = None
 
     @property
     def uses_flanking_sequences(self) -> bool:
@@ -467,6 +607,99 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         license_tier="open",
         wave_profile="torch_pmhc_gpu",
     ),
+    "spearmint": PredictorCapability(
+        name="spearmint",
+        mhctools_name="spearmint",
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="I",
+        license_tier="open",
+        wave_profile="torch_pmhc_gpu",
+        use_flanks=False,
+    ),
+    "aegis": PredictorCapability(
+        name="aegis",
+        mhctools_name="aegis",
+        min_peptide_length=9,
+        max_peptide_length=33,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="open",
+        wave_profile="torch_pmhc_gpu",
+        use_flanks=False,
+    ),
+    "hlaiipred": PredictorCapability(
+        name="hlaiipred",
+        mhctools_name="hlaiipred",
+        min_peptide_length=8,
+        max_peptide_length=30,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="open",
+        wave_profile="torch_pmhc_gpu",
+        use_flanks=False,
+    ),
+    "mixmhc2pred": PredictorCapability(
+        name="mixmhc2pred",
+        mhctools_name="mixmhc2pred",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=12,
+        max_peptide_length=21,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="academic",
+        wave_profile="dtu_cpu",
+    ),
+    "prepibind-ms": PredictorCapability(
+        name="prepibind-ms",
+        mhctools_name="prepibind-ms",
+        min_peptide_length=15,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="open",
+        wave_profile="torch_pmhc_gpu",
+        use_flanks=False,
+    ),
+    "graph-pmhc": PredictorCapability(
+        name="graph-pmhc",
+        mhctools_name="graph-pmhc",
+        flank_radius_n=5,
+        flank_radius_c=5,
+        min_peptide_length=9,
+        max_peptide_length=30,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="academic",
+        wave_profile="torch_pmhc_gpu",
+    ),
+    "mhcflurry-processing": PredictorCapability(
+        name="mhcflurry-processing",
+        mhctools_name="mhcflurry-processing",
+        flank_radius_n=15,
+        flank_radius_c=15,
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=False,
+        mhc_class="I",
+        license_tier="open",
+        wave_profile="mhcflurry_gpu",
+    ),
+    "netcleave-ii": PredictorCapability(
+        name="netcleave-ii",
+        mhctools_name="netcleave-ii",
+        flank_radius_n=0,
+        flank_radius_c=3,
+        min_peptide_length=8,
+        max_peptide_length=None,
+        min_c_flank_length=3,
+        is_allele_dependent=False,
+        mhc_class="II",
+        license_tier="unlicensed",
+        wave_profile="proc_cpu",
+    ),
     "pepsickle": PredictorCapability(
         name="pepsickle",
         mhctools_name="pepsickle",
@@ -490,7 +723,7 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         min_c_flank_length=3,
         is_allele_dependent=False,
         mhc_class="I",
-        license_tier="open",
+        license_tier="unlicensed",
         wave_profile="proc_cpu",
     ),
     "deeptap": PredictorCapability(
@@ -579,8 +812,12 @@ _WAVE_BY_NAME_PREFIX: tuple[tuple[str, str], ...] = (
     ("bigmhc", "torch_pmhc_gpu"),
     ("caphla", "torch_pmhc_gpu"),
     ("mhcprime", "torch_pmhc_gpu"),
+    ("spearmint", "torch_pmhc_gpu"),
     ("deeptap", "torch_pmhc_gpu"),
     ("deepmhcii", "torch_pmhc_gpu"),
+    ("aegis", "torch_pmhc_gpu"),
+    ("hlaiipred", "torch_pmhc_gpu"),
+    ("prepibind", "torch_pmhc_gpu"),
     ("graph-pmhc", "torch_pmhc_gpu"),
 )
 
@@ -591,6 +828,36 @@ _CALIBRATED_PREDICTORS: frozenset[str] = frozenset({
     "caphla",
     "hlapollo",
 })
+
+
+def _decorate_capability(cap: PredictorCapability) -> PredictorCapability:
+    role = cap.biological_role or _BIOLOGICAL_ROLES.get(
+        cap.name,
+        _BIOLOGICAL_ROLES.get(
+            cap.mhctools_name,
+            "Antigen processing (HLA-independent)"
+            if not cap.is_allele_dependent
+            else f"MHC Class {cap.mhc_class} prediction",
+        ),
+    )
+    sp = (
+        cap.supported_species
+        if cap.supported_species != "all"
+        else _SUPPORTED_SPECIES.get(cap.name, _SUPPORTED_SPECIES.get(cap.mhctools_name, "all"))
+    )
+    warn_c = cap.warns_on_hla_c or (cap.name in _WARNS_ON_HLA_C or cap.mhctools_name in _WARNS_ON_HLA_C)
+    max_hap = cap.max_haplotype_alleles
+    if max_hap is None:
+        max_hap = _HAPLOTYPE_MAX_ALLELES.get(cap.name, _HAPLOTYPE_MAX_ALLELES.get(cap.mhctools_name))
+    supports_hap = cap.supports_haplotype_mode or (max_hap is not None)
+    return replace(
+        cap,
+        biological_role=role,
+        supported_species=sp,
+        warns_on_hla_c=warn_c,
+        supports_haplotype_mode=supports_hap,
+        max_haplotype_alleles=max_hap,
+    )
 
 
 def _wave_for_name(name: str, license_tier: str) -> str:
@@ -623,17 +890,72 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     for Topiary's ``mhcflurry-no-flank`` variant and custom test predictors.
     """
     if isinstance(predictor_or_name, PredictorCapability):
-        return predictor_or_name
+        return _decorate_capability(predictor_or_name)
 
     if isinstance(predictor_or_name, str):
         key = _normalize_predictor_alias(predictor_or_name)
         if key == "mhcflurry-no-flank":
-            return _STATIC_CAPABILITIES["mhcflurry-no-flank"]
+            return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
         try:
             meta_mod = importlib.import_module("mhctools.metadata")
             meta = meta_mod.predictor_metadata(key)
-            return PredictorCapability(
-                name=key,
+            return _decorate_capability(
+                PredictorCapability(
+                    name=key,
+                    mhctools_name=meta.name,
+                    flank_radius_n=meta.flank_radius_n,
+                    flank_radius_c=meta.flank_radius_c,
+                    min_peptide_length=meta.min_peptide_length,
+                    max_peptide_length=meta.max_peptide_length,
+                    max_precursor_length=meta.max_precursor_length,
+                    min_c_flank_length=meta.min_c_flank_length,
+                    is_allele_dependent=meta.is_allele_dependent,
+                    mhc_class=meta.mhc_class,
+                    license_tier=meta.license_tier,
+                    wave_profile=_wave_for_name(meta.name, meta.license_tier),
+                    requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
+                    use_flanks=meta.uses_flanking_sequences,
+                )
+            )
+        except Exception:
+            pass
+        if key in _STATIC_CAPABILITIES:
+            return _decorate_capability(_STATIC_CAPABILITIES[key])
+        raise ValueError(
+            f"Unknown proteome predictor {predictor_or_name!r}; "
+            f"known predictors: {sorted(_STATIC_CAPABILITIES)}, "
+            f"presets: {sorted(MODEL_PRESETS)}."
+        )
+
+    # Live predictor instance or class
+    explicit_cap = getattr(predictor_or_name, "proteome_capability", None)
+    if isinstance(explicit_cap, PredictorCapability):
+        return _decorate_capability(explicit_cap)
+
+    def _detect_live_haplotype(obj: Any) -> tuple[bool, int | None]:
+        if getattr(obj, "supports_haplotype_mode", False):
+            return True, getattr(obj, "max_haplotype_alleles", 6)
+        ks_fn = getattr(obj, "kind_support", None) or getattr(obj, "class_kind_support", None)
+        if callable(ks_fn):
+            try:
+                ks = ks_fn()
+                if isinstance(ks, dict) and any(
+                    isinstance(v, dict) and v.get("mhc_dependence") == "haplotype"
+                    for v in ks.values()
+                ):
+                    return True, getattr(obj, "max_haplotype_alleles", 6)
+            except Exception:
+                pass
+        return False, None
+
+    live_hap, live_max_hap = _detect_live_haplotype(predictor_or_name)
+
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        meta = meta_mod.predictor_metadata(predictor_or_name)
+        return _decorate_capability(
+            PredictorCapability(
+                name=meta.name,
                 mhctools_name=meta.name,
                 flank_radius_n=meta.flank_radius_n,
                 flank_radius_c=meta.flank_radius_c,
@@ -647,40 +969,9 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
                 wave_profile=_wave_for_name(meta.name, meta.license_tier),
                 requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
                 use_flanks=meta.uses_flanking_sequences,
+                supports_haplotype_mode=live_hap,
+                max_haplotype_alleles=live_max_hap,
             )
-        except Exception:
-            pass
-        if key in _STATIC_CAPABILITIES:
-            return _STATIC_CAPABILITIES[key]
-        raise ValueError(
-            f"Unknown proteome predictor {predictor_or_name!r}; "
-            f"known predictors: {sorted(_STATIC_CAPABILITIES)}, "
-            f"presets: {sorted(MODEL_PRESETS)}."
-        )
-
-    # Live predictor instance or class
-    explicit_cap = getattr(predictor_or_name, "proteome_capability", None)
-    if isinstance(explicit_cap, PredictorCapability):
-        return explicit_cap
-
-    try:
-        meta_mod = importlib.import_module("mhctools.metadata")
-        meta = meta_mod.predictor_metadata(predictor_or_name)
-        return PredictorCapability(
-            name=meta.name,
-            mhctools_name=meta.name,
-            flank_radius_n=meta.flank_radius_n,
-            flank_radius_c=meta.flank_radius_c,
-            min_peptide_length=meta.min_peptide_length,
-            max_peptide_length=meta.max_peptide_length,
-            max_precursor_length=meta.max_precursor_length,
-            min_c_flank_length=meta.min_c_flank_length,
-            is_allele_dependent=meta.is_allele_dependent,
-            mhc_class=meta.mhc_class,
-            license_tier=meta.license_tier,
-            wave_profile=_wave_for_name(meta.name, meta.license_tier),
-            requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
-            use_flanks=meta.uses_flanking_sequences,
         )
     except Exception:
         pass
@@ -693,13 +984,18 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     if norm_name in _STATIC_CAPABILITIES:
         base = _STATIC_CAPABILITIES[norm_name]
         if getattr(predictor_or_name, "use_flanks", True) is False:
-            return replace(
+            base = replace(
                 base,
                 flank_radius_n=0,
                 flank_radius_c=0,
                 use_flanks=False,
             )
-        return base
+        explicit_sp = getattr(predictor_or_name, "supported_species", None)
+        if explicit_sp is not None:
+            base = replace(base, supported_species=str(explicit_sp))
+        if live_hap:
+            base = replace(base, supports_haplotype_mode=True, max_haplotype_alleles=live_max_hap)
+        return _decorate_capability(base)
 
     # Custom/stub predictor object
     flank_n = int(getattr(predictor_or_name, "flank_radius_n", 0) or 0)
@@ -712,21 +1008,29 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     mhc_class = str(getattr(predictor_or_name, "mhc_class", "I"))
     license_tier = str(getattr(predictor_or_name, "license_tier", "open"))
     requires_cal = bool(getattr(predictor_or_name, "requires_calibration", False))
-    return PredictorCapability(
-        name=norm_name,
-        mhctools_name=norm_name,
-        flank_radius_n=flank_n,
-        flank_radius_c=flank_c,
-        min_peptide_length=min_len,
-        max_peptide_length=max_len,
-        max_precursor_length=max_prec,
-        min_c_flank_length=min_c,
-        is_allele_dependent=is_allele_dep,
-        mhc_class=mhc_class,
-        license_tier=license_tier,
-        wave_profile=_wave_for_name(norm_name, license_tier),
-        requires_calibration=requires_cal,
-        use_flanks=(flank_n > 0 or flank_c > 0),
+    supported_sp = str(getattr(predictor_or_name, "supported_species", "all") or "all")
+    bio_role = str(getattr(predictor_or_name, "biological_role", "") or "")
+    return _decorate_capability(
+        PredictorCapability(
+            name=norm_name,
+            mhctools_name=norm_name,
+            flank_radius_n=flank_n,
+            flank_radius_c=flank_c,
+            min_peptide_length=min_len,
+            max_peptide_length=max_len,
+            max_precursor_length=max_prec,
+            min_c_flank_length=min_c,
+            is_allele_dependent=is_allele_dep,
+            mhc_class=mhc_class,
+            license_tier=license_tier,
+            wave_profile=_wave_for_name(norm_name, license_tier),
+            requires_calibration=requires_cal,
+            use_flanks=(flank_n > 0 or flank_c > 0),
+            biological_role=bio_role,
+            supported_species=supported_sp,
+            supports_haplotype_mode=live_hap,
+            max_haplotype_alleles=live_max_hap,
+        )
     )
 
 
@@ -738,20 +1042,29 @@ def resolve_predictor_list(
     netmhcpan_tarball: str | Path | None = None,
     dtu_cache: str | Path | None = None,
     require_dtu_staging: bool = False,
+    add_predictors: Sequence[Any] | None = None,
+    exclude_predictors: Sequence[str] | None = None,
+    has_class1_alleles: bool | None = None,
+    has_class2_alleles: bool | None = None,
 ) -> list[tuple[PredictorCapability, Any | None]]:
-    """Expand presets/lists, adapt species-specific defaults, and check license/DTU gates.
+    """Expand presets/lists, apply add/exclude overrides, adapt species defaults, and check license/DTU gates.
 
-    Returns a deduplicated list of ``(PredictorCapability, live_instance_or_None)``.
-    Raises ``ValueError`` early at planning time if any non-commercial model is
-    requested without ``accept_noncommercial=True`` or if DTU staging is missing
-    when required for remote execution.
+    When a combined preset (``"proteome-open"`` or ``"proteome-full"``) is used
+    and allele-class presence is known, predictors whose MHC class has zero
+    requested alleles are automatically pruned so e.g. Class II models are not
+    run on a Class I-only sweep. Explicit ``add_predictors`` and explicit
+    predictor lists are never silently pruned.
     """
     norm_sp = normalize_species_name(species)
+    is_combined_preset = isinstance(predictors, str) and predictors.strip().lower() in (
+        "proteome-open",
+        "proteome-full",
+    )
     items: list[Any] = []
     if isinstance(predictors, str):
         key = predictors.strip().lower()
         if key == "all-installed":
-            candidates = list(MODEL_PRESETS["class1-full"])
+            candidates = list(MODEL_PRESETS["proteome-full"])
             for name in candidates:
                 cap = resolve_predictor_capability(name)
                 if not accept_noncommercial and not cap.is_open_source:
@@ -771,6 +1084,27 @@ def resolve_predictor_list(
             else:
                 items.append(item)
 
+    explicit_add_names: set[str] = set()
+    if add_predictors:
+        for item in add_predictors:
+            if isinstance(item, str):
+                for part in item.split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        items.append(cleaned)
+                        explicit_add_names.add(_normalize_predictor_alias(cleaned))
+            else:
+                items.append(item)
+                explicit_add_names.add(resolve_predictor_capability(item).name)
+
+    exclude_set: set[str] = set()
+    if exclude_predictors:
+        for raw_ex in exclude_predictors:
+            for part in str(raw_ex).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    exclude_set.add(_normalize_predictor_alias(cleaned))
+
     if not items:
         raise ValueError("predictors cannot be empty.")
 
@@ -784,11 +1118,23 @@ def resolve_predictor_list(
             norm_item = _normalize_predictor_alias(item)
             if norm_item == "human-tapsmm" and norm_sp == "mus_musculus":
                 norm_item = "mouse-tapsmm"
+            if norm_item in exclude_set:
+                continue
             cap = resolve_predictor_capability(norm_item)
             live_obj = None
         else:
             cap = resolve_predictor_capability(item)
+            if cap.name in exclude_set:
+                continue
             live_obj = item
+
+        # Auto-prune unused MHC class models only for combined broad presets
+        if is_combined_preset and cap.name not in explicit_add_names and cap.is_allele_dependent:
+            if cap.mhc_class == "II" and has_class2_alleles is False:
+                continue
+            if cap.mhc_class == "I" and has_class1_alleles is False:
+                continue
+
         if cap.name in seen_names:
             continue
         seen_names.add(cap.name)
@@ -797,6 +1143,11 @@ def resolve_predictor_list(
         if cap.license_tier == "dtu":
             dtu_names.append(cap.name)
         resolved.append((cap, live_obj))
+
+    if not resolved:
+        raise ValueError(
+            "No predictors remain after applying exclude_predictors and MHC-class filtering."
+        )
 
     if blocked_noncommercial:
         raise ValueError(
@@ -964,15 +1315,17 @@ def _is_runplz_installed() -> bool:
 def filter_contexts_for_capability(
     contexts_df: pd.DataFrame,
     capability: PredictorCapability,
+    *,
+    allowed_lengths: Sequence[int] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Restrict and deduplicate contexts to one predictor's exact capability envelope.
 
-    Enforces ``min_peptide_length``, ``max_peptide_length``, and
-    ``min_c_flank_length`` cleanly before predictor execution, then deduplicates
-    on ``(peptide,)`` for flank-blind models or
-    ``(peptide, n_flank_trimmed, c_flank_trimmed)`` at the predictor's exact
-    flank radii so models never run redundant calls or crash on out-of-range
-    lengths.
+    Enforces ``min_peptide_length``, ``max_peptide_length``, optional
+    class-specific ``allowed_lengths``, and ``min_c_flank_length`` cleanly
+    before predictor execution, then deduplicates on ``(peptide,)`` for
+    flank-blind models or ``(peptide, n_flank_trimmed, c_flank_trimmed)`` at
+    the predictor's exact flank radii so models never run redundant calls or
+    crash on out-of-range lengths.
     """
     if contexts_df.empty:
         cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
@@ -990,6 +1343,8 @@ def filter_contexts_for_capability(
         else contexts_df["peptide"].str.len()
     )
     len_mask = pd.Series(True, index=contexts_df.index)
+    if allowed_lengths is not None:
+        len_mask &= lengths.isin([int(x) for x in allowed_lengths])
     if capability.min_peptide_length is not None:
         len_mask &= lengths >= capability.min_peptide_length
     if capability.max_peptide_length is not None:
@@ -1071,6 +1426,163 @@ def normalize_alleles(alleles: Iterable[str] | None, *, species: str | None = No
 
 
 @dataclass(frozen=True)
+class AlleleCompatibilityReport:
+    """Planning-time ``Predictor x Allele`` routing table and plain-English audit summary (#962)."""
+
+    allele_classifications: tuple[AlleleClassification, ...]
+    compatible_alleles_by_predictor: dict[str, tuple[str, ...]]
+    skipped_pairs: tuple[dict[str, str], ...]
+    zero_compatible_predictors: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alleles": [a.to_dict() for a in self.allele_classifications],
+            "compatible_alleles_by_predictor": {
+                k: list(v) for k, v in self.compatible_alleles_by_predictor.items()
+            },
+            "skipped_pairs": [dict(x) for x in self.skipped_pairs],
+            "zero_compatible_predictors": list(self.zero_compatible_predictors),
+            "warnings": list(self.warnings),
+        }
+
+
+def build_allele_compatibility_matrix(
+    capabilities: Sequence[PredictorCapability],
+    alleles: Sequence[str],
+    *,
+    strict_alleles: bool = False,
+) -> AlleleCompatibilityReport:
+    """Route each predictor strictly to the MHC class and species alleles it supports.
+
+    Classifies all requested alleles through ``mhcgnomes`` via
+    :func:`classify_alleles_for_planning` and checks every
+    ``(predictor, allele)`` pair before execution so human-only models
+    (``MHCPrime``, ``HLApollo``, ``BigMHC``, ``MixMHCpred``, ``SPEARMINT``,
+    ``AEGIS``) never receive non-human alleles and Class I / Class II models
+    stay strictly separated.
+
+    Raises
+    ------
+    ValueError
+        If ``strict_alleles=True`` and any ``(predictor, allele)`` pair is
+        unsupported, or if every allele-dependent predictor has zero compatible
+        alleles.
+    """
+    classified = classify_alleles_for_planning(alleles)
+    compatible_map: dict[str, tuple[str, ...]] = {}
+    skipped: list[dict[str, str]] = []
+    zero_compat: list[str] = []
+    warnings_list: list[str] = []
+
+    allele_dep_caps = [c for c in capabilities if c.is_allele_dependent]
+    for cap in capabilities:
+        if not cap.is_allele_dependent:
+            compatible_map[cap.name] = ()
+            continue
+
+        matched: list[str] = []
+        hla_c_warned: list[str] = []
+        for al in classified:
+            reason: str | None = None
+            if cap.mhc_class in ("I", "II"):
+                if al.mhc_class is None:
+                    reason = (
+                        f"{cap.name} models MHC Class {cap.mhc_class} alleles "
+                        f"(could not determine MHC class for {al.allele})"
+                    )
+                elif al.mhc_class != cap.mhc_class:
+                    reason = (
+                        f"{cap.name} models MHC Class {cap.mhc_class} only "
+                        f"(skipped Class {al.mhc_class} allele {al.allele})"
+                    )
+            if reason is None and cap.supported_species == "human" and not al.is_human:
+                sp_label = al.species_latin or "non-human"
+                reason = (
+                    f"{cap.name} only supports human HLA alleles "
+                    f"(skipped {sp_label} allele {al.allele})"
+                )
+
+            if reason is not None:
+                skipped.append({
+                    "predictor": cap.name,
+                    "allele": al.allele,
+                    "reason": reason,
+                })
+            else:
+                matched.append(al.allele)
+                if cap.warns_on_hla_c and al.mhc_gene == "C":
+                    hla_c_warned.append(al.allele)
+
+        compatible_map[cap.name] = tuple(matched)
+        if not matched:
+            zero_compat.append(cap.name)
+        if hla_c_warned:
+            warnings_list.append(
+                f"{cap.name} has limited training coverage for HLA-C "
+                f"({len(hla_c_warned)} allele(s), e.g. {', '.join(hla_c_warned[:3])}); "
+                "interpret HLA-C stability scores with caution."
+            )
+
+    if strict_alleles and skipped:
+        preview = "; ".join(f"{s['predictor']} x {s['allele']}: {s['reason']}" for s in skipped[:5])
+        suffix = f" (+{len(skipped) - 5} more)" if len(skipped) > 5 else ""
+        raise ValueError(
+            f"strict_alleles=True rejected {len(skipped)} incompatible (predictor, allele) pair(s): "
+            f"{preview}{suffix}"
+        )
+
+    if allele_dep_caps and len(zero_compat) == len(allele_dep_caps):
+        details = "; ".join(
+            f"{s['predictor']} x {s['allele']}: {s['reason']}" for s in skipped[:5]
+        )
+        raise ValueError(
+            f"None of the requested allele-dependent predictor(s) "
+            f"({[c.name for c in allele_dep_caps]}) support any of the requested alleles "
+            f"({list(alleles[:5])}{'...' if len(alleles) > 5 else ''}): {details}"
+        )
+
+    return AlleleCompatibilityReport(
+        allele_classifications=classified,
+        compatible_alleles_by_predictor=compatible_map,
+        skipped_pairs=tuple(skipped),
+        zero_compatible_predictors=tuple(zero_compat),
+        warnings=tuple(warnings_list),
+    )
+
+
+def resolve_required_flank_length(
+    capabilities: Sequence[PredictorCapability],
+    flank_length: int | None,
+) -> int:
+    """Resolve extraction flank length, auto-promoting to the max required radius when ``None``."""
+    if flank_length is not None:
+        if isinstance(flank_length, bool) or not isinstance(flank_length, int) or flank_length < 0:
+            raise ValueError(f"flank_length must be an int >= 0 or None, got {flank_length!r}.")
+        return int(flank_length)
+    max_needed = max(
+        (max(c.flank_radius_n, c.flank_radius_c) for c in capabilities),
+        default=0,
+    )
+    return int(max_needed)
+
+
+def allowed_lengths_for_capability(
+    capability: PredictorCapability,
+    *,
+    class1_lengths: Sequence[int],
+    class2_lengths: Sequence[int],
+    all_lengths: Sequence[int],
+) -> tuple[int, ...]:
+    """Return the requested peptide lengths applicable to *capability*'s MHC class."""
+    if capability.mhc_class == "I":
+        return tuple(int(x) for x in class1_lengths) if class1_lengths else tuple(int(x) for x in all_lengths)
+    if capability.mhc_class == "II":
+        return tuple(int(x) for x in class2_lengths) if class2_lengths else tuple(int(x) for x in all_lengths)
+    return tuple(int(x) for x in all_lengths)
+
+
+@dataclass(frozen=True)
 class ProteomeExecutionPlan:
     """Declarative dry-run execution plan for :func:`predict_proteome`."""
 
@@ -1090,6 +1602,15 @@ class ProteomeExecutionPlan:
     per_predictor_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     prefilter: dict[str, Any] | None = None
     output_dir: str | None = None
+    allele_panels: tuple[str, ...] = ()
+    class1_lengths: tuple[int, ...] = ()
+    class2_lengths: tuple[int, ...] = ()
+    allele_compatibility: dict[str, Any] = field(default_factory=dict)
+    float_precision: str = "float32"
+    compact_ids: bool = False
+    sample_allele_sets: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    cell_lines: tuple[str, ...] = ()
+    haplotype_predictors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1097,39 +1618,122 @@ class ProteomeExecutionPlan:
             "ensembl_release": self.ensembl_release,
             "assembly": self.assembly,
             "alleles": list(self.alleles),
+            "allele_panels": list(self.allele_panels),
+            "cell_lines": list(self.cell_lines),
+            "sample_allele_sets": {k: list(v) for k, v in self.sample_allele_sets.items()},
+            "haplotype_predictors": list(self.haplotype_predictors),
             "lengths": list(self.lengths),
+            "class1_lengths": list(self.class1_lengths),
+            "class2_lengths": list(self.class2_lengths),
             "flank_length": self.flank_length,
             "translation_model": self.translation_model,
             "translation_weight_alpha": self.translation_weight_alpha,
             "backend": self.backend_resolution,
             "predictors": [c.to_dict() for c in self.capabilities],
+            "allele_compatibility": self.allele_compatibility,
             "waves": {k: list(v) for k, v in self.waves.items()},
             "corpus": self.corpus_provenance,
             "extraction": self.extraction_stats,
             "per_predictor": self.per_predictor_stats,
             "prefilter": self.prefilter,
+            "storage": {
+                "compression": "zstd",
+                "float_precision": self.float_precision,
+                "compact_ids": self.compact_ids,
+            },
             "output_dir": self.output_dir,
         }
 
     def format_summary(self) -> str:
+        compat_map = self.allele_compatibility.get("compatible_alleles_by_predictor", {})
+        skipped_pairs = self.allele_compatibility.get("skipped_pairs", [])
+        compat_warnings = self.allele_compatibility.get("warnings", [])
+
+        allele_desc = "(none; HLA-independent processing only)"
+        if self.alleles:
+            preview = ", ".join(self.alleles[:6])
+            suffix = f" ... (+{len(self.alleles) - 6} more)" if len(self.alleles) > 6 else ""
+            panel_note = f" [panels: {', '.join(self.allele_panels)}]" if self.allele_panels else ""
+            allele_desc = f"{len(self.alleles)} total{panel_note}: {preview}{suffix}"
+
+        length_desc = f"{list(self.lengths)}"
+        if self.class1_lengths and self.class2_lengths:
+            length_desc = (
+                f"MHC-I {min(self.class1_lengths)}-{max(self.class1_lengths)} aa, "
+                f"MHC-II {min(self.class2_lengths)}-{max(self.class2_lengths)} aa"
+            )
+
+        if self.prefilter:
+            pf_preds = self.prefilter.get("predictors") or (
+                [self.prefilter["predictor"]] if self.prefilter.get("predictor") else []
+            )
+            pf_scope = self.prefilter.get("scope", "per-allele")
+            pf_desc = (
+                f"Adaptive {pf_scope} union screen via {', '.join(pf_preds)} "
+                f"(percentile rank <= {self.prefilter.get('max_rank')}%)"
+            )
+        else:
+            pf_desc = "Exhaustive (all eligible peptides scored for every model)"
+
         lines = [
-            f"Topiary Proteome Plan ({self.species}, release={self.ensembl_release}, assembly={self.assembly})",
-            f"  Backend: {self.backend_resolution['resolved_backend']} ({self.backend_resolution['execution_mode']}) -- {self.backend_resolution['reason']}",
-            f"  Alleles ({len(self.alleles)}): {', '.join(self.alleles) if self.alleles else '(none; processing-only)'}",
-            f"  Lengths: {list(self.lengths)}, flank_length={self.flank_length}",
-            f"  Translation model: {self.translation_model} (weight_alpha={self.translation_weight_alpha})",
-            f"  Corpus: {self.corpus_provenance.get('protein_count', 0)} proteins, "
-            f"{self.corpus_provenance.get('unique_sequence_count', 0)} unique sequences, "
-            f"{self.extraction_stats.get('n_unique_peptides', 0)} unique peptides, "
-            f"{self.extraction_stats.get('n_unique_contexts', 0)} distinct contexts",
-            "  Waves:",
+            f"Topiary Proteome Scan Plan ({self.species}, release={self.ensembl_release}, assembly={self.assembly})",
+            f"  Compute backend: {self.backend_resolution['resolved_backend']} ({self.backend_resolution['execution_mode']}) — {self.backend_resolution['reason']}",
+            f"  MHC alleles: {allele_desc}",
+            f"  Peptide lengths: {length_desc} | Flanking context: {self.flank_length} aa N/C",
+            f"  Screening mode: {pf_desc}",
+            f"  Translation efficiency: {self.translation_model} (weight_alpha={self.translation_weight_alpha})",
+            f"  Storage format: ZSTD Parquet ({self.float_precision}, per-allele files"
+            f"{', compact context_id' if self.compact_ids else ''})",
+            f"  Proteome corpus: {self.corpus_provenance.get('protein_count', 0):,} proteins, "
+            f"{self.corpus_provenance.get('unique_sequence_count', 0):,} unique sequences, "
+            f"{self.extraction_stats.get('n_unique_peptides', 0):,} unique peptides, "
+            f"{self.extraction_stats.get('n_unique_contexts', 0):,} distinct flanking contexts"
+            + (
+                f" ({self.extraction_stats.get('n_mutant_contexts', 0):,} mutant/overlay)"
+                if self.extraction_stats.get("n_mutant_contexts", 0) > 0
+                else ""
+            ),
+            "  Models & biological scope:",
         ]
-        for wave_name, pred_names in self.waves.items():
-            wave_cfg = CONTAINER_WAVES.get(wave_name, {})
-            hw = f"GPU={wave_cfg.get('gpu')}" if wave_cfg.get("gpu") else f"CPU={wave_cfg.get('cpu', 1)}"
-            lines.append(f"    - {wave_name} ({hw}): {', '.join(pred_names)}")
+        for cap in self.capabilities:
+            pstats = self.per_predictor_stats.get(cap.name, {})
+            n_in = int(pstats.get("n_unique_inputs", 0))
+            if not cap.is_allele_dependent:
+                scope_label = "HLA-independent (scored 1x)"
+            else:
+                n_al = len(compat_map.get(cap.name, self.alleles))
+                scope_label = f"MHC-{cap.mhc_class}, {n_al} compatible allele(s)"
+            context_parts: list[str] = []
+            if cap.uses_flanking_sequences:
+                context_parts.append(f"{cap.flank_radius_n}N/{cap.flank_radius_c}C flanks")
+            if cap.max_precursor_length is not None:
+                context_parts.append(f"precursors <= {cap.max_precursor_length} aa")
+            ctx_note = f" [{', '.join(context_parts)}]" if context_parts else ""
+            lines.append(
+                f"    - {cap.name}: {cap.biological_role} | {scope_label}{ctx_note} | {n_in:,} unique inputs"
+            )
+        if skipped_pairs:
+            by_pred: dict[str, int] = {}
+            for row in skipped_pairs:
+                by_pred[row["predictor"]] = by_pred.get(row["predictor"], 0) + 1
+            summary = ", ".join(f"{p} ({n} skipped)" for p, n in sorted(by_pred.items()))
+            lines.append(f"  Allele compatibility exclusions: {summary}")
+        if self.sample_allele_sets:
+            sample_preview = ", ".join(
+                f"{sname} ({len(sals)} alleles)"
+                for sname, sals in list(self.sample_allele_sets.items())[:5]
+            )
+            if len(self.sample_allele_sets) > 5:
+                sample_preview += f" ... (+{len(self.sample_allele_sets) - 5} more)"
+            hap_models = ", ".join(self.haplotype_predictors) if self.haplotype_predictors else "(none)"
+            lines.append(
+                f"  Sample / cell-line genotypes ({len(self.sample_allele_sets)}): {sample_preview} "
+                f"| Joint haplotype models: {hap_models}"
+            )
+        for warn in compat_warnings:
+            lines.append(f"  Note: {warn}")
         if self.output_dir:
-            lines.append(f"  Output dir: {self.output_dir}")
+            lines.append(f"  Output archive: {self.output_dir}")
         return "\n".join(lines)
 
 

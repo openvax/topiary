@@ -14,8 +14,12 @@ from ..proteome import (
     MODEL_PRESETS,
     RANKING_PRESETS,
     VALID_BACKENDS,
+    VALID_FLOAT_PRECISIONS,
     VALID_TRANSLATION_MODELS,
     ProteomeExecutionPlan,
+    describe_cell_line,
+    list_allele_panels,
+    list_cell_lines,
     predict_proteome,
 )
 from .help import HelpArgumentParser
@@ -139,7 +143,32 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help=(
             "Pre-extracted candidate peptide+flank table (Parquet/TSV/CSV with "
             "peptide, optional n_flank, c_flank, transcript_id, gene_id, alt_tpm) "
-            "for somatic mutant scoring without full-protein windowing."
+            "for standalone somatic mutant scoring without full-protein windowing."
+        ),
+    )
+    corpus.add_argument(
+        "--extra-variants",
+        default=None,
+        help=(
+            "Additive somatic variants (VCF or MAF, translated via varcode) "
+            "composed on top of the reference proteome with always_include=True "
+            "and automatic wildtype-transcript translation weight inheritance."
+        ),
+    )
+    corpus.add_argument(
+        "--extra-proteins",
+        default=None,
+        help=(
+            "Additive custom protein/proteoform FASTA (e.g. fusions, IsoSeq, or "
+            "Isovar-assembled proteoforms) composed on top of the reference proteome."
+        ),
+    )
+    corpus.add_argument(
+        "--extra-peptides",
+        default=None,
+        help=(
+            "Additive mutant peptide+flank table (Parquet/TSV/CSV) composed on "
+            "top of the reference proteome with always_include=True."
         ),
     )
 
@@ -156,6 +185,92 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Text file with one MHC allele per line.",
     )
     models.add_argument(
+        "--allele-panels",
+        "--allele-panel",
+        dest="allele_panels",
+        nargs="+",
+        default=None,
+        help=(
+            "Curated MHC allele panel(s) combined with --alleles (e.g. "
+            "global100-class1, benchmark-cell-lines, broad-human, tsarina-all, "
+            "iedb27-class2, cell:COLO829, mouse-c57bl6, dog-common, macaque-mamu, "
+            "or top50-class1). Run --list-allele-panels to see all options."
+        ),
+    )
+    models.add_argument(
+        "--list-allele-panels",
+        action="store_true",
+        default=False,
+        help="Print all built-in MHC allele panels and cell-line genotypes, then exit.",
+    )
+    models.add_argument(
+        "--cell-lines",
+        "--cell-line",
+        dest="cell_lines",
+        nargs="+",
+        default=None,
+        help=(
+            "Target one or more cell lines with known HLA genotypes (45+ curated "
+            "lines from hitlist + benchmark lines, e.g. HeLa A549 A-375 JY COLO829 "
+            "HCC1395 B16-F10). Automatically runs joint haplotype presentation "
+            "models per cell line and (for single-line runs) attaches reference "
+            "RNA expression from hitlist or oncoref HPA/CCLE when available."
+        ),
+    )
+    models.add_argument(
+        "--list-cell-lines",
+        action="store_true",
+        default=False,
+        help="Print all cell lines with curated HLA genotypes (from hitlist + topiary), then exit.",
+    )
+    models.add_argument(
+        "--describe-cell-line",
+        default=None,
+        help="Inspect one cell line's HLA genotype, expression availability, and Hitlist DIA/DDA MS studies, then exit.",
+    )
+    models.add_argument(
+        "--attach-hitlist-ligands",
+        action="store_true",
+        default=False,
+        help=(
+            "Attach observed MS MHC ligands (including DIA) for targeted --cell-lines "
+            "from a local Hitlist dataset bundle onto contexts.parquet and hitlist_ligands.parquet."
+        ),
+    )
+    models.add_argument(
+        "--hitlist-bundle",
+        default=None,
+        help="Optional path to a local Hitlist dataset bundle used with --attach-hitlist-ligands.",
+    )
+    models.add_argument(
+        "--hitlist-acquisition-modes",
+        nargs="+",
+        default=None,
+        help="Optional MS acquisition mode filter for Hitlist ligands (e.g. DIA or DIA DDA).",
+    )
+    models.add_argument(
+        "--haplotype-mode",
+        action="store_true",
+        default=False,
+        help=(
+            "Also score joint allele-set (haplotype) presentation for haplotype-aware "
+            "models (such as MHCflurry, up to 6 Class I alleles) in addition to "
+            "reusable per-allele predictions."
+        ),
+    )
+    models.add_argument(
+        "--no-cell-line-expression",
+        action="store_true",
+        default=False,
+        help="Disable automatic cell-line reference gene TPM lookup from hitlist / oncoref.",
+    )
+    models.add_argument(
+        "--strict-alleles",
+        action="store_true",
+        default=False,
+        help="Fail early if any predictor does not support every requested allele.",
+    )
+    models.add_argument(
         "--predictors",
         nargs="+",
         default=None,
@@ -165,29 +280,70 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         "--model-preset",
         default="fast",
         choices=sorted((*MODEL_PRESETS.keys(), "all-installed")),
-        help="Multi-model preset (default: fast).",
+        help="Multi-model preset (default: fast; broad presets: proteome-open, proteome-full, class1-open, class2-open).",
+    )
+    models.add_argument(
+        "--add-predictors",
+        nargs="+",
+        default=None,
+        help="Additional predictor name(s) appended on top of --model-preset.",
+    )
+    models.add_argument(
+        "--exclude-predictors",
+        nargs="+",
+        default=None,
+        help="Predictor name(s) excluded from --model-preset.",
     )
     models.add_argument(
         "--lengths",
-        default="8-12",
-        help="Peptide length range or comma-separated list (default: 8-12).",
+        default=None,
+        help="Peptide length range or comma-separated list (default: 8-12 for Class I, plus 12-21 when Class II alleles are present).",
+    )
+    models.add_argument(
+        "--class1-lengths",
+        default=None,
+        help="Explicit MHC Class I peptide lengths (e.g. 8-15).",
+    )
+    models.add_argument(
+        "--class2-lengths",
+        default=None,
+        help="Explicit MHC Class II peptide lengths (e.g. 11-25 or 12-21).",
     )
     models.add_argument(
         "--flank-length",
-        type=int,
-        default=15,
-        help="Maximum N- and C-terminal flanking residues extracted (default: 15).",
+        default="auto",
+        help="N- and C-terminal flanking residues extracted (integer >= 0 or 'auto' to match max required model radius; default: auto).",
     )
     models.add_argument(
         "--prefilter-predictor",
         default=None,
-        help="Fast Tier-B prefilter predictor name (e.g. mhcflurry).",
+        help="Single fast screen predictor name (e.g. mhcflurry). Omit for exhaustive scoring.",
+    )
+    models.add_argument(
+        "--prefilter-predictors",
+        nargs="+",
+        default=None,
+        help=(
+            "One or more fast screen predictors whose rank union gates downstream "
+            "slow models (e.g. --prefilter-predictors mhcflurry bigmhc-el --prefilter-max-rank 5.0). "
+            "Mutants and --always-include-peptides are never dropped."
+        ),
     )
     models.add_argument(
         "--prefilter-max-rank",
         type=float,
-        default=0.5,
-        help="Max percentile rank for Class I presentation+affinity prefilter union (default: 0.5).",
+        default=None,
+        help="Max percentile rank for optional adaptive prefilter union (default: 0.5 with --prefilter-predictor, 5.0 with --prefilter-predictors).",
+    )
+    models.add_argument(
+        "--prefilter-scope",
+        default=None,
+        choices=["per-allele", "per-peptide"],
+        help=(
+            "Prefilter scope: 'per-allele' (default for --prefilter-predictors; "
+            "screens each allele independently to stay ~5-9%% even at 100+ alleles) "
+            "or 'per-peptide' (union across all alleles)."
+        ),
     )
     models.add_argument(
         "--always-include-peptides",
@@ -306,6 +462,16 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Re-score all rows instead of reusing existing Parquet checkpoints.",
     )
     exec_grp.add_argument(
+        "--reuse-archives",
+        nargs="+",
+        default=None,
+        help=(
+            "Existing proteome archive directory(s) to reuse per-allele pmhc/, "
+            "processing/, and matching-genotype haplotype/ predictions from "
+            "before computing only missing alleles or contexts."
+        ),
+    )
+    exec_grp.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
@@ -318,13 +484,33 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Emit the --dry-run execution plan as JSON to stdout.",
     )
     exec_grp.add_argument(
+        "--float-precision",
+        default="float32",
+        choices=list(VALID_FLOAT_PRECISIONS),
+        help=(
+            "Floating-point precision for ZSTD Parquet score tables: float32 "
+            "(default, lossless ~7 digits), float16 (compact probabilities/ranks "
+            "keeping affinities in float32), or float64."
+        ),
+    )
+    exec_grp.add_argument(
+        "--compact-ids",
+        action="store_true",
+        default=False,
+        help=(
+            "Store uint32 context_id instead of repeating peptide strings across "
+            "per-allele Parquet files (ProteomeArchive transparently restores "
+            "peptide/flank columns on read)."
+        ),
+    )
+    exec_grp.add_argument(
         "--materialize",
         default=None,
         help="Optional flat joined sample Parquet/TSV/CSV output path.",
     )
     exec_grp.add_argument(
         "--output-dir",
-        required=True,
+        default=None,
         help="Destination directory for the normalized Parquet archive and manifest.json.",
     )
     return parser
@@ -337,17 +523,24 @@ def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
         "transcriptome_gtf",
         "transcript_fasta",
         "input_peptides",
+        "extra_variants",
+        "extra_proteins",
+        "extra_peptides",
         "alleles_file",
         "always_include_peptides",
         "netmhcpan_tarball",
         "transcript_translation",
         "transcript_tpm",
         "gene_tpm",
+        "hitlist_bundle",
     ):
         val = getattr(args, attr, None)
         if val:
             p = Path(val).expanduser()
             pairs.append(("--" + attr.replace("_", "-"), p, p.is_dir()))
+    for raw_arch in getattr(args, "reuse_archives", None) or ():
+        p = Path(raw_arch).expanduser()
+        pairs.append(("--reuse-archives", p, True))
     return pairs
 
 
@@ -358,6 +551,50 @@ def main(args_list: list[str] | None = None) -> int:
         args_list = sys.argv[1:]
     argcomplete.autocomplete(parser)
     args = parser.parse_args(args_list)
+
+    if args.list_allele_panels:
+        for panel_name, desc in sorted(list_allele_panels().items()):
+            print(f"{panel_name:<24} {desc}")
+        return 0
+
+    if args.list_cell_lines:
+        for line_name, prof in list_cell_lines().items():
+            c1_n = len(prof.class1_alleles)
+            c2_n = len(prof.class2_alleles)
+            note = " (Class I null)" if prof.mhc_null_class_i else ""
+            print(
+                f"{line_name:<16} {prof.species:<16} "
+                f"Class I: {c1_n:<2} Class II: {c2_n:<2} [{prof.genotype_source}]{note}"
+            )
+        return 0
+
+    if args.describe_cell_line:
+        try:
+            prof = describe_cell_line(args.describe_cell_line)
+        except ValueError as exc:
+            parser.exit(1, f"{parser.prog}: error: {exc}\n")
+        print(f"Cell line: {prof.name} ({prof.species})")
+        print(f"  Genotype source: {prof.genotype_source}")
+        if prof.evidence_reference:
+            print(f"  Genotype evidence: {prof.evidence_reference}")
+        print(f"  Class I ({len(prof.class1_alleles)}): {', '.join(prof.class1_alleles) or '(none)'}")
+        print(f"  Class II ({len(prof.class2_alleles)}): {', '.join(prof.class2_alleles) or '(none)'}")
+        if prof.expression_source:
+            print(f"  Reference RNA expression: {prof.expression_source} ({prof.expression_detail})")
+        else:
+            print("  Reference RNA expression: not found in hitlist or cached oncoref HPA/CCLE")
+        print(
+            f"  Hitlist MS immunopeptidomics: {prof.hitlist_ms_studies} sample(s) "
+            f"({prof.hitlist_dia_studies} DIA)"
+        )
+        if prof.hitlist_dia_pmids:
+            print(f"  Hitlist DIA PMIDs: {', '.join(prof.hitlist_dia_pmids)}")
+        if prof.hitlist_proteomics_accessions:
+            print(f"  Proteomics accessions: {', '.join(prof.hitlist_proteomics_accessions[:8])}")
+        return 0
+
+    if not args.output_dir:
+        parser.error("the following arguments are required: --output-dir")
 
     try:
         planned_outputs = [
@@ -383,17 +620,32 @@ def main(args_list: list[str] | None = None) -> int:
             if args.always_include_peptides
             else None
         )
-        lengths = parse_lengths_spec(args.lengths)
+        lengths = parse_lengths_spec(args.lengths) if args.lengths else None
+        class1_lengths = parse_lengths_spec(args.class1_lengths) if args.class1_lengths else None
+        class2_lengths = parse_lengths_spec(args.class2_lengths) if args.class2_lengths else None
+        raw_flank = str(args.flank_length).strip().lower()
+        flank_length: int | None = None if raw_flank == "auto" else int(raw_flank)
+
         predictors_arg = args.predictors if args.predictors else args.model_preset
         nc_arg: str | list[str] = args.orfdata_nc_orfs
         if "," in str(nc_arg):
             nc_arg = [part.strip() for part in str(nc_arg).split(",") if part.strip()]
 
+        if args.prefilter_predictor and args.prefilter_predictors:
+            raise ValueError("Specify either --prefilter-predictor or --prefilter-predictors, not both.")
         prefilter = (
-            (args.prefilter_predictor, args.prefilter_max_rank)
+            (
+                args.prefilter_predictor,
+                0.5 if args.prefilter_max_rank is None else float(args.prefilter_max_rank),
+            )
             if args.prefilter_predictor
             else None
         )
+        prefilter_predictors = args.prefilter_predictors if args.prefilter_predictors else None
+        prefilter_max_rank = (
+            5.0 if args.prefilter_max_rank is None else float(args.prefilter_max_rank)
+        )
+
         backend_options: dict[str, object] = {}
         if args.host:
             backend_options["host"] = args.host
@@ -414,10 +666,22 @@ def main(args_list: list[str] | None = None) -> int:
             transcriptome_gtf=args.transcriptome_gtf,
             transcript_fasta=args.transcript_fasta,
             input_peptides=args.input_peptides,
+            extra_variants=args.extra_variants,
+            extra_proteins=args.extra_proteins,
+            extra_peptides=args.extra_peptides,
             alleles=alleles or None,
+            allele_panels=args.allele_panels,
+            cell_lines=args.cell_lines,
+            haplotype_mode=args.haplotype_mode,
+            use_cell_line_expression=not args.no_cell_line_expression,
             predictors=predictors_arg,
+            add_predictors=args.add_predictors,
+            exclude_predictors=args.exclude_predictors,
+            strict_alleles=args.strict_alleles,
             lengths=lengths,
-            flank_length=args.flank_length,
+            class1_lengths=class1_lengths,
+            class2_lengths=class2_lengths,
+            flank_length=flank_length,
             translation_model=args.translation_model,
             translation_panel=args.translation_panel,
             translation_weight_alpha=args.translation_weight_alpha,
@@ -428,15 +692,24 @@ def main(args_list: list[str] | None = None) -> int:
             gene_tpm=args.gene_tpm,
             cancer_type=args.cancer_type,
             prefilter=prefilter,
+            prefilter_predictors=prefilter_predictors,
+            prefilter_max_rank=prefilter_max_rank,
+            prefilter_scope=args.prefilter_scope,
             always_include_peptides=always_inc,
             candidate_alleles_max_rank=args.candidate_alleles_max_rank,
             calibrate_ranks=not args.no_calibrate_ranks,
             rank_expr=args.rank_expr,
             accept_noncommercial=args.accept_noncommercial,
             netmhcpan_tarball=args.netmhcpan_tarball,
+            float_precision=args.float_precision,
+            compact_ids=args.compact_ids,
             backend=args.backend,
             backend_options=backend_options or None,
             resume=not args.no_resume,
+            reuse_archives=args.reuse_archives,
+            attach_hitlist_ligands=args.attach_hitlist_ligands,
+            hitlist_bundle=args.hitlist_bundle,
+            hitlist_acquisition_modes=args.hitlist_acquisition_modes,
             dry_run=bool(args.dry_run or args.dry_run_json),
             materialize_output=args.materialize,
         )

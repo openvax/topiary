@@ -798,15 +798,17 @@ processing, translation efficiency, and RNA expression archives (with
 ```bash
 topiary predict-proteome \
   --species human --ensembl-release 115 \
-  --alleles HLA-A*02:01 HLA-B*07:02 \
-  --model-preset class1-core \
+  --allele-panels broad-human \
+  --model-preset proteome-open \
+  --extra-variants patient_somatic.vcf \
   --transcript-tpm salmon_quant.sf \
   --backend auto \
   --dry-run \
   --output-dir ./human_e115_archive
 ```
 
-Run `topiary predict-proteome --help` or see the
-[Whole-Proteome Pipeline guide](proteome.md) for presets, `--input-peptides`
-somatic mode, license gates, incremental resume/append, and flat Parquet
+Run `topiary predict-proteome --help`, `topiary predict-proteome --list-allele-panels`,
+or see the [Whole-Proteome Pipeline guide](proteome.md) for curated MHC panels,
+Class I/II length ranges, additive somatic overlays, multi-model adaptive
+per-allele screening, ZSTD per-allele Parquet storage, and out-of-core
 materialization.

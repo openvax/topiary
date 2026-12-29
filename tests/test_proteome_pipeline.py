@@ -12,21 +12,29 @@ import pandas as pd
 import pytest
 
 from topiary import (
+    CELL_LINE_ALLELES,
+    GLOBAL100_CLASS1_ALLELES,
+    IEDB27_CLASS2_ALLELES,
     LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
     LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
     MODEL_PRESETS,
     PEPTIDE_TPM_COLUMN,
     RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN,
     RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+    ProteinFragment,
     ProteomeArchive,
     ProteomeExecutionPlan,
+    build_allele_compatibility_matrix,
     extract_peptide_contexts,
+    list_allele_panels,
     load_proteome_corpus,
     materialize_sample_table,
     plan_proteome_run,
     predict_proteome,
+    resolve_allele_panels,
     resolve_execution_backend,
     resolve_predictor_capability,
+    safe_allele_filename,
 )
 from topiary.cli.proteome import parse_lengths_spec
 from topiary.cli.script import main as topiary_cli_main
@@ -94,8 +102,12 @@ class _StubMHCflurryPredictor:
                         pres_score, pres_pr = 0.40, 2.0
                     ba_val, ba_pr = 40.0, 0.30
                 elif pep == "YLQPRTFLL":
-                    pres_score, pres_pr = 0.95 if "A*02:01" in al else 0.15, 0.10 if "A*02:01" in al else 6.0
-                    ba_val, ba_pr = 50.0, 0.40
+                    if "A*02:01" in al:
+                        pres_score, pres_pr = 0.95, 0.10
+                        ba_val, ba_pr = 50.0, 0.40
+                    else:
+                        pres_score, pres_pr = 0.15, 6.0
+                        ba_val, ba_pr = 2500.0, 8.0
                 else:
                     pres_score, pres_pr = 0.02, 25.0
                     ba_val, ba_pr = 5000.0, 30.0
@@ -375,7 +387,7 @@ def test_end_to_end_proteome_archive_prefilter_calibration_resume_and_materializ
     )
     assert isinstance(archive, ProteomeArchive)
     manifest = archive.manifest
-    assert manifest["schema"] == "topiary.proteome_archive.v1"
+    assert manifest["schema"] == "topiary.proteome_archive.v2"
     assert manifest["species"] == "homo_sapiens"
     assert manifest["ensembl_release"] == 115
 
@@ -867,3 +879,1030 @@ def test_archive_readers_and_rerun_prevent_stale_rankings_and_predictors(tmp_pat
     cal_after = arch_cal2.calibration("caphla-el")
     assert cal_after is not None
     assert set(cal_after["peptide"]) != set(cal_before["peptide"])
+
+
+class _StubHumanOnlyMHCPrimePredictor:
+    """Human-only Class I stub used to verify compatibility routing and multi-model screens."""
+
+    name = "mhcprime"
+    flank_radius_n = 0
+    flank_radius_c = 0
+    min_peptide_length = 8
+    max_peptide_length = 14
+    is_allele_dependent = True
+    mhc_class = "I"
+    supported_species = "human"
+    license_tier = "open"
+
+    def __init__(self, rescue_peptide_by_allele: dict[str, set[str]] | None = None) -> None:
+        self.seen_alleles: list[str] = []
+        self.seen_lengths: set[int] = set()
+        self.rescue_peptide_by_allele = rescue_peptide_by_allele or {}
+
+    def predict(self, peptides, *, alleles=None):
+        allele_list = list(alleles or [])
+        self.seen_alleles.extend(allele_list)
+        results = []
+        for pep in peptides:
+            self.seen_lengths.add(len(pep))
+            preds = []
+            for al in allele_list:
+                if pep in self.rescue_peptide_by_allele.get(al, set()):
+                    score, pr = 0.96, 0.3
+                else:
+                    score, pr = 0.05, 40.0
+                preds.append(_pred_row(pep, al, kind="pMHC_presentation", score=score, percentile_rank=pr))
+            results.append(SimpleNamespace(peptide=pep, preds=preds))
+        return results
+
+
+class _StubClass2DeepMHCIIProPredictor:
+    """Class II 3-aa flanked stub used to verify Class I vs Class II length/allele separation."""
+
+    name = "deepmhciipro-el"
+    flank_radius_n = 3
+    flank_radius_c = 3
+    min_peptide_length = 9
+    max_peptide_length = 21
+    is_allele_dependent = True
+    mhc_class = "II"
+    supported_species = "all"
+    license_tier = "open"
+
+    def __init__(self) -> None:
+        self.seen_alleles: list[str] = []
+        self.seen_lengths: set[int] = set()
+        self.seen_flank_lens: set[int] = set()
+
+    def predict(self, peptides, *, alleles=None, n_flanks=None, c_flanks=None):
+        allele_list = list(alleles or [])
+        self.seen_alleles.extend(allele_list)
+        results = []
+        for idx, pep in enumerate(peptides):
+            self.seen_lengths.add(len(pep))
+            if n_flanks:
+                self.seen_flank_lens.add(len(n_flanks[idx]))
+            preds = [
+                _pred_row(pep, al, kind="pMHC_presentation", score=0.82, percentile_rank=1.5)
+                for al in allele_list
+            ]
+            results.append(SimpleNamespace(peptide=pep, preds=preds))
+        return results
+
+
+class _StubSlowDownstreamPredictor:
+    """Downstream slow flanked Class I predictor tracking exact (allele -> peptides) scored."""
+
+    name = "hlapollo"
+    flank_radius_n = 10
+    flank_radius_c = 10
+    min_peptide_length = 8
+    max_peptide_length = 12
+    is_allele_dependent = True
+    mhc_class = "I"
+    supported_species = "human"
+    license_tier = "open"  # open override for offline test without license gate
+
+    def __init__(self) -> None:
+        self.scored_by_allele: dict[str, set[str]] = {}
+
+    def predict(self, peptides, *, alleles=None, n_flanks=None, c_flanks=None):
+        allele_list = list(alleles or [])
+        for al in allele_list:
+            self.scored_by_allele.setdefault(al, set()).update(peptides)
+        results = []
+        for pep in peptides:
+            preds = [
+                _pred_row(pep, al, kind="pMHC_presentation", score=1.25, percentile_rank=0.8)
+                for al in allele_list
+            ]
+            results.append(SimpleNamespace(peptide=pep, preds=preds))
+        return results
+
+
+def test_per_allele_immutable_parquet_append_compact_ids_and_v1_compat(tmp_path):
+    """Schema v2 writes one immutable ZSTD Parquet per allele; appending never rewrites existing files (#962)."""
+    import pyarrow.parquet as pq
+
+    sequences, metadata, tpm, residuals = _sample_multi_isoform_fixture()
+    archive_dir = tmp_path / "v2_archive"
+    mf1 = _StubMHCflurryPredictor()
+
+    arch1 = predict_proteome(
+        output_dir=archive_dir,
+        species="human",
+        ensembl_release=115,
+        sequences=sequences,
+        transcript_metadata=metadata,
+        alleles=["HLA-A*02:01"],
+        predictors=[mf1],
+        lengths=(9,),
+        transcript_tpm=tpm,
+        transcript_translation=residuals,
+        float_precision="float32",
+        backend="local",
+    )
+    assert isinstance(arch1, ProteomeArchive)
+    a02_path = archive_dir / "pmhc" / "mhcflurry" / f"{safe_allele_filename('HLA-A*02:01')}.parquet"
+    assert a02_path.is_file()
+    assert (archive_dir / "alleles.parquet").is_file()
+
+    # Verify ZSTD compression + float32 score columns on disk
+    pf_meta = pq.read_metadata(a02_path)
+    assert pf_meta.row_group(0).column(0).compression == "ZSTD"
+    disk_df = pd.read_parquet(a02_path)
+    assert disk_df["mhcflurry_pres_pr"].dtype == np.dtype("float32")
+    assert disk_df["mhcflurry_ba"].dtype == np.dtype("float32")
+
+    stat_before = a02_path.stat()
+
+    # Append HLA-B*07:02 with resume=True: HLA-A*02:01 file MUST remain untouched (same mtime & inode)
+    mf2 = _StubMHCflurryPredictor()
+    arch2 = predict_proteome(
+        output_dir=archive_dir,
+        species="human",
+        ensembl_release=115,
+        sequences=sequences,
+        transcript_metadata=metadata,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        predictors=[mf2],
+        lengths=(9,),
+        transcript_tpm=tpm,
+        transcript_translation=residuals,
+        float_precision="float32",
+        backend="local",
+        resume=True,
+    )
+    assert isinstance(arch2, ProteomeArchive)
+    stat_after = a02_path.stat()
+    assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+    assert stat_after.st_ino == stat_before.st_ino
+
+    b07_path = archive_dir / "pmhc" / "mhcflurry" / f"{safe_allele_filename('HLA-B*07:02')}.parquet"
+    assert b07_path.is_file()
+    # Stub was ONLY called for the newly appended allele
+    called_alleles = {al for _, als, _, _ in mf2.calls for al in (als or ())}
+    assert called_alleles == {"HLA-B*07:02"}
+    assert arch2.manifest["predictors"]["mhcflurry"]["alleles_reused"] == 1
+    assert arch2.manifest["predictors"]["mhcflurry"]["alleles_scored"] == 1
+
+    # Selective allele read returns strictly requested allele
+    b07_only = arch2.pmhc("mhcflurry", alleles=["HLA-B*07:02"])
+    assert set(b07_only["allele"]) == {"HLA-B*07:02"}
+    mat_b07 = arch2.materialize_sample_table(alleles=["HLA-B*07:02"])
+    assert set(mat_b07["allele"]) == {"HLA-B*07:02"}
+
+    # float16 + compact_ids stores uint32 context_id on disk (keeping affinity >= float32) and restores cleanly
+    compact_dir = tmp_path / "v2_compact"
+    arch_compact = predict_proteome(
+        output_dir=compact_dir,
+        species="human",
+        ensembl_release=115,
+        sequences=sequences,
+        transcript_metadata=metadata,
+        alleles=["HLA-A*02:01"],
+        predictors=[_StubMHCflurryPredictor()],
+        lengths=(9,),
+        flank_length=15,
+        float_precision="float16",
+        compact_ids=True,
+        backend="local",
+    )
+    assert isinstance(arch_compact, ProteomeArchive)
+    raw_compact = pd.read_parquet(compact_dir / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet")
+    assert "context_id" in raw_compact.columns
+    assert "peptide" not in raw_compact.columns
+    assert raw_compact["context_id"].dtype == np.dtype("uint32")
+    assert raw_compact["mhcflurry_pres_pr"].dtype == np.dtype("float16")
+    assert raw_compact["mhcflurry_ba"].dtype == np.dtype("float32")  # nM affinity never overflows float16!
+
+    restored = arch_compact.pmhc("mhcflurry", alleles=["HLA-A*02:01"])
+    assert "peptide" in restored.columns and "n_flank" in restored.columns
+    assert set(restored["peptide"]) == set(disk_df["peptide"])
+    mat_compact = arch_compact.materialize_sample_table(alleles=["HLA-A*02:01"])
+    assert "mhcflurry_pres_pr" in mat_compact.columns
+    assert mat_compact["mhcflurry_pres_pr"].notna().all()
+
+    # Legacy v1 monolithic archive remains 100% readable via ProteomeArchive & materialize_sample_table
+    v1_dir = tmp_path / "legacy_v1"
+    (v1_dir / "pmhc").mkdir(parents=True)
+    pd.DataFrame({"peptide": ["SIINFEKLA"], "n_flank": ["AAA"], "c_flank": ["BBB"]}).to_parquet(
+        v1_dir / "contexts.parquet", index=False
+    )
+    pd.DataFrame([
+        {"peptide": "SIINFEKLA", "allele": "HLA-A*02:01", "mhcprime_score": 0.91, "mhcprime_pr": 0.2},
+        {"peptide": "SIINFEKLA", "allele": "HLA-B*07:02", "mhcprime_score": 0.10, "mhcprime_pr": 15.0},
+    ]).to_parquet(v1_dir / "pmhc" / "mhcprime.parquet", index=False)
+    (v1_dir / "manifest.json").write_text(
+        json.dumps({"schema": "topiary.proteome_archive.v1", "predictors": {"mhcprime": {}}}),
+        encoding="utf-8",
+    )
+    v1_arch = ProteomeArchive(v1_dir)
+    assert v1_arch.pmhc_predictors() == ["mhcprime"]
+    v1_slice = v1_arch.pmhc("mhcprime", alleles=["HLA-A*02:01"])
+    assert v1_slice["allele"].tolist() == ["HLA-A*02:01"]
+    v1_flat = v1_arch.materialize_sample_table(alleles=["HLA-A*02:01"])
+    assert v1_flat["mhcprime_score"].iloc[0] == pytest.approx(0.91)
+
+
+def test_allele_panels_cell_lines_multi_species_and_cli_listing(capsys):
+    """Verify curated human/cell-line/Class II/non-human allele panels and --list-allele-panels (#962)."""
+    assert len(GLOBAL100_CLASS1_ALLELES) == 100
+    assert len(IEDB27_CLASS2_ALLELES) == 27
+    assert set(CELL_LINE_ALLELES.keys()) == {"COLO829", "HCC1395", "TC-797", "PER403", "10-15", "14169"}
+
+    res_broad = resolve_allele_panels(allele_panels=["broad-human"])
+    assert len(res_broad.class1_alleles) == 102  # 100 global + 2 cell-line extras (HLA-B*07:06, HLA-C*07:06)
+    assert len(res_broad.class2_alleles) == 27
+    assert len(res_broad.alleles) == 129
+    # Every allele from all 6 benchmark cell lines is included in broad-human
+    for line_alleles in CELL_LINE_ALLELES.values():
+        assert set(line_alleles).issubset(set(res_broad.alleles))
+
+    res_composed = resolve_allele_panels(
+        allele_panels=["top25-class1", "cell:COLO829", "cell:PER403", "mouse-c57bl6", "dog-common", "macaque-mamu"],
+        alleles=["HLA-DQA1*01:01/DQB1*05:01"],
+    )
+    assert "H2-K*b" in res_composed.class1_alleles
+    assert "H2-AA*b/AB*b" in res_composed.class2_alleles
+    assert "DLA-88*508:01" in res_composed.class1_alleles
+    assert "Mamu-A1*001:01" in res_composed.class1_alleles
+    assert "HLA-DQA1*01:01/DQB1*05:01" in res_composed.class2_alleles
+
+    panels = list_allele_panels()
+    assert "mouse-c57bl6" in panels and "dog-common" in panels and "macaque-mamu" in panels
+    rc = topiary_cli_main(["predict-proteome", "--list-allele-panels"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "broad-human" in out and "cell:COLO829" in out and "mouse-c57bl6" in out
+
+
+def test_multi_species_class1_class2_compatibility_lengths_and_species_pepsickle(monkeypatch, tmp_path):
+    """Multi-species + mixed Class I/II routing, length separation, 1x processing, and non-human Pepsickle (#962)."""
+    from topiary.proteome.execution import instantiate_mhctools_predictor
+
+    # Verify non-human Pepsickle receives human_only=False (never hard-coded True!)
+    pepsickle_calls: list[bool] = []
+
+    class _RecordingPepsickle:
+        def __init__(self, human_only: bool = True) -> None:
+            pepsickle_calls.append(human_only)
+
+    import mhctools
+
+    monkeypatch.setattr(mhctools, "Pepsickle", _RecordingPepsickle, raising=False)
+    ps_cap = resolve_predictor_capability("pepsickle")
+    instantiate_mhctools_predictor(ps_cap, alleles=(), species="human")
+    instantiate_mhctools_predictor(ps_cap, alleles=(), species="mouse")
+    instantiate_mhctools_predictor(ps_cap, alleles=(), species="dog")
+    assert pepsickle_calls == [True, False, False]
+
+    # Compatibility matrix checks across mixed human I + mouse I + human II + NetMHCstabpan HLA-C warning
+    mixed_alleles = [
+        "HLA-A*02:01",
+        "HLA-C*07:02",
+        "H2-K*b",
+        "HLA-DRB1*01:01",
+        "HLA-DQA1*01:01/DQB1*05:01",
+    ]
+    caps = [
+        resolve_predictor_capability(n)
+        for n in ("mhcflurry", "mhcprime", "netmhcstabpan", "deepmhciipro-el", "pepsickle")
+    ]
+    compat = build_allele_compatibility_matrix(caps, mixed_alleles, strict_alleles=False)
+    assert set(compat.compatible_alleles_by_predictor["mhcprime"]) == {"HLA-A*02:01", "HLA-C*07:02"}
+    assert set(compat.compatible_alleles_by_predictor["mhcflurry"]) == {"HLA-A*02:01", "HLA-C*07:02", "H2-K*b"}
+    assert set(compat.compatible_alleles_by_predictor["deepmhciipro-el"]) == {
+        "HLA-DRB1*01:01",
+        "HLA-DQA1*01:01/DQB1*05:01",
+    }
+    assert compat.compatible_alleles_by_predictor["pepsickle"] == ()
+    assert any("HLA-C" in w for w in compat.warnings)
+    assert len(compat.skipped_pairs) > 0
+
+    # strict_alleles=True fails fast on incompatible pairs
+    with pytest.raises(ValueError, match="strict_alleles=True"):
+        build_allele_compatibility_matrix(caps, mixed_alleles, strict_alleles=True)
+
+    # All-incompatible single predictor raises clearly even without strict_alleles
+    with pytest.raises(ValueError, match="None of the requested allele-dependent"):
+        build_allele_compatibility_matrix(
+            [resolve_predictor_capability("mhcprime")],
+            ["H2-K*b", "H2-D*b"],
+            strict_alleles=False,
+        )
+
+    # End-to-end mixed Class I + Class II + mouse execution with separate class1/class2 lengths & 1x processing
+    mf = _StubMHCflurryPredictor()
+    mp = _StubHumanOnlyMHCPrimePredictor()
+    c2 = _StubClass2DeepMHCIIProPredictor()
+    ps = _StubPepsicklePredictor()
+
+    arch = predict_proteome(
+        output_dir=tmp_path / "mixed_archive",
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVVGGGQWERTYIPASDFGHKZZZ"},
+        alleles=mixed_alleles,
+        predictors=[mf, mp, c2, ps],
+        class1_lengths=(9,),
+        class2_lengths=(15,),
+        flank_length=None,  # auto-promotes to max required (15 from MHCflurry)
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+    assert arch.manifest["flank_length"] == 15
+    # Human-only MHCPrime never received H2-K*b or Class II alleles, and only scored 9-mers
+    assert set(mp.seen_alleles) == {"HLA-A*02:01", "HLA-C*07:02"}
+    assert mp.seen_lengths == {9}
+    # Class II DeepMHCIIpro only received Class II alleles, only scored 15-mers, with 3-aa flanks
+    assert set(c2.seen_alleles) == {"HLA-DRB1*01:01", "HLA-DQA1*01:01/DQB1*05:01"}
+    assert c2.seen_lengths == {15}
+    assert max(c2.seen_flank_lens) <= 3
+    # Processing model Pepsickle ran STRICTLY ONCE across all 5 alleles
+    assert ps.calls == 1
+    # Class II heterodimer file uses clean safe filename
+    dq_file = tmp_path / "mixed_archive" / "pmhc" / "deepmhciipro-el" / "HLA-DQA1_01_01__DQB1_05_01.parquet"
+    assert dq_file.is_file()
+
+
+def test_multi_model_adaptive_per_allele_prefilter_vs_per_peptide(tmp_path):
+    """Multi-model per-allele union screens each allele independently without dropping Class II or mutants (#962)."""
+    seqs = {
+        "P1": "AAAAMMM" + "SIINFEKLA" + "VVVVVV",
+        "P2": "DDD" + "YLQPRTFLL" + "KKK" + "ACDDEFGHI" + "RRR",
+        "P3": "TTT" + "GILGFVFTL" + "PPP" + "NLVPMVATV" + "QQQ",
+    }
+    # Model 1 (mhcflurry): YLQPRTFLL passes ONLY on HLA-A*02:01 (rank 0.10 vs 6.0 on B*07:02)
+    # Model 2 (mhcprime): rescues GILGFVFTL ONLY on HLA-B*07:02 (rank 0.3 vs 40.0 on A*02:01)
+    # Mutant overlay peptide: MVTPEPTID (20 canonical AAs, poor rank 30% in both models, MUST survive unconditionally!)
+    mut_df = pd.DataFrame([{"peptide": "MVTPEPTID", "n_flank": "AAA", "c_flank": "BBB"}])
+
+    # Run A: per-allele adaptive union screen
+    slow_per_allele = _StubSlowDownstreamPredictor()
+    c2_per_allele = _StubClass2DeepMHCIIProPredictor()
+    arch_pa = predict_proteome(
+        output_dir=tmp_path / "adaptive_per_allele",
+        species="human",
+        sequences=seqs,
+        extra_peptides=mut_df,
+        alleles=["HLA-A*02:01", "HLA-B*07:02", "HLA-DRB1*01:01"],
+        predictors=[
+            _StubMHCflurryPredictor(),
+            _StubHumanOnlyMHCPrimePredictor(rescue_peptide_by_allele={"HLA-B*07:02": {"GILGFVFTL"}}),
+            slow_per_allele,
+            c2_per_allele,
+        ],
+        prefilter_predictors=["mhcflurry", "mhcprime"],
+        prefilter_max_rank=0.5,
+        prefilter_scope="per-allele",
+        class1_lengths=(9,),
+        class2_lengths=(15,),
+        calibrate_ranks=False,
+        accept_noncommercial=True,
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch_pa, ProteomeArchive)
+    # On HLA-A*02:01: YLQPRTFLL (from mhcflurry) + MVTPEPTID (mutant) pass; GILGFVFTL (B*07:02 only!) is NOT scored on A*02:01
+    assert "YLQPRTFLL" in slow_per_allele.scored_by_allele["HLA-A*02:01"]
+    assert "MVTPEPTID" in slow_per_allele.scored_by_allele["HLA-A*02:01"]
+    assert "GILGFVFTL" not in slow_per_allele.scored_by_allele["HLA-A*02:01"]
+    # On HLA-B*07:02: GILGFVFTL (rescued by mhcprime!) + MVTPEPTID pass; YLQPRTFLL (A*02:01 only!) is NOT scored on B*07:02
+    assert "GILGFVFTL" in slow_per_allele.scored_by_allele["HLA-B*07:02"]
+    assert "MVTPEPTID" in slow_per_allele.scored_by_allele["HLA-B*07:02"]
+    assert "YLQPRTFLL" not in slow_per_allele.scored_by_allele["HLA-B*07:02"]
+    # Verify persisted per-allele Parquet tables agree identically
+    a02_saved = set(arch_pa.pmhc("hlapollo", alleles=["HLA-A*02:01"])["peptide"])
+    b07_saved = set(arch_pa.pmhc("hlapollo", alleles=["HLA-B*07:02"])["peptide"])
+    assert "YLQPRTFLL" in a02_saved and "GILGFVFTL" not in a02_saved
+    assert "GILGFVFTL" in b07_saved and "YLQPRTFLL" not in b07_saved
+    # Class II allele was NOT dropped by the Class I screen!
+    assert "HLA-DRB1*01:01" in c2_per_allele.seen_alleles
+    assert "passed_prefilter" in arch_pa.contexts().columns
+
+    # Run B: per-peptide union screen scores the cross-allele union on BOTH alleles (demonstrates real difference!)
+    slow_per_pep = _StubSlowDownstreamPredictor()
+    predict_proteome(
+        output_dir=tmp_path / "adaptive_per_peptide",
+        species="human",
+        sequences=seqs,
+        extra_peptides=mut_df,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        predictors=[
+            _StubMHCflurryPredictor(),
+            _StubHumanOnlyMHCPrimePredictor(rescue_peptide_by_allele={"HLA-B*07:02": {"GILGFVFTL"}}),
+            slow_per_pep,
+        ],
+        prefilter_predictors=["mhcflurry", "mhcprime"],
+        prefilter_max_rank=0.5,
+        prefilter_scope="per-peptide",
+        lengths=(9,),
+        calibrate_ranks=False,
+        accept_noncommercial=True,
+        translation_model="none",
+        backend="local",
+    )
+    assert "GILGFVFTL" in slow_per_pep.scored_by_allele["HLA-A*02:01"]
+    assert "YLQPRTFLL" in slow_per_pep.scored_by_allele["HLA-B*07:02"]
+
+
+def test_additive_somatic_overlays_with_wt_te_inheritance_and_self_flag(tmp_path):
+    """Reference proteome + extra_variants + extra_proteins + extra_peptides compose in one run (#962)."""
+    sequences, metadata, tpm, residuals = _sample_multi_isoform_fixture()
+
+    # Somatic SNV ProteinFragment: target_intervals=[(7, 8)] marks the single mutated residue 'W'
+    mut_frag = ProteinFragment(
+        fragment_id="var:KRAS_G12W",
+        source_type="variant:reference_effect",
+        sequence="AAAAMMMWKLAVVVVVV",  # length 17; index 7 is 'W'
+        target_intervals=[(7, 8)],
+        transcript_id="ENST00000001.1",
+        gene_id="ENSG00000001",
+        gene="MAGEA3",
+        variant="chr1:100 G>T",
+    )
+    extra_peps = pd.DataFrame([
+        {
+            "peptide": "QWERTYKIP",  # novel mutant peptide (20 canonical AAs, does NOT match reference)
+            "n_flank": "AAA",
+            "c_flank": "VVV",
+            "transcript_id": "ENST00000001.1",
+            "gene_id": "ENSG00000001",
+            "alt_tpm": 15.0,
+        },
+        {
+            "peptide": "YLQPRTFLL",  # coincides with reference proteome!
+            "n_flank": "XXX",
+            "c_flank": "YYY",
+            "transcript_id": "ENST00000004.1",
+            "gene_id": "ENSG00000004",
+            "alt_tpm": 5.0,
+        },
+    ])
+
+    arch = predict_proteome(
+        output_dir=tmp_path / "overlay_archive",
+        species="human",
+        ensembl_release=115,
+        sequences=sequences,
+        transcript_metadata=metadata,
+        extra_variants=[mut_frag],
+        extra_proteins={"FUSION_BRD4_NUT": "MMMKKKVVVTTTLLLAAA"},
+        extra_peptides=extra_peps,
+        alleles=["HLA-A*02:01"],
+        predictors=[_StubMHCflurryPredictor(), _StubPepsicklePredictor()],
+        lengths=(9,),
+        transcript_tpm=tpm,
+        transcript_translation=residuals,
+        prefilter=("mhcflurry", 0.5),
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+    ctx = arch.contexts()
+    assert {"reference", "somatic_variant", "extra_protein"}.issubset(set(ctx["context_source"]))
+
+    # Novel somatic peptide QWERTYKIP inherited ENST00000001.1 WT translation weight (exp(ln(2)) = 2.0)
+    # -> relative_protein_synthesis_rate = 15.0 * 2.0 = 30.0, is_mutant=True, matches_reference_proteome=False
+    mut_row = ctx.loc[ctx["peptide"] == "QWERTYKIP"].iloc[0]
+    assert bool(mut_row["is_mutant"]) is True
+    assert bool(mut_row["always_include"]) is True
+    assert bool(mut_row["matches_reference_proteome"]) is False
+    assert mut_row[RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(2.0)
+    assert mut_row[RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN] == pytest.approx(30.0)
+
+    # Somatic variant fragment peptides overlapping index 7 ('W') survived prefiltering unconditionally!
+    ps_peps = set(arch.processing("pepsickle")["peptide"])
+    assert "QWERTYKIP" in ps_peps
+    assert any("W" in p for p in ps_peps)
+
+    # Overlay peptide that exists in reference proteome is flagged matches_reference_proteome=True
+    self_hit = ctx.loc[(ctx["peptide"] == "YLQPRTFLL") & (ctx["n_flank"] == "XXX")].iloc[0]
+    assert bool(self_hit["matches_reference_proteome"]) is True
+
+    # Reference peptide SIINFEKLA kept its exact multi-transcript summed peptide_tpm (35.0)
+    ref_siin = ctx.loc[(ctx["peptide"] == "SIINFEKLA") & (~ctx["is_mutant"])].iloc[0]
+    assert ref_siin[PEPTIDE_TPM_COLUMN] == pytest.approx(35.0)
+
+    # Out-of-core filter on materialize_sample_table(only_mutants=True) returns ONLY mutants
+    mut_only = arch.materialize_sample_table(alleles=["HLA-A*02:01"], only_mutants=True)
+    assert not mut_only.empty and mut_only["is_mutant"].all()
+
+
+def test_preset_add_exclude_and_auto_pruning_for_broad_presets():
+    """Broad presets auto-prune unused MHC class and honor add_predictors / exclude_predictors."""
+    c1_only = [
+        c.name
+        for c, _ in resolve_predictor_list(
+            "proteome-open",
+            has_class1_alleles=True,
+            has_class2_alleles=False,
+            exclude_predictors=["merops", "mhcflurry-no-flank"],
+            add_predictors=["mhcflurry-processing"],
+        )
+    ]
+    assert "mhcflurry" in c1_only
+    assert "spearmint" in c1_only
+    assert "mhcflurry-processing" in c1_only
+    assert "merops" not in c1_only
+    assert "mhcflurry-no-flank" not in c1_only
+    assert "deepmhciipro-el" not in c1_only  # auto-pruned since no Class II alleles
+    assert "aegis" not in c1_only
+
+    # Adding an unlicensed predictor like netcleave-i still enforces accept_noncommercial=True
+    with pytest.raises(ValueError, match="accept_noncommercial"):
+        resolve_predictor_list(
+            "proteome-open",
+            has_class1_alleles=True,
+            has_class2_alleles=False,
+            add_predictors=["netcleave-i"],
+        )
+
+    both_classes = [
+        c.name
+        for c, _ in resolve_predictor_list(
+            "proteome-open",
+            has_class1_alleles=True,
+            has_class2_alleles=True,
+        )
+    ]
+    assert "mhcflurry" in both_classes and "deepmhciipro-el" in both_classes and "aegis" in both_classes
+
+
+class _StubGenotypeAwareMHCflurry:
+    """Faithful mirror of mhctools.MHCflurry: no alleles= kwarg on predict(), has for_genotype() + presentation_allele_mode."""
+
+    name = "mhcflurry"
+    flank_radius_n = 15
+    flank_radius_c = 15
+    min_peptide_length = 8
+    max_peptide_length = 15
+    is_allele_dependent = True
+    mhc_class = "I"
+    license_tier = "open"
+    supports_haplotype_mode = True
+    max_haplotype_alleles = 6
+
+    def __init__(self, alleles=("HLA-A*02:01", "HLA-B*07:02"), presentation_allele_mode="auto") -> None:
+        self.alleles = list(alleles)
+        self.presentation_allele_mode = presentation_allele_mode
+        self.call_log: list[tuple[tuple[str, ...], str]] = []
+
+    def for_genotype(self, alleles):
+        view = _StubGenotypeAwareMHCflurry(alleles=list(alleles), presentation_allele_mode=self.presentation_allele_mode)
+        view.call_log = self.call_log  # share audit log across views
+        return view
+
+    def predict(self, peptides, n_flanks=None, c_flanks=None):
+        self.call_log.append((tuple(self.alleles), self.presentation_allele_mode))
+        results = []
+        for pep in peptides:
+            preds = []
+            if self.presentation_allele_mode == "haplotype":
+                # Joint haplotype presentation boosts score vs single-allele and picks winning allele!
+                winner = self.alleles[0]
+                joint_score = 0.88 if len(self.alleles) > 1 else 0.55
+                joint_pr = 0.15 if len(self.alleles) > 1 else 1.2
+                preds.append(_pred_row(pep, winner, kind="pMHC_presentation", score=joint_score, percentile_rank=joint_pr))
+            else:
+                for al in self.alleles:
+                    sc = 0.60 if "A*02:01" in al else 0.30
+                    pr = 0.80 if "A*02:01" in al else 4.50
+                    preds.append(_pred_row(pep, al, kind="pMHC_presentation", score=sc, percentile_rank=pr))
+                    preds.append(_pred_row(pep, al, kind="pMHC_affinity", value=120.0, percentile_rank=0.90))
+            results.append(SimpleNamespace(peptide=pep, preds=preds))
+        return results
+
+
+def test_haplotype_allele_set_mode_vs_per_allele_and_for_genotype_views(tmp_path):
+    """Haplotype-aware models emit per-allele tables under pmhc/ AND distinct joint genotype tables under haplotype/."""
+    stub = _StubGenotypeAwareMHCflurry(
+        alleles=("HLA-A*01:01", "HLA-A*02:01", "HLA-B*07:02", "HLA-B*08:01"),
+        presentation_allele_mode="auto",
+    )
+    arch = predict_proteome(
+        output_dir=tmp_path / "hap_archive",
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        allele_sets={
+            "sample_A": ["HLA-A*02:01", "HLA-B*07:02"],
+            "sample_B": ["HLA-A*01:01", "HLA-B*08:01"],
+        },
+        predictors=[stub],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+
+    # Every per-allele call used strictly 1 allele in presentation_allele_mode='per_allele'
+    per_allele_calls = [(als, mode) for als, mode in stub.call_log if mode == "per_allele"]
+    haplotype_calls = [(als, mode) for als, mode in stub.call_log if mode == "haplotype"]
+    assert len(per_allele_calls) == 4
+    assert all(len(als) == 1 for als, _ in per_allele_calls)
+    assert len(haplotype_calls) == 2
+    assert {len(als) for als, _ in haplotype_calls} == {2}
+
+    # Per-allele files exist for all 4 alleles, and joint haplotype files exist for both samples
+    assert set(arch.pmhc_alleles("mhcflurry")) == {"HLA-A*01:01", "HLA-A*02:01", "HLA-B*07:02", "HLA-B*08:01"}
+    assert arch.haplotype_predictors() == ["mhcflurry"]
+
+    hap_a = arch.haplotype("mhcflurry", samples=["sample_A"])
+    assert not hap_a.empty
+    assert hap_a["sample_name"].unique().tolist() == ["sample_A"]
+    assert hap_a["allele_set"].unique().tolist() == ["HLA-A*02:01,HLA-B*07:02"]
+    # Joint haplotype score (0.88) differs cleanly from single-allele score (0.60 / 0.30)!
+    assert hap_a["mhcflurry_haplotype_pres"].iloc[0] == pytest.approx(0.88, rel=1e-4)
+    pmhc_a02 = arch.pmhc("mhcflurry", alleles=["HLA-A*02:01"])
+    assert pmhc_a02["mhcflurry_pres"].iloc[0] == pytest.approx(0.60, rel=1e-4)
+
+    # samples.parquet recorded both genotypes, and materialize_sample_table(sample_name=...) joins both
+    samples_df = arch.samples()
+    assert samples_df is not None and set(samples_df["sample_name"]) == {"sample_A", "sample_B"}
+    flat_a = arch.materialize_sample_table(sample_name="sample_A")
+    assert set(flat_a["allele"]) == {"HLA-A*02:01", "HLA-B*07:02"}
+    assert "mhcflurry_haplotype_pres" in flat_a.columns
+    assert "mhcflurry_pres" in flat_a.columns
+    assert flat_a["mhcflurry_haplotype_pres"].iloc[0] == pytest.approx(0.88, rel=1e-4)
+
+
+def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, tmp_path, capsys):
+    """Cell-line HLA genotypes delegate to hitlist + topiary and attach cell-line RNA TPM with provenance."""
+    from topiary import list_cell_lines, resolve_cell_line_profile
+    import topiary.proteome.pipeline as pipeline_mod
+
+    # Built-in benchmark cell line always resolves
+    colo = resolve_cell_line_profile("COLO829")
+    assert "HLA-A*01:01" in colo.class1_alleles
+    assert len(colo.class1_alleles) == 5
+
+    # When hitlist is installed, hitlist cell lines & strains resolve cleanly (both Class I + Class II!)
+    try:
+        import hitlist.mhc_genotypes  # noqa: F401
+        has_hitlist = True
+    except ImportError:
+        has_hitlist = False
+
+    if has_hitlist:
+        hela = resolve_cell_line_profile("HeLa")
+        assert hela.genotype_source == "hitlist.mhc_genotypes"
+        assert "HLA-A*68:02" in hela.class1_alleles
+        assert "HLA-DRB1*01:02" in hela.class2_alleles
+        b16 = resolve_cell_line_profile("B16-F10")
+        assert "H2-K*b" in b16.class1_alleles
+        # Panel token cell:HeLa and strain:C57BL/6 work through resolve_allele_panels
+        panel_res = resolve_allele_panels(allele_panels=["cell:HeLa", "strain:C57BL/6"])
+        assert "HLA-A*68:02" in panel_res.class1_alleles
+        assert "H2-K*b" in panel_res.class1_alleles
+
+    # CLI --list-cell-lines runs cleanly
+    assert len(list_cell_lines()) >= 6
+    rc = topiary_cli_main(["predict-proteome", "--list-cell-lines"])
+    assert rc == 0
+    assert "COLO829" in capsys.readouterr().out
+
+    # Single cell-line run automatically attaches cell-line reference gene TPM + runs joint haplotype scoring
+    monkeypatch.setattr(
+        pipeline_mod,
+        "load_cell_line_expression",
+        lambda name: (
+            {"ENSG00000001": 88.5},
+            {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "COLO 829", "n_genes": 1},
+        ),
+    )
+    stub = _StubGenotypeAwareMHCflurry(alleles=colo.class1_alleles)
+    arch = predict_proteome(
+        output_dir=tmp_path / "colo_archive",
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        transcript_metadata=pd.DataFrame([
+            {
+                "protein_id": "P1",
+                "transcript_id": "ENST00000001.1",
+                "gene_id": "ENSG00000001",
+                "gene_symbol": "MAGEA3",
+                "biotype": "protein_coding",
+                "orf_source": "ensembl",
+            }
+        ]),
+        cell_lines=["COLO829"],
+        predictors=[stub],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+    ctx = arch.contexts()
+    assert np.allclose(ctx["gene_tpm"], 88.5)
+    assert (ctx["gene_expression_provenance"] == "cell_line_reference").all()
+    assert (ctx["cell_line_expression_source"] == "oncoref:hpa_cell_line_rna").all()
+    hap_colo = arch.haplotype("mhcflurry", samples=["COLO829"])
+    assert not hap_colo.empty
+    assert len(hap_colo["allele_set"].iloc[0].split(",")) == 5
+
+
+def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypatch, tmp_path):
+    """predict_cell_line() + reuse_archives reuses per-allele, processing, and matching-genotype haplotypes (#962)."""
+    from topiary import predict_cell_line
+    import topiary.proteome.pipeline as pipeline_mod
+
+    monkeypatch.setattr(
+        pipeline_mod,
+        "load_cell_line_expression",
+        lambda name: (
+            {"ENSG00000001": 42.0},
+            {"source": "hitlist.line_expression", "expression_backend": "packaged_csv", "n_genes": 1},
+        ),
+    )
+
+    seqs = {"P1": "AAAAMMMSIINFEKLAVVVVVV"}
+    meta = pd.DataFrame([
+        {
+            "protein_id": "P1",
+            "transcript_id": "ENST00000001.1",
+            "gene_id": "ENSG00000001",
+            "gene_symbol": "MAGEA3",
+            "biotype": "protein_coding",
+            "orf_source": "ensembl",
+        }
+    ])
+
+    # Run 1: build base archive with 2 alleles + processing + sample_orig haplotype
+    stub1 = _StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01", "HLA-B*07:02"))
+    ps1 = _StubPepsicklePredictor()
+    base_dir = tmp_path / "base_archive"
+    arch1 = predict_proteome(
+        output_dir=base_dir,
+        species="human",
+        sequences=seqs,
+        transcript_metadata=meta,
+        allele_sets={
+            "clone_A": ["HLA-A*02:01", "HLA-B*07:02"],
+            "clone_B": ["HLA-B*07:02", "HLA-A*02:01"],  # same genotype in reversed order!
+        },
+        predictors=[stub1, ps1],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch1, ProteomeArchive)
+    # Same-run duplicate genotype only ran haplotype mode ONCE across clone_A + clone_B!
+    hap_calls_1 = [als for als, mode in stub1.call_log if mode == "haplotype"]
+    assert len(hap_calls_1) == 1
+    assert ps1.calls == 1
+    assert arch1.haplotype("mhcflurry", samples=["clone_B"])["sample_name"].unique().tolist() == ["clone_B"]
+    assert arch1.manifest["haplotype_predictors"]["mhcflurry"]["haplotype_reuse"]["clone_B"]["reused_from_sample"] == "clone_A"
+
+    # Run 2: brand-new output_dir reusing base_dir for a new sample name with the SAME genotype -> 0 model calls!
+    stub2 = _StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01", "HLA-B*07:02"))
+    ps2 = _StubPepsicklePredictor()
+    reuse_dir = tmp_path / "reuse_exact"
+    arch2 = predict_proteome(
+        output_dir=reuse_dir,
+        species="human",
+        sequences=seqs,
+        transcript_metadata=meta,
+        allele_sets={"patient_clone": ["HLA-A*02:01", "HLA-B*07:02"]},
+        predictors=[stub2, ps2],
+        lengths=(9,),
+        translation_model="none",
+        reuse_archives=[base_dir],
+        backend="local",
+    )
+    assert isinstance(arch2, ProteomeArchive)
+    assert stub2.call_log == []  # 100% reused: 0 per-allele calls AND 0 haplotype calls!
+    assert ps2.calls == 0  # 100% reused processing!
+    assert arch2.manifest["predictors"]["mhcflurry"]["alleles_reused"] == 2
+    assert arch2.manifest["predictors"]["mhcflurry"]["alleles_scored"] == 0
+    assert arch2.manifest["haplotype_predictors"]["mhcflurry"]["samples_reused"] == 1
+    assert arch2.manifest["haplotype_predictors"]["mhcflurry"]["samples_scored"] == 0
+    assert str(base_dir.resolve()) in arch2.provenance["reuse_archives"]
+
+    # Run 3: build a second source archive covering one COLO829 allele so we test
+    # multi-archive reuse (processing from base_dir + 1 allele from src_colo_part + delta only)
+    from topiary import resolve_cell_line_profile
+
+    colo_alleles = resolve_cell_line_profile("COLO829").class1_alleles
+    shared_al = colo_alleles[0]
+    src_colo_part = tmp_path / "src_colo_one_allele"
+    predict_proteome(
+        output_dir=src_colo_part,
+        species="human",
+        sequences=seqs,
+        transcript_metadata=meta,
+        alleles=[shared_al],
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=[shared_al])],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+
+    stub3 = _StubGenotypeAwareMHCflurry(alleles=colo_alleles)
+    ps3 = _StubPepsicklePredictor()
+    colo_dir = tmp_path / "colo_from_api"
+    arch3 = predict_cell_line(
+        "COLO829",
+        output_dir=colo_dir,
+        reuse_archives=[base_dir, src_colo_part],
+        sequences=seqs,
+        transcript_metadata=meta,
+        predictors=[stub3, ps3],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch3, ProteomeArchive)
+    # Processing reused from base_dir (0 calls); shared_al reused from src_colo_part (not scored again!)
+    assert ps3.calls == 0
+    per_al_scored = [als[0] for als, mode in stub3.call_log if mode == "per_allele"]
+    assert shared_al not in per_al_scored
+    assert len(per_al_scored) == len(colo_alleles) - 1
+    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_reused"] == 1
+    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_scored"] == len(colo_alleles) - 1
+    # Haplotype ran once for COLO829's new 5-allele genotype
+    hap_calls_3 = [als for als, mode in stub3.call_log if mode == "haplotype"]
+    assert len(hap_calls_3) == 1
+    assert len(hap_calls_3[0]) == len(colo_alleles)
+
+    # One-liner archive.cell_line("COLO829") joins per-allele, haplotype, processing, and expression
+    flat_colo = arch3.cell_line("COLO829")
+    assert set(flat_colo["allele"]) == set(colo_alleles)
+    assert "mhcflurry_haplotype_pres" in flat_colo.columns
+    assert "pepsickle_human_cterm" in flat_colo.columns
+    assert np.allclose(flat_colo["gene_tpm"], 42.0)
+    assert arch3.provenance["alleles"]["cell_lines"]["COLO829"]["genotype_source"] == "topiary.proteome"
+    assert arch3.provenance["expression"]["cell_line_reference"]["source"] == "hitlist.line_expression"
+
+
+def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_path, capsys):
+    """Hitlist DIA/DDA MS study discovery, honest unbuilt-bundle provenance, and ligand attachment (#962)."""
+    from topiary import (
+        describe_cell_line,
+        load_hitlist_cell_line_ligands,
+        lookup_hitlist_cell_line_ms_studies,
+        predict_cell_line,
+    )
+    import topiary.proteome.alleles as alleles_mod
+
+    # 1. Live curated study inventory via hitlist.generate_ms_samples_table() (zero downloads)
+    try:
+        import hitlist  # noqa: F401
+        has_hitlist = True
+    except ImportError:
+        has_hitlist = False
+
+    if has_hitlist:
+        jy_ms = lookup_hitlist_cell_line_ms_studies("JY")
+        assert jy_ms["source"] == "hitlist.ms_samples"
+        assert jy_ms["n_studies"] > 0
+        assert jy_ms["n_dia_studies"] > 0
+        assert len(jy_ms["dia_pmids"]) > 0
+        jy_desc = describe_cell_line("JY")
+        assert jy_desc.hitlist_dia_studies > 0
+        assert jy_desc.genotype_source == "hitlist.mhc_genotypes"
+
+    # CLI --describe-cell-line runs cleanly
+    rc = topiary_cli_main(["predict-proteome", "--describe-cell-line", "COLO829"])
+    assert rc == 0
+    desc_out = capsys.readouterr().out
+    assert "Cell line: COLO829" in desc_out
+    assert "Genotype source:" in desc_out
+    assert "Hitlist MS immunopeptidomics:" in desc_out
+
+    # 2. Honest provenance when no local Hitlist bundle exists (never fabricates False flags!)
+    fake_no_bundle = SimpleNamespace(
+        latest_bundle=lambda: None,
+        generate_ms_samples_table=lambda: pd.DataFrame([
+            {
+                "sample_label": "JY_DIA",
+                "mhc_genotype_cell": "JY",
+                "acquisition_mode": "DIA",
+                "pmid": "31591242",
+                "proteomics_accessions": "PXD014017",
+            }
+        ]),
+    )
+    orig_import = alleles_mod.importlib.import_module
+    monkeypatch.setattr(
+        alleles_mod.importlib,
+        "import_module",
+        lambda name, *a, **kw: fake_no_bundle if name == "hitlist" else orig_import(name, *a, **kw),
+    )
+
+    lig_none, meta_unbuilt = load_hitlist_cell_line_ligands("JY")
+    assert lig_none is None
+    assert meta_unbuilt["status"] == "bundle_not_built"
+    assert meta_unbuilt["curated_ms_studies"]["n_dia_studies"] == 1
+
+    arch_unbuilt = predict_cell_line(
+        "COLO829",
+        output_dir=tmp_path / "unbuilt_hitlist",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        lengths=(9,),
+        translation_model="none",
+        use_cell_line_expression=False,
+        attach_hitlist_ligands=True,
+        backend="local",
+    )
+    assert isinstance(arch_unbuilt, ProteomeArchive)
+    assert arch_unbuilt.hitlist_ligands() is None
+    assert "hitlist_dia_observed" not in arch_unbuilt.contexts().columns
+    assert arch_unbuilt.provenance["hitlist_ligands"]["COLO829"]["status"] == "bundle_not_built"
+
+    # 3. Local Hitlist bundle with DIA + DDA observed ligands attaches cleanly & supports DIA-only filtering
+    bundle_dir = tmp_path / "mock_hitlist_bundle"
+    bundle_dir.mkdir()
+    mock_ms_rows = pd.DataFrame([
+        {
+            "peptide": "SIINFEKLA",
+            "cell_line_name": "COLO829",
+            "acquisition_mode": "DIA",
+            "pmid": "31591242",
+        },
+        {
+            "peptide": "AMMMSSIIN",
+            "cell_line_name": "COLO829",
+            "acquisition_mode": "DDA",
+            "pmid": "30000001",
+        },
+        {
+            "peptide": "MMMSIINFE",
+            "cell_line_name": "COLO829",
+            "acquisition_mode": "DDA",
+            "pmid": "30000001",
+        },
+        {
+            "peptide": "OTHERPEPT",
+            "cell_line_name": "HeLa",
+            "acquisition_mode": "DIA",
+            "pmid": "99999999",
+        },
+    ])
+    fake_with_bundle = SimpleNamespace(
+        latest_bundle=lambda: bundle_dir,
+        generate_ms_samples_table=lambda: pd.DataFrame([
+            {
+                "sample_label": "COLO829_DIA",
+                "mhc_genotype_cell": "COLO829",
+                "acquisition_mode": "DIA",
+                "pmid": "31591242",
+                "proteomics_accessions": "PXD014017",
+            }
+        ]),
+        load_ms_dataset=lambda bundle=None, mhc_class=None, with_sample_context=True: mock_ms_rows.copy(),
+    )
+    monkeypatch.setattr(
+        alleles_mod.importlib,
+        "import_module",
+        lambda name, *a, **kw: fake_with_bundle if name == "hitlist" else orig_import(name, *a, **kw),
+    )
+
+    arch_all = predict_cell_line(
+        "COLO829",
+        output_dir=tmp_path / "hitlist_all_modes",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        lengths=(9,),
+        translation_model="none",
+        use_cell_line_expression=False,
+        attach_hitlist_ligands=True,
+        hitlist_bundle=bundle_dir,
+        backend="local",
+    )
+    assert isinstance(arch_all, ProteomeArchive)
+    ctx_all = arch_all.contexts()
+    siin = ctx_all.loc[ctx_all["peptide"] == "SIINFEKLA"].iloc[0]
+    mmm = ctx_all.loc[ctx_all["peptide"] == "MMMSIINFE"].iloc[0]
+    assert bool(siin["hitlist_ms_observed"]) is True
+    assert bool(siin["hitlist_dia_observed"]) is True
+    assert bool(siin["hitlist_dda_observed"]) is False
+    assert siin["hitlist_pmids"] == "31591242"
+    assert bool(mmm["hitlist_ms_observed"]) is True
+    assert bool(mmm["hitlist_dia_observed"]) is False
+    assert bool(mmm["hitlist_dda_observed"]) is True
+    lig_table = arch_all.hitlist_ligands()
+    assert lig_table is not None and "OTHERPEPT" not in set(lig_table["peptide"])
+
+    # DIA-only filter drops DDA-only peptide MMMSIINFE (asserting real difference!)
+    arch_dia = predict_cell_line(
+        "COLO829",
+        output_dir=tmp_path / "hitlist_dia_only",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        lengths=(9,),
+        translation_model="none",
+        use_cell_line_expression=False,
+        attach_hitlist_ligands=True,
+        hitlist_bundle=bundle_dir,
+        hitlist_acquisition_modes=["DIA"],
+        backend="local",
+    )
+    assert isinstance(arch_dia, ProteomeArchive)
+    ctx_dia = arch_dia.contexts()
+    assert bool(ctx_dia.loc[ctx_dia["peptide"] == "SIINFEKLA", "hitlist_dia_observed"].iloc[0]) is True
+    assert bool(ctx_dia.loc[ctx_dia["peptide"] == "MMMSIINFE", "hitlist_ms_observed"].iloc[0]) is False
+    assert arch_dia.provenance["hitlist_ligands"]["COLO829"]["n_dia_peptides"] == 1
+
+
+

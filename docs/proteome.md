@@ -1,147 +1,256 @@
 # Whole-proteome prediction pipeline (`topiary predict-proteome`)
 
-`topiary predict-proteome` (backed by :mod:`topiary.proteome`) runs an
+`topiary predict-proteome` (backed by `topiary.proteome`) runs an
 end-to-end, species-general multi-model sweep across an entire reference
-proteome, custom FASTA/GTF proteoform set, or pre-extracted somatic peptide
-table, producing a normalized Parquet archive ready for
-[Vaxrank](https://github.com/openvax/vaxrank) and `tsamerge`.
+proteome, custom FASTA proteoform set, or additive somatic mutation overlays,
+writing a flat, biologist-readable ZSTD Parquet archive ready for
+[Vaxrank](https://github.com/openvax/vaxrank), `tsamerge`, DuckDB, or Polars.
 
-## Architecture and stages
+## Archive layout (schema `topiary.proteome_archive.v2`)
 
-1. **Corpus & lossless multi-context extraction (`load_proteome_corpus`,
-   `extract_peptide_contexts`):**
-   - Resolves arbitrary species and Ensembl releases via
-     [PyEnsembl](https://github.com/openvax/pyensembl) (`--species`,
-     `--ensembl-release`), optional noncanonical ORFs and viral catalogs via
-     [ORFdata](https://github.com/openvax/orfdata) (`--orfdata-nc-orfs`,
-     `--include-viral`, `--collections`), custom protein FASTAs
-     (`--proteome-fasta`), or pre-extracted somatic candidate peptide tables
-     (`--input-peptides`).
-   - Deduplicates identical protein sequences via deterministic integer
-     `seq_id` while retaining 100% of `(protein_id, transcript_id, gene_id,
-     gene_symbol, biotype, orf_source)` provenance for downstream paralog and
-     isoform summing.
-   - Extracts candidate k-mers one peptide length `L` at a time, preserving
-     every distinct `(peptide, n_flank, c_flank)` flanking context and
-     recording skipped non-standard amino acids in `manifest.json`.
-2. **Transcript translation efficiency & RNA expression:**
-   - Scores or loads transcript-level translation efficiency using
-     [ORFdata](https://github.com/openvax/orfdata) (`--translation-model auto |
-     simple | joint | table | ribonn | none`), defaulting to the zero-GPU CPU
-     model (`simple` on human/mouse, `joint` cross-species transfer on dog and
-     other mammals) with configurable damping (`--translation-weight-alpha`).
-   - Joins sample linear TPM (`--transcript-tpm`, `--gene-tpm`) or
-     [OncoRef](https://github.com/pirl-unc/oncoref) cancer-type proxy
-     expression (`--cancer-type`) via `predict_protein_synthesis_rate()`,
-     preserving Topiary's explicit `ln_` / `log2_` / `linear_` and `*_rate`
-     [abundance vocabulary](expression.md#standardized-4-quantity-abundance-vocabulary-and-protein-synthesis-rate).
-   - In `--input-peptides` somatic mode, inherits wildtype-transcript
-     translation weights by `transcript_id` (falling back to `gene_id` /
-     `gene_symbol`) and computes `alt_protein_synthesis_rate` /
-     `relative_protein_synthesis_rate` while leaving unmapped ncORFs as `NaN`.
-3. **Multi-model pMHC & antigen processing waves:**
-   - Resolves each predictor's flanking radius, length bounds, precursor limit,
-     minimum C-flank length, allele dependence, and license tier via
-     `mhctools.metadata.predictor_metadata()`, routing each predictor only to
-     rows inside its capability envelope.
-   - Fails fast at planning time when academic or DTU licensed predictors
-     (`HLApollo`, `BigMHC`, `NetMHCpan`, `NetMHCIIpan`, `MixMHCpred`) are
-     requested without `--accept-noncommercial` (or when remote DTU runs lack
-     `--netmhcpan-tarball` / `MHCTOOLS_DTU_CACHE`).
-   - Supports Class I prefiltering (`--prefilter-predictor`,
-     `--prefilter-max-rank`) using the `min(pres_pr, ba_pr) <= threshold` union
-     across all distinct flanking contexts (preventing un-alkylated MS Cysteine
-     bias from dropping binders) plus `--always-include-peptides`, label-blind
-     candidate-allele masks (`--candidate-alleles-max-rank`), and on-the-fly
-     10,000-peptide reference `%Rank` calibration (`calibration/*_ref10k.parquet`).
-   - Dispatches via [runplz](https://github.com/pirl-unc/runplz)
-     (`--backend auto | modal | brev | ssh | gcp | aws | slurm | docker | local`)
-     into conflict-free container waves (`mhcflurry_gpu`, `torch_pmhc_gpu`,
-     `proc_cpu`, `hlapollo_cpu`, `dtu_cpu`), falling back automatically to
-     local in-process execution via `mhctools.hardware`.
-4. **Incremental Parquet archive & flat materializer:**
-   - Persists each wave atomically (`proteins.parquet`, `transcripts.parquet`,
-     `peptide_occurrences.parquet`, `contexts.parquet`,
-     `processing/<predictor>.parquet`, `pmhc/<predictor>.parquet`,
-     `calibration/<predictor>_ref10k.parquet`, optional `rankings.parquet`, and
-     `manifest.json`).
-   - Resumes by default (`--no-resume` to force recomputation): adding new
-     alleles or predictors scores only the missing delta rows while reusing
-     allele-agnostic processing scores and already-scored alleles.
-   - `materialize_sample_table()` (or `--materialize`) joins the normalized
-     archive into a single flat Parquet/TSV/CSV table while keeping canonical
-     proteins, CTAs (`is_cta`), and ncORFs (`orf_source`) unified.
+Every archive keeps corpus metadata, allele metadata, and predictions in plain
+Parquet files with one immutable file per allele (`pmhc/<model>/<ALLELE>.parquet`):
+
+```text
+<output_dir>/
+  manifest.json                            # versions, species/release, allele compatibility, audit counts
+  proteins.parquet                         # protein -> transcript -> gene provenance (deduped by seq_id)
+  transcripts.parquet                      # transcript TPM + translation efficiency
+  peptide_occurrences.parquet              # (peptide, seq_id, start_pos, n_flank, c_flank)
+  contexts.parquet                         # distinct (peptide, n_flank, c_flank) + context_id + abundance + context_source / is_mutant
+  alleles.parquet                          # canonical alleles, species, MHC class, gene, global frequency, panel source
+  samples.parquet                          # optional sample / cell-line genotypes & expression provenance
+  processing/<predictor>.parquet           # HLA-independent processing: scored ONCE regardless of allele count
+  pmhc/<predictor>/<SAFE_ALLELE>.parquet   # ONE immutable ZSTD + BYTE_STREAM_SPLIT float32 (or float16) file per allele
+  haplotype/<predictor>/<SAFE_SAMPLE>.parquet  # joint allele-set (haplotype) predictions per cell line / sample
+  hitlist_ligands.parquet                  # optional observed MS MHC ligands (DIA/DDA) from a local Hitlist bundle
+  calibration/<predictor>_ref10k.parquet   # on-the-fly 10,000-peptide reference %Rank calibration
+  rankings.parquet                         # optional Topiary DSL ranking output
+```
+
+Schema v1 archives (monolithic `pmhc/<predictor>.parquet`) remain readable
+through `ProteomeArchive` and `materialize_sample_table()`.
+
+- **Zero cross-join OOM and O(1) allele append:** Scoring and materialization
+  stream one allele at a time. Adding new alleles with `--resume` (the default)
+  writes only the new `<SAFE_ALLELE>.parquet` files and leaves every existing
+  allele file untouched on disk.
+- **Compact ZSTD storage:** Score and rank tables default to ZSTD compression
+  with `BYTE_STREAM_SPLIT` encoding and `float32` precision (`--float-precision
+  float32 | float16 | float64`). With `--float-precision float16`, bounded
+  probabilities and percentile ranks drop to `float16` while unbounded nM
+  affinities (`*_ba`) and logits (`*_logit`) stay in `float32`. Passing
+  `--compact-ids` stores `uint32` `context_id` keys instead of repeating
+  peptide strings across allele files while `ProteomeArchive.pmhc()` and
+  `materialize_sample_table()` restore `peptide`, `n_flank`, and `c_flank`
+  automatically on read.
+
+## Curated MHC allele panels (`--allele-panels`)
+
+Combine named global, Class II, cell-line, or non-human panels with explicit
+`--alleles` or `--alleles-file` (run `topiary predict-proteome --list-allele-panels`
+to list all presets):
+
+| Panel | Scope | Alleles |
+|---|---|---|
+| `global100-class1` (`human-class1-top100`) | Human Class I (CIWD 3.0 / Tsarina) | 100 |
+| `tsarina-all` | Permissive union of all Tsarina regional panels | 64 |
+| `tsarina:global54_abc` / `human-class1-iedb27` | Tsarina Global-54 / IEDB-27 Class I | 54 / 27 |
+| `iedb27-class2` (`human-class2-iedb27`) | Greenbaum 2011 global Class II (DR/DQ/DP) | 27 |
+| `global50-class2` | Extended global Class II | 50 |
+| `benchmark-cell-lines` (`cell:COLO829`, `cell:HCC1395`, `cell:TC-797`, `cell:PER403`, `cell:10-15`, `cell:14169`) | Exact verified HLA-I genotypes of all 6 benchmark lines | 21 |
+| `broad-human-class1` / `broad-human` | `global100-class1` + `benchmark-cell-lines` (+ `iedb27-class2`) | 102 / 129 |
+| `mouse-c57bl6` / `mouse-balbc` | Murine H2 Class I + II | 3 / 5 |
+| `dog-common` / `macaque-mamu` | Canine DLA Class I / rhesus macaque Mamu Class I | 8 / 10 |
+| `top<N>-class1` / `top<N>-class2` | Dynamic global frequency slice | N |
+
+## Cell lines, reference expression, and joint haplotype mode
+
+Some MHC presentation models (notably `MHCflurry` and `Class1Presentation`)
+distinguish **independent single-allele scoring** (`presentation_allele_mode="per_allele"`)
+from **joint allele-set / haplotype scoring** (`presentation_allele_mode="haplotype"`,
+up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
+
+- Reusable per-allele archives (`pmhc/<predictor>/<SAFE_ALLELE>.parquet`) are
+  always scored in `per_allele` mode (sharing loaded weights via
+  `for_genotype([allele])`) so an allele's scores never depend on what other
+  alleles happen to sit in the same archive.
+- When you target one or more cell lines (`--cell-lines HeLa A549 COLO829`),
+  pass `allele_sets={...}`, or set `--haplotype-mode`, haplotype-aware models
+  also run on each sample's exact joint Class I genotype and write
+  `haplotype/<predictor>/<SAFE_SAMPLE>.parquet` carrying `sample_name`,
+  canonical `allele_set`, winning `best_allele`, and joint haplotype
+  presentation scores (`samples.parquet` records the genotype table).
+- **Any cell line with known HLA type + RNA expression:** `--cell-lines` and
+  `cell:<NAME>` panels delegate to
+  [Hitlist](https://github.com/pirl-unc/hitlist)'s `hitlist.mhc_genotypes`
+  registry (39 curated human/mouse cell lines including `HeLa`, `A549`,
+  `A-375`, `JY`, `MCF-7`, `THP-1`, `HAP1`, `HCT 116`, `B16-F10`, `EL-4`, plus
+  17 inbred/transgenic strains) alongside Topiary's 6 benchmark lines
+  (`COLO829`, `HCC1395`, `TC-797`, `PER403`, `10-15`, `14169`). Run
+  `topiary predict-proteome --list-cell-lines` to list all available lines.
+  For single-cell-line runs without explicit `--transcript-tpm` / `--gene-tpm`,
+  Topiary automatically attaches linear gene TPM from `hitlist.line_expression`
+  (tiers 1–3) or cached [OncoRef](https://github.com/pirl-unc/oncoref) HPA v23
+  + CCLE RNA-seq (`hpa_cell_line_rna`, 1,206 human cell lines), stamping
+  explicit `gene_expression_provenance = "cell_line_reference"` (pass
+  `--no-cell-line-expression` to disable).
+- **Simple API, cross-archive reuse, and Hitlist DIA MHC ligands:** Use
+  `predict_cell_line("JY", output_dir=..., reuse_archives=[...], attach_hitlist_ligands=True)`
+  and `archive.cell_line("JY")` as one-liners. Passing `reuse_archives=[...]`
+  (or `--reuse-archives`) copies matching per-allele `pmhc/`, allele-independent
+  `processing/`, and **matching-genotype `haplotype/`** rows from existing
+  archives and computes only missing alleles, genotypes, or new overlay peptides.
+  Every archive records complete allele, expression, reuse, and Hitlist DIA/DDA
+  MS immunopeptidomics provenance in `samples.parquet` and `archive.provenance`
+  (run `topiary predict-proteome --describe-cell-line JY` to inspect a line
+  before launching). With `--attach-hitlist-ligands` and a local Hitlist dataset
+  bundle (`--hitlist-bundle`, optionally filtered with `--hitlist-acquisition-modes DIA`),
+  observed MS ligands are joined onto `contexts.parquet` (`hitlist_ms_observed`,
+  `hitlist_dia_observed`, `hitlist_pmids`) and saved to `hitlist_ligands.parquet`;
+  if no local bundle is built, Topiary records honest `status="bundle_not_built"`
+  provenance plus curated DIA PMIDs without fabricating negative labels.
+
+## Multi-species compatibility, lengths, flanks, and overlays
+
+1. **Planning-time `Predictor x Allele` compatibility matrix:** Every allele is
+   classified via [mhcgnomes](https://github.com/openvax/mhcgnomes) by species,
+   MHC class, and gene before execution. Human-only predictors (`MHCPrime`,
+   `HLApollo`, `BigMHC`, `MixMHCpred`, `SPEARMINT`, `AEGIS`, `HLAIIPred`) only
+   receive human alleles, Class I and Class II predictors only receive matching
+   MHC classes, `Pepsickle` receives `human_only=(species == "homo_sapiens")`,
+   and `NetMHCstabpan` flags HLA-C alleles with a coverage note. Skipped pairs
+   are recorded with plain-English reasons in `manifest.json` (pass
+   `--strict-alleles` to fail early on any unsupported pair).
+2. **Class I / Class II length separation & precursor/flank routing:** Specify
+   `--class1-lengths 8-15` and `--class2-lengths 11-25` (defaulting to `8-12`
+   and `12-21` when Class II alleles are present). With `--flank-length auto`
+   (the CLI default), extraction automatically promotes flanks to the largest
+   radius needed by the selected models (e.g., 15 aa for MHCflurry, 10 aa for
+   HLApollo, 8 aa for Pepsickle, 4 aa N-flank capped at `<= 17 aa` precursors
+   for DeepTAP, 3 aa for DeepMHCIIpro). Allele-independent processing models
+   run strictly once regardless of allele count.
+3. **Exhaustive scoring by default + optional multi-model adaptive screen:**
+   By default every eligible peptide is scored exhaustively across all
+   predictors. For large multi-allele sweeps with slow CPU/ONNX models, supply
+   `--prefilter-predictors mhcflurry bigmhc-el --prefilter-max-rank 5.0
+   --prefilter-scope per-allele` to score downstream models on each allele's
+   per-allele rank union (keeping ~5–9% of peptides per allele even at 100+
+   alleles, leaving unscreened Class II alleles exhaustive, and protecting all
+   mutants and `--always-include-peptides` unconditionally).
+4. **Additive somatic overlays alongside the reference proteome:** Compose a
+   reference Ensembl proteome with `--extra-variants` (VCF/MAF via
+   [Varcode](https://github.com/openvax/varcode)), `--extra-proteins` (custom
+   FASTA proteoforms/fusions), and `--extra-peptides` (mutant peptide table) in
+   one run. Every context carries `context_source` (`reference`, `ncorf`,
+   `viral`, `extra_protein`, `somatic_variant`), `is_mutant`,
+   `matches_reference_proteome`, and automatic `always_include=True` on mutants
+   with wildtype-transcript translation weight inheritance.
 
 ## CLI examples
 
 ```bash
-# Dry-run execution plan (resolves corpus, capabilities, waves, and backend)
+# List all built-in MHC allele panels and cell-line genotypes
+topiary predict-proteome --list-allele-panels
+
+# Dry-run plan across Top-100 HLA-I + 6 cell lines + IEDB-27 Class II
 topiary predict-proteome \
   --species human --ensembl-release 115 \
-  --alleles HLA-A*02:01 HLA-B*07:02 HLA-C*07:02 \
-  --model-preset class1-open \
-  --lengths 8-12 --flank-length 15 \
+  --allele-panels broad-human \
+  --model-preset proteome-open \
+  --class1-lengths 8-15 --class2-lengths 11-25 \
   --backend auto \
   --dry-run \
-  --output-dir ./human_e115_archive
+  --output-dir ./human_broad_archive
 
-# Full run with sample transcript TPM, prefilter, and Topiary ranking preset
+# Reference proteome + additive somatic VCF + multi-model adaptive per-allele screen
 topiary predict-proteome \
-  --species human --ensembl-release 115 --orfdata-nc-orfs ms \
-  --alleles HLA-A*02:01 HLA-B*07:02 \
-  --model-preset class1-core \
+  --species human --ensembl-release 115 \
+  --extra-variants patient_somatic.vcf \
+  --allele-panels global100-class1 benchmark-cell-lines \
+  --model-preset class1-full --accept-noncommercial \
+  --prefilter-predictors mhcflurry mhcprime --prefilter-max-rank 5.0 --prefilter-scope per-allele \
   --transcript-tpm salmon_quant.sf \
-  --prefilter-predictor mhcflurry --prefilter-max-rank 0.5 \
   --rank-expr open-source-default \
-  --materialize ./sample_full_proteome.parquet \
-  --output-dir ./human_e115_archive
+  --float-precision float32 \
+  --output-dir ./patient_proteome_archive
 
-# Pre-extracted somatic mutant table (8-15mers) with wildtype translation inheritance
+# Canine multi-species run (species-aware Pepsickle + on-the-fly 10k reference calibration)
 topiary predict-proteome \
-  --input-peptides somatic_candidates.parquet \
-  --alleles HLA-A*02:01 HLA-B*07:02 \
+  --species dog --ensembl-release 115 \
+  --allele-panels dog-common \
   --model-preset class1-open \
-  --lengths 8-15 \
-  --transcript-translation human_e115_translation.parquet \
-  --translation-weight-alpha 0.5 \
-  --output-dir ./somatic_archive
+  --output-dir ./dog_archive
 ```
 
 ## Python API
 
 ```python
-from topiary import materialize_sample_table, plan_proteome_run, predict_proteome
+from topiary import (
+    describe_cell_line,
+    materialize_sample_table,
+    plan_proteome_run,
+    predict_cell_line,
+    predict_proteome,
+)
 
-# Inspect the execution plan without running models
-plan = plan_proteome_run(
-    species="dog",
+# Inspect a cell line's curated HLA genotype, expression availability, and Hitlist DIA studies
+print(describe_cell_line("JY"))
+
+# One-call cell-line prediction reusing per-allele, processing, and matching-genotype haplotypes
+jy_archive = predict_cell_line(
+    "JY",
+    output_dir="./jy_archive",
+    reuse_archives=["./human_broad_archive"],
     ensembl_release=115,
-    alleles=["DLA-88*508:01"],
-    predictors="class1-core",
+    predictors="class1-open",
+    attach_hitlist_ligands=True,
+    hitlist_acquisition_modes=["DIA"],
+)
+jy_df = jy_archive.cell_line("JY")
+print(jy_archive.provenance)
+
+# Inspect plan, allele compatibility, and length/flank routing without running models
+plan = plan_proteome_run(
+    species="human",
+    ensembl_release=115,
+    allele_panels=["broad-human"],
+    predictors="proteome-open",
+    exclude_predictors=["merops"],
+    class1_lengths=range(8, 16),
+    class2_lengths=range(11, 26),
+    flank_length=None,  # auto-promote to max required flank radius
     backend="auto",
-    output_dir="./canine_archive",
+    output_dir="./human_broad_archive",
 )
 print(plan.format_summary())
 
-# Execute and materialize a flat sample table
+# Execute and slice a 6-allele patient table out of a 129-allele archive without loading other alleles
 archive = predict_proteome(
     species="human",
     ensembl_release=115,
-    alleles=["HLA-A*02:01", "HLA-B*07:02"],
-    predictors="class1-core",
+    extra_variants="patient_somatic.vcf",
+    allele_panels=["broad-human"],
+    predictors="proteome-open",
     transcript_tpm="salmon_quant.sf",
     rank_expr="open-source-default",
     backend="auto",
-    output_dir="./human_e115_archive",
+    output_dir="./human_broad_archive",
 )
-flat_df = materialize_sample_table(
+patient_df = materialize_sample_table(
     archive.root,
-    alleles=["HLA-A*02:01"],
-    output_path="./a0201_full_proteome.parquet",
+    alleles=["HLA-A*02:01", "HLA-B*07:02"],
+    only_mutants=False,
+    output_path="./patient_slice.parquet",
 )
 ```
 
 ## Model presets
+
+Use `--add-predictors` and `--exclude-predictors` (or `add_predictors=` /
+`exclude_predictors=`) to customize any preset. Combined presets
+(`proteome-open`, `proteome-full`) automatically omit Class II models when only
+Class I alleles are requested (and vice versa).
 
 | Preset | Predictors | License tier |
 |---|---|---|
@@ -150,6 +259,9 @@ flat_df = materialize_sample_table(
 | `class1-open` | `mhcflurry`, `mhcflurry-no-flank`, `mhcprime`, `caphla-el`, `caphla-ba`, `pepsickle`, `deeptap`, `eramer`, `human-tapsmm` (auto-switches to `mouse-tapsmm` for mouse) | Open-source |
 | `class1-full` | `class1-open` + `netmhcpan42-el`, `netmhcpan42-ba`, `bigmhc-el`, `bigmhc-im`, `hlapollo`, `netcleave-i`, `merops` | Requires `--accept-noncommercial` |
 | `class2-core` | `netmhciipan43-el`, `netmhciipan43-ba` | Requires `--accept-noncommercial` |
-| `class2-full` | `class2-core` + `deepmhciipro-el`, `deepmhciipro-ba`, `caphla-el` | Requires `--accept-noncommercial` |
-| `processing-full` | `pepsickle`, `netcleave-i`, `deeptap`, `eramer`, `human-tapsmm`, `merops` | Open-source |
-| `all-installed` | All open-source Class I/processing predictors (plus licensed models with `--accept-noncommercial`) | Controlled by `--accept-noncommercial` |
+| `class2-open` | `deepmhciipro-el`, `deepmhciipro-ba`, `caphla-el`, `aegis`, `hlaiipred`, `merops` | Open-source |
+| `class2-full` | `class2-core` + `deepmhciipro-el`, `deepmhciipro-ba`, `caphla-el`, `aegis`, `hlaiipred`, `mixmhc2pred`, `graph-pmhc`, `merops` | Requires `--accept-noncommercial` |
+| `proteome-open` | Broad open-source Class I + Class II + stability + processing (`mhcflurry`, `mhcflurry-no-flank`, `mhcprime`, `spearmint`, `caphla-el`, `caphla-ba`, `deepmhciipro-el`, `deepmhciipro-ba`, `aegis`, `pepsickle`, `deeptap`, `eramer`, `human-tapsmm`, `merops`) | Open-source |
+| `proteome-full` | `proteome-open` + `netmhcpan42-el`, `netmhcpan42-ba`, `netmhcstabpan`, `bigmhc-el`, `bigmhc-im`, `hlapollo`, `netmhciipan43-el`, `netmhciipan43-ba`, `mixmhc2pred`, `netcleave-i` | Requires `--accept-noncommercial` |
+| `processing-full` | `pepsickle`, `netcleave-i`, `deeptap`, `eramer`, `human-tapsmm`, `merops` | Requires `--accept-noncommercial` (`netcleave-i`) |
+| `all-installed` | All open-source predictors from `proteome-full` (plus licensed models with `--accept-noncommercial`) | Controlled by `--accept-noncommercial` |
