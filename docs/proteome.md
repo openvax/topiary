@@ -58,8 +58,8 @@ to list all presets):
 | `tsarina:global54_abc` / `human-class1-iedb27` | Tsarina Global-54 / IEDB-27 Class I | 54 / 27 |
 | `iedb27-class2` (`human-class2-iedb27`) | Greenbaum 2011 global Class II (DR/DQ/DP) | 27 |
 | `global50-class2` | Extended global Class II | 50 |
-| `benchmark-cell-lines` (`cell:COLO829`, `cell:HCC1395`, `cell:TC-797`, `cell:PER403`, `cell:10-15`, `cell:14169`) | Exact verified HLA-I genotypes of all 6 benchmark lines | 21 |
-| `broad-human-class1` / `broad-human` | `global100-class1` + `benchmark-cell-lines` (+ `iedb27-class2`) | 102 / 129 |
+| `broad-human-class1` / `broad-human` | `global100-class1` (+ `iedb27-class2`) | 100 / 127 |
+| `cell:<PUBLIC_LINE>` / `strain:<PUBLIC_STRAIN>` | Any public cell line or strain in `hitlist.mhc_genotypes` (e.g. `cell:HeLa`, `cell:A549`, `cell:JY`, `strain:C57BL/6`) | per line |
 | `mouse-c57bl6` / `mouse-balbc` | Murine H2 Class I + II | 3 / 5 |
 | `dog-common` / `macaque-mamu` | Canine DLA Class I / rhesus macaque Mamu Class I | 8 / 10 |
 | `top<N>-class1` / `top<N>-class2` | Dynamic global frequency slice | N |
@@ -75,20 +75,22 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
   always scored in `per_allele` mode (sharing loaded weights via
   `for_genotype([allele])`) so an allele's scores never depend on what other
   alleles happen to sit in the same archive.
-- When you target one or more cell lines (`--cell-lines HeLa A549 COLO829`),
+- When you target one or more public cell lines (`--cell-lines HeLa A549 JY`),
+  pass a custom config file (`--samples-file samples.yaml` / `samples_file=`),
   pass `allele_sets={...}`, or set `--haplotype-mode`, haplotype-aware models
   also run on each sample's exact joint Class I genotype and write
   `haplotype/<predictor>/<SAFE_SAMPLE>.parquet` carrying `sample_name`,
   canonical `allele_set`, winning `best_allele`, and joint haplotype
   presentation scores (`samples.parquet` records the genotype table).
-- **Any cell line with known HLA type + RNA expression:** `--cell-lines` and
-  `cell:<NAME>` panels delegate to
-  [Hitlist](https://github.com/pirl-unc/hitlist)'s `hitlist.mhc_genotypes`
-  registry (39 curated human/mouse cell lines including `HeLa`, `A549`,
-  `A-375`, `JY`, `MCF-7`, `THP-1`, `HAP1`, `HCT 116`, `B16-F10`, `EL-4`, plus
-  17 inbred/transgenic strains) alongside Topiary's 6 benchmark lines
-  (`COLO829`, `HCC1395`, `TC-797`, `PER403`, `10-15`, `14169`). Run
-  `topiary predict-proteome --list-cell-lines` to list all available lines.
+- **Public cell lines with public HLA types + public RNA expression:** `--cell-lines`
+  and `cell:<NAME>` panels delegate to
+  [Hitlist](https://github.com/pirl-unc/hitlist)'s public `hitlist.mhc_genotypes`
+  registry (curated human/mouse cell lines including `HeLa`, `A549`, `A-375`,
+  `JY`, `MCF-7`, `THP-1`, `HAP1`, `HCT 116`, `Jurkat`, `HEK293T`, `B16-F10`,
+  `EL-4`, plus public inbred/transgenic strains). Run
+  `topiary predict-proteome --list-cell-lines` to list all available public
+  lines, or supply custom experiment-specific genotypes cleanly via
+  `--samples-file <YAML|JSON|TSV|CSV>` (`load_sample_genotypes_file()`).
   For single-cell-line runs without explicit `--transcript-tpm` / `--gene-tpm`,
   Topiary automatically attaches linear gene TPM from `hitlist.line_expression`
   (tiers 1–3) or cached [OncoRef](https://github.com/pirl-unc/oncoref) HPA v23
@@ -201,7 +203,7 @@ topiary predict-proteome \
 topiary predict-proteome \
   --species human --ensembl-release 115 \
   --extra-variants patient_somatic.vcf \
-  --allele-panels global100-class1 benchmark-cell-lines \
+  --allele-panels broad-human \
   --model-preset class1-full --accept-noncommercial \
   --prefilter-predictors mhcflurry mhcprime --prefilter-max-rank 5.0 --prefilter-scope per-allele \
   --transcript-tpm salmon_quant.sf \

@@ -194,17 +194,17 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         nargs="+",
         default=None,
         help=(
-            "Curated MHC allele panel(s) combined with --alleles (e.g. "
-            "global100-class1, benchmark-cell-lines, broad-human, tsarina-all, "
-            "iedb27-class2, cell:COLO829, mouse-c57bl6, dog-common, macaque-mamu, "
-            "or top50-class1). Run --list-allele-panels to see all options."
+            "Curated public MHC allele panel(s) combined with --alleles (e.g. "
+            "global100-class1, broad-human, tsarina-all, iedb27-class2, "
+            "cell:HeLa, mouse-c57bl6, dog-common, macaque-mamu, or top50-class1). "
+            "Run --list-allele-panels to see all options."
         ),
     )
     models.add_argument(
         "--list-allele-panels",
         action="store_true",
         default=False,
-        help="Print all built-in MHC allele panels and cell-line genotypes, then exit.",
+        help="Print all built-in public MHC allele panels, then exit.",
     )
     models.add_argument(
         "--cell-lines",
@@ -213,18 +213,27 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         nargs="+",
         default=None,
         help=(
-            "Target one or more cell lines with known HLA genotypes (45+ curated "
-            "lines from hitlist + benchmark lines, e.g. HeLa A549 A-375 JY COLO829 "
-            "HCC1395 B16-F10). Automatically runs joint haplotype presentation "
-            "models per cell line and (for single-line runs) attaches reference "
-            "RNA expression from hitlist or oncoref HPA/CCLE when available."
+            "Target one or more public cell lines with known HLA genotypes from "
+            "hitlist.mhc_genotypes (e.g. HeLa A549 A-375 JY MCF-7 THP-1 B16-F10). "
+            "Automatically runs joint haplotype presentation models per cell line "
+            "and (for single-line runs) attaches public reference RNA expression "
+            "from hitlist or oncoref HPA/CCLE when available."
+        ),
+    )
+    models.add_argument(
+        "--samples-file",
+        default=None,
+        help=(
+            "Optional YAML, JSON, TSV, or CSV config file defining custom sample "
+            "or cell-line MHC genotypes (sample_name -> alleles) for per-allele "
+            "and joint haplotype scoring."
         ),
     )
     models.add_argument(
         "--list-cell-lines",
         action="store_true",
         default=False,
-        help="Print all cell lines with curated HLA genotypes (from hitlist + topiary), then exit.",
+        help="Print all public cell lines with curated HLA genotypes (from hitlist), then exit.",
     )
     models.add_argument(
         "--describe-cell-line",
@@ -590,6 +599,7 @@ def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
         "extra_proteins",
         "extra_peptides",
         "alleles_file",
+        "samples_file",
         "always_include_peptides",
         "netmhcpan_tarball",
         "transcript_translation",
@@ -752,6 +762,7 @@ def main(args_list: list[str] | None = None) -> int:
             alleles=alleles or None,
             allele_panels=args.allele_panels,
             cell_lines=args.cell_lines,
+            samples_file=args.samples_file,
             haplotype_mode=args.haplotype_mode,
             use_cell_line_expression=not args.no_cell_line_expression,
             predictors=predictors_arg,

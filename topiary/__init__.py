@@ -159,7 +159,6 @@ if TYPE_CHECKING:
         predict_protein_synthesis_rate as predict_protein_synthesis_rate,
     )
     from .proteome import (
-        CELL_LINE_ALLELES as CELL_LINE_ALLELES,
         GLOBAL100_CLASS1_ALLELES as GLOBAL100_CLASS1_ALLELES,
         IEDB27_CLASS2_ALLELES as IEDB27_CLASS2_ALLELES,
         MODEL_PRESETS as MODEL_PRESETS,
@@ -186,6 +185,7 @@ if TYPE_CHECKING:
         load_cell_line_expression as load_cell_line_expression,
         load_hitlist_cell_line_ligands as load_hitlist_cell_line_ligands,
         load_proteome_corpus as load_proteome_corpus,
+        load_sample_genotypes_file as load_sample_genotypes_file,
         lookup_hitlist_cell_line_ms_studies as lookup_hitlist_cell_line_ms_studies,
         materialize_sample_table as materialize_sample_table,
         parse_storage_target as parse_storage_target,
@@ -770,7 +770,6 @@ LAZY_EXPORTS = {
     'odds_synthesis_expression': ('.protein_synthesis', 'odds_synthesis_expression'),
     'predict_orfdata_translation_weights': ('.protein_synthesis', 'predict_orfdata_translation_weights'),
     'predict_protein_synthesis_rate': ('.protein_synthesis', 'predict_protein_synthesis_rate'),
-    'CELL_LINE_ALLELES': ('.proteome', 'CELL_LINE_ALLELES'),
     'GLOBAL100_CLASS1_ALLELES': ('.proteome', 'GLOBAL100_CLASS1_ALLELES'),
     'IEDB27_CLASS2_ALLELES': ('.proteome', 'IEDB27_CLASS2_ALLELES'),
     'MODEL_PRESETS': ('.proteome', 'MODEL_PRESETS'),
@@ -797,6 +796,7 @@ LAZY_EXPORTS = {
     'load_cell_line_expression': ('.proteome', 'load_cell_line_expression'),
     'load_hitlist_cell_line_ligands': ('.proteome', 'load_hitlist_cell_line_ligands'),
     'load_proteome_corpus': ('.proteome', 'load_proteome_corpus'),
+    'load_sample_genotypes_file': ('.proteome', 'load_sample_genotypes_file'),
     'lookup_hitlist_cell_line_ms_studies': ('.proteome', 'lookup_hitlist_cell_line_ms_studies'),
     'materialize_sample_table': ('.proteome', 'materialize_sample_table'),
     'parse_storage_target': ('.proteome', 'parse_storage_target'),

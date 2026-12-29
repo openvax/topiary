@@ -14,7 +14,6 @@ import pandas as pd
 import pytest
 
 from topiary import (
-    CELL_LINE_ALLELES,
     GLOBAL100_CLASS1_ALLELES,
     IEDB27_CLASS2_ALLELES,
     LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
@@ -1107,36 +1106,164 @@ def test_per_allele_immutable_parquet_append_compact_ids_and_v1_compat(tmp_path)
     assert v1_flat["mhcprime_score"].iloc[0] == pytest.approx(0.91)
 
 
-def test_allele_panels_cell_lines_multi_species_and_cli_listing(capsys):
-    """Verify curated human/cell-line/Class II/non-human allele panels and --list-allele-panels (#962)."""
+def _ensure_public_hitlist_genotypes(monkeypatch) -> bool:
+    """Use real ``hitlist.mhc_genotypes`` when installed, else install a clean public mock for CI."""
+    try:
+        import hitlist.mhc_genotypes  # noqa: F401
+        return True
+    except ImportError:
+        pass
+
+    public_lines = {
+        "HeLa": SimpleNamespace(
+            name="HeLa",
+            alleles=("HLA-A*68:02", "HLA-B*15:03", "HLA-C*12:03", "HLA-DRB1*01:02"),
+            host_species="Homo sapiens",
+            kind="cell_line",
+            mhc_null_class_i=False,
+            evidence_reference="PMID:23915007",
+        ),
+        "JY": SimpleNamespace(
+            name="JY",
+            alleles=("HLA-A*02:01", "HLA-B*07:02", "HLA-C*07:02", "HLA-DRB1*04:04"),
+            host_species="Homo sapiens",
+            kind="cell_line",
+            mhc_null_class_i=False,
+            evidence_reference="PMID:31591242",
+        ),
+        "B16-F10": SimpleNamespace(
+            name="B16-F10",
+            alleles=("H2-K*b", "H2-D*b"),
+            host_species="Mus musculus",
+            kind="cell_line",
+            mhc_null_class_i=False,
+            evidence_reference="C57BL/6 melanoma line",
+        ),
+    }
+    public_strains = {
+        "C57BL/6": SimpleNamespace(
+            name="C57BL/6",
+            alleles=("H2-K*b", "H2-D*b", "H2-AA*b/AB*b"),
+            host_species="Mus musculus",
+            kind="strain",
+            mhc_null_class_i=False,
+            evidence_reference="Inbred mouse strain",
+        ),
+    }
+
+    def _lookup_line(name: str):
+        key = name.strip().lower()
+        for k, v in public_lines.items():
+            if k.lower() == key:
+                return v
+        return None
+
+    def _lookup_strain(name: str):
+        key = name.strip().lower()
+        for k, v in public_strains.items():
+            if k.lower() == key:
+                return v
+        return None
+
+    fake_mg = SimpleNamespace(
+        lookup_cell_line_genotype=_lookup_line,
+        lookup_strain_genotype=_lookup_strain,
+        load_reference_mhc_genotypes=lambda: {"cell_lines": public_lines, "strains": public_strains},
+    )
+    fake_hitlist_pkg = SimpleNamespace(
+        mhc_genotypes=fake_mg,
+        generate_ms_samples_table=lambda: pd.DataFrame([
+            {
+                "sample_label": "JY_DIA",
+                "mhc_genotype_cell": "JY",
+                "acquisition_mode": "DIA",
+                "pmid": "31591242",
+                "proteomics_accessions": "PXD014017",
+            }
+        ]),
+    )
+    monkeypatch.setitem(sys.modules, "hitlist", fake_hitlist_pkg)
+    monkeypatch.setitem(sys.modules, "hitlist.mhc_genotypes", fake_mg)
+    return False
+
+
+def test_allele_panels_cell_lines_multi_species_and_cli_listing(monkeypatch, tmp_path, capsys):
+    """Verify general public panels, --samples-file config, and removal of hardcoded benchmark cohorts (#962, #969)."""
+    from topiary import load_sample_genotypes_file
+
+    _ensure_public_hitlist_genotypes(monkeypatch)
     assert len(GLOBAL100_CLASS1_ALLELES) == 100
     assert len(IEDB27_CLASS2_ALLELES) == 27
-    assert set(CELL_LINE_ALLELES.keys()) == {"COLO829", "HCC1395", "TC-797", "PER403", "10-15", "14169"}
 
+    # General public population panels are completely decoupled from internal benchmark cohorts (#969)
+    res_c1 = resolve_allele_panels(allele_panels=["broad-human-class1"])
+    assert len(res_c1.class1_alleles) == 100
     res_broad = resolve_allele_panels(allele_panels=["broad-human"])
-    assert len(res_broad.class1_alleles) == 102  # 100 global + 2 cell-line extras (HLA-B*07:06, HLA-C*07:06)
+    assert len(res_broad.class1_alleles) == 100
     assert len(res_broad.class2_alleles) == 27
-    assert len(res_broad.alleles) == 129
-    # Every allele from all 6 benchmark cell lines is included in broad-human
-    for line_alleles in CELL_LINE_ALLELES.values():
-        assert set(line_alleles).issubset(set(res_broad.alleles))
+    assert len(res_broad.alleles) == 127
+
+    # Hardcoded internal benchmark cohorts MUST be rejected (#969)
+    for removed_panel in ("seqc2", "colo-hcc", "colo829-hcc1395", "nut-carcinoma", "benchmark-cell-lines"):
+        with pytest.raises(ValueError, match="Unknown allele panel"):
+            resolve_allele_panels(allele_panels=[removed_panel])
 
     res_composed = resolve_allele_panels(
-        allele_panels=["top25-class1", "cell:COLO829", "cell:PER403", "mouse-c57bl6", "dog-common", "macaque-mamu"],
+        allele_panels=["top25-class1", "cell:HeLa", "strain:C57BL/6", "mouse-c57bl6", "dog-common", "macaque-mamu"],
         alleles=["HLA-DQA1*01:01/DQB1*05:01"],
     )
+    assert "HLA-A*68:02" in res_composed.class1_alleles
     assert "H2-K*b" in res_composed.class1_alleles
     assert "H2-AA*b/AB*b" in res_composed.class2_alleles
     assert "DLA-88*508:01" in res_composed.class1_alleles
     assert "Mamu-A1*001:01" in res_composed.class1_alleles
     assert "HLA-DQA1*01:01/DQB1*05:01" in res_composed.class2_alleles
 
+    # Config-driven custom sample/cell-line cohorts load cleanly from JSON, YAML, and TSV (#969)
+    json_cfg = tmp_path / "samples.json"
+    json_cfg.write_text(
+        json.dumps({
+            "samples": {
+                "line_alpha": ["HLA-A*02:01", "HLA-B*07:02"],
+                "line_beta": {"alleles": ["HLA-A*01:01", "HLA-B*08:01"]},
+            }
+        }),
+        encoding="utf-8",
+    )
+    loaded_json = load_sample_genotypes_file(json_cfg)
+    assert loaded_json["line_alpha"] == ("HLA-A*02:01", "HLA-B*07:02")
+    assert loaded_json["line_beta"] == ("HLA-A*01:01", "HLA-B*08:01")
+
+    tsv_cfg = tmp_path / "samples.tsv"
+    tsv_cfg.write_text(
+        "sample_name\talleles\ncustom_1\tHLA-A*02:01,HLA-C*07:02\ncustom_2\tHLA-B*44:02\n",
+        encoding="utf-8",
+    )
+    loaded_tsv = load_sample_genotypes_file(tsv_cfg)
+    assert loaded_tsv["custom_1"] == ("HLA-A*02:01", "HLA-C*07:02")
+    assert loaded_tsv["custom_2"] == ("HLA-B*44:02",)
+
+    # plan_proteome_run ingests samples_file cleanly
+    plan = plan_proteome_run(
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        samples_file=tsv_cfg,
+        predictors="fast",
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert set(plan.sample_allele_sets.keys()) == {"custom_1", "custom_2"}
+    assert "HLA-B*44:02" in plan.alleles
+
     panels = list_allele_panels()
     assert "mouse-c57bl6" in panels and "dog-common" in panels and "macaque-mamu" in panels
+    assert "benchmark-cell-lines" not in panels and "seqc2" not in panels and "nut-carcinoma" not in panels
     rc = topiary_cli_main(["predict-proteome", "--list-allele-panels"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "broad-human" in out and "cell:COLO829" in out and "mouse-c57bl6" in out
+    assert "broad-human" in out and "mouse-c57bl6" in out
+    assert "benchmark-cell-lines" not in out
 
 
 def test_multi_species_class1_class2_compatibility_lengths_and_species_pepsickle(monkeypatch, tmp_path):
@@ -1529,52 +1656,40 @@ def test_haplotype_allele_set_mode_vs_per_allele_and_for_genotype_views(tmp_path
 
 
 def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, tmp_path, capsys):
-    """Cell-line HLA genotypes delegate to hitlist + topiary and attach cell-line RNA TPM with provenance."""
+    """Public cell-line HLA genotypes delegate strictly to hitlist and attach reference RNA TPM with provenance."""
     from topiary import list_cell_lines, resolve_cell_line_profile
     import topiary.proteome.pipeline as pipeline_mod
 
-    # Built-in benchmark cell line always resolves
-    colo = resolve_cell_line_profile("COLO829")
-    assert "HLA-A*01:01" in colo.class1_alleles
-    assert len(colo.class1_alleles) == 5
+    _ensure_public_hitlist_genotypes(monkeypatch)
 
-    # When hitlist is installed, hitlist cell lines & strains resolve cleanly (both Class I + Class II!)
-    try:
-        import hitlist.mhc_genotypes  # noqa: F401
-        has_hitlist = True
-    except ImportError:
-        has_hitlist = False
+    hela = resolve_cell_line_profile("HeLa")
+    assert hela.genotype_source == "hitlist.mhc_genotypes"
+    assert "HLA-A*68:02" in hela.class1_alleles
+    assert "HLA-DRB1*01:02" in hela.class2_alleles
+    b16 = resolve_cell_line_profile("B16-F10")
+    assert "H2-K*b" in b16.class1_alleles
+    panel_res = resolve_allele_panels(allele_panels=["cell:HeLa", "strain:C57BL/6"])
+    assert "HLA-A*68:02" in panel_res.class1_alleles
+    assert "H2-K*b" in panel_res.class1_alleles
 
-    if has_hitlist:
-        hela = resolve_cell_line_profile("HeLa")
-        assert hela.genotype_source == "hitlist.mhc_genotypes"
-        assert "HLA-A*68:02" in hela.class1_alleles
-        assert "HLA-DRB1*01:02" in hela.class2_alleles
-        b16 = resolve_cell_line_profile("B16-F10")
-        assert "H2-K*b" in b16.class1_alleles
-        # Panel token cell:HeLa and strain:C57BL/6 work through resolve_allele_panels
-        panel_res = resolve_allele_panels(allele_panels=["cell:HeLa", "strain:C57BL/6"])
-        assert "HLA-A*68:02" in panel_res.class1_alleles
-        assert "H2-K*b" in panel_res.class1_alleles
-
-    # CLI --list-cell-lines runs cleanly
-    assert len(list_cell_lines()) >= 6
+    # CLI --list-cell-lines lists public cell lines from hitlist
+    assert "HeLa" in list_cell_lines()
     rc = topiary_cli_main(["predict-proteome", "--list-cell-lines"])
     assert rc == 0
-    assert "COLO829" in capsys.readouterr().out
+    assert "HeLa" in capsys.readouterr().out
 
-    # Single cell-line run automatically attaches cell-line reference gene TPM + runs joint haplotype scoring
+    # Single public cell-line run automatically attaches cell-line reference gene TPM + runs joint haplotype scoring
     monkeypatch.setattr(
         pipeline_mod,
         "load_cell_line_expression",
         lambda name: (
             {"ENSG00000001": 88.5},
-            {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "COLO 829", "n_genes": 1},
+            {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "HeLa", "n_genes": 1},
         ),
     )
-    stub = _StubGenotypeAwareMHCflurry(alleles=colo.class1_alleles)
+    stub = _StubGenotypeAwareMHCflurry(alleles=hela.class1_alleles)
     arch = predict_proteome(
-        output_dir=tmp_path / "colo_archive",
+        output_dir=tmp_path / "hela_archive",
         species="human",
         sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
         transcript_metadata=pd.DataFrame([
@@ -1587,7 +1702,7 @@ def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, 
                 "orf_source": "ensembl",
             }
         ]),
-        cell_lines=["COLO829"],
+        cell_lines=["HeLa"],
         predictors=[stub],
         lengths=(9,),
         translation_model="none",
@@ -1598,16 +1713,17 @@ def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, 
     assert np.allclose(ctx["gene_tpm"], 88.5)
     assert (ctx["gene_expression_provenance"] == "cell_line_reference").all()
     assert (ctx["cell_line_expression_source"] == "oncoref:hpa_cell_line_rna").all()
-    hap_colo = arch.haplotype("mhcflurry", samples=["COLO829"])
-    assert not hap_colo.empty
-    assert len(hap_colo["allele_set"].iloc[0].split(",")) == 5
+    hap_hela = arch.haplotype("mhcflurry", samples=["HeLa"])
+    assert not hap_hela.empty
+    assert len(hap_hela["allele_set"].iloc[0].split(",")) == len(hela.class1_alleles)
 
 
 def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypatch, tmp_path):
     """predict_cell_line() + reuse_archives reuses per-allele, processing, and matching-genotype haplotypes (#962)."""
-    from topiary import predict_cell_line
+    from topiary import predict_cell_line, resolve_cell_line_profile
     import topiary.proteome.pipeline as pipeline_mod
 
+    _ensure_public_hitlist_genotypes(monkeypatch)
     monkeypatch.setattr(
         pipeline_mod,
         "load_cell_line_expression",
@@ -1629,7 +1745,7 @@ def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypat
         }
     ])
 
-    # Run 1: build base archive with 2 alleles + processing + sample_orig haplotype
+    # Run 1: build base archive with 2 alleles + processing + duplicate-genotype samples
     stub1 = _StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01", "HLA-B*07:02"))
     ps1 = _StubPepsicklePredictor()
     base_dir = tmp_path / "base_archive"
@@ -1648,7 +1764,6 @@ def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypat
         backend="local",
     )
     assert isinstance(arch1, ProteomeArchive)
-    # Same-run duplicate genotype only ran haplotype mode ONCE across clone_A + clone_B!
     hap_calls_1 = [als for als, mode in stub1.call_log if mode == "haplotype"]
     assert len(hap_calls_1) == 1
     assert ps1.calls == 1
@@ -1672,40 +1787,28 @@ def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypat
         backend="local",
     )
     assert isinstance(arch2, ProteomeArchive)
-    assert stub2.call_log == []  # 100% reused: 0 per-allele calls AND 0 haplotype calls!
-    assert ps2.calls == 0  # 100% reused processing!
+    assert stub2.call_log == []
+    assert ps2.calls == 0
     assert arch2.manifest["predictors"]["mhcflurry"]["alleles_reused"] == 2
     assert arch2.manifest["predictors"]["mhcflurry"]["alleles_scored"] == 0
     assert arch2.manifest["haplotype_predictors"]["mhcflurry"]["samples_reused"] == 1
     assert arch2.manifest["haplotype_predictors"]["mhcflurry"]["samples_scored"] == 0
     assert str(base_dir.resolve()) in arch2.provenance["reuse_archives"]
 
-    # Run 3: build a second source archive covering one COLO829 allele so we test
-    # multi-archive reuse (processing from base_dir + 1 allele from src_colo_part + delta only)
-    from topiary import resolve_cell_line_profile
+    # Run 3: multi-archive reuse for public cell line JY (reusing processing + A*02:01 + B*07:02 from base_dir,
+    # scoring ONLY JY's remaining Class I allele(s) + new Class I haplotype!)
+    jy_profile = resolve_cell_line_profile("JY")
+    jy_alleles = jy_profile.class1_alleles
+    shared_with_base = [a for a in jy_alleles if a in ("HLA-A*02:01", "HLA-B*07:02")]
+    assert len(shared_with_base) == 2
 
-    colo_alleles = resolve_cell_line_profile("COLO829").class1_alleles
-    shared_al = colo_alleles[0]
-    src_colo_part = tmp_path / "src_colo_one_allele"
-    predict_proteome(
-        output_dir=src_colo_part,
-        species="human",
-        sequences=seqs,
-        transcript_metadata=meta,
-        alleles=[shared_al],
-        predictors=[_StubGenotypeAwareMHCflurry(alleles=[shared_al])],
-        lengths=(9,),
-        translation_model="none",
-        backend="local",
-    )
-
-    stub3 = _StubGenotypeAwareMHCflurry(alleles=colo_alleles)
+    stub3 = _StubGenotypeAwareMHCflurry(alleles=jy_alleles)
     ps3 = _StubPepsicklePredictor()
-    colo_dir = tmp_path / "colo_from_api"
+    jy_dir = tmp_path / "jy_from_api"
     arch3 = predict_cell_line(
-        "COLO829",
-        output_dir=colo_dir,
-        reuse_archives=[base_dir, src_colo_part],
+        "JY",
+        output_dir=jy_dir,
+        reuse_archives=[base_dir],
         sequences=seqs,
         transcript_metadata=meta,
         predictors=[stub3, ps3],
@@ -1714,25 +1817,25 @@ def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypat
         backend="local",
     )
     assert isinstance(arch3, ProteomeArchive)
-    # Processing reused from base_dir (0 calls); shared_al reused from src_colo_part (not scored again!)
     assert ps3.calls == 0
     per_al_scored = [als[0] for als, mode in stub3.call_log if mode == "per_allele"]
-    assert shared_al not in per_al_scored
-    assert len(per_al_scored) == len(colo_alleles) - 1
-    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_reused"] == 1
-    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_scored"] == len(colo_alleles) - 1
-    # Haplotype ran once for COLO829's new 5-allele genotype
+    for shared_al in shared_with_base:
+        assert shared_al not in per_al_scored
+    assert len(per_al_scored) == len(jy_alleles) - len(shared_with_base)
+    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_reused"] == len(shared_with_base)
+    assert arch3.manifest["predictors"]["mhcflurry"]["alleles_scored"] == len(jy_alleles) - len(shared_with_base)
     hap_calls_3 = [als for als, mode in stub3.call_log if mode == "haplotype"]
     assert len(hap_calls_3) == 1
-    assert len(hap_calls_3[0]) == len(colo_alleles)
+    assert len(hap_calls_3[0]) == len(jy_alleles)
 
-    # One-liner archive.cell_line("COLO829") joins per-allele, haplotype, processing, and expression
-    flat_colo = arch3.cell_line("COLO829")
-    assert set(flat_colo["allele"]) == set(colo_alleles)
-    assert "mhcflurry_haplotype_pres" in flat_colo.columns
-    assert "pepsickle_human_cterm" in flat_colo.columns
-    assert np.allclose(flat_colo["gene_tpm"], 42.0)
-    assert arch3.provenance["alleles"]["cell_lines"]["COLO829"]["genotype_source"] == "topiary.proteome"
+    # One-liner archive.cell_line("JY") joins per-allele, haplotype, processing, and expression across JY's alleles
+    flat_jy = arch3.cell_line("JY")
+    assert set(jy_alleles).issubset(set(flat_jy["allele"]))
+    assert set(flat_jy["allele"]) == set(jy_profile.alleles)
+    assert "mhcflurry_haplotype_pres" in flat_jy.columns
+    assert "pepsickle_human_cterm" in flat_jy.columns
+    assert np.allclose(flat_jy["gene_tpm"], 42.0)
+    assert arch3.provenance["alleles"]["cell_lines"]["JY"]["genotype_source"] == "hitlist.mhc_genotypes"
     assert arch3.provenance["expression"]["cell_line_reference"]["source"] == "hitlist.line_expression"
 
 
@@ -1746,14 +1849,10 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     )
     import topiary.proteome.alleles as alleles_mod
 
-    # 1. Live curated study inventory via hitlist.generate_ms_samples_table() (zero downloads)
-    try:
-        import hitlist  # noqa: F401
-        has_hitlist = True
-    except ImportError:
-        has_hitlist = False
+    has_real_hitlist = _ensure_public_hitlist_genotypes(monkeypatch)
 
-    if has_hitlist:
+    # 1. Live curated study inventory via hitlist.generate_ms_samples_table() when installed
+    if has_real_hitlist:
         jy_ms = lookup_hitlist_cell_line_ms_studies("JY")
         assert jy_ms["source"] == "hitlist.ms_samples"
         assert jy_ms["n_studies"] > 0
@@ -1763,12 +1862,12 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
         assert jy_desc.hitlist_dia_studies > 0
         assert jy_desc.genotype_source == "hitlist.mhc_genotypes"
 
-    # CLI --describe-cell-line runs cleanly
-    rc = topiary_cli_main(["predict-proteome", "--describe-cell-line", "COLO829"])
+    # CLI --describe-cell-line runs cleanly on public cell line JY
+    rc = topiary_cli_main(["predict-proteome", "--describe-cell-line", "JY"])
     assert rc == 0
     desc_out = capsys.readouterr().out
-    assert "Cell line: COLO829" in desc_out
-    assert "Genotype source:" in desc_out
+    assert "Cell line: JY" in desc_out
+    assert "Genotype source: hitlist.mhc_genotypes" in desc_out
     assert "Hitlist MS immunopeptidomics:" in desc_out
 
     # 2. Honest provenance when no local Hitlist bundle exists (never fabricates False flags!)
@@ -1797,10 +1896,10 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     assert meta_unbuilt["curated_ms_studies"]["n_dia_studies"] == 1
 
     arch_unbuilt = predict_cell_line(
-        "COLO829",
+        "JY",
         output_dir=tmp_path / "unbuilt_hitlist",
         sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
-        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01",))],
         lengths=(9,),
         translation_model="none",
         use_cell_line_expression=False,
@@ -1810,7 +1909,7 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     assert isinstance(arch_unbuilt, ProteomeArchive)
     assert arch_unbuilt.hitlist_ligands() is None
     assert "hitlist_dia_observed" not in arch_unbuilt.contexts().columns
-    assert arch_unbuilt.provenance["hitlist_ligands"]["COLO829"]["status"] == "bundle_not_built"
+    assert arch_unbuilt.provenance["hitlist_ligands"]["JY"]["status"] == "bundle_not_built"
 
     # 3. Local Hitlist bundle with DIA + DDA observed ligands attaches cleanly & supports DIA-only filtering
     bundle_dir = tmp_path / "mock_hitlist_bundle"
@@ -1818,19 +1917,19 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     mock_ms_rows = pd.DataFrame([
         {
             "peptide": "SIINFEKLA",
-            "cell_line_name": "COLO829",
+            "cell_line_name": "JY",
             "acquisition_mode": "DIA",
             "pmid": "31591242",
         },
         {
             "peptide": "AMMMSSIIN",
-            "cell_line_name": "COLO829",
+            "cell_line_name": "JY",
             "acquisition_mode": "DDA",
             "pmid": "30000001",
         },
         {
             "peptide": "MMMSIINFE",
-            "cell_line_name": "COLO829",
+            "cell_line_name": "JY",
             "acquisition_mode": "DDA",
             "pmid": "30000001",
         },
@@ -1845,8 +1944,8 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
         latest_bundle=lambda: bundle_dir,
         generate_ms_samples_table=lambda: pd.DataFrame([
             {
-                "sample_label": "COLO829_DIA",
-                "mhc_genotype_cell": "COLO829",
+                "sample_label": "JY_DIA",
+                "mhc_genotype_cell": "JY",
                 "acquisition_mode": "DIA",
                 "pmid": "31591242",
                 "proteomics_accessions": "PXD014017",
@@ -1861,10 +1960,10 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     )
 
     arch_all = predict_cell_line(
-        "COLO829",
+        "JY",
         output_dir=tmp_path / "hitlist_all_modes",
         sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
-        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01",))],
         lengths=(9,),
         translation_model="none",
         use_cell_line_expression=False,
@@ -1888,10 +1987,10 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
 
     # DIA-only filter drops DDA-only peptide MMMSIINFE (asserting real difference!)
     arch_dia = predict_cell_line(
-        "COLO829",
+        "JY",
         output_dir=tmp_path / "hitlist_dia_only",
         sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
-        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*01:01",))],
+        predictors=[_StubGenotypeAwareMHCflurry(alleles=("HLA-A*02:01",))],
         lengths=(9,),
         translation_model="none",
         use_cell_line_expression=False,
@@ -1904,7 +2003,7 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     ctx_dia = arch_dia.contexts()
     assert bool(ctx_dia.loc[ctx_dia["peptide"] == "SIINFEKLA", "hitlist_dia_observed"].iloc[0]) is True
     assert bool(ctx_dia.loc[ctx_dia["peptide"] == "MMMSIINFE", "hitlist_ms_observed"].iloc[0]) is False
-    assert arch_dia.provenance["hitlist_ligands"]["COLO829"]["n_dia_peptides"] == 1
+    assert arch_dia.provenance["hitlist_ligands"]["JY"]["n_dia_peptides"] == 1
 
 
 def test_storage_target_parsing_runplz_descriptors_and_transfer_warnings(monkeypatch, tmp_path):

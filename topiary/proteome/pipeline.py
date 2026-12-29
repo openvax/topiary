@@ -69,6 +69,7 @@ from .alleles import (
     build_sample_catalog_frame,
     load_cell_line_expression,
     load_hitlist_cell_line_ligands,
+    load_sample_genotypes_file,
     lookup_hitlist_cell_line_ms_studies,
     resolve_allele_panels,
     resolve_cell_line_profile,
@@ -833,7 +834,8 @@ def _resolve_samples_and_alleles(
     allele_panels: str | Sequence[str] | None,
     cell_lines: str | Sequence[str] | None,
     allele_sets: Mapping[str, Sequence[str]] | None,
-    haplotype_mode: bool,
+    samples_file: str | Path | None = None,
+    haplotype_mode: bool = False,
 ) -> tuple[
     AllelePanelResolution,
     dict[str, tuple[str, ...]],
@@ -859,6 +861,12 @@ def _resolve_samples_and_alleles(
         cell_profiles[prof.name] = prof
         sample_sets[prof.name] = prof.alleles
         extra_alleles.extend(prof.alleles)
+
+    if samples_file is not None:
+        file_sets = load_sample_genotypes_file(samples_file)
+        for sname, s_als in file_sets.items():
+            sample_sets[sname] = s_als
+            extra_alleles.extend(s_als)
 
     if allele_sets is not None:
         for sname, raw_als in allele_sets.items():
@@ -905,6 +913,7 @@ def plan_proteome_run(
     allele_panels: str | Sequence[str] | None = None,
     cell_lines: str | Sequence[str] | None = None,
     allele_sets: Mapping[str, Sequence[str]] | None = None,
+    samples_file: str | Path | None = None,
     haplotype_mode: bool = False,
     predictors: str | Sequence[Any] = "fast",
     add_predictors: Sequence[Any] | None = None,
@@ -955,6 +964,7 @@ def plan_proteome_run(
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
+        samples_file=samples_file,
         haplotype_mode=haplotype_mode,
     )
     norm_alleles = allele_resolution.alleles
@@ -1183,6 +1193,7 @@ def predict_proteome(
     allele_panels: str | Sequence[str] | None = None,
     cell_lines: str | Sequence[str] | None = None,
     allele_sets: Mapping[str, Sequence[str]] | None = None,
+    samples_file: str | Path | None = None,
     haplotype_mode: bool = False,
     use_cell_line_expression: bool = True,
     predictors: str | Sequence[Any] = "fast",
@@ -1314,6 +1325,7 @@ def predict_proteome(
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
+        samples_file=samples_file,
         haplotype_mode=haplotype_mode,
     )
     has_c1 = bool(allele_resolution.class1_alleles or allele_resolution.other_alleles)
@@ -1380,6 +1392,7 @@ def predict_proteome(
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
+        samples_file=samples_file,
         haplotype_mode=haplotype_mode,
         predictors=predictors,
         add_predictors=add_predictors,
@@ -2051,8 +2064,9 @@ def predict_cell_line(
     Parameters
     ----------
     cell_line : str
-        Cell line or inbred strain name (e.g. ``"JY"``, ``"HeLa"``, ``"A549"``,
-        ``"COLO829"``, ``"HCC1395"``, ``"TC-797"``, ``"B16-F10"``).
+        Public cell line or inbred strain name from ``hitlist.mhc_genotypes``
+        (e.g. ``"JY"``, ``"HeLa"``, ``"A549"``, ``"A-375"``, ``"MCF-7"``,
+        ``"THP-1"``, ``"B16-F10"``).
     output_dir : str or Path
         Destination archive directory.
     reuse_archives : str, Path, or sequence of paths, optional

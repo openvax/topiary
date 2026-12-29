@@ -1,7 +1,6 @@
 """Whole-proteome multi-model pMHC, processing, translation efficiency, and expression pipeline (#956, #962)."""
 
 from .alleles import (
-    CELL_LINE_ALLELES,
     DOG_COMMON_ALLELES,
     GLOBAL50_CLASS2_ALLELES,
     GLOBAL100_CLASS1_ALLELES,
@@ -21,6 +20,7 @@ from .alleles import (
     list_cell_lines,
     load_cell_line_expression,
     load_hitlist_cell_line_ligands,
+    load_sample_genotypes_file,
     lookup_hitlist_cell_line_ms_studies,
     resolve_allele_panels,
     resolve_cell_line_profile,
@@ -116,7 +116,6 @@ from .storage import (
 __all__ = [
     "CANONICAL_AMINO_ACID_SET",
     "CANONICAL_PREDICTOR_COLUMNS",
-    "CELL_LINE_ALLELES",
     "CLOUD_STORAGE_SCHEMES",
     "CONTAINER_WAVES",
     "DEFAULT_CLASS1_LENGTHS",
@@ -179,6 +178,7 @@ __all__ = [
     "load_cell_line_expression",
     "load_hitlist_cell_line_ligands",
     "load_proteome_corpus",
+    "load_sample_genotypes_file",
     "lookup_hitlist_cell_line_ms_studies",
     "make_runplz_group_id",
     "materialize_sample_table",

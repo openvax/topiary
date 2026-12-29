@@ -1,4 +1,4 @@
-"""Broad MHC allele panels, cell-line genotypes, tsarina delegation, and class routing (#956).
+"""Broad MHC allele panels, public cell-line genotypes, tsarina delegation, and class routing (#956, #969).
 
 Provides composable, ``mhcgnomes``-canonicalized allele sets for whole-proteome
 scans spanning:
@@ -19,18 +19,20 @@ scans spanning:
   *Immunogenetics* 2011; 27-allele IEDB Class II reference set covering >99%
   global population across DRB1, DRB3/4/5, DQA1/DQB1, and DPA1/DPB1) and
   ``global50-class2`` (50 common global Class II alleles and heterodimers).
-- **Curated benchmark cancer cell-line HLA genotypes**: ``cell:COLO829``,
-  ``cell:HCC1395``, ``cell:TC-797``, ``cell:PER403``, ``cell:10-15``,
-  ``cell:14169``, plus cohorts ``nut-carcinoma`` (17 alleles), ``seqc2``
-  (9 alleles), and ``benchmark-cell-lines`` (all 6 lines, 21 unique alleles).
+- **Public cell-line & strain MHC genotypes**: resolved dynamically via
+  ``hitlist.mhc_genotypes`` (publicly typed cell lines such as ``HeLa``,
+  ``A549``, ``A-375``, ``JY``, ``MCF-7``, ``THP-1``, ``HAP1``, ``HCT 116``,
+  ``B16-F10``, plus inbred/transgenic strains via ``cell:<NAME>`` /
+  ``strain:<NAME>``), with user-defined cohorts passed cleanly via config
+  files (:func:`load_sample_genotypes_file`, ``--samples-file``).
 - **Non-human reference panels**: ``mouse-c57bl6`` (C57BL/6 Class I + II),
   ``mouse-balbc`` (BALB/c Class I + II), ``dog-common`` (8 common canine
   DLA Class I alleles), and ``macaque-mamu`` (10 common rhesus macaque
   Mamu Class I alleles).
 - **Dynamic frequency slicing & broad unions**: ``top<N>-class1``,
   ``top<N>-class2``, ``top<N>-hla``, ``broad-human-class1``
-  (``global100-class1`` + ``benchmark-cell-lines``), and ``broad-human``
-  (``global100-class1`` + ``benchmark-cell-lines`` + ``iedb27-class2``).
+  (``global100-class1``), and ``broad-human`` (``global100-class1`` +
+  ``iedb27-class2``).
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import importlib
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -51,71 +54,6 @@ from ..alleles import (
     canonical_allele_name,
     derive_mhc_class,
 )
-
-#: Exact verified HLA Class I genotypes of the 6 OpenVax / PIRL benchmark cell lines.
-CELL_LINE_ALLELES: dict[str, tuple[str, ...]] = {
-    "COLO829": (
-        "HLA-A*01:01",
-        "HLA-B*08:01",
-        "HLA-B*40:02",
-        "HLA-C*03:04",
-        "HLA-C*07:06",
-    ),
-    "HCC1395": (
-        "HLA-A*29:02",
-        "HLA-B*08:01",
-        "HLA-B*45:01",
-        "HLA-C*06:02",
-        "HLA-C*07:01",
-    ),
-    "TC-797": (
-        "HLA-A*02:01",
-        "HLA-B*07:06",
-        "HLA-B*18:01",
-        "HLA-C*05:01",
-        "HLA-C*07:02",
-    ),
-    "PER403": (
-        "HLA-A*02:01",
-        "HLA-A*24:02",
-        "HLA-B*08:01",
-        "HLA-B*35:01",
-        "HLA-C*04:01",
-        "HLA-C*07:01",
-    ),
-    "10-15": (
-        "HLA-A*02:01",
-        "HLA-A*03:01",
-        "HLA-B*27:02",
-        "HLA-B*35:01",
-        "HLA-C*02:02",
-        "HLA-C*03:03",
-    ),
-    "14169": (
-        "HLA-A*02:01",
-        "HLA-A*29:02",
-        "HLA-B*07:02",
-        "HLA-B*44:02",
-        "HLA-C*05:01",
-        "HLA-C*07:02",
-    ),
-}
-
-_CELL_LINE_ALIASES: dict[str, str] = {
-    "colo829": "COLO829",
-    "colo-829": "COLO829",
-    "hcc1395": "HCC1395",
-    "hcc-1395": "HCC1395",
-    "tc797": "TC-797",
-    "tc-797": "TC-797",
-    "797": "TC-797",
-    "per403": "PER403",
-    "per-403": "PER403",
-    "1015": "10-15",
-    "10-15": "10-15",
-    "14169": "14169",
-    "nc14169": "14169",
-}
 
 #: Global HLA Class I alleles ordered by published global frequency (CIWD 3.0 /
 #: Sarkizova HLA-C / Tsarina regional bone-marrow donor registries).
@@ -476,94 +414,189 @@ def _profile_from_hitlist_match(hit: Any, fallback_name: str) -> CellLineProfile
     )
 
 
-def _profile_from_builtin_cell_line(cell_key: str) -> CellLineProfile:
-    canon_alleles = _canonicalize_allele_tuple(CELL_LINE_ALLELES[cell_key])
-    c1, c2, other = split_alleles_by_mhc_class(canon_alleles)
-    return CellLineProfile(
-        name=cell_key,
-        alleles=canon_alleles,
-        class1_alleles=c1,
-        class2_alleles=c2,
-        other_alleles=other,
-        species="Homo sapiens",
-        kind="cell_line",
-        mhc_null_class_i=False,
-        genotype_source="topiary.proteome",
-        evidence_reference="Verified OpenVax / PIRL benchmark HLA Class I genotype.",
-    )
-
-
 def resolve_cell_line_profile(name: str) -> CellLineProfile:
-    """Resolve a cell line or inbred animal strain's canonical MHC genotype via ``hitlist`` + Topiary.
+    """Resolve a public cell line or inbred strain's canonical MHC genotype via ``hitlist.mhc_genotypes`` (#969).
 
-    Consults ``hitlist.mhc_genotypes`` first (covering 39+ curated human and
-    murine cell lines such as ``HeLa``, ``A549``, ``A-375``, ``JY``, ``MCF-7``,
-    ``THP-1``, ``HAP1``, ``HCT 116``, ``B16-F10``, ``EL-4``, plus 17 inbred and
-    HLA-transgenic strains such as ``C57BL/6`` and ``BALB/c``), then falls back
-    to Topiary's 6 verified benchmark cell lines (``COLO829``, ``HCC1395``,
-    ``TC-797``, ``PER403``, ``10-15``, ``14169``).
+    Consults ``hitlist.mhc_genotypes`` (publicly curated human and murine cell
+    lines such as ``HeLa``, ``A549``, ``A-375``, ``JY``, ``MCF-7``, ``THP-1``,
+    ``HAP1``, ``HCT 116``, ``B16-F10``, ``EL-4``, plus inbred and HLA-transgenic
+    strains such as ``C57BL/6`` and ``BALB/c``). For custom or experiment-specific
+    cell lines not in the public registry, pass explicit ``alleles=`` /
+    ``allele_sets=`` or a config file via :func:`load_sample_genotypes_file`
+    (``--samples-file``).
     """
     raw = str(name).strip()
     if not raw:
         raise ValueError("Cell line name must be non-empty.")
 
-    # 1. Check hitlist curated cell-line & strain MHC genotype registry
     mg = _try_import_hitlist_genotypes()
-    if mg is not None:
-        hit = mg.lookup_cell_line_genotype(raw)
-        if hit is None:
-            hit = mg.lookup_strain_genotype(raw)
-        if hit is not None:
-            return _profile_from_hitlist_match(hit, raw)
+    if mg is None:
+        raise ValueError(
+            f"Cannot look up public cell-line MHC genotype for {name!r} because "
+            "'hitlist' is not installed. Install 'hitlist' for public cell-line "
+            "genotypes, or pass explicit --alleles / --samples-file / allele_sets={...}."
+        )
 
-    # 2. Check Topiary's 6 curated benchmark cell lines
-    cell_key = _CELL_LINE_ALIASES.get(raw.lower()) or _CELL_LINE_ALIASES.get(
-        _normalize_cell_line_lookup_key(raw)
-    )
-    if cell_key is not None:
-        return _profile_from_builtin_cell_line(cell_key)
+    hit = mg.lookup_cell_line_genotype(raw)
+    if hit is None:
+        hit = mg.lookup_strain_genotype(raw)
+    if hit is not None:
+        return _profile_from_hitlist_match(hit, raw)
 
-    known_names = set(CELL_LINE_ALLELES.keys())
-    if mg is not None:
-        try:
-            reg = mg.load_reference_mhc_genotypes()
-            for entry in reg.get("cell_lines", ()):
+    known_names: set[str] = set()
+    try:
+        reg = mg.load_reference_mhc_genotypes()
+        for section in ("cell_lines", "strains"):
+            entries = reg.get(section, ())
+            for entry in entries:
                 entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
                 if entry_name:
                     known_names.add(str(entry_name))
-        except Exception:
-            pass
+    except Exception:
+        pass
     known_preview = sorted(known_names, key=str.lower)
     raise ValueError(
-        f"Unknown cell line or strain {name!r}; known lines ({len(known_preview)}): "
+        f"Unknown public cell line or strain {name!r}; known lines ({len(known_preview)}): "
         f"{', '.join(known_preview[:15])}{'...' if len(known_preview) > 15 else ''}. "
-        "Supply explicit --alleles for unlisted lines."
+        "Supply explicit --alleles or a --samples-file config for unlisted lines."
     )
 
 
-def list_cell_lines() -> dict[str, CellLineProfile]:
-    """Return all cell lines with known MHC genotypes from ``hitlist`` + Topiary."""
+def list_cell_lines(*, include_strains: bool = False) -> dict[str, CellLineProfile]:
+    """Return all public cell lines (and optionally strains) with known MHC genotypes from ``hitlist``."""
     profiles: dict[str, CellLineProfile] = {}
     mg = _try_import_hitlist_genotypes()
-    if mg is not None:
-        try:
-            reg = mg.load_reference_mhc_genotypes()
-            for entry in reg.get("cell_lines", ()):
+    if mg is None:
+        return profiles
+    try:
+        reg = mg.load_reference_mhc_genotypes()
+        for entry in reg.get("cell_lines", ()):
+            entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
+            if not entry_name:
+                continue
+            hit = mg.lookup_cell_line_genotype(str(entry_name))
+            if hit is None:
+                continue
+            prof = _profile_from_hitlist_match(hit, str(entry_name))
+            if prof.alleles or prof.mhc_null_class_i:
+                profiles[prof.name] = prof
+        if include_strains:
+            for entry in reg.get("strains", ()):
                 entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
                 if not entry_name:
                     continue
-                hit = mg.lookup_cell_line_genotype(str(entry_name))
+                hit = mg.lookup_strain_genotype(str(entry_name))
                 if hit is None:
                     continue
                 prof = _profile_from_hitlist_match(hit, str(entry_name))
-                if prof.alleles or prof.mhc_null_class_i:
+                if prof.alleles and prof.name not in profiles:
                     profiles[prof.name] = prof
-        except Exception:
-            pass
-    for line_name in CELL_LINE_ALLELES:
-        if line_name not in profiles:
-            profiles[line_name] = _profile_from_builtin_cell_line(line_name)
+    except Exception:
+        pass
     return dict(sorted(profiles.items(), key=lambda kv: kv[0].lower()))
+
+
+def load_sample_genotypes_file(path: str | Path) -> dict[str, tuple[str, ...]]:
+    """Load custom sample or cell-line MHC genotypes from a YAML, JSON, or TSV/CSV config file (#969).
+
+    Supports three simple formats:
+
+    - **YAML / JSON mapping**::
+
+        {
+          "sample_1": ["HLA-A*01:01", "HLA-B*08:01"],
+          "sample_2": {"alleles": ["HLA-A*02:01", "HLA-B*07:02"]}
+        }
+
+      (Optionally wrapped under a top-level ``samples`` or ``cell_lines`` key.)
+    - **Wide TSV / CSV** with columns ``sample_name`` (or ``sample`` / ``cell_line``)
+      and ``alleles`` (comma-, semicolon-, or whitespace-separated).
+    - **Long TSV / CSV** with columns ``sample_name`` (or ``sample`` / ``cell_line``)
+      and ``allele`` (one allele per row).
+
+    All alleles are canonicalized via ``mhcgnomes``.
+    """
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Sample genotypes file not found: {p}")
+
+    suffix = p.suffix.lower()
+    raw_map: dict[str, list[str]] = {}
+
+    if suffix in (".yaml", ".yml", ".json"):
+        if suffix == ".json":
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        else:
+            import yaml
+
+            payload = yaml.safe_load(p.read_text(encoding="utf-8"))
+        if not isinstance(payload, Mapping):
+            raise ValueError(
+                f"Sample genotypes config {p} must contain a mapping of sample_name -> alleles."
+            )
+        if len(payload) == 1 and next(iter(payload)) in ("samples", "cell_lines", "allele_sets"):
+            inner = next(iter(payload.values()))
+            if not isinstance(inner, Mapping):
+                raise ValueError(f"Top-level key in {p} must map sample names to alleles.")
+            payload = inner
+        for raw_name, raw_val in payload.items():
+            sname = str(raw_name).strip()
+            if not sname:
+                continue
+            if isinstance(raw_val, Mapping):
+                al_items = raw_val.get("alleles") or raw_val.get("mhc_alleles") or raw_val.get("hla_alleles") or ()
+            elif isinstance(raw_val, str):
+                al_items = [tok for tok in re.split(r"[,;\s]+", raw_val) if tok.strip()]
+            elif isinstance(raw_val, Iterable):
+                al_items = list(raw_val)
+            else:
+                raise ValueError(
+                    f"Unsupported allele entry for sample {sname!r} in {p}: {raw_val!r}."
+                )
+            raw_map[sname] = [str(a).strip() for a in al_items if str(a).strip()]
+    else:
+        sep = "," if suffix == ".csv" else "\t"
+        df = pd.read_csv(p, sep=sep)
+        sample_col = next(
+            (c for c in ("sample_name", "sample", "cell_line", "name", "id") if c in df.columns),
+            None,
+        )
+        if sample_col is None:
+            raise ValueError(
+                f"Tabular sample genotypes file {p} must contain a 'sample_name' "
+                f"(or 'sample' / 'cell_line') column; found {list(df.columns)}."
+            )
+        if "alleles" in df.columns:
+            for sname, raw_als in zip(df[sample_col].tolist(), df["alleles"].tolist(), strict=True):
+                s_clean = str(sname or "").strip()
+                if not s_clean or pd.isna(raw_als):
+                    continue
+                toks = [t.strip() for t in re.split(r"[,;\s]+", str(raw_als)) if t.strip()]
+                raw_map.setdefault(s_clean, []).extend(toks)
+        elif "allele" in df.columns:
+            for sname, raw_al in zip(df[sample_col].tolist(), df["allele"].tolist(), strict=True):
+                s_clean = str(sname or "").strip()
+                if not s_clean or pd.isna(raw_al):
+                    continue
+                al_clean = str(raw_al).strip()
+                if al_clean:
+                    raw_map.setdefault(s_clean, []).append(al_clean)
+        else:
+            raise ValueError(
+                f"Tabular sample genotypes file {p} must contain an 'alleles' or 'allele' column; "
+                f"found {list(df.columns)}."
+            )
+
+    if not raw_map:
+        raise ValueError(f"Sample genotypes file {p} did not define any samples with alleles.")
+
+    result: dict[str, tuple[str, ...]] = {}
+    for sname, als in raw_map.items():
+        canon = tuple(dict.fromkeys(canonical_allele_name(a) for a in als))
+        if not canon:
+            raise ValueError(f"Sample {sname!r} in {p} has no valid MHC alleles.")
+        result[sname] = canon
+    return result
 
 
 def load_cell_line_expression(
@@ -1154,19 +1187,16 @@ def _tsarina_named_panel(panel_key: str) -> list[str]:
 
 
 def list_allele_panels() -> dict[str, str]:
-    """Return built-in named allele panels and concise descriptions."""
-    panels: dict[str, str] = {
+    """Return built-in general-purpose public MHC allele panels and concise descriptions."""
+    return {
         "tsarina-all": "Most permissive Tsarina Class I union (64 alleles across all 8 Tsarina panels + regional registries)",
         "tsarina:global54_abc": "Tsarina default Global-54 A/B/C population panel (54 Class I alleles)",
         "tsarina:iedb27_ab": "IEDB-27 global HLA-A/B baseline panel (27 Class I alleles)",
         "global100-class1": "Top 100 global HLA-A/B/C alleles by CIWD 3.0 / Tsarina frequency",
         "iedb27-class2": "Greenbaum 2011 IEDB 27-allele HLA Class II reference panel (>99% global coverage)",
         "global50-class2": "Extended 50-allele global HLA Class II panel (DRB1, DRB3/4/5, DQ, DP)",
-        "nut-carcinoma": "NUT carcinoma cell lines TC-797, PER403, 10-15, and 14169 (17 unique Class I alleles)",
-        "seqc2": "SEQC2 benchmark cell lines COLO829 and HCC1395 (9 unique Class I alleles)",
-        "benchmark-cell-lines": "All 6 benchmark cell lines: COLO829, HCC1395, TC-797, PER403, 10-15, 14169 (21 unique Class I alleles)",
-        "broad-human-class1": "Union of global100-class1 + benchmark-cell-lines (102 unique Class I alleles)",
-        "broad-human": "Union of global100-class1 + benchmark-cell-lines + iedb27-class2 (129 unique Class I + II alleles)",
+        "broad-human-class1": "Global top-100 human HLA Class I panel (100 alleles)",
+        "broad-human": "Union of global100-class1 + iedb27-class2 (127 Class I + II population alleles)",
         "human-class1-iedb27": "IEDB 27-allele global HLA Class I reference panel (alias of tsarina:iedb27_ab)",
         "human-class1-top100": "Top 100 global HLA Class I alleles (alias of global100-class1)",
         "human-class2-iedb27": "IEDB 27-allele global HLA Class II reference panel (alias of iedb27-class2)",
@@ -1175,24 +1205,19 @@ def list_allele_panels() -> dict[str, str]:
         "dog-common": "Common canine DLA Class I panel (8 DLA-88 / DLA-12 alleles)",
         "macaque-mamu": "Common rhesus macaque Mamu Class I panel (10 Mamu-A1 / Mamu-B alleles)",
     }
-    for line_name, line_alleles in CELL_LINE_ALLELES.items():
-        panels[f"cell:{line_name}"] = (
-            f"{line_name} cell-line HLA Class I genotype ({len(line_alleles)} alleles)"
-        )
-    return panels
 
 
 _TOP_N_RE = re.compile(r"^top[-_:]?(\d+)(?:[-_](class1|class2|hla-?i|hla-?ii|hla))?$")
 
 
 def resolve_single_allele_panel(panel_spec: str) -> list[str]:
-    """Resolve one named panel, cell-line token, ``tsarina:<name>``, or ``top<N>-class1`` spec."""
+    """Resolve one named panel, public ``cell:<LINE>`` / ``strain:<STRAIN>`` token, ``tsarina:<name>``, or ``top<N>-class1`` spec."""
     raw = str(panel_spec).strip()
     if not raw:
         raise ValueError("Allele panel name must be non-empty.")
     lower = raw.lower()
 
-    # Direct cell-line / strain token (`cell:HeLa`, `cell:COLO829`, `strain:C57BL/6`, or bare known name)
+    # Direct public cell-line / strain token (`cell:HeLa`, `cell:A549`, `strain:C57BL/6`)
     if lower.startswith("cell:") or lower.startswith("cell-line:") or lower.startswith("strain:"):
         cell_raw = raw.split(":", 1)[1].strip()
         prof = resolve_cell_line_profile(cell_raw)
@@ -1202,8 +1227,6 @@ def resolve_single_allele_panel(panel_spec: str) -> list[str]:
                 f"(mhc_null_class_i={prof.mhc_null_class_i})."
             )
         return list(prof.alleles)
-    if lower in _CELL_LINE_ALIASES:
-        return list(CELL_LINE_ALLELES[_CELL_LINE_ALIASES[lower]])
 
     # Tsarina named panel (`tsarina:global54_abc` or bare Tsarina panel name)
     if lower.startswith("tsarina:"):
@@ -1271,30 +1294,12 @@ def resolve_single_allele_panel(panel_spec: str) -> list[str]:
         return list(DOG_COMMON_ALLELES)
     if lower in ("macaque-mamu", "macaque_mamu", "rhesus-mamu", "nhp-mamu"):
         return list(MACAQUE_MAMU_ALLELES)
-    if lower in ("nut-carcinoma", "nut_carcinoma", "nut"):
-        return sorted({
-            a
-            for line in ("TC-797", "PER403", "10-15", "14169")
-            for a in CELL_LINE_ALLELES[line]
-        })
-    if lower in ("seqc2", "colo-hcc", "colo829-hcc1395"):
-        return sorted({
-            a for line in ("COLO829", "HCC1395") for a in CELL_LINE_ALLELES[line]
-        })
-    if lower in ("benchmark-cell-lines", "benchmark_cell_lines", "all-cell-lines", "cell-lines"):
-        return sorted({a for als in CELL_LINE_ALLELES.values() for a in als})
     if lower in ("broad-human-class1", "broad_human_class1"):
-        return list(
-            dict.fromkeys([
-                *GLOBAL100_CLASS1_ALLELES,
-                *(a for als in CELL_LINE_ALLELES.values() for a in als),
-            ])
-        )
+        return list(GLOBAL100_CLASS1_ALLELES)
     if lower in ("broad-human", "broad_human"):
         return list(
             dict.fromkeys([
                 *GLOBAL100_CLASS1_ALLELES,
-                *(a for als in CELL_LINE_ALLELES.values() for a in als),
                 *IEDB27_CLASS2_ALLELES,
             ])
         )
@@ -1372,8 +1377,8 @@ def resolve_allele_panels(
         Explicit MHC allele names (human HLA-I/II or non-human H2/DLA/Mamu/BoLA).
     allele_panels : str or iterable of str, optional
         One or more named panel tokens (e.g. ``"global100-class1"``,
-        ``"benchmark-cell-lines"``, ``"tsarina-all"``, ``"iedb27-class2"``,
-        ``"cell:COLO829"``, ``"top100-class1"``). Comma-separated strings are
+        ``"broad-human"``, ``"tsarina-all"``, ``"iedb27-class2"``,
+        ``"cell:HeLa"``, ``"top100-class1"``). Comma-separated strings are
         also accepted.
 
     Returns

@@ -101,6 +101,55 @@ ISOVAR_2_5_1_COMPARISONS = {
     },
 }
 
+# Isovar 2.39.3 fixed MD-less indel left-alignment (openvax/isovar#1070),
+# rescuing the 7 alt reads / 4 alt fragments supporting the KTN1 chr14:55627965
+# G>GTT frameshift insertion (previously counted as ref without MD tags) and
+# reconstructing LTTLIHQLQEKDKFYSLL across all 6 KTN1 transcripts.
+ISOVAR_2_39_3_COMPARISONS = {
+    "KTN1-chr14-55627965-G-GTT": {
+        "status": "passing",
+        "num_ref_reads": 1033,
+        "num_alt_reads": 7,
+        "num_ref_fragments": 602,
+        "num_alt_fragments": 4,
+        "passes_all_filters": True,
+        "filter_values": {
+            "has_protein_changing_predicted_effect": True,
+            "has_mutant_protein_sequence_from_rna": True,
+            "protein_sequence_contains_mutation": True,
+            "min_num_alt_reads": True,
+            "min_num_alt_fragments": True,
+            "min_fraction_alt_reads": True,
+            "min_fraction_alt_fragments": True,
+            "max_num_ref_reads": True,
+            "max_num_ref_fragments": True,
+            "max_fraction_ref_reads": True,
+            "max_fraction_ref_fragments": True,
+            "max_num_other_reads": True,
+            "max_num_other_fragments": True,
+            "max_fraction_other_reads": True,
+            "max_fraction_other_fragments": True,
+            "min_ratio_alt_to_other_fragments": True,
+        },
+        "failed_filters": [],
+        "protein_sequence": "LTTLIHQLQEKDKFYSLL",
+        "protein_sequence_mutation_start_idx": 13,
+        "protein_sequence_mutation_end_idx": 18,
+        "mutation_start": 13,
+        "mutation_end": 18,
+        "transcript_ids": [
+            "ENST00000395308",
+            "ENST00000395309",
+            "ENST00000395311",
+            "ENST00000395314",
+            "ENST00000413890",
+            "ENST00000438792",
+        ],
+        "protein_supporting_reads": 7,
+        "protein_supporting_fragments": 4,
+    },
+}
+
 
 def records():
     return json.loads((ROOT / "checked-inventory.json").read_text())["variants"]
@@ -163,6 +212,9 @@ def pinned_rna_outcome(
     if (Version(isovar_version) >= Version("2.5.1")
             and variant_id in ISOVAR_2_5_1_COMPARISONS):
         expected.update(ISOVAR_2_5_1_COMPARISONS[variant_id])
+    if (Version(isovar_version) >= Version("2.39.3")
+            and variant_id in ISOVAR_2_39_3_COMPARISONS):
+        expected.update(ISOVAR_2_39_3_COMPARISONS[variant_id])
     return expected
 
 
