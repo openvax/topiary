@@ -57,6 +57,7 @@ from ..protein_synthesis import (
     predict_orfdata_translation_weights,
     predict_protein_synthesis_rate,
 )
+from ..ranking.kinds import stated_values
 from ..rna.expression_loader import load_expression
 from ..rna.gene_expression import load_gene_expression
 from ..rna.proxy_expression import load_cohort_proxy_expression
@@ -355,7 +356,7 @@ def _aggregate_abundance_onto_contexts(
         # Join (peptide, seq_id) -> (seq_id, transcript_id, biotype) without double-counting
         # identical (peptide, transcript_id) pairs.
         seq_to_tx = corpus.proteins_df[["seq_id", "transcript_id", "biotype"]].copy()
-        seq_to_tx = seq_to_tx[seq_to_tx["transcript_id"].fillna("").astype(str).str.strip() != ""]
+        seq_to_tx = seq_to_tx[stated_values(seq_to_tx["transcript_id"])]
         if not seq_to_tx.empty:
             pep_tx = (
                 occurrences_df[["peptide", "seq_id"]]
