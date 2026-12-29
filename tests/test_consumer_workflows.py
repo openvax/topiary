@@ -3495,7 +3495,18 @@ def test_osteosarc_peptide_size_and_floor_match_the_explicit_creator(
 def test_osteosarc_real_edits_survive_context_and_prediction(
     osteosarc_rna, sample, gene, length,
 ):
+    from importlib.metadata import version as pkg_version
+    from packaging.version import Version
     from tests.osteosarc_helpers import assert_expected_fragment
+
+    # Isovar 2.39.3 (#1061) rescued microhomology-overaligned STAR soft-clipped
+    # 15-bp deletion templates for H1-2 in bulk_star_t0 (3 fragments / 6 reads, 24 aa).
+    if (
+        sample == "bulk_star_t0"
+        and gene == "H1-2"
+        and Version(pkg_version("isovar")) >= Version("2.39.3")
+    ):
+        length = 24
 
     fragments = osteosarc_fragments(
         osteosarc_rna, sample, gene, protein_context_peptide_length=25,
@@ -3528,26 +3539,42 @@ def test_osteosarc_h1_read_identity_preserves_default_floor_and_diagnostic(
     An explicitly labelled coverage-one diagnostic keeps the stricter
     independent translation checks alive without relaxing the default.
     """
+    from importlib.metadata import version as pkg_version
+    from packaging.version import Version
     import pysam
     from tests.osteosarc_helpers import assert_expected_fragment
     from tests.test_api_consistency import ISOVAR_RECONSTRUCTION_PATHS
 
+    isovar_2_39_3_plus = Version(pkg_version("isovar")) >= Version("2.39.3")
     variants, bams, expected = osteosarc_rna
     observed = []
     for door in (ISOVAR_RECONSTRUCTION_PATHS.left, ISOVAR_RECONSTRUCTION_PATHS.right):
         options = dict(protein_context_peptide_length=25)
-        with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
-            assert door([variants["H1-2"]], bam, **options) == []
+        if isovar_2_39_3_plus:
+            # Isovar 2.39.3 (#1061) rescues 3 independent templates (6 alt reads) for H1-2
+            # via microhomology soft-clip rescue; verify both default floor (passes with 6
+            # reads / 3 fragments) and strict per-base read floor=7 (rejected).
+            with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
+                default_frag, = door([variants["H1-2"]], bam, **options)
+            assert_expected_fragment(default_frag, expected["H1-2"])
+            assert default_frag.n_rna_alt_reads == 6
+            assert default_frag.n_rna_alt_fragments == 3
+            with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
+                assert door([variants["H1-2"]], bam, min_variant_sequence_coverage=7, **options) == []
+        else:
+            with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
+                assert door([variants["H1-2"]], bam, **options) == []
         with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
             fragment, = door(
                 [variants["H1-2"]], bam,
                 min_variant_sequence_coverage=1, **options,
             )
         assert_expected_fragment(fragment, expected["H1-2"])
-        assert fragment.n_rna_alt_reads == 2
-        assert fragment.n_rna_alt_fragments == 1
-        assert fragment.n_rna_alt_reads_supporting_protein_sequence == 2
-        assert fragment.n_rna_alt_fragments_supporting_protein_sequence == 1
+        expected_reads, expected_frags = (6, 3) if isovar_2_39_3_plus else (2, 1)
+        assert fragment.n_rna_alt_reads == expected_reads
+        assert fragment.n_rna_alt_fragments == expected_frags
+        assert fragment.n_rna_alt_reads_supporting_protein_sequence == expected_reads
+        assert fragment.n_rna_alt_fragments_supporting_protein_sequence == expected_frags
         assert fragment.annotations["isovar_min_variant_sequence_coverage"] == 1
         path = tmp_path / "h1-diagnostic.tsv"
         write_fragments([fragment], path)
@@ -3556,7 +3583,7 @@ def test_osteosarc_h1_read_identity_preserves_default_floor_and_diagnostic(
         frame = _isovar_prediction_frame(restored)
         assert not frame.empty
         assert frame.isovar_min_variant_sequence_coverage.eq(1).all()
-        assert frame.n_rna_alt_fragments_supporting_protein_sequence.eq(1).all()
+        assert frame.n_rna_alt_fragments_supporting_protein_sequence.eq(expected_frags).all()
         observed.append(fragment.to_dict())
     assert observed[0] == observed[1]
 

@@ -19,12 +19,19 @@ Executes pMHC and antigen-processing predictor waves with:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import concurrent.futures
+from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import importlib
 import inspect
+import json
 import logging
 import math
 from pathlib import Path
+import shutil
+import time
 from typing import Any
 
 import numpy as np
@@ -45,6 +52,9 @@ from .archive import (
     pmhc_parquet_path,
     pmhc_predictor_dir,
     processing_parquet_path,
+    read_manifest,
+    work_dir_path,
+    write_json_atomic,
     write_parquet_atomic,
 )
 from .corpus import sample_reference_peptides
@@ -53,8 +63,58 @@ from .planning import (
     PredictorCapability,
     filter_contexts_for_capability,
 )
+from .storage import (
+    ProteomeStorageTarget,
+    build_runplz_storage_spec,
+    parse_storage_target,
+    pull_file_from_cloud,
+    sync_file_to_cloud,
+)
 
 logger = logging.getLogger(__name__)
+
+
+#: Baseline throughput (pairs or contexts per second per worker) used for
+#: target-duration shard sizing when ``shard_size=None`` (#964).
+_WAVE_SHARD_DEFAULTS: dict[str, dict[str, Any]] = {
+    "mhcflurry_gpu": {
+        "throughput_per_sec": 120_000.0,
+        "min_shard_items": 250_000,
+        "max_shard_items": 1_000_000,
+        "default_max_concurrency": 24,
+        "shard_unit": "context_or_allele_batch",
+    },
+    "torch_pmhc_gpu": {
+        "throughput_per_sec": 45_000.0,
+        "min_shard_items": 250_000,
+        "max_shard_items": 1_000_000,
+        "default_max_concurrency": 24,
+        "shard_unit": "context_or_allele_batch",
+    },
+    "proc_cpu": {
+        "throughput_per_sec": 2_500.0,
+        "min_shard_items": 50_000,
+        "max_shard_items": 250_000,
+        "default_max_concurrency": 32,
+        "shard_unit": "context",
+    },
+    "hlapollo_cpu": {
+        "throughput_per_sec": 2_000.0,
+        "min_shard_items": 25_000,
+        "max_shard_items": 50_000,
+        "default_max_concurrency": 400,
+        "shard_unit": "allele_length_chunk",
+    },
+    "dtu_cpu": {
+        "throughput_per_sec": 3_500.0,
+        "min_shard_items": 25_000,
+        "max_shard_items": 50_000,
+        "default_max_concurrency": 200,
+        "shard_unit": "allele_length_chunk",
+    },
+}
+
+_VM_POOL_BACKENDS: frozenset[str] = frozenset({"gcp", "aws", "brev"})
 
 
 @dataclass(frozen=True)
@@ -71,6 +131,14 @@ class WaveExecutionSpec:
     env: dict[str, str]
     cwd: str | None = None
     n_shards: int = 1
+    max_concurrency: int = 32
+    target_shard_seconds: float = 300.0
+    timeout_seconds: int = 3600
+    retries_max: int = 3
+    retry_memory_multiplier: float = 2.0
+    retry_timeout_multiplier: float = 1.5
+    shard_unit: str = "context"
+    shard_items: int = 100_000
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +152,14 @@ class WaveExecutionSpec:
             "env": dict(self.env),
             "cwd": self.cwd,
             "n_shards": self.n_shards,
+            "max_concurrency": self.max_concurrency,
+            "target_shard_seconds": self.target_shard_seconds,
+            "timeout_seconds": self.timeout_seconds,
+            "retries_max": self.retries_max,
+            "retry_memory_multiplier": self.retry_memory_multiplier,
+            "retry_timeout_multiplier": self.retry_timeout_multiplier,
+            "shard_unit": self.shard_unit,
+            "shard_items": self.shard_items,
         }
 
 
@@ -91,15 +167,63 @@ def build_runplz_wave_specs(
     waves: Mapping[str, tuple[str, ...]],
     *,
     n_inputs: int,
-    shard_size: int = 100_000,
+    n_alleles: int = 1,
+    shard_size: int | None = None,
+    target_shard_seconds: float = 300.0,
+    max_concurrency: int | None = None,
+    retries_max: int = 3,
+    retry_memory_multiplier: float = 2.0,
+    retry_timeout_multiplier: float = 1.5,
 ) -> list[WaveExecutionSpec]:
-    """Build conflict-free ``runplz`` wave container specs for *waves*."""
-    if shard_size < 1:
+    """Build conflict-free ``runplz`` wave specs with target-duration sharding (3–10 min/shard, #964).
+
+    When *shard_size* is supplied explicitly, computes ``ceil(n_inputs / shard_size)``.
+    When *shard_size* is ``None``, auto-sizes shard counts from *target_shard_seconds*
+    (default 300 s = 5 min):
+
+    - GPU waves (``mhcflurry_gpu``, ``torch_pmhc_gpu``): large contiguous shards
+      (250k–1M pairs/shard, up to 24 concurrent GPUs) so CUDA/weight startup is amortized.
+    - High-fanout CPU waves (``hlapollo_cpu``, ``dtu_cpu``): 25k–50k pairs/shard
+      partitioned across ``(allele_group, length_bucket, chunk)`` with up to
+      200–400 concurrent workers.
+    - Processing CPU waves (``proc_cpu``): context-only shards (never multiplied
+      by allele count).
+    """
+    if shard_size is not None and shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size!r}.")
-    n_shards = max(1, math.ceil(max(1, n_inputs) / shard_size))
+    if target_shard_seconds <= 0:
+        raise ValueError(f"target_shard_seconds must be > 0, got {target_shard_seconds!r}.")
+    if max_concurrency is not None and max_concurrency < 1:
+        raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}.")
+
+    eff_inputs = max(1, int(n_inputs))
+    eff_alleles = max(1, int(n_alleles))
     specs: list[WaveExecutionSpec] = []
     for wave_name, pred_names in waves.items():
         cfg = CONTAINER_WAVES.get(wave_name, CONTAINER_WAVES["proc_cpu"])
+        sdef = _WAVE_SHARD_DEFAULTS.get(wave_name, _WAVE_SHARD_DEFAULTS["proc_cpu"])
+        is_proc_only = wave_name == "proc_cpu"
+        total_work = eff_inputs if is_proc_only else eff_inputs * eff_alleles
+
+        if shard_size is not None:
+            chosen_shard_items = int(shard_size)
+            n_shards = max(1, math.ceil(eff_inputs / chosen_shard_items))
+        else:
+            raw_target_items = int(round(float(sdef["throughput_per_sec"]) * float(target_shard_seconds)))
+            chosen_shard_items = max(
+                int(sdef["min_shard_items"]),
+                min(int(sdef["max_shard_items"]), raw_target_items),
+            )
+            n_shards = max(1, math.ceil(total_work / max(1, chosen_shard_items)))
+
+        wave_conc = (
+            min(int(max_concurrency), n_shards)
+            if max_concurrency is not None
+            else min(int(sdef["default_max_concurrency"]), n_shards)
+        )
+        wave_conc = max(1, wave_conc)
+        timeout_sec = max(1800, int(round(float(target_shard_seconds) * 6.0)))
+
         specs.append(
             WaveExecutionSpec(
                 wave_name=wave_name,
@@ -112,9 +236,82 @@ def build_runplz_wave_specs(
                 env=dict(cfg.get("env", {})),
                 cwd=cfg.get("cwd"),
                 n_shards=n_shards,
+                max_concurrency=wave_conc,
+                target_shard_seconds=float(target_shard_seconds),
+                timeout_seconds=timeout_sec,
+                retries_max=int(retries_max),
+                retry_memory_multiplier=float(retry_memory_multiplier),
+                retry_timeout_multiplier=float(retry_timeout_multiplier),
+                shard_unit=str(sdef["shard_unit"]),
+                shard_items=chosen_shard_items,
             )
         )
     return specs
+
+
+def write_context_shards(
+    contexts_df: pd.DataFrame,
+    archive_dir: str | Path,
+    *,
+    shard_size: int = 250_000,
+    partition_by_length: bool = False,
+) -> list[dict[str, Any]]:
+    """Persist deterministic input context shards under hidden ``.work/contexts/`` (Stage 0, #964).
+
+    Returns a list of JSON-serializable shard descriptors (``shard_index``,
+    ``path``, ``n_rows``, ``peptide_length``).
+    """
+    ctx_work_dir = work_dir_path(archive_dir) / "contexts"
+    ctx_work_dir.mkdir(parents=True, exist_ok=True)
+    if contexts_df.empty:
+        out_path = ctx_work_dir / "shard=0000.parquet"
+        write_parquet_atomic(contexts_df, out_path)
+        return [{"shard_index": 0, "path": str(out_path), "n_rows": 0, "peptide_length": None}]
+
+    step = max(1, int(shard_size))
+    descriptors: list[dict[str, Any]] = []
+    idx = 0
+    if partition_by_length and "peptide" in contexts_df.columns:
+        lens = contexts_df["peptide"].astype(str).str.len()
+        for pep_len in sorted(int(x) for x in lens.unique().tolist()):
+            sub = contexts_df.loc[lens == pep_len].reset_index(drop=True)
+            for start in range(0, len(sub), step):
+                chunk = sub.iloc[start : start + step].reset_index(drop=True)
+                out_path = ctx_work_dir / f"len={pep_len}_shard={idx:04d}.parquet"
+                write_parquet_atomic(chunk, out_path)
+                descriptors.append({
+                    "shard_index": idx,
+                    "path": str(out_path),
+                    "n_rows": int(len(chunk)),
+                    "peptide_length": pep_len,
+                })
+                idx += 1
+    else:
+        for start in range(0, len(contexts_df), step):
+            chunk = contexts_df.iloc[start : start + step].reset_index(drop=True)
+            out_path = ctx_work_dir / f"shard={idx:04d}.parquet"
+            write_parquet_atomic(chunk, out_path)
+            descriptors.append({
+                "shard_index": idx,
+                "path": str(out_path),
+                "n_rows": int(len(chunk)),
+                "peptide_length": None,
+            })
+            idx += 1
+    return descriptors
+
+
+def make_runplz_group_id(
+    species: str,
+    ensembl_release: int | None,
+    fingerprint: str,
+) -> str:
+    """Build a deterministic, ``runplz.monitor``-safe ``group_id`` label."""
+    sp_clean = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in str(species).strip().lower())
+    rel_clean = f"r{ensembl_release}" if ensembl_release is not None else "custom"
+    hash8 = hashlib.sha256(str(fingerprint).encode("utf-8")).hexdigest()[:8]
+    raw = f"proteome-{sp_clean}-{rel_clean}-{hash8}"
+    return raw[:95]
 
 
 def instantiate_mhctools_predictor(
@@ -1940,6 +2137,773 @@ def run_haplotype_predictor_local(
     }
 
 
+def _filter_callable_kwargs(fn: Any, candidate_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs accepted by *fn* (or all kwargs if *fn* takes ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(candidate_kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+
+
+def _build_runplz_retries(runplz_mod: Any, spec: WaveExecutionSpec) -> Any:
+    retries_cls = getattr(runplz_mod, "Retries", None)
+    if retries_cls is None:
+        return spec.retries_max
+    try:
+        return retries_cls(
+            max_retries=spec.retries_max,
+            memory_multiplier=spec.retry_memory_multiplier,
+            timeout_multiplier=spec.retry_timeout_multiplier,
+        )
+    except TypeError:
+        return spec.retries_max
+
+
+def _build_wave_shard_payloads(
+    spec: WaveExecutionSpec,
+    *,
+    archive_root: Path,
+    storage_uri: str,
+    alleles_by_predictor: Mapping[str, Sequence[str]],
+    default_alleles: Sequence[str],
+    context_shards: Sequence[Mapping[str, Any]],
+    species: str,
+    resume: bool,
+    float_precision: str,
+    compact_ids: bool,
+    calibrate_ranks: bool,
+    allowed_lengths_by_predictor: Mapping[str, Sequence[int]] | None = None,
+    shard_output_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Expand one :class:`WaveExecutionSpec` into independent, immutable shard payloads."""
+    # Gather union of alleles needed by predictors in this wave
+    wave_alleles: list[str] = []
+    for pname in spec.predictors:
+        for al in alleles_by_predictor.get(pname, default_alleles):
+            if al not in wave_alleles:
+                wave_alleles.append(str(al))
+
+    is_high_fanout_cpu = spec.shard_unit == "allele_length_chunk" and bool(wave_alleles)
+    is_gpu_allele_batch = (
+        spec.shard_unit == "context_or_allele_batch"
+        and len(wave_alleles) > 1
+        and spec.n_shards > len(context_shards)
+    )
+
+    payloads: list[dict[str, Any]] = []
+    shard_idx = 0
+    out_dir_base = shard_output_root if shard_output_root is not None else archive_root
+
+    if is_high_fanout_cpu:
+        # Partition by (allele_group, length-homogeneous context shard) so slow CPU
+        # waves (HLApollo, NetMHCpan, NetMHCIIpan, NetMHCstabpan) fan out cleanly
+        n_ctx = max(1, len(context_shards))
+        n_allele_groups = max(1, min(len(wave_alleles), math.ceil(spec.n_shards / n_ctx)))
+        group_size = max(1, math.ceil(len(wave_alleles) / n_allele_groups))
+        allele_groups = [
+            wave_alleles[i : i + group_size]
+            for i in range(0, len(wave_alleles), group_size)
+        ]
+        for al_group in allele_groups:
+            for ctx_shard in context_shards:
+                per_pred_als = {
+                    p: [a for a in alleles_by_predictor.get(p, default_alleles) if a in al_group]
+                    for p in spec.predictors
+                }
+                payloads.append({
+                    "wave_name": spec.wave_name,
+                    "shard_index": shard_idx,
+                    "predictors": list(spec.predictors),
+                    "archive_dir": str(archive_root),
+                    "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
+                    "storage_uri": storage_uri,
+                    "shard_contexts_path": str(ctx_shard["path"]),
+                    "peptide_length": ctx_shard.get("peptide_length"),
+                    "alleles": list(al_group),
+                    "alleles_by_predictor": per_pred_als,
+                    "allowed_lengths_by_predictor": {
+                        p: list(allowed_lengths_by_predictor[p])
+                        for p in spec.predictors
+                        if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
+                    },
+                    "species": species,
+                    "resume": bool(resume),
+                    "float_precision": float_precision,
+                    "compact_ids": bool(compact_ids),
+                    "calibrate_ranks": bool(calibrate_ranks),
+                })
+                shard_idx += 1
+    elif is_gpu_allele_batch:
+        # Pack groups of 5-20 alleles per GPU shard to amortize CUDA weight loading
+        n_ctx = max(1, len(context_shards))
+        target_groups = max(1, min(len(wave_alleles), math.ceil(spec.n_shards / n_ctx)))
+        group_size = max(1, math.ceil(len(wave_alleles) / target_groups))
+        allele_groups = [
+            wave_alleles[i : i + group_size]
+            for i in range(0, len(wave_alleles), group_size)
+        ]
+        for al_group in allele_groups:
+            for ctx_shard in context_shards:
+                per_pred_als = {
+                    p: [a for a in alleles_by_predictor.get(p, default_alleles) if a in al_group]
+                    for p in spec.predictors
+                }
+                payloads.append({
+                    "wave_name": spec.wave_name,
+                    "shard_index": shard_idx,
+                    "predictors": list(spec.predictors),
+                    "archive_dir": str(archive_root),
+                    "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
+                    "storage_uri": storage_uri,
+                    "shard_contexts_path": str(ctx_shard["path"]),
+                    "peptide_length": ctx_shard.get("peptide_length"),
+                    "alleles": list(al_group),
+                    "alleles_by_predictor": per_pred_als,
+                    "allowed_lengths_by_predictor": {
+                        p: list(allowed_lengths_by_predictor[p])
+                        for p in spec.predictors
+                        if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
+                    },
+                    "species": species,
+                    "resume": bool(resume),
+                    "float_precision": float_precision,
+                    "compact_ids": bool(compact_ids),
+                    "calibrate_ranks": bool(calibrate_ranks),
+                })
+                shard_idx += 1
+    else:
+        for ctx_shard in context_shards:
+            per_pred_als = {
+                p: list(alleles_by_predictor.get(p, default_alleles))
+                for p in spec.predictors
+            }
+            payloads.append({
+                "wave_name": spec.wave_name,
+                "shard_index": shard_idx,
+                "predictors": list(spec.predictors),
+                "archive_dir": str(archive_root),
+                "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
+                "storage_uri": storage_uri,
+                "shard_contexts_path": str(ctx_shard["path"]),
+                "peptide_length": ctx_shard.get("peptide_length"),
+                "alleles": list(wave_alleles),
+                "alleles_by_predictor": per_pred_als,
+                "allowed_lengths_by_predictor": {
+                    p: list(allowed_lengths_by_predictor[p])
+                    for p in spec.predictors
+                    if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
+                },
+                "species": species,
+                "resume": bool(resume),
+                "float_precision": float_precision,
+                "compact_ids": bool(compact_ids),
+                "calibrate_ranks": bool(calibrate_ranks),
+            })
+            shard_idx += 1
+
+    return payloads
+
+
+def _compact_work_shards_into_archive(
+    archive_root: Path,
+    shard_dirs: Sequence[Path],
+    *,
+    float_precision: str = "float32",
+) -> dict[str, int]:
+    """Consolidate immutable per-shard Parquet outputs under ``.work/`` into flat per-allele files."""
+    merged_files = 0
+    for sdir in shard_dirs:
+        if not sdir.is_dir():
+            continue
+        # Allele-independent processing outputs
+        proc_dir = sdir / "processing"
+        if proc_dir.is_dir():
+            for pq_file in sorted(proc_dir.glob("*.parquet")):
+                df = pd.read_parquet(pq_file)
+                if df.empty:
+                    continue
+                key_cols = (
+                    ["peptide", "n_flank", "c_flank"]
+                    if {"peptide", "n_flank", "c_flank"}.issubset(df.columns)
+                    else ["peptide"]
+                )
+                merge_parquet_incremental(
+                    df,
+                    processing_parquet_path(archive_root, pq_file.stem),
+                    key_cols,
+                    float_precision=float_precision,
+                )
+                merged_files += 1
+        # Per-allele pMHC outputs
+        pmhc_dir = sdir / "pmhc"
+        if pmhc_dir.is_dir():
+            for pred_dir in sorted(p for p in pmhc_dir.iterdir() if p.is_dir()):
+                for pq_file in sorted(pred_dir.glob("*.parquet")):
+                    df = pd.read_parquet(pq_file)
+                    if df.empty:
+                        continue
+                    dst_path = pmhc_predictor_dir(archive_root, pred_dir.name) / pq_file.name
+                    if "context_id" in df.columns and "peptide" not in df.columns:
+                        key_cols = ["context_id", "allele"] if "allele" in df.columns else ["context_id"]
+                    elif {"peptide", "n_flank", "c_flank"}.issubset(df.columns):
+                        key_cols = ["peptide", "n_flank", "c_flank", "allele"] if "allele" in df.columns else ["peptide", "n_flank", "c_flank"]
+                    else:
+                        key_cols = ["peptide", "allele"] if "allele" in df.columns else ["peptide"]
+                    merge_parquet_incremental(
+                        df,
+                        dst_path,
+                        key_cols,
+                        float_precision=float_precision,
+                    )
+                    merged_files += 1
+        # Calibration outputs
+        cal_dir = sdir / "calibration"
+        if cal_dir.is_dir():
+            dst_cal_dir = archive_root / "calibration"
+            dst_cal_dir.mkdir(parents=True, exist_ok=True)
+            for pq_file in sorted(cal_dir.glob("*.parquet")):
+                shutil.copy2(pq_file, dst_cal_dir / pq_file.name)
+                merged_files += 1
+    return {"compacted_files": merged_files}
+
+
+def _register_runplz_function(
+    app: Any,
+    runplz_mod: Any,
+    worker_fn: Any,
+    *,
+    spec: WaveExecutionSpec,
+    volumes: dict[str, Any] | None,
+    outputs: Sequence[Any] | None,
+    stage_name: str,
+) -> Any:
+    """Decorate a module-level worker function with exact ``runplz`` resource, retry, and storage kwargs."""
+    image = runplz_mod.Image.from_registry(spec.base_image)
+    if spec.pip_packages and hasattr(image, "pip_install"):
+        image = image.pip_install(*spec.pip_packages)
+    if spec.env and hasattr(image, "env"):
+        image = image.env(spec.env)
+
+    retries_obj = _build_runplz_retries(runplz_mod, spec)
+    raw_kwargs: dict[str, Any] = {
+        "image": image,
+        "gpu": spec.gpu,
+        "min_cpu": spec.cpu,
+        "min_memory": spec.memory_gb,
+        "timeout": spec.timeout_seconds,
+        "retries": retries_obj,
+        "stage": stage_name,
+    }
+    if volumes:
+        raw_kwargs["volumes"] = dict(volumes)
+    if outputs:
+        raw_kwargs["outputs"] = list(outputs)
+    # Compatibility with minimal test stubs that declare cpu/memory instead of min_cpu/min_memory
+    fn_kwargs = _filter_callable_kwargs(app.function, raw_kwargs)
+    if "min_cpu" not in fn_kwargs and "cpu" in _filter_callable_kwargs(app.function, {"cpu": spec.cpu}):
+        fn_kwargs["cpu"] = spec.cpu
+    if "min_memory" not in fn_kwargs and "memory" in _filter_callable_kwargs(app.function, {"memory": spec.memory_gb}):
+        fn_kwargs["memory"] = spec.memory_gb
+    return app.function(**fn_kwargs)(worker_fn)
+
+
+def _execute_decorated_wave(
+    decorated_fn: Any,
+    payloads: Sequence[dict[str, Any]],
+    *,
+    max_concurrency: int,
+    detach: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Execute one wave via ``fn.map(..., return_exceptions=True)`` (or ``fn.spawn()`` when detached)."""
+    if not payloads:
+        return [], []
+
+    if detach:
+        handles: list[dict[str, Any]] = []
+        for payload in payloads:
+            if hasattr(decorated_fn, "spawn"):
+                fut = decorated_fn.spawn(payload)
+                handles.append({
+                    "shard_index": payload.get("shard_index", 0),
+                    "wave_name": payload.get("wave_name", ""),
+                    "status": "submitted",
+                    "handle": repr(fut),
+                })
+            else:
+                res = decorated_fn.remote(payload)
+                handles.append({
+                    "shard_index": payload.get("shard_index", 0),
+                    "wave_name": payload.get("wave_name", ""),
+                    "status": "submitted",
+                    "result": res if isinstance(res, dict) else repr(res),
+                })
+        return handles, []
+
+    # Multi-shard parallel fan-out via fn.map(..., max_concurrency=..., return_exceptions=True)
+    if hasattr(decorated_fn, "map"):
+        map_kwargs = _filter_callable_kwargs(
+            decorated_fn.map,
+            {
+                "max_concurrency": max(1, int(max_concurrency)),
+                "return_exceptions": True,
+            },
+        )
+        raw_results = decorated_fn.map(list(payloads), **map_kwargs)
+        succeeded: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_results):
+            payload = payloads[idx] if idx < len(payloads) else {}
+            # Handle both runplz.ShardResult and direct dict returns from test stubs
+            if hasattr(item, "ok"):
+                if item.ok:
+                    val = item.value if isinstance(item.value, dict) else {"value": item.value}
+                    val = {
+                        **val,
+                        "shard_index": payload.get("shard_index", idx),
+                        "attempts": int(getattr(item, "attempts", 1) or 1),
+                    }
+                    succeeded.append(val)
+                else:
+                    err = getattr(item, "error", None)
+                    failed.append({
+                        "wave_name": payload.get("wave_name", ""),
+                        "shard_index": payload.get("shard_index", idx),
+                        "predictors": payload.get("predictors", []),
+                        "alleles": payload.get("alleles", []),
+                        "attempts": int(getattr(item, "attempts", 1) or 1),
+                        "error_type": type(err).__name__ if err is not None else "ShardError",
+                        "error": str(err) if err is not None else "Unknown shard failure",
+                    })
+            elif isinstance(item, BaseException):
+                failed.append({
+                    "wave_name": payload.get("wave_name", ""),
+                    "shard_index": payload.get("shard_index", idx),
+                    "predictors": payload.get("predictors", []),
+                    "alleles": payload.get("alleles", []),
+                    "attempts": 1,
+                    "error_type": type(item).__name__,
+                    "error": str(item),
+                })
+            else:
+                val = item if isinstance(item, dict) else {"value": item}
+                succeeded.append({**val, "shard_index": payload.get("shard_index", idx), "attempts": 1})
+        return succeeded, failed
+
+    # Fallback when stub only implements .remote()
+    succeeded = []
+    failed = []
+    for idx, payload in enumerate(payloads):
+        try:
+            res = decorated_fn.remote(payload)
+            val = res if isinstance(res, dict) else {"value": res}
+            succeeded.append({**val, "shard_index": payload.get("shard_index", idx), "attempts": 1})
+        except Exception as exc:
+            failed.append({
+                "wave_name": payload.get("wave_name", ""),
+                "shard_index": payload.get("shard_index", idx),
+                "predictors": payload.get("predictors", []),
+                "alleles": payload.get("alleles", []),
+                "attempts": 1,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            })
+    return succeeded, failed
+
+
+def dispatch_runplz_dag(
+    wave_specs: Sequence[WaveExecutionSpec],
+    *,
+    runplz_backend: str,
+    archive_dir: str | Path,
+    contexts_df: pd.DataFrame | None = None,
+    alleles: Sequence[str] = (),
+    alleles_by_predictor: Mapping[str, Sequence[str]] | None = None,
+    allowed_lengths_by_predictor: Mapping[str, Sequence[int]] | None = None,
+    calibration_predictors: Sequence[str] = (),
+    prefilter_predictors: Sequence[str] = (),
+    prefilter_max_rank: float = 5.0,
+    prefilter_scope: str = "per-allele",
+    always_include_peptides: Iterable[str] | None = None,
+    keep_prefilter_scores: bool = False,
+    storage_target: ProteomeStorageTarget | None = None,
+    dtu_tarball: str | Path | None = None,
+    species: str = "human",
+    float_precision: str = "float32",
+    compact_ids: bool = False,
+    calibrate_ranks: bool = True,
+    calibration_n_peptides: int = 10_000,
+    calibration_seed: int = 42,
+    resume: bool = True,
+    detach: bool = False,
+    group_id: str | None = None,
+    backend_options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute the 4-stage concurrent ``runplz`` cloud DAG (#964).
+
+    - **Stage 0 (Context Sharding & Storage Volumes)**: writes deterministic
+      context shards under ``.work/contexts/`` (length-bucketed when CPU waves
+      are active) and attaches read-only ``runplz.storage.volume`` mounts +
+      direct ``runplz.storage.output`` publication descriptors.
+    - **Stage 1 (Remote Calibration + Optional Prefilter)**: spawns 10k
+      reference calibration concurrently via ``fn.spawn()`` + ``runplz.gather()``
+      and fans out prefilter shards via ``fn.map()`` (marking raw prefilter
+      outputs ``retention="ephemeral"`` unless *keep_prefilter_scores* is set).
+    - **Stage 2 (Concurrent Heterogeneous Predictor Waves)**: runs independent
+      container waves in parallel (wrapping VM backends ``gcp``/``aws``/``brev``
+      in ``app.reuse_workers()`` when available) with ``runplz.Retries`` OOM /
+      timeout escalation and ``return_exceptions=True`` so single-shard
+      failures never kill sibling shards.
+    - **Stage 3 (Compaction & Failure Accounting)**: merges completed shard
+      outputs into flat ``pmhc/<predictor>/<SAFE_ALLELE>.parquet`` and
+      ``processing/<predictor>.parquet`` files and records any failed shards to
+      ``.work/failed_shards.json`` for delta ``--resume``.
+    """
+    runplz = importlib.import_module("runplz")
+    archive_root = Path(archive_dir).expanduser().resolve()
+    archive_root.mkdir(parents=True, exist_ok=True)
+    target = storage_target or parse_storage_target(archive_root)
+    work_root = work_dir_path(archive_root)
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    # Stage 0: Persist context shards (partitioned by length when high-fanout CPU waves exist)
+    if contexts_df is None and (archive_root / "contexts.parquet").is_file():
+        contexts_df = pd.read_parquet(archive_root / "contexts.parquet")
+    ctx_frame = contexts_df if contexts_df is not None else pd.DataFrame(columns=["peptide", "n_flank", "c_flank"])
+    has_cpu_fanout = any(s.shard_unit == "allele_length_chunk" for s in wave_specs)
+    default_ctx_chunk = min((s.shard_items for s in wave_specs), default=250_000)
+    context_shards = write_context_shards(
+        ctx_frame,
+        archive_root,
+        shard_size=max(1, default_ctx_chunk),
+        partition_by_length=has_cpu_fanout,
+    )
+    if target.is_cloud:
+        for desc in context_shards:
+            sync_file_to_cloud(Path(desc["path"]), target)
+
+    storage_spec = build_runplz_storage_spec(
+        target,
+        contexts_dir=work_root / "contexts",
+        dtu_tarball=dtu_tarball,
+        keep_prefilter_scores=keep_prefilter_scores,
+    )
+    volumes = storage_spec.get("volumes") or None
+    outputs = storage_spec.get("outputs") or None
+    pf_outputs = storage_spec.get("prefilter_outputs") or outputs
+
+    app = runplz.App(name="topiary-predict-proteome")
+    effective_group_id = group_id or make_runplz_group_id(species, None, str(archive_root))
+
+    # Pre-register module-level workers before App.bind() (runplz requires at least one
+    # @app.function or explicit repo_root when binding).
+    cal_fn: Any | None = None
+    if calibrate_ranks and calibration_predictors:
+        cal_spec = WaveExecutionSpec(
+            wave_name="calibration",
+            predictors=tuple(calibration_predictors),
+            base_image=CONTAINER_WAVES["torch_pmhc_gpu"]["base_image"],
+            gpu="L4",
+            memory_gb=24,
+            cpu=4,
+            pip_packages=tuple(CONTAINER_WAVES["torch_pmhc_gpu"]["pip_packages"]),
+            env={},
+            n_shards=len(calibration_predictors),
+            max_concurrency=min(8, len(calibration_predictors)),
+        )
+        cal_fn = _register_runplz_function(
+            app,
+            runplz,
+            _run_remote_calibration_worker,
+            spec=cal_spec,
+            volumes=volumes,
+            outputs=outputs,
+            stage_name="stage1_calibration",
+        )
+
+    pf_fn: Any | None = None
+    if prefilter_predictors:
+        pf_spec = WaveExecutionSpec(
+            wave_name="prefilter",
+            predictors=tuple(prefilter_predictors),
+            base_image=CONTAINER_WAVES["mhcflurry_gpu"]["base_image"],
+            gpu="L4",
+            memory_gb=24,
+            cpu=4,
+            pip_packages=tuple(CONTAINER_WAVES["mhcflurry_gpu"]["pip_packages"]),
+            env={},
+            n_shards=max(1, len(context_shards)),
+            max_concurrency=min(24, max(1, len(context_shards))),
+        )
+        pf_fn = _register_runplz_function(
+            app,
+            runplz,
+            _run_remote_prefilter_worker,
+            spec=pf_spec,
+            volumes=volumes,
+            outputs=pf_outputs,
+            stage_name="stage1_prefilter",
+        )
+
+    wave_fns: dict[str, Any] = {}
+    for spec in wave_specs:
+        wave_fns[spec.wave_name] = _register_runplz_function(
+            app,
+            runplz,
+            _run_remote_wave_worker,
+            spec=spec,
+            volumes=volumes,
+            outputs=outputs,
+            stage_name=f"stage2_{spec.wave_name}",
+        )
+
+    bind_candidates: dict[str, Any] = {
+        "outputs_dir": str(archive_root),
+        "group_id": effective_group_id,
+        "repo_root": Path(__file__).resolve().parents[2],
+    }
+    if detach:
+        bind_candidates["detach"] = True
+    if backend_options:
+        bind_candidates.update(backend_options)
+    bind_kwargs = _filter_callable_kwargs(app.bind, bind_candidates)
+    app.bind(runplz_backend, **bind_kwargs)
+
+    al_by_pred = alleles_by_predictor or {}
+    all_failed_shards: list[dict[str, Any]] = []
+    stage1_calibration_receipts: dict[str, Any] = {}
+    stage1_prefilter_receipt: dict[str, Any] | None = None
+    shard_dirs_to_compact: list[Path] = []
+
+    # Optional VM worker pool context for gcp / aws / brev backends
+    use_vm_pool = (
+        not detach
+        and runplz_backend in _VM_POOL_BACKENDS
+        and callable(getattr(app, "reuse_workers", None))
+    )
+    pool_ctx = app.reuse_workers() if use_vm_pool else nullcontext()
+
+    with pool_ctx:
+        # Stage 1a: Concurrent remote 10k reference calibration via fn.spawn() + gather()
+        if cal_fn is not None and not detach:
+            cal_payloads: list[dict[str, Any]] = [
+                {
+                    "predictor": pname,
+                    "archive_dir": str(archive_root),
+                    "shard_output_dir": str(work_root / "stage1_cal" / pname),
+                    "storage_uri": target.raw_uri,
+                    "alleles": list(al_by_pred.get(pname, alleles)),
+                    "species": species,
+                    "n_peptides": int(calibration_n_peptides),
+                    "seed": int(calibration_seed),
+                }
+                for pname in calibration_predictors
+            ]
+            if hasattr(cal_fn, "spawn") and callable(getattr(runplz, "gather", None)):
+                futs = [cal_fn.spawn(p) for p in cal_payloads]
+                gather_kw = _filter_callable_kwargs(runplz.gather, {"return_exceptions": True})
+                cal_results = runplz.gather(futs, **gather_kw)
+                for p, res in zip(cal_payloads, cal_results, strict=True):
+                    if isinstance(res, BaseException):
+                        all_failed_shards.append({
+                            "wave_name": "calibration",
+                            "shard_index": 0,
+                            "predictors": [p["predictor"]],
+                            "error_type": type(res).__name__,
+                            "error": str(res),
+                        })
+                    else:
+                        stage1_calibration_receipts[str(p["predictor"])] = res
+                        shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
+            else:
+                succ, fail = _execute_decorated_wave(
+                    cal_fn, cal_payloads, max_concurrency=len(cal_payloads), detach=False
+                )
+                for item in succ:
+                    stage1_calibration_receipts[str(item.get("predictor", "cal"))] = item
+                for p in cal_payloads:
+                    shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
+                all_failed_shards.extend(fail)
+
+        # Stage 1b: Remote adaptive prefilter wave (fn.map) before Stage 2
+        if pf_fn is not None and not detach:
+            pf_out_root = work_root / "prefilter"
+            pf_payloads: list[dict[str, Any]] = [
+                {
+                    "wave_name": "prefilter",
+                    "shard_index": idx,
+                    "predictors": list(prefilter_predictors),
+                    "archive_dir": str(archive_root),
+                    "shard_output_dir": str(pf_out_root / f"shard={idx:04d}"),
+                    "storage_uri": target.raw_uri,
+                    "shard_contexts_path": str(cshard["path"]),
+                    "alleles": list(alleles),
+                    "alleles_by_predictor": {
+                        p: list(al_by_pred.get(p, alleles)) for p in prefilter_predictors
+                    },
+                    "species": species,
+                    "resume": bool(resume),
+                    "float_precision": float_precision,
+                    "compact_ids": bool(compact_ids),
+                    "retention": "permanent" if keep_prefilter_scores else "ephemeral",
+                }
+                for idx, cshard in enumerate(context_shards)
+            ]
+            pf_succ, pf_fail = _execute_decorated_wave(
+                pf_fn,
+                pf_payloads,
+                max_concurrency=min(24, max(1, len(pf_payloads))),
+                detach=False,
+            )
+            all_failed_shards.extend(pf_fail)
+            pf_dirs = [Path(str(p["shard_output_dir"])) for p in pf_payloads]
+            _compact_work_shards_into_archive(archive_root, pf_dirs, float_precision=float_precision)
+            # Re-shard passing contexts if screen outputs were written
+            filtered_ctx, _, pf_stats = build_adaptive_prefilter(
+                archive_root,
+                prefilter_predictors,
+                ctx_frame,
+                alleles,
+                max_rank=prefilter_max_rank,
+                scope=prefilter_scope,
+                always_include_peptides=always_include_peptides,
+            )
+            stage1_prefilter_receipt = {
+                "shards_succeeded": len(pf_succ),
+                "shards_failed": len(pf_fail),
+                "retention": "permanent" if keep_prefilter_scores else "ephemeral",
+                "stats": pf_stats,
+            }
+            if not filtered_ctx.empty and len(filtered_ctx) < len(ctx_frame):
+                context_shards = write_context_shards(
+                    filtered_ctx,
+                    archive_root,
+                    shard_size=max(1, default_ctx_chunk),
+                    partition_by_length=has_cpu_fanout,
+                )
+            if not keep_prefilter_scores and pf_out_root.is_dir():
+                shutil.rmtree(pf_out_root, ignore_errors=True)
+
+        # Stage 2: Launch independent heterogeneous container waves concurrently!
+        wave_receipts: dict[str, Any] = {}
+        wave_payload_map: dict[str, list[dict[str, Any]]] = {}
+        for spec in wave_specs:
+            w_out_root = work_root / "waves" / spec.wave_name
+            wave_payload_map[spec.wave_name] = _build_wave_shard_payloads(
+                spec,
+                archive_root=archive_root,
+                storage_uri=target.raw_uri,
+                alleles_by_predictor=al_by_pred,
+                default_alleles=alleles,
+                context_shards=context_shards,
+                species=species,
+                resume=resume,
+                float_precision=float_precision,
+                compact_ids=compact_ids,
+                calibrate_ranks=calibrate_ranks and not bool(stage1_calibration_receipts),
+                allowed_lengths_by_predictor=allowed_lengths_by_predictor,
+                shard_output_root=w_out_root,
+            )
+
+        def _run_one_wave(spec: WaveExecutionSpec) -> tuple[str, dict[str, Any], list[dict[str, Any]], list[Path]]:
+            t0 = time.monotonic()
+            payloads = wave_payload_map[spec.wave_name]
+            succ, fail = _execute_decorated_wave(
+                wave_fns[spec.wave_name],
+                payloads,
+                max_concurrency=spec.max_concurrency,
+                detach=detach,
+            )
+            elapsed = round(time.monotonic() - t0, 3)
+            pred_merged: dict[str, Any] = {}
+            for item in succ:
+                if isinstance(item.get("predictors"), Mapping):
+                    for pname, pstats in item["predictors"].items():
+                        prev = pred_merged.get(pname, {"n_scored": 0, "n_reused": 0, "shards": 0})
+                        pred_merged[pname] = {
+                            **dict(pstats),
+                            "n_scored": int(prev.get("n_scored", 0)) + int(pstats.get("n_scored", 0)),
+                            "n_reused": int(prev.get("n_reused", 0)) + int(pstats.get("n_reused", 0)),
+                            "shards": int(prev.get("shards", 0)) + 1,
+                        }
+            dirs = [Path(p["shard_output_dir"]) for p in payloads]
+            rec = {
+                "wave_name": spec.wave_name,
+                "status": "detached" if detach else ("partial_failure" if fail else "succeeded"),
+                "n_shards": len(payloads),
+                "shards_succeeded": len(succ),
+                "shards_failed": len(fail),
+                "max_concurrency": spec.max_concurrency,
+                "elapsed_seconds": elapsed,
+                "predictors": pred_merged,
+                "shard_receipts": succ,
+                "failed_shards": fail,
+            }
+            return spec.wave_name, rec, fail, dirs
+
+        if len(wave_specs) <= 1 or detach:
+            for spec in wave_specs:
+                wname, rec, fail, dirs = _run_one_wave(spec)
+                wave_receipts[wname] = rec
+                all_failed_shards.extend(fail)
+                shard_dirs_to_compact.extend(dirs)
+        else:
+            # Run independent heterogeneous container waves concurrently!
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave_specs)) as wave_pool:
+                fut_map = {wave_pool.submit(_run_one_wave, spec): spec.wave_name for spec in wave_specs}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    wname, rec, fail, dirs = fut.result()
+                    wave_receipts[wname] = rec
+                    all_failed_shards.extend(fail)
+                    shard_dirs_to_compact.extend(dirs)
+
+    # Stage 3: Detached handoff OR shard compaction & failure ledger persistence
+    detached_meta: dict[str, Any] | None = None
+    if detach:
+        detached_meta = {
+            "group_id": effective_group_id,
+            "runplz_backend": runplz_backend,
+            "storage_uri": target.raw_uri,
+            "submitted_at_utc": datetime.now(timezone.utc).isoformat(),
+            "waves": {k: {"n_shards": v["n_shards"], "handles": v["shard_receipts"]} for k, v in wave_receipts.items()},
+        }
+        detached_file = work_root / "detached_run.json"
+        write_json_atomic(detached_meta, detached_file)
+        if target.is_cloud:
+            sync_file_to_cloud(detached_file, target)
+    else:
+        _compact_work_shards_into_archive(
+            archive_root,
+            shard_dirs_to_compact,
+            float_precision=float_precision,
+        )
+        failed_path = work_root / "failed_shards.json"
+        if all_failed_shards:
+            write_json_atomic({"failed_shards": all_failed_shards}, failed_path)
+            if target.is_cloud:
+                sync_file_to_cloud(failed_path, target)
+        else:
+            failed_path.unlink(missing_ok=True)
+            # Clean hidden ephemeral shard staging once all shards succeeded cleanly
+            if not keep_prefilter_scores and work_root.is_dir():
+                shutil.rmtree(work_root, ignore_errors=True)
+
+    return {
+        "group_id": effective_group_id,
+        "runplz_backend": runplz_backend,
+        "storage_mode": storage_spec.get("mode"),
+        "storage_uri": target.raw_uri,
+        "vm_worker_pool_used": bool(use_vm_pool),
+        "detached": detached_meta,
+        "stage1_calibration": stage1_calibration_receipts,
+        "stage1_prefilter": stage1_prefilter_receipt,
+        "waves": wave_receipts,
+        "failed_shards": all_failed_shards,
+    }
+
+
 def dispatch_runplz_waves(
     wave_specs: Sequence[WaveExecutionSpec],
     *,
@@ -1948,77 +2912,289 @@ def dispatch_runplz_waves(
     alleles: Sequence[str],
     resume: bool = True,
     backend_options: Mapping[str, Any] | None = None,
+    **dag_kwargs: Any,
 ) -> dict[str, Any]:
-    """Dispatch heterogeneous container waves via ``runplz.App`` and persist each wave immediately.
+    """Dispatch heterogeneous container waves via ``runplz`` 4-stage concurrent DAG (#964).
 
-    Each wave builds its isolated ``runplz.Image``, binds ``runplz_backend``,
-    invokes ``topiary.proteome.execution._run_remote_wave_worker`` across
-    shards, and collects Parquet outputs into *archive_dir*.
+    Thin public wrapper around :func:`dispatch_runplz_dag` returning the per-wave
+    receipts dictionary (with ``_dag_summary`` metadata attached for callers).
     """
-    runplz = importlib.import_module("runplz")
-
-    app = runplz.App(name="topiary-predict-proteome")
-    bind_kwargs: dict[str, Any] = {
-        "outputs_dir": str(Path(archive_dir).expanduser().resolve()),
+    dag_result = dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend=runplz_backend,
+        archive_dir=archive_dir,
+        alleles=alleles,
+        resume=resume,
+        backend_options=backend_options,
+        **dag_kwargs,
+    )
+    out = dict(dag_result["waves"])
+    out["_dag"] = {
+        "group_id": dag_result["group_id"],
+        "storage_mode": dag_result["storage_mode"],
+        "storage_uri": dag_result["storage_uri"],
+        "vm_worker_pool_used": dag_result["vm_worker_pool_used"],
+        "detached": dag_result["detached"],
+        "stage1_calibration": dag_result["stage1_calibration"],
+        "stage1_prefilter": dag_result["stage1_prefilter"],
+        "failed_shards": dag_result["failed_shards"],
     }
-    if backend_options:
-        bind_kwargs.update(backend_options)
-    app.bind(runplz_backend, **bind_kwargs)
+    return out
 
-    wave_receipts: dict[str, Any] = {}
-    for spec in wave_specs:
-        image = runplz.Image.from_registry(spec.base_image)
-        if spec.pip_packages:
-            image = image.pip_install(*spec.pip_packages)
-        if spec.env:
-            image = image.env(spec.env)
 
-        @app.function(
-            image=image,
-            gpu=spec.gpu,
-            cpu=spec.cpu,
-            memory=spec.memory_gb,
-        )
-        def _wave_runner(payload: dict[str, Any]) -> dict[str, Any]:
-            return _run_remote_wave_worker(payload)
+def _resolve_worker_contexts_df(payload: Mapping[str, Any]) -> pd.DataFrame:
+    """Locate the shard's input contexts from mounted ``/inputs/contexts`` or local staging."""
+    shard_path_str = payload.get("shard_contexts_path")
+    if shard_path_str:
+        shard_path = Path(str(shard_path_str))
+        if shard_path.is_file():
+            return pd.read_parquet(shard_path)
+        mounted_cand = Path("/inputs/contexts") / shard_path.name
+        if mounted_cand.is_file():
+            return pd.read_parquet(mounted_cand)
+    archive_dir = Path(str(payload["archive_dir"]))
+    ctx_path = archive_dir / "contexts.parquet"
+    if ctx_path.is_file():
+        return pd.read_parquet(ctx_path)
+    mounted_default = Path("/inputs/contexts/contexts.parquet")
+    if mounted_default.is_file():
+        return pd.read_parquet(mounted_default)
+    raise FileNotFoundError(
+        f"Worker could not locate contexts Parquet from shard_contexts_path={shard_path_str!r} "
+        f"or {ctx_path}."
+    )
 
-        payload = {
-            "wave_name": spec.wave_name,
-            "predictors": list(spec.predictors),
-            "archive_dir": str(Path(archive_dir).expanduser().resolve()),
-            "alleles": list(alleles),
-            "resume": bool(resume),
-        }
-        receipt = _wave_runner.remote(payload)
-        wave_receipts[spec.wave_name] = receipt
 
-    return wave_receipts
+def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Module-level Stage 1a worker executing 10k reference calibration inside a ``runplz`` container."""
+    from .planning import resolve_predictor_capability
+
+    t0 = time.monotonic()
+    archive_dir = Path(payload["archive_dir"])
+    out_dir = Path(payload.get("shard_output_dir") or archive_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    contexts_df = _resolve_worker_contexts_df(payload)
+    pred_name = str(payload["predictor"])
+    alleles = tuple(payload.get("alleles", ()))
+    species = str(payload.get("species", "human"))
+    cap = resolve_predictor_capability(pred_name)
+    predictor = instantiate_mhctools_predictor(
+        cap,
+        alleles=alleles,
+        species=species,
+        presentation_allele_mode="per_allele",
+    )
+    _, ref_df = calibrate_predictor_on_proteome(
+        predictor,
+        cap,
+        contexts_df,
+        alleles,
+        archive_dir=out_dir,
+        n_peptides=int(payload.get("n_peptides", 10_000)),
+        seed=int(payload.get("seed", 42)),
+    )
+    return {
+        "predictor": pred_name,
+        "calibrated_rows": int(len(ref_df)) if ref_df is not None else 0,
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+    }
+
+
+def _run_remote_prefilter_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Module-level Stage 1b worker scoring one prefilter shard inside a ``runplz`` container."""
+    return _run_remote_wave_worker(payload)
 
 
 def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
-    """Worker entrypoint executed inside a ``runplz`` container for one wave."""
+    """Module-level Stage 2 worker executed inside a ``runplz`` container for one shard."""
+    from .planning import resolve_predictor_capability
+
+    t0 = time.monotonic()
     archive_dir = Path(payload["archive_dir"])
-    contexts_df = pd.read_parquet(archive_dir / "contexts.parquet")
-    alleles = tuple(payload.get("alleles", ()))
+    out_dir = Path(payload.get("shard_output_dir") or archive_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    contexts_df = _resolve_worker_contexts_df(payload)
+    default_alleles = tuple(payload.get("alleles", ()))
+    al_by_pred = payload.get("alleles_by_predictor") or {}
+    lens_by_pred = payload.get("allowed_lengths_by_predictor") or {}
     species = str(payload.get("species", "human"))
     resume = bool(payload.get("resume", True))
     float_precision = str(payload.get("float_precision", "float32"))
     compact_ids = bool(payload.get("compact_ids", False))
-    from .planning import resolve_predictor_capability
+    calibrate_ranks = bool(payload.get("calibrate_ranks", True))
 
     stats: dict[str, Any] = {}
     for pred_name in payload["predictors"]:
         cap = resolve_predictor_capability(pred_name)
+        pred_alleles = tuple(al_by_pred.get(pred_name, default_alleles)) if cap.is_allele_dependent else ()
+        allowed_lens = lens_by_pred.get(pred_name)
+        if allowed_lens is None and payload.get("peptide_length") is not None:
+            allowed_lens = (int(payload["peptide_length"]),)
         _, pred_stats = run_predictor_local(
             cap,
             contexts_df,
-            alleles,
-            archive_dir=archive_dir,
+            pred_alleles,
+            archive_dir=out_dir,
             species=species,
             resume=resume,
+            allowed_lengths=allowed_lens,
+            calibrate_ranks=calibrate_ranks,
             float_precision=float_precision,
             compact_ids=compact_ids,
             return_frame=False,
         )
         stats[pred_name] = pred_stats
-    return {"wave_name": payload["wave_name"], "predictors": stats}
+    return {
+        "wave_name": payload["wave_name"],
+        "shard_index": int(payload.get("shard_index", 0)),
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+        "predictors": stats,
+    }
+
+
+def inspect_proteome_status(
+    archive_uri: str | Path,
+    *,
+    reattach: bool = False,
+    storage_profile: str | None = None,
+    endpoint_url: str | None = None,
+    local_staging_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inspect progress, detached cloud runs, and failed shards for a local or cloud archive (#964).
+
+    Reads ``manifest.json``, ``.work/detached_run.json``, and
+    ``.work/failed_shards.json`` (downloading them from cloud storage when
+    *archive_uri* is an ``s3://``, ``r2://``, ``gs://``, ``b2://``, or
+    ``shared://`` URI), queries ``runplz.monitor.group_status(group_id)`` when
+    ``runplz`` is installed, and optionally invokes ``runplz.reattach()``.
+    """
+    target = parse_storage_target(
+        archive_uri,
+        local_staging_dir=local_staging_dir,
+        endpoint_url=endpoint_url,
+        storage_profile=storage_profile,
+    )
+    root = target.local_root
+    if target.is_cloud:
+        root.mkdir(parents=True, exist_ok=True)
+        for rel in ("manifest.json", ".work/detached_run.json", ".work/failed_shards.json"):
+            pull_file_from_cloud(target, rel, root / rel)
+
+    manifest: dict[str, Any] = {}
+    if (root / "manifest.json").is_file():
+        manifest = read_manifest(root)
+    detached_info: dict[str, Any] | None = None
+    det_path = work_dir_path(root) / "detached_run.json"
+    if det_path.is_file():
+        detached_info = json.loads(det_path.read_text(encoding="utf-8"))
+    failed_shards: list[dict[str, Any]] = []
+    fail_path = work_dir_path(root) / "failed_shards.json"
+    if fail_path.is_file():
+        failed_shards = list(json.loads(fail_path.read_text(encoding="utf-8")).get("failed_shards", []))
+
+    group_id = (
+        (detached_info or {}).get("group_id")
+        or manifest.get("group_id")
+        or (manifest.get("dag") or {}).get("group_id")
+    )
+
+    monitor_status: dict[str, Any] | None = None
+    reattach_info: dict[str, Any] | None = None
+    try:
+        runplz_mod = importlib.import_module("runplz")
+        if group_id:
+            mon_mod = importlib.import_module("runplz.monitor")
+            gs_fn = getattr(mon_mod, "group_status", None)
+            if callable(gs_fn):
+                try:
+                    monitor_status = gs_fn(str(group_id))
+                except Exception as exc:
+                    monitor_status = {"error": str(exc)}
+        if reattach:
+            reattach_fn = getattr(runplz_mod, "reattach", None)
+            if callable(reattach_fn):
+                try:
+                    handle = reattach_fn(root)
+                    status_fn = getattr(handle, "status", None)
+                    reattach_info = {
+                        "reattached": True,
+                        "status": status_fn() if callable(status_fn) else repr(handle),
+                    }
+                except Exception as exc:
+                    reattach_info = {"reattached": False, "error": str(exc)}
+    except ImportError:
+        if reattach:
+            reattach_info = {"reattached": False, "error": "runplz is not installed"}
+
+    archive = ProteomeArchive(root) if (root / "manifest.json").is_file() else None
+    completed_pmhc = {
+        p: len(archive.pmhc_alleles(p)) for p in archive.pmhc_predictors()
+    } if archive is not None else {}
+    completed_processing = archive.processing_predictors() if archive is not None else []
+
+    if failed_shards:
+        overall_state = "partial_failure"
+    elif detached_info is not None:
+        overall_state = "detached"
+    elif manifest:
+        overall_state = "completed"
+    else:
+        overall_state = "not_found"
+
+    return {
+        "archive_uri": target.raw_uri,
+        "local_root": str(root),
+        "status": overall_state,
+        "group_id": group_id,
+        "species": manifest.get("species"),
+        "n_alleles": len(manifest.get("alleles", ())),
+        "completed_pmhc_alleles": completed_pmhc,
+        "completed_processing": completed_processing,
+        "failed_shards": failed_shards,
+        "detached": detached_info,
+        "runplz_monitor": monitor_status,
+        "reattach": reattach_info,
+    }
+
+
+def format_proteome_status(status: Mapping[str, Any]) -> str:
+    """Format :func:`inspect_proteome_status` output into a concise human-readable summary."""
+    lines = [
+        f"Proteome Archive Status: {status.get('status', 'unknown').upper()}",
+        f"  Archive URI: {status.get('archive_uri')}",
+    ]
+    if status.get("group_id"):
+        lines.append(f"  Run group ID: {status['group_id']}")
+    if status.get("species"):
+        lines.append(f"  Species: {status['species']} | Target alleles: {status.get('n_alleles', 0)}")
+    pmhc_map = status.get("completed_pmhc_alleles") or {}
+    if pmhc_map:
+        lines.append(
+            "  Completed pMHC alleles: "
+            + ", ".join(f"{p} ({n})" for p, n in sorted(pmhc_map.items()))
+        )
+    proc_list = status.get("completed_processing") or []
+    if proc_list:
+        lines.append(f"  Completed processing predictors: {', '.join(proc_list)}")
+    failed = status.get("failed_shards") or []
+    if failed:
+        lines.append(
+            f"  Failed shards ({len(failed)} — re-run with --resume to finish only these):"
+        )
+        for item in failed[:5]:
+            lines.append(
+                f"    - {item.get('wave_name')} shard {item.get('shard_index')}: "
+                f"{item.get('error_type')}: {item.get('error')}"
+            )
+    if status.get("detached"):
+        det = status["detached"]
+        lines.append(
+            f"  Detached run submitted {det.get('submitted_at_utc')} on backend {det.get('runplz_backend')}"
+        )
+    if status.get("runplz_monitor") and isinstance(status["runplz_monitor"], Mapping):
+        mon = status["runplz_monitor"]
+        if "jobs" in mon:
+            lines.append(f"  runplz monitor jobs tracked: {len(mon['jobs'])}")
+    if status.get("reattach"):
+        lines.append(f"  Reattach: {status['reattach']}")
+    return "\n".join(lines)
