@@ -148,24 +148,31 @@ def _filter_kind_method_version(ctx, kind, method, version):
         and "prediction_method_name" in sub.columns
         and "predictor_version" in sub.columns
     ):
-        methods_here = {
+        methods_series = sub["prediction_method_name"].astype(str)
+        versions = sub["predictor_version"]
+        has_version = known_versions(versions)
+        stripped_versions = versions.astype(str).str.strip()
+        keep_mask = pd.Series(True, index=sub.index)
+        applied_any = False
+        for method_name in {
             str(m) for m in sub["prediction_method_name"].dropna().unique()
-        }
-        wanted = {
-            ctx.default_versions[(kind_val, method)]
-            for method in methods_here
-            if (kind_val, method) in ctx.default_versions
-        }
-        if len(wanted) == 1:
-            candidate = next(iter(wanted))
-            versions = sub["predictor_version"]
-            matched = sub[
-                known_versions(versions)
-                & (versions.astype(str).str.strip() == candidate)
-            ]
-            if not matched.empty:
-                sub = matched
-                effective_version = candidate
+        }:
+            wanted_ver = ctx.default_versions.get((kind_val, method_name))
+            if wanted_ver is None:
+                continue
+            is_method = sub["prediction_method_name"].notna() & (
+                methods_series == method_name
+            )
+            matched_method = (
+                is_method & has_version & (stripped_versions == wanted_ver)
+            )
+            if matched_method.any():
+                # Filter per method so other methods in *sub* are preserved and
+                # multi-method resolve_default_versions(df) maps apply cleanly (#981).
+                keep_mask &= (~is_method) | matched_method
+                applied_any = True
+        if applied_any:
+            sub = sub[keep_mask]
 
     if (
         effective_version is None
@@ -184,7 +191,7 @@ def _filter_kind_method_version(ctx, kind, method, version):
         counted = named[list(ctx.group_keys)].copy()
         counted["_pair"] = (
             pairs["prediction_method_name"] + "\x00"
-            + pairs["predictor_version"]
+            + pairs["predictor_version"].str.strip()
         )
         pairs_per_group = counted.groupby(
             ctx.group_keys, sort=False, dropna=False,
@@ -789,20 +796,18 @@ class PeptideView(DSLNode):
         return _broadcast_per_peptide(ctx, stats["min"], peptide_keys)
 
     def _overlay_named(self, ctx, sub, values, named, broadcast):
-        """Write allele-restricted rows onto their own groups only."""
-        result = broadcast.copy()
-        positions = {key: i for i, key in enumerate(ctx.group_index)}
-        single_key = len(ctx.group_keys) == 1
-        array = result.to_numpy(dtype=float, copy=True)
+        """Write allele-restricted rows onto their own groups only (NaN-safe, #981)."""
+        array = broadcast.to_numpy(dtype=float, copy=True)
         rows = sub.loc[named, list(ctx.group_keys)]
-        for value, (_, row) in zip(values[named], rows.iterrows()):
-            key = (
-                row[ctx.group_keys[0]] if single_key
-                else tuple(row[k] for k in ctx.group_keys)
-            )
-            position = positions.get(key)
-            if position is not None:
-                array[position] = value
+        if len(ctx.group_keys) == 1:
+            key = ctx.group_keys[0]
+            named_index = pd.Index(rows[key].infer_objects(), name=key)
+        else:
+            named_index = pd.MultiIndex.from_frame(rows)
+        positions = ctx.group_index.get_indexer(named_index)
+        valid = positions >= 0
+        if valid.any():
+            array[positions[valid]] = values.loc[named].to_numpy(dtype=float)[valid]
         return pd.Series(array, index=ctx.group_index)
 
     def _check_one_value_per_peptide(self, stats, dependence, aggregable):

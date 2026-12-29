@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import importlib
+
 from .protein_fragment import format_variant_label
+
+
+def _orfdata_translation_initiation_module():
+    """Return ``orfdata.translation_initiation`` (>=0.89) or legacy ``orfdata.models``."""
+    try:
+        return importlib.import_module("orfdata.translation_initiation")
+    except ImportError:
+        return importlib.import_module("orfdata.models")
 
 
 def initiation_record(selection):
@@ -21,7 +31,7 @@ def initiation_record(selection):
         annotated start. Paired scores also retain a lost annotated start.
         Offsets count from zero on each oriented cDNA.
     """
-    from orfdata.models import InitiationComparison
+    InitiationComparison = _orfdata_translation_initiation_module().InitiationComparison
 
     paired = isinstance(selection, InitiationComparison)
     assessment = selection.alternate if paired else selection

@@ -254,6 +254,10 @@ def _neutral_ranked_key(values, ascending):
 def _resolve_sort_direction(node, sort_direction):
     if sort_direction == "auto":
         return _infer_sort_direction(node)
+    if sort_direction not in ("asc", "desc"):
+        raise ValueError(
+            f"sort_direction must be 'auto', 'asc', or 'desc', got {sort_direction!r}"
+        )
     return sort_direction
 
 

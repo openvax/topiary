@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pandas as pd
 
+from .context import _missing_column_error
 from .nodes import AlleleMetadata, Column, DSLNode, _as_node, is_stated, prediction_field_values
 
 
@@ -48,13 +49,26 @@ class ZScore(DSLNode):
         values = values.where(np.isfinite(values))
         if self.by is None:
             sd = values.std(ddof=0)
-            return values * 0.0 if values.nunique() == 1 else (values - values.mean()) / sd
+            if pd.notna(sd) and sd == 0:
+                return values * 0.0
+            return (values - values.mean()) / sd
         if isinstance(self.by, Column):
-            labels = ctx.df[self.by.col_name]
-            groups = labels.where(labels.map(is_stated)).groupby(ctx.row_group_codes())
-            if (groups.nunique() > 1).any():
-                raise ValueError(f"Conflicting zscore group labels for {self.by.col_name}")
-            keys = groups.first().reindex(range(len(values))).set_axis(values.index)
+            if self.by.col_name not in ctx.df.columns:
+                raise _missing_column_error(self.by.col_name, ctx.df.columns)
+            if self.by.col_name in ctx.group_keys:
+                raw_keys = (
+                    ctx.group_index
+                    if len(ctx.group_keys) == 1
+                    else ctx.group_index.get_level_values(self.by.col_name)
+                )
+                key_series = pd.Series(raw_keys, index=values.index)
+                keys = key_series.where(key_series.map(is_stated))
+            else:
+                labels = ctx.df[self.by.col_name]
+                groups = labels.where(labels.map(is_stated)).groupby(ctx.row_group_codes())
+                if (groups.nunique() > 1).any():
+                    raise ValueError(f"Conflicting zscore group labels for {self.by.col_name}")
+                keys = groups.first().reindex(range(len(values))).set_axis(values.index)
         else:
             keys = self.by.eval(ctx)
         grouped = values.groupby(keys)
@@ -195,7 +209,7 @@ class FillMissing(DSLNode):
     """
 
     def __init__(self, inner, value):
-        if not isinstance(value, (int, float)) or not math.isfinite(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError('Missing fill must be a finite numeric constant')
         self.inner, self.value = _as_node(inner), float(value)
 

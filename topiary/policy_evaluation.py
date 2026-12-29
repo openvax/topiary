@@ -227,7 +227,48 @@ def _partition_decisions(frame, positions, context, policy, partition):
     filtered = evaluate_filter(frame, filter_node, context=ctx, unknown=policy.unknown)
     retained = filtered.retained.to_numpy()
     kept = frame.iloc[np.flatnonzero(retained[ctx.row_group_codes()])]
-    score_ctx = EvalContext(kept, **options, preserve_unknown=bool(policy.criteria))
+    score_options = dict(options)
+    if score_options.get("alleles") is not None and "allele" in ctx.group_keys:
+        # Restrict declared alleles to the exact retained groups so filtered-out
+        # allele groups are never re-injected into score_ctx or population stats (#981).
+        group_key_list = list(ctx.group_keys)
+        retained_index = ctx.group_index[retained]
+        if len(group_key_list) == 1:
+            kept_alleles = list(
+                dict.fromkeys(v for v in retained_index.tolist() if is_stated(v))
+            )
+            score_options["alleles"] = kept_alleles or None
+        else:
+            pkeys = _peptide_keys(group_key_list)
+            allele_pos = group_key_list.index("allele")
+            p_positions = [group_key_list.index(k) for k in pkeys]
+            retained_alleles_by_key: dict[Any, list[Any]] = {}
+            for entry in retained_index:
+                pkey = (
+                    entry[p_positions[0]]
+                    if len(p_positions) == 1
+                    else tuple(entry[p] for p in p_positions)
+                )
+                al = entry[allele_pos]
+                if is_stated(al):
+                    bucket = retained_alleles_by_key.setdefault(pkey, [])
+                    if al not in bucket:
+                        bucket.append(al)
+
+            def _retained_alleles(
+                key_dict,
+                _mapping=retained_alleles_by_key,
+                _pkeys=pkeys,
+            ):
+                lookup_key = (
+                    key_dict[_pkeys[0]]
+                    if len(_pkeys) == 1
+                    else tuple(key_dict[k] for k in _pkeys)
+                )
+                return _mapping.get(lookup_key, ())
+
+            score_options["alleles"] = _retained_alleles if retained_alleles_by_key else None
+    score_ctx = EvalContext(kept, **score_options, preserve_unknown=bool(policy.criteria))
     score_criteria = None
     score_node = as_dsl_node(expanded["score_by"]["expression"])
     if policy.criteria:
@@ -238,7 +279,7 @@ def _partition_decisions(frame, positions, context, policy, partition):
         score_criteria = evaluate_selection_criteria(policy, score_ctx, references=score_refs)
         score_node = score_criteria.expression(policy.score_by)
     raw = score_node.eval(score_ctx).reindex(score_ctx.group_index)
-    raw = pd.to_numeric(raw, errors="raise").reindex(ctx.group_index)
+    raw = pd.to_numeric(raw, errors="raise").reindex(ctx.group_index).where(filtered.retained)
     effective = raw.fillna(policy.score_fill) if policy.score_fill is not None else raw.copy()
     # A removed occurrence must never be restored by score filling.
     effective = effective.where(filtered.retained)
@@ -572,20 +613,24 @@ def select_policy_representatives(evaluation, *, candidate_keys=("candidate_id",
         _key(list(identity) if isinstance(identity, tuple) else [identity]): group.occurrence_id.tolist()
         for identity, group in evaluation.occurrences.groupby(keys, sort=False, dropna=False)
     }
+    sort_columns = ["score", *(f"ranking_{i}" for i in range(len(policy.ranking_by)))]
+    sort_directions = [policy.ascending, *(term.ascending for term in policy.ranking_by)]
+    dedup_directions = (
+        sort_directions
+        if policy.duplicates != "worst"
+        else [not d for d in sort_directions]
+    )
     rows = []
     for _, group in frame.groupby(keys, sort=False, dropna=False):
         if policy.duplicates == "error" and group.score.nunique(dropna=False) > 1:
             raise ValueError("Candidate occurrences have conflicting scores; choose duplicates='best' or 'worst'")
-        ascending = policy.ascending if policy.duplicates != "worst" else not policy.ascending
-        columns = ["score", *(f"ranking_{i}" for i in range(len(policy.ranking_by)))]
-        directions = [ascending, *(term.ascending for term in policy.ranking_by)]
-        row = group.sort_values(columns, ascending=directions, na_position="last", kind="stable").iloc[0].copy()
+        row = group.sort_values(sort_columns, ascending=dedup_directions, na_position="last", kind="stable").iloc[0].copy()
         row["alternative_occurrences"] = all_alternatives[_key([row[key] for key in keys])]
-        row["representative_reason"] = (f"{policy.duplicates}; ordered keys {columns}; "
+        row["representative_reason"] = (f"{policy.duplicates}; ordered keys {sort_columns}; "
                                          "missing last; stable input order breaks ties")
         rows.append(row)
     selected = pd.DataFrame(rows, columns=[*frame.columns, "alternative_occurrences", "representative_reason"]).sort_values(
-        "score", ascending=policy.ascending, na_position="last", kind="stable").reset_index(drop=True)
+        sort_columns, ascending=sort_directions, na_position="last", kind="stable").reset_index(drop=True)
     evaluation.evidence.extra["policy_evaluation"]["representative_selection"] = dict(
         candidate_keys=list(candidate_keys), strata=list(strata), records=_json_value(selected.to_dict("records")))
     return selected

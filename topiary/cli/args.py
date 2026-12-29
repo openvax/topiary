@@ -1677,8 +1677,9 @@ def predict_epitopes_from_args(args):
     scorers = ()
     init_mode = getattr(args, "translation_initiation", None)
     if init_mode == "titer":
-        from orfdata.models import titer_site_scorer
+        from ..initiation import _orfdata_translation_initiation_module
 
+        titer_site_scorer = _orfdata_translation_initiation_module().titer_site_scorer
         scorers = (titer_site_scorer(),)
     assess_initiation = init_mode is not None
     if getattr(args, "output_variants", None) or assess_initiation or scorers:

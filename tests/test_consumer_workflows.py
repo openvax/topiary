@@ -5444,7 +5444,10 @@ def test_mixed_orf_effects_retain_paired_products_through_prediction_and_export(
 
 def test_initiation_model_conflict_on_mlh1_without_creating_a_protein(tmp_path, monkeypatch):
     import json
-    from orfdata import models
+    try:
+        from orfdata import translation_initiation as models
+    except ImportError:
+        from orfdata import models
     from pyensembl import ensembl_grch38
     from varcode import Variant, initiation_sites
     from topiary import initiation_summary

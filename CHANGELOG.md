@@ -1,5 +1,19 @@
 # Changelog
 
+## 6.55.2
+
+- Fix ranking DSL, policy evaluation, and wide-table correctness bugs (#981):
+  - **`default_versions` per-method filtering (`topiary/ranking/fields.py`)**: apply configured default versions per `(kind, method)` so unrelated methods in the same frame are preserved and multi-method maps returned by `resolve_default_versions(df)` resolve cleanly without raising `Ambiguous`, and strip whitespace in version-ambiguity comparisons.
+  - **`BinOp.eval` boolean arithmetic (`topiary/ranking/ops.py`)**: coerce NumPy `bool` and pandas nullable `boolean` operands to `float` on binary arithmetic so `(cond1) + (cond2)` counts hits (`2.0` instead of `True`), `(cond1) - (cond2)` succeeds, and nullable booleans under `preserve_unknown=True` convert cleanly (`pd.NA` -> `NaN`).
+  - **`Comparison._auto_aggregate` per-method evaluation (`topiary/ranking/ops.py`)**: evaluate directional multi-method filter comparisons per method before OR-reducing so LHS values from method A are never compared against RHS values from method B (preserving exact 3-valued semantics under `preserve_unknown=True`).
+  - **`evaluate_selection_policy` `score_ctx` scope (`topiary/policy_evaluation.py`)**: restrict declared `alleles=` in `score_ctx` to retained groups so filtered-out allele groups are never re-injected into `raw_score` or population transforms (`zscore`, `population_quantile`).
+  - **`PeptideView._overlay_named` NaN-safe indexing (`topiary/ranking/fields.py`)**: use `ctx.group_index.get_indexer(...)` instead of Python dict lookups so allele-restricted values are preserved when group keys contain `NaN` (e.g. `peptide_offset=NaN`).
+  - **`~Column(...).includes(...)` De Morgan negation (`topiary/ranking/base.py`)**: negate after `.groupby(...).any()` (not per row) and mark unstated values unknown via `stated_values()` under `preserve_unknown=True`.
+  - **`select_policy_representatives` final tie-breaking (`topiary/policy_evaluation.py`)**: retain `policy.ranking_by` tie-breakers in the final candidate sort and invert tie-break directions under `duplicates="worst"`.
+  - **Projected allele groups (`topiary/ranking/base.py`, `population.py`)**: read group-key levels directly from `ctx.group_index` in `IsIn`, `Len`, `Count`, `PeptideProperty`, and `ZScore(by=Column(...))` so projected allele groups without backing rows evaluate accurately.
+  - **`to_wide` blank-version collision & duplicate row stitching (`topiary/wide.py`)**: ignore unstated blank/null versions when detecting version collisions and deduplicate `(group, model, kind)` rows before pivoting so fields are never stitched across duplicate rows.
+  - **Validation hardening**: reject invalid `sort_direction` strings in `_resolve_sort_direction()`, use `sd == 0` and `_missing_column_error` in `ZScore`, reject `bool` constants in `FillMissing`, and redetect `form` when slicing columns in `TopiaryResult.__getitem__`.
+
 ## 6.55.1
 
 - Fix `ty check --error-on-warning` failure at `topiary/proteome/storage.py:424` when optional `topiary[cloud]` (`modal`) is installed by validating `target.bucket_or_volume` is a non-empty `str` before calling `modal.Volume.from_name()` (#975).
