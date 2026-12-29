@@ -474,6 +474,15 @@ class TopiaryResult:
         from .io import to_csv as _to_csv
         _to_csv(self, path)
 
+    def to_parquet(
+        self,
+        path: str | PathLike[str],
+        *,
+        compression: str = "zstd",
+    ) -> None:
+        from .io import to_parquet as _to_parquet
+        _to_parquet(self, path, compression=compression)
+
     def attach_self_evidence(self, self_evidence: TopiaryResult) -> TopiaryResult:
         """Attach bounded all-origin self evidence onto this prediction result."""
         from .self_evidence import _attach_self_evidence

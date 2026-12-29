@@ -46,7 +46,7 @@ import gzip
 import json
 import math
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field, replace
 from pathlib import Path
 from os import PathLike
@@ -70,6 +70,9 @@ _STRUCTURED_METADATA_KEYS = frozenset(("topiary_text_encoding", "topiary_json_en
 _TEXT_ENCODING = "escaped-v1"
 _JSON_ENCODING = "json-v1"
 _MIXED_JSON_ENCODING = "json-v2"
+_PARQUET_METADATA_KEY = b"topiary_metadata"
+_PARQUET_METADATA_ZSTD_KEY = b"topiary_metadata_zstd"
+_PARQUET_ZSTD_THRESHOLD_BYTES = 65536
 _FLANK_COLUMNS = ("n_flank", "c_flank")
 _MISSING_TEXT = "<NA>"
 _PANDAS_DEFAULT_NA_VALUES: frozenset[str] = frozenset((
@@ -982,20 +985,39 @@ def _encode_json(value, *, column, allow_scalar=False):
         raise TypeError(f"Column {column!r} has a cell JSON cannot represent: {value!r}") from error
 
 
-def _write_delimited(df, path, sep, metadata, index):
+def _validate_metadata_keys(meta: Metadata) -> None:
+    """Validate ``Metadata.models`` and ``Metadata.extra`` keys before writing."""
+    for model_name in meta.models:
+        _validate_comment_key(model_name, label="Metadata.models key")
+    for key in meta.extra:
+        _validate_comment_key(key, label="Metadata.extra key")
+        if (
+            key in _SCALAR_METADATA_KEYS | _STRUCTURED_METADATA_KEYS
+            or key == "source"
+            or key.startswith("model:")
+        ):
+            raise ValueError(
+                f"Metadata.extra key {key!r} is reserved for built-in metadata; "
+                "set the corresponding metadata field or nest it under a custom extra key"
+            )
+
+
+def _prepare_write_frame_and_metadata(
+    df_or_result: pd.DataFrame | TopiaryResult,
+    metadata: Metadata | None,
+) -> tuple[pd.DataFrame, Metadata]:
+    """Normalize a DataFrame or TopiaryResult and its Metadata before writing."""
     from . import __version__
     from .wide import detect_form
 
     metadata_from_result = False
-    # Accept TopiaryResult too — pull out its df and metadata.
-    # Use duck typing to avoid a circular import.
-    if hasattr(df, "df") and hasattr(df, "metadata"):
+    if isinstance(df_or_result, pd.DataFrame):
+        frame = df_or_result
+    else:
         if metadata is None:
-            metadata = df.metadata
+            metadata = df_or_result.metadata
             metadata_from_result = True
-        df = df.df
-
-    path = Path(path)
+        frame = df_or_result.df
 
     if metadata is None:
         metadata = Metadata()
@@ -1011,10 +1033,10 @@ def _write_delimited(df, path, sep, metadata, index):
         metadata.topiary_version = __version__
 
     if not metadata.form:
-        metadata.form = detect_form(df)
+        metadata.form = detect_form(frame)
 
-    row_models = _models_from_long_rows(df)
-    df_models = _models_from_dataframe(df)
+    row_models = _models_from_long_rows(frame)
+    df_models = _models_from_dataframe(frame)
     if metadata_from_result and row_models is not None:
         metadata.models = _fill_missing_model_versions(
             df_models, metadata.models,
@@ -1025,10 +1047,18 @@ def _write_delimited(df, path, sep, metadata, index):
     # The encoder knows whether a model key includes a version; its spelling
     # alone cannot distinguish a real method suffix from an encoded version.
     # Carry that existing mapping through files as well as in-memory frames.
-    model_keys = df.attrs.get("topiary_model_keys")
+    model_keys = frame.attrs.get("topiary_model_keys")
     if metadata.form == "wide" and model_keys:
         metadata.extra = OrderedDict(metadata.extra)
         metadata.extra["topiary_model_keys"] = normalize_python_types(model_keys)
+
+    _validate_metadata_keys(metadata)
+    return frame, metadata
+
+
+def _write_delimited(df, path, sep, metadata, index):
+    df, metadata = _prepare_write_frame_and_metadata(df, metadata)
+    path = Path(path)
 
     flank_columns = [column for column in _FLANK_COLUMNS if column in df.columns]
     text_columns, json_columns, mixed_json = _classify_delimited_columns(
@@ -1065,6 +1095,261 @@ def _write_delimited(df, path, sep, metadata, index):
             if comment_block:
                 f.write(comment_block + "\n")
             df.to_csv(f, sep=sep, index=index)
+
+
+def _encode_parquet_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -> pd.Series:
+    """Encode a structured/mixed object column as nullable UTF-8 JSON strings for Parquet."""
+    encoded = _encode_json_column(series, column=column, allow_scalar=allow_scalar)
+    return encoded.mask(encoded.eq(_MISSING_TEXT), None)
+
+
+def _decode_parquet_json_column(series: pd.Series, *, allow_scalar: bool = False) -> pd.Series:
+    """Decode a Parquet nullable JSON string column back to Python objects."""
+    if series.empty:
+        return pd.Series([], index=series.index, dtype=object)
+    filled = series.astype(object).where(series.notna(), _MISSING_TEXT)
+    return _decode_json_column(filled, allow_scalar=allow_scalar)
+
+
+def _validate_flank_column_for_parquet(series: pd.Series, *, column: str) -> pd.Series:
+    """Validate flank cells match TSV/CSV rules and normalize to nullable strings."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.StringDtype):
+        return series
+    if pd.api.types.is_float_dtype(dtype) and bool(series.isna().all()):
+        return pd.Series([None] * len(series), index=series.index, dtype="str")
+    out: list[str | None] = []
+    for value in series.to_numpy(copy=False):
+        if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+            out.append(None)
+        elif isinstance(value, str):
+            out.append(value)
+        else:
+            raise TypeError(f"Flank cells in {column!r} must be strings or missing, got {value!r}")
+    return pd.Series(out, index=series.index, dtype="str")
+
+
+def _serialize_parquet_metadata(meta: Metadata) -> tuple[bytes, bytes]:
+    """Encode normalized Metadata into Arrow schema metadata ``(key, bytes)``."""
+    import pyarrow as pa
+
+    payload: dict[str, Any] = {
+        "topiary_version": meta.topiary_version,
+        "form": meta.form,
+        "models": OrderedDict(meta.models),
+        "sources": list(meta.sources),
+        "filter_by": meta.filter_by,
+        "sort_by": meta.sort_by,
+        "extra": normalize_python_types(OrderedDict(meta.extra)),
+    }
+    if meta.topiary_json_encoding is not None:
+        payload["topiary_json_encoding"] = meta.topiary_json_encoding
+    raw = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(raw) > _PARQUET_ZSTD_THRESHOLD_BYTES:
+        sink = pa.BufferOutputStream()
+        with pa.CompressedOutputStream(sink, "zstd") as stream:
+            stream.write(raw)
+        return _PARQUET_METADATA_ZSTD_KEY, sink.getvalue().to_pybytes()
+    return _PARQUET_METADATA_KEY, raw
+
+
+def _deserialize_parquet_metadata(schema_metadata: Mapping[bytes, bytes] | None) -> Metadata:
+    """Decode Topiary ``Metadata`` from Arrow schema metadata, if present."""
+    import pyarrow as pa
+
+    if not schema_metadata:
+        return Metadata()
+    if _PARQUET_METADATA_ZSTD_KEY in schema_metadata:
+        comp = schema_metadata[_PARQUET_METADATA_ZSTD_KEY]
+        with pa.CompressedInputStream(pa.BufferReader(comp), "zstd") as stream:
+            raw = stream.readall()
+    elif _PARQUET_METADATA_KEY in schema_metadata:
+        raw = schema_metadata[_PARQUET_METADATA_KEY]
+    else:
+        return Metadata()
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=OrderedDict)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid topiary Parquet metadata payload")
+    return Metadata(
+        topiary_version=data.get("topiary_version"),
+        form=data.get("form"),
+        models=OrderedDict(data.get("models") or ()),
+        sources=list(data.get("sources") or ()),
+        filter_by=data.get("filter_by"),
+        sort_by=data.get("sort_by"),
+        extra=OrderedDict(data.get("extra") or ()),
+        topiary_json_encoding=data.get("topiary_json_encoding"),
+    )
+
+
+def to_parquet(
+    df: pd.DataFrame | TopiaryResult,
+    path: str | PathLike[str],
+    metadata: Metadata | None = None,
+    *,
+    compression: str = "zstd",
+) -> None:
+    """Write a topiary DataFrame or TopiaryResult to Parquet with Arrow metadata.
+
+    Preserves ``Metadata`` (version, form, models, sources, filter/sort expressions,
+    and ``extra``), exact primitive and nullable dtypes, empty versus missing flank
+    strings, and structured dict/list columns without TSV comment escaping.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame or TopiaryResult
+        Prediction table or result to write.
+    path : str or Path
+        Destination Parquet path.
+    metadata : Metadata, optional
+        Explicit metadata override when writing a bare DataFrame.
+    compression : str, default "zstd"
+        Parquet compression codec passed to ``pyarrow.parquet.write_table``.
+
+    Raises
+    ------
+    ValueError
+        A ``Metadata.models`` or ``Metadata.extra`` key is reserved or invalid.
+        The output file is not opened in this case.
+    TypeError
+        A flank cell is neither a string nor missing, or a structured cell holds
+        a value JSON cannot represent. The output file is not opened.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    frame, resolved_meta = _prepare_write_frame_and_metadata(df, metadata)
+    flank_columns = [column for column in _FLANK_COLUMNS if column in frame.columns]
+    _text_columns, candidate_json_cols, mixed_json = _classify_delimited_columns(
+        frame, exclude=flank_columns,
+    )
+    # Arrow preserves nullable integer/boolean extension dtypes natively; only
+    # structured or heterogeneous object/categorical columns need JSON encoding.
+    json_columns = [
+        column
+        for column in candidate_json_cols
+        if isinstance(frame[column].dtype, pd.CategoricalDtype)
+        or pd.api.types.is_object_dtype(frame[column].dtype)
+    ]
+
+    if flank_columns or json_columns:
+        frame = frame.copy(deep=False)
+        for column in flank_columns:
+            frame[column] = _validate_flank_column_for_parquet(
+                frame[column], column=column,
+            )
+        for column in json_columns:
+            frame[column] = _encode_parquet_json_column(
+                frame[column], column=column, allow_scalar=mixed_json,
+            )
+
+    file_metadata = replace(
+        resolved_meta,
+        topiary_flank_encoding=None,
+        topiary_text_encoding=None,
+        topiary_json_encoding=(
+            dict(version=_MIXED_JSON_ENCODING if mixed_json else _JSON_ENCODING, columns=json_columns)
+            if json_columns
+            else None
+        ),
+    )
+    meta_key, meta_bytes = _serialize_parquet_metadata(file_metadata)
+
+    if len(frame.columns) == 0:
+        table = pa.table({})
+    else:
+        table = pa.Table.from_pandas(frame, preserve_index=False)
+    merged_schema_meta = dict(table.schema.metadata or {})
+    merged_schema_meta[meta_key] = meta_bytes
+    table = table.replace_schema_metadata(merged_schema_meta)
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, target, compression=compression)
+
+
+def read_parquet(
+    path: str | PathLike[str],
+    tag: str | None = None,
+    *,
+    columns: Sequence[str] | None = None,
+) -> TopiaryResult:
+    """Read a topiary Parquet file with embedded Arrow metadata.
+
+    Parameters
+    ----------
+    path : str or Path
+        Parquet file to read.
+    tag : str, optional
+        Label for this file's rows. Defaults to the filename.
+        Used to populate the ``source`` column and ``Metadata.sources``.
+    columns : sequence of str, optional
+        Optional subset of column names to read via Parquet projection.
+
+    Returns
+    -------
+    TopiaryResult
+    """
+    import pyarrow.parquet as pq
+    from .result import TopiaryResult
+
+    target = Path(path)
+    parquet_file = pq.ParquetFile(target)
+    schema = parquet_file.schema_arrow
+    meta = _deserialize_parquet_metadata(schema.metadata)
+    json_columns = _declared_columns(
+        meta.topiary_json_encoding,
+        version=(_JSON_ENCODING, _MIXED_JSON_ENCODING),
+        label="JSON",
+    )
+    mixed_json = bool(
+        meta.topiary_json_encoding
+        and meta.topiary_json_encoding["version"] == _MIXED_JSON_ENCODING
+    )
+    file_columns = set(schema.names)
+    if set(json_columns) - file_columns:
+        raise ValueError("JSON encoding names columns absent from the file")
+
+    requested_cols: list[str] | None = None
+    want_synthesized_source = columns is None
+    if columns is not None:
+        requested_cols = list(columns)
+        missing_requested = [
+            c for c in requested_cols if c not in file_columns and c != "source"
+        ]
+        if missing_requested:
+            raise ValueError(
+                f"Requested columns not found in Parquet file {target}: {missing_requested}"
+            )
+        want_synthesized_source = "source" in requested_cols and "source" not in file_columns
+        read_cols = [c for c in requested_cols if c in file_columns]
+    else:
+        read_cols = None
+
+    if len(schema.names) == 0:
+        df = pd.DataFrame()
+    elif read_cols is not None and len(read_cols) == 0:
+        df = pd.DataFrame(index=pd.RangeIndex(parquet_file.metadata.num_rows))
+    else:
+        table = parquet_file.read(columns=read_cols)
+        df = table.to_pandas()
+
+    for column in json_columns:
+        if column in df.columns:
+            df[column] = _decode_parquet_json_column(df[column], allow_scalar=mixed_json)
+
+    source_label = tag if tag is not None else target.name
+    if source_label and source_label not in meta.sources:
+        meta.sources.append(source_label)
+
+    if want_synthesized_source and "source" not in df.columns and len(df) > 0:
+        df["source"] = source_label
+
+    if requested_cols is not None:
+        ordered = [c for c in requested_cols if c in df.columns]
+        df = df[ordered]
+
+    return TopiaryResult(df, meta)
 
 
 def to_tsv(df: pd.DataFrame | TopiaryResult, path: str | PathLike[str],
