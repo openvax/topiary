@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
+import hashlib
 import logging
 import math
 from pathlib import Path
@@ -63,7 +64,12 @@ from ..rna.gene_expression import load_gene_expression
 from ..rna.proxy_expression import load_cohort_proxy_expression
 from .archive import (
     ProteomeArchive,
+    clear_archive_artifacts,
+    clear_calibration_artifacts,
     materialize_sample_table,
+    pmhc_parquet_path,
+    processing_parquet_path,
+    read_manifest,
     write_json_atomic,
     write_parquet_atomic,
 )
@@ -521,6 +527,45 @@ def _inherit_somatic_translation_weights(
     return out
 
 
+def _compute_corpus_fingerprint(
+    corpus: ProteomeCorpus,
+    *,
+    species: str,
+    assembly: str | None,
+    ensembl_release: int | None,
+    lengths: Sequence[int],
+    flank_length: int,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for the corpus sequences and windowing spec."""
+    h = hashlib.sha256()
+    header = (
+        f"{species}|{assembly or ''}|{ensembl_release or ''}|"
+        f"{list(lengths)}|{int(flank_length)}|{bool(corpus.is_preextracted)}\n"
+    )
+    h.update(header.encode("utf-8"))
+    if corpus.is_preextracted and corpus.preextracted_peptides_df is not None:
+        df = corpus.preextracted_peptides_df
+        peps = df["peptide"].fillna("").astype(str).tolist()
+        n_flanks = (
+            df["n_flank"].fillna("").astype(str).tolist()
+            if "n_flank" in df.columns
+            else [""] * len(df)
+        )
+        c_flanks = (
+            df["c_flank"].fillna("").astype(str).tolist()
+            if "c_flank" in df.columns
+            else [""] * len(df)
+        )
+        for p, nf, cf in sorted(zip(peps, n_flanks, c_flanks, strict=True)):
+            h.update(f"{p}|{nf}|{cf}\n".encode("utf-8"))
+    elif not corpus.proteins_df.empty and "sequence" in corpus.proteins_df.columns:
+        unique_seqs = sorted(corpus.proteins_df["sequence"].dropna().astype(str).unique().tolist())
+        for seq in unique_seqs:
+            h.update(seq.encode("utf-8"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
 def _evaluate_archive_rankings(
     archive_dir: Path,
     *,
@@ -605,21 +650,18 @@ def _evaluate_archive_rankings(
                     "percentile_rank": pr,
                 })
         eval_df = pd.DataFrame(long_rows)
-        scores = evaluate_scores(
+        eval_df["rank_score"] = evaluate_scores(
             eval_df,
             node,
             group_keys=["peptide", "source_sequence_name", "allele"],
-        )
+        ).to_numpy(dtype="float64")
         key_df = (
-            eval_df[["peptide", "n_flank", "c_flank", "allele", "source_sequence_name"]]
+            eval_df[
+                ["peptide", "n_flank", "c_flank", "allele", "source_sequence_name", "rank_score"]
+            ]
             .drop_duplicates(subset=["peptide", "source_sequence_name", "allele"])
             .reset_index(drop=True)
         )
-        key_tuples = list(
-            zip(key_df["peptide"], key_df["source_sequence_name"], key_df["allele"], strict=True)
-        )
-        score_map = dict(zip(scores.index.tolist(), scores.to_numpy(dtype="float64"), strict=True))
-        key_df["rank_score"] = [score_map.get(kt, float("nan")) for kt in key_tuples]
         return (
             key_df[["peptide", "n_flank", "c_flank", "allele", "rank_score"]]
             .sort_values("rank_score", ascending=False, na_position="last", kind="mergesort")
@@ -628,9 +670,9 @@ def _evaluate_archive_rankings(
 
     # Direct column-only expression evaluation
     group_keys = ["peptide", "n_flank", "c_flank"] + (["allele"] if "allele" in flat.columns else [])
-    scores = evaluate_scores(flat, node, group_keys=group_keys)
-    out = flat[group_keys].drop_duplicates(subset=group_keys).reset_index(drop=True)
-    out["rank_score"] = scores.to_numpy(dtype="float64")[: len(out)]
+    scored = flat[group_keys].copy()
+    scored["rank_score"] = evaluate_scores(flat, node, group_keys=group_keys).to_numpy(dtype="float64")
+    out = scored.drop_duplicates(subset=group_keys).reset_index(drop=True)
     return out.sort_values("rank_score", ascending=False, na_position="last", kind="mergesort").reset_index(drop=True)
 
 
@@ -927,6 +969,37 @@ def predict_proteome(
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    corpus_fingerprint = _compute_corpus_fingerprint(
+        corpus,
+        species=plan.species,
+        assembly=plan.assembly,
+        ensembl_release=plan.ensembl_release,
+        lengths=plan.lengths,
+        flank_length=plan.flank_length,
+    )
+    prior_manifest: dict[str, Any] | None = None
+    if resume and (out_root / "manifest.json").is_file():
+        try:
+            prior_manifest = read_manifest(out_root)
+        except Exception:
+            prior_manifest = None
+
+    if not resume:
+        # Fresh runs must never inherit stale rankings, predictors, or calibration
+        # artifacts left by an earlier run in the same output directory (#960).
+        clear_archive_artifacts(out_root)
+        corpus_changed = False
+    else:
+        prior_fp = (
+            prior_manifest.get("corpus", {}).get("fingerprint")
+            if isinstance(prior_manifest, Mapping)
+            and isinstance(prior_manifest.get("corpus"), Mapping)
+            else None
+        )
+        corpus_changed = prior_manifest is not None and prior_fp != corpus_fingerprint
+        if corpus_changed:
+            clear_calibration_artifacts(out_root)
+
     # Persist Stage 1 corpus tables immediately
     write_parquet_atomic(corpus.proteins_df, out_root / "proteins.parquet")
     write_parquet_atomic(occurrences_df, out_root / "peptide_occurrences.parquet")
@@ -994,13 +1067,14 @@ def predict_proteome(
         )
         pf_cap, _ = pf_list[0]
         pf_live = live_by_name.get(pf_cap.name)
+        pf_resume = resume and not (corpus_changed and pf_cap.requires_calibration)
         pf_df, pf_stats = run_predictor_local(
             pf_cap,
             scoring_contexts,
             plan.alleles,
             archive_dir=out_root,
             live_predictor=pf_live,
-            resume=resume,
+            resume=pf_resume,
             calibrate_ranks=calibrate_ranks,
             calibration_n_peptides=calibration_n_peptides,
             calibration_seed=calibration_seed,
@@ -1047,13 +1121,14 @@ def predict_proteome(
                 if (candidate_mask is not None and cap.name == "hlapollo")
                 else None
             )
+            cap_resume = resume and not (corpus_changed and cap.requires_calibration)
             _, pstats = run_predictor_local(
                 cap,
                 scoring_contexts,
                 plan.alleles,
                 archive_dir=out_root,
                 live_predictor=live_by_name.get(cap.name),
-                resume=resume,
+                resume=cap_resume,
                 candidate_allele_mask=use_mask,
                 calibrate_ranks=calibrate_ranks,
                 calibration_n_peptides=calibration_n_peptides,
@@ -1063,18 +1138,9 @@ def predict_proteome(
             )
             predictor_audit[cap.name] = pstats
 
-    # Stage 4b: Optional Topiary DSL ranking
-    rankings_path: str | None = None
-    if rank_expr is not None:
-        rankings_df = _evaluate_archive_rankings(
-            out_root,
-            alleles=plan.alleles,
-            rank_expr=rank_expr,
-        )
-        write_parquet_atomic(rankings_df, out_root / "rankings.parquet")
-        rankings_path = str(out_root / "rankings.parquet")
-
-    # Stage 5: Atomic manifest.json
+    # Stage 4b & 5: Build manifest with current run's active predictors before evaluating
+    # rankings so Stage 4b materialization matches the exact manifest and stale rankings
+    # from earlier runs can never leak when rank_expr is None (#960).
     import mhctools
     import mhcgnomes
     import pyensembl
@@ -1085,6 +1151,30 @@ def predict_proteome(
         orfdata_ver: str | None = getattr(orfdata, "__version__", None)
     except ImportError:
         orfdata_ver = None
+
+    manifest_predictors: dict[str, Any] = {}
+    if (
+        resume
+        and not corpus_changed
+        and isinstance(prior_manifest, Mapping)
+        and isinstance(prior_manifest.get("predictors"), Mapping)
+    ):
+        for prior_name, prior_entry in prior_manifest["predictors"].items():
+            if prior_name in caps_by_name:
+                continue
+            if (
+                pmhc_parquet_path(out_root, str(prior_name)).is_file()
+                or processing_parquet_path(out_root, str(prior_name)).is_file()
+            ):
+                manifest_predictors[str(prior_name)] = dict(prior_entry)
+    for name in caps_by_name:
+        manifest_predictors[name] = {
+            **caps_by_name[name].to_dict(),
+            **predictor_audit.get(name, {}),
+        }
+
+    if rank_expr is None:
+        (out_root / "rankings.parquet").unlink(missing_ok=True)
 
     manifest = {
         "schema": "topiary.proteome_archive.v1",
@@ -1105,6 +1195,7 @@ def predict_proteome(
         "backend": plan.backend_resolution,
         "corpus": {
             **corpus.provenance,
+            "fingerprint": corpus_fingerprint,
             "input_digests": {**corpus.provenance.get("input_digests", {}), **tpm_digests},
         },
         "extraction": extraction_stats,
@@ -1112,16 +1203,22 @@ def predict_proteome(
         "prefilter": prefilter_audit,
         "waves": {k: list(v) for k, v in plan.waves.items()},
         "wave_receipts": wave_receipts,
-        "predictors": {
-            name: {
-                **caps_by_name[name].to_dict(),
-                **predictor_audit.get(name, {}),
-            }
-            for name in caps_by_name
-        },
-        "rankings_path": rankings_path,
+        "predictors": manifest_predictors,
+        "rank_expr": None,
+        "rankings_path": None,
     }
     write_json_atomic(manifest, out_root / "manifest.json")
+
+    if rank_expr is not None:
+        rankings_df = _evaluate_archive_rankings(
+            out_root,
+            alleles=plan.alleles,
+            rank_expr=rank_expr,
+        )
+        write_parquet_atomic(rankings_df, out_root / "rankings.parquet")
+        manifest["rank_expr"] = rank_expr if isinstance(rank_expr, str) else repr(rank_expr)
+        manifest["rankings_path"] = str(out_root / "rankings.parquet")
+        write_json_atomic(manifest, out_root / "manifest.json")
 
     if materialize_output is not None:
         materialize_sample_table(

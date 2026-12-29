@@ -795,7 +795,11 @@ def run_predictor_local(
             new_df = delta_inputs[key_cols].copy()
             new_df[prefix] = _extract_first_scores(raw_res, len(delta_inputs))
 
-        merged = merge_parquet_incremental(new_df, out_path, key_cols)
+        if resume:
+            merged = merge_parquet_incremental(new_df, out_path, key_cols)
+        else:
+            write_parquet_atomic(new_df, out_path)
+            merged = new_df
         return merged, {
             **cap_stats,
             "n_scored": int(len(delta_inputs)),
@@ -810,7 +814,7 @@ def run_predictor_local(
 
     if not alleles or eligible_inputs.empty:
         empty = pd.DataFrame(columns=key_cols)
-        if not out_path.is_file():
+        if not resume or not out_path.is_file():
             write_parquet_atomic(empty, out_path)
         return empty, {
             **cap_stats,
@@ -905,7 +909,11 @@ def run_predictor_local(
         if any(not c.empty for c in scored_chunks)
         else pd.DataFrame(columns=key_cols)
     )
-    merged = merge_parquet_incremental(new_df, out_path, key_cols)
+    if resume:
+        merged = merge_parquet_incremental(new_df, out_path, key_cols)
+    else:
+        write_parquet_atomic(new_df, out_path)
+        merged = new_df
     return merged, {
         **cap_stats,
         "n_alleles": len(alleles),

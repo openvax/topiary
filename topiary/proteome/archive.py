@@ -88,6 +88,33 @@ def calibration_parquet_path(archive_dir: str | Path, predictor_name: str) -> Pa
     return Path(archive_dir) / "calibration" / f"{safe}_ref10k.parquet"
 
 
+def clear_calibration_artifacts(archive_dir: str | Path) -> None:
+    """Remove persisted ``calibration/*.parquet`` files when refitting on a changed corpus."""
+    cal_dir = Path(archive_dir) / "calibration"
+    if cal_dir.is_dir():
+        for path in cal_dir.glob("*.parquet"):
+            path.unlink(missing_ok=True)
+
+
+def clear_archive_artifacts(archive_dir: str | Path) -> None:
+    """Remove known proteome archive artifacts so ``resume=False`` matches a clean directory."""
+    root = Path(archive_dir)
+    for name in (
+        "proteins.parquet",
+        "transcripts.parquet",
+        "peptide_occurrences.parquet",
+        "contexts.parquet",
+        "rankings.parquet",
+        "manifest.json",
+    ):
+        (root / name).unlink(missing_ok=True)
+    for subdir in ("processing", "pmhc", "calibration"):
+        sub_path = root / subdir
+        if sub_path.is_dir():
+            for path in sub_path.glob("*.parquet"):
+                path.unlink(missing_ok=True)
+
+
 def existing_key_frame(path: Path, key_columns: list[str]) -> pd.DataFrame | None:
     """Load only the key columns from an existing Parquet artifact for delta planning."""
     if not path.is_file():
@@ -150,6 +177,20 @@ class ProteomeArchive:
     def manifest(self) -> dict[str, Any]:
         return read_manifest(self.root)
 
+    def _manifest_or_none(self) -> dict[str, Any] | None:
+        if not self.manifest_path.is_file():
+            return None
+        return read_manifest(self.root)
+
+    def _allowed_predictor_stems(self) -> set[str] | None:
+        manifest = self._manifest_or_none()
+        if manifest is None:
+            return None
+        predictors = manifest.get("predictors")
+        if not isinstance(predictors, Mapping):
+            return None
+        return {str(name).replace("/", "_") for name in predictors}
+
     def proteins(self) -> pd.DataFrame:
         return pd.read_parquet(self.root / "proteins.parquet")
 
@@ -167,13 +208,21 @@ class ProteomeArchive:
         proc_dir = self.root / "processing"
         if not proc_dir.is_dir():
             return []
-        return sorted(p.stem for p in proc_dir.glob("*.parquet"))
+        stems = sorted(p.stem for p in proc_dir.glob("*.parquet"))
+        allowed = self._allowed_predictor_stems()
+        if allowed is not None:
+            stems = [s for s in stems if s in allowed]
+        return stems
 
     def pmhc_predictors(self) -> list[str]:
         pmhc_dir = self.root / "pmhc"
         if not pmhc_dir.is_dir():
             return []
-        return sorted(p.stem for p in pmhc_dir.glob("*.parquet"))
+        stems = sorted(p.stem for p in pmhc_dir.glob("*.parquet"))
+        allowed = self._allowed_predictor_stems()
+        if allowed is not None:
+            stems = [s for s in stems if s in allowed]
+        return stems
 
     def processing(self, predictor_name: str) -> pd.DataFrame:
         return pd.read_parquet(processing_parquet_path(self.root, predictor_name))
@@ -186,6 +235,15 @@ class ProteomeArchive:
         return pd.read_parquet(p) if p.is_file() else None
 
     def rankings(self) -> pd.DataFrame | None:
+        manifest = self._manifest_or_none()
+        if manifest is not None and "rankings_path" in manifest:
+            recorded = manifest.get("rankings_path")
+            if not recorded:
+                return None
+            candidate = Path(str(recorded))
+            if not candidate.is_file():
+                candidate = self.root / candidate.name
+            return pd.read_parquet(candidate) if candidate.is_file() else None
         p = self.root / "rankings.parquet"
         return pd.read_parquet(p) if p.is_file() else None
 
@@ -275,44 +333,71 @@ def materialize_sample_table(
                 continue
             base = _left_join_context_table(base, proc_df)
 
-    # Expand across alleles if pMHC tables exist
+    # Collect allele-bearing tables (pMHC predictions and/or allele-specific rankings)
+    # so the allele dimension is preserved identically regardless of include_pmhc or
+    # Parquet row order (#959).
     pmhc_names = archive.pmhc_predictors() if include_pmhc else []
     target_alleles: list[str] | None = None
     if alleles is not None:
-        target_alleles = [canonical_allele_name(str(a)) for a in alleles if str(a).strip()]
-
-    if pmhc_names:
-        observed_alleles: list[str] = []
-        pmhc_frames: list[pd.DataFrame] = []
-        for pred_name in pmhc_names:
-            p_df = archive.pmhc(pred_name)
-            if p_df.empty:
+        seen_targets: set[str] = set()
+        target_alleles = []
+        for a in alleles:
+            text = str(a).strip()
+            if not text:
                 continue
-            if target_alleles is not None and "allele" in p_df.columns:
-                p_df = p_df.loc[p_df["allele"].isin(target_alleles)].reset_index(drop=True)
-            if p_df.empty:
-                continue
-            pmhc_frames.append(p_df)
-            if "allele" in p_df.columns:
-                for a in p_df["allele"].dropna().unique().tolist():
-                    if a not in observed_alleles:
-                        observed_alleles.append(a)
+            canon = canonical_allele_name(text)
+            if canon not in seen_targets:
+                seen_targets.add(canon)
+                target_alleles.append(canon)
 
-        allele_grid = target_alleles if target_alleles is not None else observed_alleles
+    observed_alleles_set: set[str] = set()
+    has_allele_source = False
+    pmhc_frames: list[pd.DataFrame] = []
+    for pred_name in pmhc_names:
+        p_df = _canonicalize_allele_column(archive.pmhc(pred_name))
+        if "allele" in p_df.columns:
+            has_allele_source = True
+        if p_df.empty:
+            continue
+        if target_alleles is not None and "allele" in p_df.columns:
+            p_df = p_df.loc[p_df["allele"].isin(target_alleles)].reset_index(drop=True)
+        if p_df.empty:
+            continue
+        pmhc_frames.append(p_df)
+        if "allele" in p_df.columns:
+            observed_alleles_set.update(str(a) for a in p_df["allele"].dropna().unique().tolist())
+
+    rank_df: pd.DataFrame | None = None
+    if include_rankings:
+        raw_rank_df = archive.rankings()
+        if raw_rank_df is not None:
+            rank_df = _canonicalize_allele_column(raw_rank_df)
+            if "allele" in rank_df.columns:
+                has_allele_source = True
+                if target_alleles is not None:
+                    rank_df = rank_df.loc[rank_df["allele"].isin(target_alleles)].reset_index(drop=True)
+                observed_alleles_set.update(
+                    str(a) for a in rank_df["allele"].dropna().unique().tolist()
+                )
+
+    if has_allele_source:
+        allele_grid = target_alleles if target_alleles is not None else sorted(observed_alleles_set)
         if allele_grid and not base.empty:
             allele_df = pd.DataFrame({"allele": allele_grid})
             flat = base.merge(allele_df, how="cross")
-            for p_df in pmhc_frames:
-                flat = _left_join_context_table(flat, p_df)
+        elif target_alleles is not None and len(target_alleles) == 0:
+            flat = base.iloc[0:0].copy()
+            flat["allele"] = pd.Series(dtype="object")
         else:
             flat = base
     else:
         flat = base
 
-    if include_rankings:
-        rank_df = archive.rankings()
-        if rank_df is not None and not rank_df.empty:
-            flat = _left_join_context_table(flat, rank_df)
+    for p_df in pmhc_frames:
+        flat = _left_join_context_table(flat, p_df)
+
+    if rank_df is not None and (not rank_df.empty or has_allele_source):
+        flat = _left_join_context_table(flat, rank_df)
 
     if output_path is not None:
         out_p = Path(output_path).expanduser()
@@ -327,10 +412,28 @@ def materialize_sample_table(
     return flat
 
 
+def _canonicalize_allele_column(df: pd.DataFrame) -> pd.DataFrame:
+    """Canonicalize distinct non-null values in ``df['allele']`` via ``mhcgnomes``."""
+    if "allele" not in df.columns or df.empty:
+        return df
+    uniq = df["allele"].dropna().unique().tolist()
+    mapping = {a: canonical_allele_name(str(a)) for a in uniq}
+    if all(k == v for k, v in mapping.items()):
+        return df
+    out = df.copy()
+    out["allele"] = out["allele"].map(mapping)
+    return out
+
+
 def _left_join_context_table(base: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
     """Join a flank-blind or flank-trimmed predictor table onto *base* safely."""
-    if base.empty or right.empty:
+    if base.empty:
         return base
+    if "allele" in right.columns and "allele" not in base.columns:
+        raise ValueError(
+            "Cannot join an allele-specific table onto an allele-free base frame; "
+            "expand the base frame over alleles first."
+        )
     has_allele = "allele" in right.columns and "allele" in base.columns
     has_flanks = "n_flank" in right.columns and "c_flank" in right.columns
     key_cols = ["peptide"]
@@ -342,6 +445,13 @@ def _left_join_context_table(base: pd.DataFrame, right: pd.DataFrame) -> pd.Data
     val_cols = [c for c in right.columns if c not in key_cols and c not in base.columns]
     if not val_cols:
         return base
+    if right.empty:
+        out = base.copy()
+        for col in val_cols:
+            dt = right[col].dtype
+            target_dtype = "object" if pd.api.types.is_bool_dtype(dt) else dt
+            out[col] = pd.Series(index=out.index, dtype=target_dtype)
+        return out
 
     right_clean = right[key_cols + val_cols].drop_duplicates(subset=key_cols, keep="last")
     if not has_flanks:
