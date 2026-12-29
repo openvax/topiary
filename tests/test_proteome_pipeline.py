@@ -410,6 +410,9 @@ def test_end_to_end_proteome_archive_prefilter_calibration_resume_and_materializ
     rankings = archive.rankings()
     assert rankings is not None and not rankings.empty
     assert "rank_score" in rankings.columns
+    assert rankings["rank_score"].notna().all()
+    assert rankings.iloc[0]["peptide"] == "SIINFEKLA"
+    assert float(rankings.iloc[0]["rank_score"]) > 0.0
 
     # Flat materialized sample table preserves unified CTA flag and joined columns
     flat = pd.read_parquet(flat_out)
@@ -680,3 +683,187 @@ def test_proteome_cohort_proxy_expression_uses_entry_tpm(monkeypatch, tmp_path):
     assert np.allclose(ctx["cohort_proxy_gene_tpm"], 42.5)
     assert np.allclose(ctx["gene_tpm"], 42.5)
     assert (ctx["gene_expression_provenance"] == "approximated").all()
+
+
+def test_materialize_rankings_without_pmhc_preserves_allele_dimension_and_order_independence(tmp_path):
+    """Regression test for #959: include_pmhc=False must preserve allele keys and filter cleanly."""
+    from topiary.proteome.archive import _left_join_context_table
+
+    pd.DataFrame({"peptide": ["SIINFEKLA"], "n_flank": [""], "c_flank": [""]}).to_parquet(
+        tmp_path / "contexts.parquet",
+        index=False,
+    )
+    scores = pd.DataFrame({
+        "peptide": ["SIINFEKLA", "SIINFEKLA"],
+        "n_flank": ["", ""],
+        "c_flank": ["", ""],
+        "allele": ["HLA-A*02:01", "HLA-A*01:01"],
+        "rank_score": [0.1, 0.9],
+    })
+
+    filtered_results = []
+    unfiltered_results = []
+    for rows in (scores, scores.iloc[::-1].reset_index(drop=True)):
+        rows.to_parquet(tmp_path / "rankings.parquet", index=False)
+        filtered = materialize_sample_table(
+            tmp_path,
+            alleles=["HLA-A*02:01"],
+            include_pmhc=False,
+        )
+        filtered_results.append(filtered.to_dict("records"))
+
+        unfiltered = materialize_sample_table(tmp_path, include_pmhc=False)
+        unfiltered_results.append(unfiltered.to_dict("records"))
+
+    expected_filtered = [
+        {"peptide": "SIINFEKLA", "n_flank": "", "c_flank": "", "allele": "HLA-A*02:01", "rank_score": 0.1}
+    ]
+    assert filtered_results[0] == expected_filtered
+    assert filtered_results[1] == expected_filtered
+
+    expected_unfiltered = [
+        {"peptide": "SIINFEKLA", "n_flank": "", "c_flank": "", "allele": "HLA-A*01:01", "rank_score": 0.9},
+        {"peptide": "SIINFEKLA", "n_flank": "", "c_flank": "", "allele": "HLA-A*02:01", "rank_score": 0.1},
+    ]
+    assert unfiltered_results[0] == expected_unfiltered
+    assert unfiltered_results[1] == expected_unfiltered
+
+    # Requesting an allele absent from rankings.parquet keeps the requested allele with NaN rank_score
+    absent = materialize_sample_table(tmp_path, alleles=["HLA-A*03:01"], include_pmhc=False)
+    assert absent["allele"].tolist() == ["HLA-A*03:01"]
+    assert absent["rank_score"].isna().all()
+
+    # Guardrail: joining an allele-specific right frame onto an allele-free base fails loudly
+    base_no_allele = pd.DataFrame({"peptide": ["SIINFEKLA"], "n_flank": [""], "c_flank": [""]})
+    with pytest.raises(ValueError, match="allele-specific"):
+        _left_join_context_table(base_no_allele, scores)
+
+
+def test_archive_readers_and_rerun_prevent_stale_rankings_and_predictors(tmp_path):
+    """Regression test for #960: fresh runs, manifest-null rankings, and changed-input resumes never leak stale scores."""
+    sequences, metadata, tpm, residuals = _sample_multi_isoform_fixture()
+    out_dir = tmp_path / "reuse_archive"
+    common_kw = dict(
+        output_dir=out_dir,
+        species="human",
+        ensembl_release=115,
+        sequences=sequences,
+        transcript_metadata=metadata,
+        alleles=["HLA-A*02:01"],
+        lengths=(9,),
+        transcript_tpm=tpm,
+        transcript_translation=residuals,
+        backend="local",
+    )
+
+    # Run 1: produces rankings + both mhcflurry and pepsickle
+    a = predict_proteome(
+        **common_kw,
+        predictors=[_StubMHCflurryPredictor(), _StubPepsicklePredictor()],
+        rank_expr="mhcflurry-synthesis",
+    )
+    assert isinstance(a, ProteomeArchive)
+    a_ranks = a.rankings()
+    assert a_ranks is not None and len(a_ranks) > 0
+    assert a.manifest["rankings_path"] is not None
+    assert "pepsickle" in a.processing_predictors()
+
+    # Run 2 (resume=False, rank_expr=None, fewer predictors): matches a brand-new output directory
+    b = predict_proteome(
+        **common_kw,
+        predictors=[_StubMHCflurryPredictor()],
+        rank_expr=None,
+        resume=False,
+    )
+    assert isinstance(b, ProteomeArchive)
+    assert b.manifest["rankings_path"] is None
+    assert b.rankings() is None
+    assert "rank_score" not in b.materialize_sample_table().columns
+    assert b.processing_predictors() == []
+    assert not (out_dir / "rankings.parquet").exists()
+
+    # Even if an orphan rankings.parquet is dropped on disk while manifest says rankings_path=None,
+    # readers and materialization strictly respect the manifest.
+    a_ranks.to_parquet(out_dir / "rankings.parquet", index=False)
+    assert b.rankings() is None
+    assert "rank_score" not in b.materialize_sample_table().columns
+
+    # Run 3 (rank_expr set) followed by Run 4 (resume=True, rank_expr=None, changed TPM):
+    # stale rankings from Run 3 must not survive when Run 4 disables ranking.
+    c = predict_proteome(
+        **common_kw,
+        predictors=[_StubMHCflurryPredictor()],
+        rank_expr="mhcflurry-synthesis",
+        resume=True,
+    )
+    assert isinstance(c, ProteomeArchive)
+    c_ranks = c.rankings()
+    assert c_ranks is not None and not c_ranks.empty
+
+    tpm_boosted = {k: v * 100.0 for k, v in tpm.items()}
+    d = predict_proteome(
+        **{**common_kw, "transcript_tpm": tpm_boosted},
+        predictors=[_StubMHCflurryPredictor()],
+        rank_expr=None,
+        resume=True,
+    )
+    assert isinstance(d, ProteomeArchive)
+    assert d.manifest["rankings_path"] is None
+    assert d.rankings() is None
+    assert "rank_score" not in d.materialize_sample_table().columns
+
+    # Run 5 (resume=True, rank_expr re-enabled with boosted TPM): rankings recompute using updated TPM
+    e = predict_proteome(
+        **{**common_kw, "transcript_tpm": tpm_boosted},
+        predictors=[_StubMHCflurryPredictor()],
+        rank_expr="mhcflurry-synthesis",
+        resume=True,
+    )
+    assert isinstance(e, ProteomeArchive)
+    e_ranks = e.rankings()
+    assert e_ranks is not None and not e_ranks.empty
+    c_siin = c_ranks.loc[c_ranks["peptide"] == "SIINFEKLA", "rank_score"].max()
+    e_siin = e_ranks.loc[e_ranks["peptide"] == "SIINFEKLA", "rank_score"].max()
+    assert e_siin > c_siin
+
+    # Run 6 (resume=True with changed corpus sequences + calibrated predictor): invalidates stale calibration
+    cal_dir = tmp_path / "cal_resume"
+    cal_pred1 = _StubCalibratedPredictor()
+    arch_cal1 = predict_proteome(
+        output_dir=cal_dir,
+        species="dog",
+        ensembl_release=115,
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        alleles=["DLA-88*508:01"],
+        predictors=[cal_pred1],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+        calibrate_ranks=True,
+        calibration_n_peptides=20,
+    )
+    assert isinstance(arch_cal1, ProteomeArchive)
+    fp1 = arch_cal1.manifest["corpus"]["fingerprint"]
+    cal_before = arch_cal1.calibration("caphla-el")
+    assert cal_before is not None
+
+    cal_pred2 = _StubCalibratedPredictor()
+    arch_cal2 = predict_proteome(
+        output_dir=cal_dir,
+        species="dog",
+        ensembl_release=115,
+        sequences={"P2": "GGGLLLWWWYLMNQPSTVVVVV"},
+        alleles=["DLA-88*508:01"],
+        predictors=[cal_pred2],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+        resume=True,
+        calibrate_ranks=True,
+        calibration_n_peptides=20,
+    )
+    assert isinstance(arch_cal2, ProteomeArchive)
+    assert arch_cal2.manifest["corpus"]["fingerprint"] != fp1
+    cal_after = arch_cal2.calibration("caphla-el")
+    assert cal_after is not None
+    assert set(cal_after["peptide"]) != set(cal_before["peptide"])

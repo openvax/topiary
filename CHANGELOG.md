@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.50.1
+
+- Preserve the allele dimension in `materialize_sample_table()` whenever allele-specific `rankings.parquet` rows are joined — including when `include_pmhc=False` or no pMHC tables exist — filtering cleanly by `alleles=` and sorting observed alleles deterministically so output never depends on Parquet row order, and raising `ValueError` in `_left_join_context_table()` instead of silently collapsing multiple alleles (#959).
+- Make `ProteomeArchive` readers (`rankings()`, `processing_predictors()`, `pmhc_predictors()`) respect `manifest.json` when present, clear prior archive artifacts cleanly on `resume=False` (and overwrite rather than merge predictor Parquets in `run_predictor_local(..., resume=False)`), unlink stale `rankings.parquet` when `rank_expr=None` under both `resume=False` and `resume=True`, and record a corpus SHA-256 fingerprint in `manifest.json` so changed-corpus `resume=True` runs invalidate stale `calibration/*.parquet` files and refit calibrated predictors cleanly (#960).
+- Fix row-index alignment in `_evaluate_archive_rankings()` so `evaluate_scores()` values map directly onto `eval_df` / `flat` rows before deduplicating by group keys instead of looking up group tuples in a `RangeIndex` (which previously yielded all-`NaN` `rank_score` values).
+
 ## 6.50.0
 
 - Add the whole-proteome multi-model presentation, antigen processing, translation efficiency, and RNA expression pipeline (`topiary.proteome` and `topiary predict-proteome`, #956):
