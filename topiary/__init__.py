@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.51.0"
+__version__ = "6.52.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -171,11 +171,16 @@ if TYPE_CHECKING:
         ProteomeArchive as ProteomeArchive,
         ProteomeCorpus as ProteomeCorpus,
         ProteomeExecutionPlan as ProteomeExecutionPlan,
+        ProteomeStorageTarget as ProteomeStorageTarget,
         build_adaptive_prefilter as build_adaptive_prefilter,
         build_allele_compatibility_matrix as build_allele_compatibility_matrix,
         classify_alleles_for_planning as classify_alleles_for_planning,
         describe_cell_line as describe_cell_line,
+        dispatch_runplz_dag as dispatch_runplz_dag,
         extract_peptide_contexts as extract_peptide_contexts,
+        format_proteome_status as format_proteome_status,
+        inspect_proteome_status as inspect_proteome_status,
+        is_cloud_storage_uri as is_cloud_storage_uri,
         list_allele_panels as list_allele_panels,
         list_cell_lines as list_cell_lines,
         load_cell_line_expression as load_cell_line_expression,
@@ -183,6 +188,7 @@ if TYPE_CHECKING:
         load_proteome_corpus as load_proteome_corpus,
         lookup_hitlist_cell_line_ms_studies as lookup_hitlist_cell_line_ms_studies,
         materialize_sample_table as materialize_sample_table,
+        parse_storage_target as parse_storage_target,
         plan_proteome_run as plan_proteome_run,
         predict_cell_line as predict_cell_line,
         predict_proteome as predict_proteome,
@@ -191,6 +197,7 @@ if TYPE_CHECKING:
         resolve_execution_backend as resolve_execution_backend,
         resolve_predictor_capability as resolve_predictor_capability,
         safe_allele_filename as safe_allele_filename,
+        should_use_local_fast_path as should_use_local_fast_path,
     )
     from .class1_presentation import (
         Class1Presentation as Class1Presentation,
@@ -775,11 +782,16 @@ LAZY_EXPORTS = {
     'ProteomeArchive': ('.proteome', 'ProteomeArchive'),
     'ProteomeCorpus': ('.proteome', 'ProteomeCorpus'),
     'ProteomeExecutionPlan': ('.proteome', 'ProteomeExecutionPlan'),
+    'ProteomeStorageTarget': ('.proteome', 'ProteomeStorageTarget'),
     'build_adaptive_prefilter': ('.proteome', 'build_adaptive_prefilter'),
     'build_allele_compatibility_matrix': ('.proteome', 'build_allele_compatibility_matrix'),
     'classify_alleles_for_planning': ('.proteome', 'classify_alleles_for_planning'),
     'describe_cell_line': ('.proteome', 'describe_cell_line'),
+    'dispatch_runplz_dag': ('.proteome', 'dispatch_runplz_dag'),
     'extract_peptide_contexts': ('.proteome', 'extract_peptide_contexts'),
+    'format_proteome_status': ('.proteome', 'format_proteome_status'),
+    'inspect_proteome_status': ('.proteome', 'inspect_proteome_status'),
+    'is_cloud_storage_uri': ('.proteome', 'is_cloud_storage_uri'),
     'list_allele_panels': ('.proteome', 'list_allele_panels'),
     'list_cell_lines': ('.proteome', 'list_cell_lines'),
     'load_cell_line_expression': ('.proteome', 'load_cell_line_expression'),
@@ -787,6 +799,7 @@ LAZY_EXPORTS = {
     'load_proteome_corpus': ('.proteome', 'load_proteome_corpus'),
     'lookup_hitlist_cell_line_ms_studies': ('.proteome', 'lookup_hitlist_cell_line_ms_studies'),
     'materialize_sample_table': ('.proteome', 'materialize_sample_table'),
+    'parse_storage_target': ('.proteome', 'parse_storage_target'),
     'plan_proteome_run': ('.proteome', 'plan_proteome_run'),
     'predict_cell_line': ('.proteome', 'predict_cell_line'),
     'predict_proteome': ('.proteome', 'predict_proteome'),
@@ -795,6 +808,7 @@ LAZY_EXPORTS = {
     'resolve_execution_backend': ('.proteome', 'resolve_execution_backend'),
     'resolve_predictor_capability': ('.proteome', 'resolve_predictor_capability'),
     'safe_allele_filename': ('.proteome', 'safe_allele_filename'),
+    'should_use_local_fast_path': ('.proteome', 'should_use_local_fast_path'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),

@@ -10,7 +10,7 @@ time so cloud jobs never fail mid-wave.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 import importlib
 import os
@@ -1582,6 +1582,59 @@ def allowed_lengths_for_capability(
     return tuple(int(x) for x in all_lengths)
 
 
+SMALL_JOB_CLOUD_PAIR_THRESHOLD: int = 50_000
+SMALL_JOB_LOCAL_SECONDS_THRESHOLD: float = 90.0
+
+
+def should_use_local_fast_path(
+    n_contexts: int,
+    n_alleles: int,
+    capabilities: Sequence[PredictorCapability],
+    *,
+    backend_resolution: Mapping[str, Any],
+    min_cloud_pairs: int = SMALL_JOB_CLOUD_PAIR_THRESHOLD,
+    min_cloud_local_seconds: float = SMALL_JOB_LOCAL_SECONDS_THRESHOLD,
+) -> tuple[bool, str]:
+    """Decide whether a small ``backend='auto'`` run should stay in-process via ``mhctools.hardware`` (#964).
+
+    Never overrides an explicit cloud backend (``backend='modal'``, ``'gcp'``,
+    ``'aws'``, etc.). Under ``backend='auto'``, avoids paying 30–60 s cloud
+    container cold-start latency for small jobs (e.g., somatic neoantigen runs)
+    whose total work falls below *min_cloud_pairs* and *min_cloud_local_seconds*.
+    """
+    if backend_resolution.get("requested_backend") != "auto":
+        return False, "explicit backend requested"
+    if backend_resolution.get("execution_mode") != "runplz":
+        return False, "already local"
+
+    eff_alleles = max(1, int(n_alleles))
+    total_units = 0
+    for cap in capabilities:
+        total_units += int(n_contexts) * eff_alleles if cap.is_allele_dependent else int(n_contexts)
+
+    if total_units >= int(min_cloud_pairs):
+        return False, f"workload ({total_units:,} units) >= cloud threshold ({min_cloud_pairs:,})"
+
+    local_hw = backend_resolution.get("local_hardware") or detect_local_hardware_summary()
+    if local_hw.get("has_cuda"):
+        est_rate = 40_000.0
+        hw_label = "local CUDA"
+    elif local_hw.get("has_mps"):
+        est_rate = 12_000.0
+        hw_label = "local MPS"
+    else:
+        est_rate = 2_000.0 * max(1, min(4, int(local_hw.get("cpu_count", 1) or 1)))
+        hw_label = f"local CPU ({local_hw.get('cpu_count', 1)} cores)"
+
+    est_local_seconds = total_units / max(1.0, est_rate)
+    if est_local_seconds <= float(min_cloud_local_seconds):
+        return True, (
+            f"small-job local fast-path: {total_units:,} units (~{est_local_seconds:.1f}s on {hw_label}) "
+            f"< {min_cloud_pairs:,} pairs / {min_cloud_local_seconds:.0f}s cloud break-even"
+        )
+    return False, f"estimated local runtime ({est_local_seconds:.1f}s) exceeds {min_cloud_local_seconds:.0f}s fast-path cutoff"
+
+
 @dataclass(frozen=True)
 class ProteomeExecutionPlan:
     """Declarative dry-run execution plan for :func:`predict_proteome`."""
@@ -1611,6 +1664,13 @@ class ProteomeExecutionPlan:
     sample_allele_sets: dict[str, tuple[str, ...]] = field(default_factory=dict)
     cell_lines: tuple[str, ...] = ()
     haplotype_predictors: tuple[str, ...] = ()
+    storage_target: dict[str, Any] = field(default_factory=dict)
+    transfer_warnings: tuple[str, ...] = ()
+    local_fast_path_applied: bool = False
+    detach: bool = False
+    keep_prefilter_scores: bool = False
+    max_concurrency: int | None = None
+    target_shard_minutes: float = 5.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1629,6 +1689,11 @@ class ProteomeExecutionPlan:
             "translation_model": self.translation_model,
             "translation_weight_alpha": self.translation_weight_alpha,
             "backend": self.backend_resolution,
+            "local_fast_path_applied": self.local_fast_path_applied,
+            "detach": self.detach,
+            "keep_prefilter_scores": self.keep_prefilter_scores,
+            "max_concurrency": self.max_concurrency,
+            "target_shard_minutes": self.target_shard_minutes,
             "predictors": [c.to_dict() for c in self.capabilities],
             "allele_compatibility": self.allele_compatibility,
             "waves": {k: list(v) for k, v in self.waves.items()},
@@ -1640,6 +1705,8 @@ class ProteomeExecutionPlan:
                 "compression": "zstd",
                 "float_precision": self.float_precision,
                 "compact_ids": self.compact_ids,
+                "target": self.storage_target,
+                "transfer_warnings": list(self.transfer_warnings),
             },
             "output_dir": self.output_dir,
         }
@@ -1732,6 +1799,8 @@ class ProteomeExecutionPlan:
             )
         for warn in compat_warnings:
             lines.append(f"  Note: {warn}")
+        for twarn in self.transfer_warnings:
+            lines.append(f"  Storage transfer warning: {twarn}")
         if self.output_dir:
             lines.append(f"  Output archive: {self.output_dir}")
         return "\n".join(lines)
@@ -1739,12 +1808,23 @@ class ProteomeExecutionPlan:
 
 def build_wave_schedule(
     capabilities: Sequence[PredictorCapability],
+    *,
+    colocate_pepsickle_on_gpu: bool = False,
 ) -> dict[str, tuple[str, ...]]:
-    """Group predictors into conflict-free container waves in deterministic order."""
+    """Group predictors into conflict-free container waves in deterministic order.
+
+    When *colocate_pepsickle_on_gpu* is ``True`` and a ``torch_pmhc_gpu`` wave
+    is already active, routes ``pepsickle`` onto the warm PyTorch GPU wave
+    instead of spawning a separate CPU pool (#964).
+    """
     wave_order = ("mhcflurry_gpu", "torch_pmhc_gpu", "proc_cpu", "hlapollo_cpu", "dtu_cpu")
+    has_torch_gpu = any(c.wave_profile == "torch_pmhc_gpu" for c in capabilities)
     grouped: dict[str, list[str]] = {}
     for cap in capabilities:
-        grouped.setdefault(cap.wave_profile, []).append(cap.name)
+        wave = cap.wave_profile
+        if colocate_pepsickle_on_gpu and has_torch_gpu and cap.name == "pepsickle":
+            wave = "torch_pmhc_gpu"
+        grouped.setdefault(wave, []).append(cap.name)
     ordered: dict[str, tuple[str, ...]] = {}
     for wave in wave_order:
         if wave in grouped:

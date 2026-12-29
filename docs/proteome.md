@@ -147,6 +147,40 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
    `matches_reference_proteome`, and automatic `always_include=True` on mutants
    with wildtype-transcript translation weight inheritance.
 
+## Cloud DAG execution, storage URIs, and detached runs (`runplz`)
+
+`topiary predict-proteome` runs locally on detected CUDA/MPS/CPU hardware or
+scales across cloud backends (`modal`, `gcp`, `aws`, `brev`, `ssh`, `slurm`,
+`docker`) via [runplz](https://github.com/pirl-unc/runplz):
+
+- **Native cloud & shared storage URIs:** Pass an `s3://`, `r2://`, `gs://`,
+  `b2://`, `shared://`, or `modal://` URI directly to `--output-dir` (with
+  optional `--storage-profile` and `--endpoint-url`). Workers mount staged
+  read-only input shards and DTU tarballs via `runplz.storage.volume(...,
+  access="ro", mode="stage")` and publish outputs directly to cloud storage
+  via `runplz.storage.output(...)`. Planning runs `runplz.storage.planning.plan_transfers()`
+  offline to flag potential cross-region egress charges before launch.
+- **Small-job local fast-path:** Under `--backend auto`, small jobs
+  (`< 50,000` units and `< 90s` estimated local runtime) stay in-process via
+  `mhctools.hardware` instead of paying cloud container cold-start latency.
+  Passing an explicit cloud backend (`--backend modal`, `--backend gcp`, etc.)
+  always dispatches remotely.
+- **4-stage concurrent DAG & target-duration sharding:** Stage 0 writes
+  deterministic context shards under hidden `.work/contexts/` (length-bucketed
+  for high-fanout CPU waves); Stage 1 dispatches 10k reference calibration
+  (`fn.spawn()` + `runplz.gather()`) and optional remote adaptive prefiltering
+  (`fn.map()`, marked `retention="ephemeral"` unless `--keep-prefilter-scores`
+  is set); Stage 2 launches independent GPU and CPU container waves
+  concurrently via `fn.map(..., max_concurrency=..., return_exceptions=True)`
+  with `runplz.Retries(max_retries=3, memory_multiplier=2.0, timeout_multiplier=1.5)`
+  and `app.reuse_workers()` on VM backends (`gcp`, `aws`, `brev`); Stage 3
+  compacts completed shards into flat per-allele Parquets and records any
+  failed shards in `.work/failed_shards.json` for delta `--resume`.
+- **Detached sweeps & status:** Add `--detach` to submit multi-hour cloud runs
+  and return immediately; run `topiary predict-proteome --status <archive_uri>`
+  (optionally with `--reattach`) from any machine to check completed alleles,
+  failed shards, and live `runplz.monitor` status.
+
 ## CLI examples
 
 ```bash

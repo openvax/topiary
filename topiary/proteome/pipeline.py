@@ -98,7 +98,8 @@ from .execution import (
     build_adaptive_prefilter,
     build_candidate_allele_mask,
     build_runplz_wave_specs,
-    dispatch_runplz_waves,
+    dispatch_runplz_dag,
+    make_runplz_group_id,
     run_haplotype_predictor_local,
     run_predictor_local,
 )
@@ -114,6 +115,12 @@ from .planning import (
     resolve_execution_backend,
     resolve_predictor_list,
     resolve_required_flank_length,
+    should_use_local_fast_path,
+)
+from .storage import (
+    check_storage_transfer_warnings,
+    parse_storage_target,
+    sync_directory_to_cloud,
 )
 
 logger = logging.getLogger(__name__)
@@ -921,6 +928,14 @@ def plan_proteome_run(
     compact_ids: bool = False,
     backend: str = "auto",
     output_dir: str | Path | None = None,
+    storage_profile: str | None = None,
+    endpoint_url: str | None = None,
+    local_staging_dir: str | Path | None = None,
+    keep_prefilter_scores: bool = False,
+    max_concurrency: int | None = None,
+    target_shard_minutes: float = 5.0,
+    colocate_pepsickle_on_gpu: bool = False,
+    detach: bool = False,
     corpus: ProteomeCorpus | None = None,
     contexts_df: pd.DataFrame | None = None,
     extraction_stats: dict[str, Any] | None = None,
@@ -1043,7 +1058,7 @@ def plan_proteome_run(
             "requires_calibration": cap.requires_calibration,
         }
 
-    waves = build_wave_schedule(caps)
+    waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu)
     pf_norm = _normalize_prefilter_spec(
         prefilter=prefilter,
         prefilter_predictors=prefilter_predictors,
@@ -1063,6 +1078,50 @@ def plan_proteome_run(
     hap_preds = tuple(
         cap.name for cap in caps if cap.supports_haplotype_mode and sample_sets
     )
+
+    # Small-job local fast-path for backend="auto" (#964): avoid cloud cold start
+    # on small somatic/test runs while ALWAYS honoring explicit cloud backends.
+    effective_backend_info = dict(backend_info)
+    fast_path_used = False
+    if not detach:
+        use_fast_path, fp_reason = should_use_local_fast_path(
+            len(contexts_df),
+            len(norm_alleles),
+            caps,
+            backend_resolution=effective_backend_info,
+        )
+        if use_fast_path:
+            fast_path_used = True
+            effective_backend_info = {
+                **effective_backend_info,
+                "resolved_backend": "local",
+                "execution_mode": "in_process",
+                "runplz_backend": None,
+                "reason": fp_reason,
+                "local_fast_path_applied": True,
+            }
+
+    storage_target_dict: dict[str, Any] = {}
+    transfer_warnings: tuple[str, ...] = ()
+    resolved_output_str: str | None = None
+    if output_dir is not None:
+        starget = parse_storage_target(
+            output_dir,
+            local_staging_dir=local_staging_dir,
+            endpoint_url=endpoint_url,
+            storage_profile=storage_profile,
+        )
+        storage_target_dict = starget.to_dict()
+        resolved_output_str = starget.raw_uri
+        transfer_warnings = tuple(
+            check_storage_transfer_warnings(
+                starget,
+                backend=str(effective_backend_info.get("runplz_backend") or effective_backend_info.get("resolved_backend") or "local"),
+            )
+        )
+        for tw in transfer_warnings:
+            logger.warning("%s", tw)
+
     return ProteomeExecutionPlan(
         species=norm_species,
         ensembl_release=corpus.provenance.get("ensembl_release", ensembl_release),
@@ -1072,14 +1131,14 @@ def plan_proteome_run(
         flank_length=resolved_flank_length,
         translation_model=resolved_tmodel,
         translation_weight_alpha=float(translation_weight_alpha),
-        backend_resolution=backend_info,
+        backend_resolution=effective_backend_info,
         capabilities=caps,
         waves=waves,
         corpus_provenance=dict(corpus.provenance),
         extraction_stats=dict(extraction_stats),
         per_predictor_stats=per_pred,
         prefilter=prefilter_info,
-        output_dir=str(Path(output_dir).expanduser()) if output_dir is not None else None,
+        output_dir=resolved_output_str,
         allele_panels=allele_resolution.requested_panels,
         class1_lengths=c1_lengths,
         class2_lengths=c2_lengths,
@@ -1089,6 +1148,13 @@ def plan_proteome_run(
         sample_allele_sets=sample_sets,
         cell_lines=resolved_cell_lines,
         haplotype_predictors=hap_preds,
+        storage_target=storage_target_dict,
+        transfer_warnings=transfer_warnings,
+        local_fast_path_applied=fast_path_used,
+        detach=bool(detach),
+        keep_prefilter_scores=bool(keep_prefilter_scores),
+        max_concurrency=max_concurrency,
+        target_shard_minutes=float(target_shard_minutes),
     )
 
 
@@ -1156,6 +1222,14 @@ def predict_proteome(
     compact_ids: bool = False,
     backend: str = "auto",
     backend_options: Mapping[str, Any] | None = None,
+    storage_profile: str | None = None,
+    endpoint_url: str | None = None,
+    local_staging_dir: str | Path | None = None,
+    keep_prefilter_scores: bool = False,
+    max_concurrency: int | None = None,
+    target_shard_minutes: float = 5.0,
+    colocate_pepsickle_on_gpu: bool = False,
+    detach: bool = False,
     resume: bool = True,
     reuse_archives: str | Path | Sequence[str | Path] | None = None,
     attach_hitlist_ligands: bool = False,
@@ -1329,6 +1403,14 @@ def predict_proteome(
         compact_ids=compact_ids,
         backend=backend,
         output_dir=output_dir,
+        storage_profile=storage_profile,
+        endpoint_url=endpoint_url,
+        local_staging_dir=local_staging_dir,
+        keep_prefilter_scores=keep_prefilter_scores,
+        max_concurrency=max_concurrency,
+        target_shard_minutes=target_shard_minutes,
+        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        detach=detach,
         corpus=corpus,
         contexts_df=contexts_df,
         extraction_stats=extraction_stats,
@@ -1336,7 +1418,13 @@ def predict_proteome(
     if dry_run:
         return plan
 
-    out_root = Path(output_dir).expanduser().resolve()
+    storage_target = parse_storage_target(
+        output_dir,
+        local_staging_dir=local_staging_dir,
+        endpoint_url=endpoint_url,
+        storage_profile=storage_profile,
+    )
+    out_root = storage_target.local_root
     out_root.mkdir(parents=True, exist_ok=True)
 
     corpus_fingerprint = _compute_corpus_fingerprint(
@@ -1539,100 +1627,163 @@ def predict_proteome(
         prefilter_max_rank=prefilter_max_rank,
         prefilter_scope=prefilter_scope,
     )
-    if pf_spec is not None:
-        pf_pred_names_raw, pf_max_rank, pf_scope = pf_spec
-        pf_resolved = resolve_predictor_list(
-            list(pf_pred_names_raw),
-            species=norm_species,
-            accept_noncommercial=accept_noncommercial,
-            netmhcpan_tarball=netmhcpan_tarball,
-            dtu_cache=dtu_cache,
+    wave_receipts: dict[str, Any] = {}
+    dag_receipt: dict[str, Any] | None = None
+    run_group_id = make_runplz_group_id(plan.species, plan.ensembl_release, corpus_fingerprint)
+
+    if plan.backend_resolution["execution_mode"] == "runplz":
+        # Full 4-stage cloud DAG: calibration + optional remote prefilter + concurrent waves (#964)
+        pf_pred_names: tuple[str, ...] = ()
+        pf_max_rank_val = float(prefilter_max_rank)
+        pf_scope_val = prefilter_scope or "per-allele"
+        if pf_spec is not None:
+            pf_raw, pf_max_rank_val, pf_scope_val = pf_spec
+            pf_res = resolve_predictor_list(
+                list(pf_raw),
+                species=norm_species,
+                accept_noncommercial=accept_noncommercial,
+                netmhcpan_tarball=netmhcpan_tarball,
+                dtu_cache=dtu_cache,
+            )
+            pf_pred_names = tuple(c.name for c, _ in pf_res)
+            for pf_cap, _ in pf_res:
+                caps_by_name.setdefault(pf_cap.name, pf_cap)
+
+        stage2_caps = [cap for cap, _ in resolved_preds if cap.name not in set(pf_pred_names)]
+        cal_pred_names = [
+            cap.name for cap in caps_by_name.values() if calibrate_ranks and cap.requires_calibration
+        ]
+        rem_waves = build_wave_schedule(
+            stage2_caps,
+            colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
         )
-        pf_compat = build_allele_compatibility_matrix(
-            [c for c, _ in pf_resolved],
-            plan.alleles,
-            strict_alleles=strict_alleles,
+        wave_specs = build_runplz_wave_specs(
+            rem_waves,
+            n_inputs=len(enriched_contexts),
+            n_alleles=max(1, len(plan.alleles)),
+            target_shard_seconds=float(target_shard_minutes) * 60.0,
+            max_concurrency=max_concurrency,
         )
-        screen_names: list[str] = []
-        for pf_cap, _ in pf_resolved:
-            pf_alleles = pf_compat.compatible_alleles_by_predictor.get(pf_cap.name, ())
-            if pf_cap.is_allele_dependent and not pf_alleles:
-                continue
-            pf_live = live_by_name.get(pf_cap.name)
-            pf_resume = resume and not (corpus_changed and pf_cap.requires_calibration)
-            pf_allowed_lens = allowed_lengths_for_capability(
-                pf_cap,
+        allowed_lens_map = {
+            cap.name: allowed_lengths_for_capability(
+                cap,
                 class1_lengths=c1_lengths,
                 class2_lengths=c2_lengths,
                 all_lengths=all_lengths,
             )
-            _, pf_stats = run_predictor_local(
-                pf_cap,
-                enriched_contexts,
-                pf_alleles,
-                archive_dir=out_root,
-                species=norm_species,
-                live_predictor=pf_live,
-                resume=pf_resume,
-                reuse_archives=normalized_reuse_archives,
-                allowed_lengths=pf_allowed_lens,
-                calibrate_ranks=calibrate_ranks,
-                calibration_n_peptides=calibration_n_peptides,
-                calibration_seed=calibration_seed,
-                float_precision=float_precision,
-                compact_ids=compact_ids,
-                return_frame=False,
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-            )
-            predictor_audit[pf_cap.name] = pf_stats
-            caps_by_name.setdefault(pf_cap.name, pf_cap)
-            already_scored.add(pf_cap.name)
-            screen_names.append(pf_cap.name)
-
-        if screen_names:
-            scoring_contexts, per_allele_screen, prefilter_audit = build_adaptive_prefilter(
-                out_root,
-                screen_names,
-                enriched_contexts,
-                plan.alleles,
-                max_rank=pf_max_rank,
-                scope=pf_scope,
-                always_include_peptides=always_include_peptides,
-            )
-            # Stamp passed_prefilter flag onto contexts.parquet for full interpretability
-            passing_ctx_ids = set(scoring_contexts["context_id"].tolist()) if "context_id" in scoring_contexts.columns else set()
-            enriched_contexts = enriched_contexts.copy()
-            enriched_contexts["passed_prefilter"] = enriched_contexts["context_id"].isin(passing_ctx_ids)
-            write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
-
-            if candidate_alleles_max_rank is not None:
-                first_screen_df = ProteomeArchive(out_root).pmhc(screen_names[0], alleles=plan.alleles)
-                candidate_mask = build_candidate_allele_mask(
-                    first_screen_df,
-                    max_rank=float(candidate_alleles_max_rank),
-                    top_k=candidate_alleles_top_k,
-                )
-
-    remaining_caps = [cap for cap, _ in resolved_preds if cap.name not in already_scored]
-    wave_receipts: dict[str, Any] = {}
-
-    if plan.backend_resolution["execution_mode"] == "runplz" and remaining_caps:
-        rem_waves = build_wave_schedule(remaining_caps)
-        wave_specs = build_runplz_wave_specs(rem_waves, n_inputs=len(scoring_contexts))
-        wave_receipts = dispatch_runplz_waves(
+            for cap in caps_by_name.values()
+        }
+        dag_receipt = dispatch_runplz_dag(
             wave_specs,
             runplz_backend=str(plan.backend_resolution["runplz_backend"]),
             archive_dir=out_root,
+            contexts_df=enriched_contexts,
             alleles=plan.alleles,
+            alleles_by_predictor=compat_by_pred,
+            allowed_lengths_by_predictor=allowed_lens_map,
+            calibration_predictors=cal_pred_names,
+            prefilter_predictors=pf_pred_names,
+            prefilter_max_rank=pf_max_rank_val,
+            prefilter_scope=pf_scope_val,
+            always_include_peptides=always_include_peptides,
+            keep_prefilter_scores=keep_prefilter_scores,
+            storage_target=storage_target,
+            dtu_tarball=netmhcpan_tarball,
+            species=norm_species,
+            float_precision=float_precision,
+            compact_ids=compact_ids,
+            calibrate_ranks=calibrate_ranks,
+            calibration_n_peptides=calibration_n_peptides,
+            calibration_seed=calibration_seed,
             resume=resume,
+            detach=detach,
+            group_id=run_group_id,
             backend_options=backend_options,
         )
+        wave_receipts = dict(dag_receipt.get("waves", {}))
+        if dag_receipt.get("stage1_prefilter") is not None:
+            prefilter_audit = dag_receipt["stage1_prefilter"].get("stats")
         for wave_res in wave_receipts.values():
             if isinstance(wave_res, Mapping) and isinstance(wave_res.get("predictors"), Mapping):
                 for pname, pstats in wave_res["predictors"].items():
                     predictor_audit[str(pname)] = dict(pstats)
     else:
+        if pf_spec is not None:
+            pf_pred_names_raw, pf_max_rank, pf_scope = pf_spec
+            pf_resolved = resolve_predictor_list(
+                list(pf_pred_names_raw),
+                species=norm_species,
+                accept_noncommercial=accept_noncommercial,
+                netmhcpan_tarball=netmhcpan_tarball,
+                dtu_cache=dtu_cache,
+            )
+            pf_compat = build_allele_compatibility_matrix(
+                [c for c, _ in pf_resolved],
+                plan.alleles,
+                strict_alleles=strict_alleles,
+            )
+            screen_names: list[str] = []
+            for pf_cap, _ in pf_resolved:
+                pf_alleles = pf_compat.compatible_alleles_by_predictor.get(pf_cap.name, ())
+                if pf_cap.is_allele_dependent and not pf_alleles:
+                    continue
+                pf_live = live_by_name.get(pf_cap.name)
+                pf_resume = resume and not (corpus_changed and pf_cap.requires_calibration)
+                pf_allowed_lens = allowed_lengths_for_capability(
+                    pf_cap,
+                    class1_lengths=c1_lengths,
+                    class2_lengths=c2_lengths,
+                    all_lengths=all_lengths,
+                )
+                _, pf_stats = run_predictor_local(
+                    pf_cap,
+                    enriched_contexts,
+                    pf_alleles,
+                    archive_dir=out_root,
+                    species=norm_species,
+                    live_predictor=pf_live,
+                    resume=pf_resume,
+                    reuse_archives=normalized_reuse_archives,
+                    allowed_lengths=pf_allowed_lens,
+                    calibrate_ranks=calibrate_ranks,
+                    calibration_n_peptides=calibration_n_peptides,
+                    calibration_seed=calibration_seed,
+                    float_precision=float_precision,
+                    compact_ids=compact_ids,
+                    return_frame=False,
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
+                )
+                predictor_audit[pf_cap.name] = pf_stats
+                caps_by_name.setdefault(pf_cap.name, pf_cap)
+                already_scored.add(pf_cap.name)
+                screen_names.append(pf_cap.name)
+
+            if screen_names:
+                scoring_contexts, per_allele_screen, prefilter_audit = build_adaptive_prefilter(
+                    out_root,
+                    screen_names,
+                    enriched_contexts,
+                    plan.alleles,
+                    max_rank=pf_max_rank,
+                    scope=pf_scope,
+                    always_include_peptides=always_include_peptides,
+                )
+                # Stamp passed_prefilter flag onto contexts.parquet for full interpretability
+                passing_ctx_ids = set(scoring_contexts["context_id"].tolist()) if "context_id" in scoring_contexts.columns else set()
+                enriched_contexts = enriched_contexts.copy()
+                enriched_contexts["passed_prefilter"] = enriched_contexts["context_id"].isin(passing_ctx_ids)
+                write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
+
+                if candidate_alleles_max_rank is not None:
+                    first_screen_df = ProteomeArchive(out_root).pmhc(screen_names[0], alleles=plan.alleles)
+                    candidate_mask = build_candidate_allele_mask(
+                        first_screen_df,
+                        max_rank=float(candidate_alleles_max_rank),
+                        top_k=candidate_alleles_top_k,
+                    )
+
+        remaining_caps = [cap for cap, _ in resolved_preds if cap.name not in already_scored]
         for cap in remaining_caps:
             cap_alleles = compat_by_pred.get(cap.name, ()) if cap.is_allele_dependent else ()
             if cap.is_allele_dependent and not cap_alleles:
@@ -1816,8 +1967,22 @@ def predict_proteome(
             "float_precision": float_precision,
             "compact_ids": bool(compact_ids),
             "pmhc_layout": "per_allele",
+            "target": storage_target.to_dict(),
+            "transfer_warnings": list(plan.transfer_warnings),
+            "keep_prefilter_scores": bool(keep_prefilter_scores),
         },
+        "group_id": run_group_id,
         "backend": plan.backend_resolution,
+        "local_fast_path_applied": plan.local_fast_path_applied,
+        "detached": (dag_receipt or {}).get("detached"),
+        "dag": {
+            "group_id": run_group_id,
+            "storage_mode": (dag_receipt or {}).get("storage_mode"),
+            "vm_worker_pool_used": (dag_receipt or {}).get("vm_worker_pool_used", False),
+            "stage1_calibration": (dag_receipt or {}).get("stage1_calibration", {}),
+            "stage1_prefilter": (dag_receipt or {}).get("stage1_prefilter"),
+            "failed_shards": (dag_receipt or {}).get("failed_shards", []),
+        } if dag_receipt is not None else None,
         "corpus": {
             **corpus.provenance,
             "fingerprint": corpus_fingerprint,
@@ -1834,7 +1999,7 @@ def predict_proteome(
     }
     write_json_atomic(manifest, out_root / "manifest.json")
 
-    if rank_expr is not None:
+    if rank_expr is not None and not detach:
         rankings_df = _evaluate_archive_rankings(
             out_root,
             alleles=plan.alleles,
@@ -1845,7 +2010,10 @@ def predict_proteome(
         manifest["rankings_path"] = str(out_root / "rankings.parquet")
         write_json_atomic(manifest, out_root / "manifest.json")
 
-    if materialize_output is not None:
+    if storage_target.is_cloud:
+        sync_directory_to_cloud(storage_target, include_work=bool(detach))
+
+    if materialize_output is not None and not detach:
         materialize_sample_table(
             out_root,
             alleles=plan.alleles if plan.alleles else None,

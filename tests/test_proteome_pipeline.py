@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -1903,6 +1905,472 @@ def test_hitlist_dia_ligands_provenance_and_describe_cell_line(monkeypatch, tmp_
     assert bool(ctx_dia.loc[ctx_dia["peptide"] == "SIINFEKLA", "hitlist_dia_observed"].iloc[0]) is True
     assert bool(ctx_dia.loc[ctx_dia["peptide"] == "MMMSIINFE", "hitlist_ms_observed"].iloc[0]) is False
     assert arch_dia.provenance["hitlist_ligands"]["COLO829"]["n_dia_peptides"] == 1
+
+
+def test_storage_target_parsing_runplz_descriptors_and_transfer_warnings(monkeypatch, tmp_path):
+    """Cloud URI parsing, runplz.storage volume/output descriptors, and egress transfer warnings (#964)."""
+    from topiary import is_cloud_storage_uri, parse_storage_target
+    from topiary.proteome import build_runplz_storage_spec, check_storage_transfer_warnings
+
+    assert not is_cloud_storage_uri(tmp_path)
+    for uri in (
+        "s3://my-bucket/proteome",
+        "r2://my-bucket/proteome",
+        "gs://my-bucket/proteome",
+        "b2://my-bucket/proteome",
+        "shared://cluster-nfs/proteome",
+        "modal://proteome-vol/e115",
+    ):
+        assert is_cloud_storage_uri(uri)
+        parsed = parse_storage_target(uri, endpoint_url="https://ep.example", storage_profile="prod")
+        assert parsed.is_cloud is True
+        assert parsed.bucket_or_volume is not None
+        assert parsed.endpoint_url == "https://ep.example"
+        assert parsed.storage_profile == "prod"
+
+    with pytest.raises(ValueError, match="bucket"):
+        parse_storage_target("s3:///missing-bucket")
+
+    # Mock runplz.storage + runplz.storage.planning to verify descriptors & egress warnings
+    fake_storage = SimpleNamespace(
+        ref=lambda uri, **kw: {"kind": "ref", "uri": uri, **kw},
+        volume=lambda ref_obj, **kw: {"kind": "volume", "ref": ref_obj, **kw},
+        output=lambda uri, **kw: {"kind": "output", "uri": uri, **kw},
+    )
+    fake_planning = SimpleNamespace(
+        plan_transfers=lambda **kw: SimpleNamespace(
+            warnings=["Bucket us-west-2 differs from compute us-east-1"],
+            transfers=[
+                SimpleNamespace(
+                    cost_class="cross_region",
+                    strategy="publish",
+                    blocked=False,
+                    destination_uri="s3://my-bucket/proteome",
+                    source_uri="",
+                )
+            ],
+        )
+    )
+    monkeypatch.setitem(sys.modules, "runplz.storage", fake_storage)
+    monkeypatch.setitem(sys.modules, "runplz.storage.planning", fake_planning)
+
+    r2_target = parse_storage_target("r2://my-bucket/proteome", endpoint_url="https://acct.r2.example")
+    dtu_tar = tmp_path / "netmhcpan.tar.gz"
+    dtu_tar.write_bytes(b"tar")
+    spec_eph = build_runplz_storage_spec(
+        r2_target, contexts_dir=tmp_path, dtu_tarball=dtu_tar, keep_prefilter_scores=False
+    )
+    assert spec_eph["mode"] == "runplz_object_store"
+    assert spec_eph["volumes"]["/inputs/contexts"]["access"] == "ro"
+    assert spec_eph["volumes"]["/inputs/contexts"]["mode"] == "stage"
+    assert spec_eph["volumes"]["/inputs/dtu"]["access"] == "ro"
+    assert spec_eph["prefilter_retention"] == "ephemeral"
+    assert spec_eph["prefilter_outputs"][0]["retention"] == "ephemeral"
+
+    spec_perm = build_runplz_storage_spec(r2_target, keep_prefilter_scores=True)
+    assert spec_perm["prefilter_retention"] == "permanent"
+    assert spec_perm["prefilter_outputs"][0]["retention"] == "permanent"
+
+    warns = check_storage_transfer_warnings(r2_target, backend="gcp")
+    assert any("us-west-2" in w for w in warns)
+    assert any("egress" in w.lower() for w in warns)
+
+    # plan_proteome_run surfaces transfer warnings in to_dict() and format_summary()
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz",
+        SimpleNamespace(resolve_backend=lambda backend="auto", **kw: "gcp"),
+    )
+    plan = plan_proteome_run(
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        alleles=["HLA-A*02:01"],
+        predictors="fast",
+        lengths=(9,),
+        translation_model="none",
+        backend="gcp",
+        output_dir="s3://my-bucket/proteome",
+    )
+    assert len(plan.transfer_warnings) >= 1
+    assert "Storage transfer warning:" in plan.format_summary()
+
+
+def test_small_job_local_fast_path_auto_vs_explicit_cloud_backend(monkeypatch):
+    """backend='auto' keeps tiny jobs in-process, while explicit cloud backends or large jobs dispatch remotely (#964)."""
+    from topiary import should_use_local_fast_path
+
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz",
+        SimpleNamespace(resolve_backend=lambda backend="auto", **kw: "modal" if backend == "auto" else backend),
+    )
+
+    # Tiny somatic job under backend='auto' triggers local fast-path
+    small_plan = plan_proteome_run(
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        alleles=["HLA-A*02:01"],
+        predictors="fast",
+        lengths=(9,),
+        translation_model="none",
+        backend="auto",
+    )
+    assert small_plan.local_fast_path_applied is True
+    assert small_plan.backend_resolution["execution_mode"] == "in_process"
+    assert small_plan.backend_resolution["resolved_backend"] == "local"
+
+    # Explicit backend='modal' NEVER downgrades to local even on a tiny job!
+    explicit_plan = plan_proteome_run(
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        alleles=["HLA-A*02:01"],
+        predictors="fast",
+        lengths=(9,),
+        translation_model="none",
+        backend="modal",
+    )
+    assert explicit_plan.local_fast_path_applied is False
+    assert explicit_plan.backend_resolution["execution_mode"] == "runplz"
+    assert explicit_plan.backend_resolution["runplz_backend"] == "modal"
+
+    # Large workload under backend='auto' stays on cloud!
+    use_local, reason = should_use_local_fast_path(
+        n_contexts=500_000,
+        n_alleles=100,
+        capabilities=[resolve_predictor_capability("mhcflurry")],
+        backend_resolution={"requested_backend": "auto", "execution_mode": "runplz", "runplz_backend": "modal"},
+    )
+    assert use_local is False
+    assert "cloud threshold" in reason
+
+
+def test_colocate_pepsickle_on_gpu_and_target_duration_sharding():
+    """Target-duration auto-sharding distinguishes GPU vs high-fanout CPU vs allele-invariant waves (#964)."""
+    from topiary.proteome import build_wave_schedule
+
+    caps = [
+        resolve_predictor_capability("mhcprime"),
+        resolve_predictor_capability("pepsickle"),
+        resolve_predictor_capability("hlapollo"),
+    ]
+    sep_waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=False)
+    assert "proc_cpu" in sep_waves and "pepsickle" in sep_waves["proc_cpu"]
+
+    coloc_waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=True)
+    assert "proc_cpu" not in coloc_waves
+    assert "pepsickle" in coloc_waves["torch_pmhc_gpu"]
+
+    # Auto target-duration sharding (shard_size=None)
+    specs = {
+        s.wave_name: s
+        for s in build_runplz_wave_specs(
+            {
+                "mhcflurry_gpu": ("mhcflurry",),
+                "hlapollo_cpu": ("hlapollo",),
+                "proc_cpu": ("pepsickle",),
+            },
+            n_inputs=200_000,
+            n_alleles=20,
+            target_shard_seconds=300.0,
+        )
+    }
+    assert specs["mhcflurry_gpu"].shard_items >= 250_000
+    assert specs["mhcflurry_gpu"].max_concurrency <= 24
+    assert 25_000 <= specs["hlapollo_cpu"].shard_items <= 50_000
+    assert specs["hlapollo_cpu"].n_shards > specs["mhcflurry_gpu"].n_shards
+    assert specs["hlapollo_cpu"].shard_unit == "allele_length_chunk"
+    # proc_cpu is allele-invariant: sharded on 200k contexts (1 shard), NOT 200k x 20!
+    assert specs["proc_cpu"].n_shards == 1
+
+
+def test_runplz_4stage_dag_concurrent_map_retries_vm_pool_and_partial_failure(monkeypatch, tmp_path, capsys):
+    """4-stage runplz DAG uses fn.spawn/gather + fn.map + Retries + VM reuse_workers + isolated shard failures (#964)."""
+    import threading
+    import time
+    from topiary import dispatch_runplz_dag, inspect_proteome_status
+    from topiary.proteome.archive import pmhc_allele_parquet_path, write_parquet_atomic
+
+    recorded: dict[str, Any] = {
+        "function_kwargs": [],
+        "bind_calls": [],
+        "reuse_workers_entered": 0,
+        "cal_spawned": 0,
+        "gather_called": 0,
+        "map_calls": [],
+        "active_waves": 0,
+        "peak_concurrent_waves": 0,
+    }
+    lock = threading.Lock()
+
+    class _FakeRetries:
+        def __init__(self, *, max_retries=0, memory_multiplier=2.0, timeout_multiplier=1.5):
+            self.max_retries = max_retries
+            self.memory_multiplier = memory_multiplier
+            self.timeout_multiplier = timeout_multiplier
+
+    class _FakeShardResult:
+        def __init__(self, index, value=None, error=None, attempts=1):
+            self.index = index
+            self.value = value
+            self.error = error
+            self.attempts = attempts
+            self.ok = error is None
+
+    class _FakeImage:
+        @classmethod
+        def from_registry(cls, base):
+            return cls()
+
+        def pip_install(self, *pkgs):
+            return self
+
+        def env(self, env_map):
+            return self
+
+    class _FakeFunction:
+        def __init__(self, fn, kwargs):
+            self._fn = fn
+            self._kwargs = kwargs
+
+        def spawn(self, payload):
+            recorded["cal_spawned"] += 1
+            return SimpleNamespace(payload=payload, fn=self._fn)
+
+        def map(self, payloads, *, max_concurrency=None, return_exceptions=False):
+            stage = self._kwargs.get("stage", "")
+            recorded["map_calls"].append((stage, len(payloads), max_concurrency, return_exceptions))
+            with lock:
+                recorded["active_waves"] += 1
+                recorded["peak_concurrent_waves"] = max(
+                    recorded["peak_concurrent_waves"], recorded["active_waves"]
+                )
+            time.sleep(0.05)  # allow sibling wave thread to overlap cleanly!
+            results = []
+            try:
+                for idx, payload in enumerate(payloads):
+                    # Inject a single-shard failure on hlapollo shard 0; sibling shard 1 MUST still succeed!
+                    if payload.get("wave_name") == "hlapollo_cpu" and idx == 0:
+                        results.append(
+                            _FakeShardResult(idx, error=RuntimeError("Simulated OOM on shard 0"), attempts=3)
+                        )
+                        continue
+                    out_dir = Path(payload["shard_output_dir"])
+                    ctx = pd.read_parquet(payload["shard_contexts_path"])
+                    pred_stats = {}
+                    for pname in payload["predictors"]:
+                        for al in payload["alleles"]:
+                            al_df = pd.DataFrame({
+                                "peptide": ctx["peptide"].tolist(),
+                                "allele": [al] * len(ctx),
+                                f"{pname}_score": [0.9] * len(ctx),
+                                f"{pname}_pr": [0.4] * len(ctx),
+                            })
+                            write_parquet_atomic(al_df, pmhc_allele_parquet_path(out_dir, pname, al))
+                        pred_stats[pname] = {"n_scored": len(ctx), "n_reused": 0}
+                    results.append(
+                        _FakeShardResult(
+                            idx,
+                            value={"wave_name": payload["wave_name"], "predictors": pred_stats},
+                            attempts=1,
+                        )
+                    )
+            finally:
+                with lock:
+                    recorded["active_waves"] -= 1
+            return results
+
+    class _FakePoolCtx:
+        def __enter__(self):
+            recorded["reuse_workers_entered"] += 1
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeApp:
+        def __init__(self, name="app"):
+            self.name = name
+
+        def function(self, **kwargs):
+            recorded["function_kwargs"].append(kwargs)
+            return lambda fn: _FakeFunction(fn, kwargs)
+
+        def bind(self, backend, **kwargs):
+            recorded["bind_calls"].append((backend, kwargs))
+            return self
+
+        def reuse_workers(self):
+            return _FakePoolCtx()
+
+    def _fake_gather(futs, *, return_exceptions=False):
+        recorded["gather_called"] += 1
+        return [{"predictor": f.payload["predictor"], "calibrated_rows": 100} for f in futs]
+
+    fake_storage = SimpleNamespace(
+        ref=lambda uri, **kw: {"ref": uri, **kw},
+        volume=lambda r, **kw: {"vol": r, **kw},
+        output=lambda uri, **kw: {"out": uri, **kw},
+    )
+    fake_monitor = SimpleNamespace(
+        group_status=lambda gid: {"group_id": gid, "jobs": [{"state": "succeeded"}]},
+    )
+    fake_runplz = SimpleNamespace(
+        App=_FakeApp,
+        Image=_FakeImage,
+        Retries=_FakeRetries,
+        gather=_fake_gather,
+        storage=fake_storage,
+        resolve_backend=lambda backend="auto", **kw: backend,
+        reattach=lambda path: SimpleNamespace(status=lambda: "running"),
+    )
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+    monkeypatch.setitem(sys.modules, "runplz.storage", fake_storage)
+    monkeypatch.setitem(sys.modules, "runplz.monitor", fake_monitor)
+
+    ctx_df = pd.DataFrame([
+        {"context_id": np.uint32(0), "peptide": "SIINFEKLA", "n_flank": "AAA", "c_flank": "BBB"},
+        {"context_id": np.uint32(1), "peptide": "YLQPRTFLL", "n_flank": "CCC", "c_flank": "DDD"},
+        {"context_id": np.uint32(2), "peptide": "GILGFVFTLA", "n_flank": "EEE", "c_flank": "FFF"},
+    ])
+    arch_dir = tmp_path / "dag_archive"
+    arch_dir.mkdir()
+    write_parquet_atomic(ctx_df, arch_dir / "contexts.parquet")
+
+    wave_specs = build_runplz_wave_specs(
+        {"mhcflurry_gpu": ("mhcflurry",), "hlapollo_cpu": ("hlapollo",)},
+        n_inputs=len(ctx_df),
+        n_alleles=2,
+        shard_size=2,
+    )
+    dag_res = dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="gcp",
+        archive_dir=arch_dir,
+        contexts_df=ctx_df,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        calibration_predictors=["hlapollo"],
+        prefilter_predictors=["mhcprime"],
+        prefilter_max_rank=5.0,
+        species="human",
+    )
+
+    # Verify Stage 1a calibration spawned + gathered, Stage 1b prefilter mapped, VM pool entered on gcp,
+    # Stage 2 waves ran concurrently, Retries(max_retries=3, memory_multiplier=2.0, timeout_multiplier=1.5) attached,
+    # and sibling shard succeeded despite shard 0 OOM!
+    assert recorded["cal_spawned"] == 1
+    assert recorded["gather_called"] == 1
+    assert recorded["reuse_workers_entered"] == 1
+    assert recorded["peak_concurrent_waves"] == 2
+    assert any(stage == "stage1_prefilter" for stage, _, _, _ in recorded["map_calls"])
+    assert all(ret_ex is True for _, _, _, ret_ex in recorded["map_calls"])
+    assert all(
+        isinstance(kw.get("retries"), _FakeRetries)
+        and kw["retries"].max_retries == 3
+        and kw["retries"].memory_multiplier == 2.0
+        and kw["retries"].timeout_multiplier == 1.5
+        for kw in recorded["function_kwargs"]
+    )
+    assert all("/inputs/contexts" in (kw.get("volumes") or {}) for kw in recorded["function_kwargs"])
+    assert dag_res["vm_worker_pool_used"] is True
+    assert len(dag_res["failed_shards"]) == 1
+    assert dag_res["failed_shards"][0]["wave_name"] == "hlapollo_cpu"
+    # Completed sibling shards compacted cleanly into pmhc/<predictor>/<SAFE_ALLELE>.parquet!
+    assert (arch_dir / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet").is_file()
+    assert (arch_dir / "pmhc" / "hlapollo" / "HLA-B_07_02.parquet").is_file()
+    assert (arch_dir / ".work" / "failed_shards.json").is_file()
+
+    # inspect_proteome_status + CLI --status report partial_failure & failed shard cleanly
+    (arch_dir / "manifest.json").write_text(
+        json.dumps({"schema": "topiary.proteome_archive.v2", "species": "human", "alleles": ["HLA-A*02:01", "HLA-B*07:02"], "group_id": dag_res["group_id"]}),
+        encoding="utf-8",
+    )
+    st = inspect_proteome_status(arch_dir, reattach=True)
+    assert st["status"] == "partial_failure"
+    assert len(st["failed_shards"]) == 1
+    assert st["runplz_monitor"]["group_id"] == dag_res["group_id"]
+    assert st["reattach"]["reattached"] is True
+
+    rc = topiary_cli_main(["predict-proteome", "--status", str(arch_dir), "--reattach"])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "PARTIAL_FAILURE" in out_text
+    assert "hlapollo_cpu shard 0" in out_text
+
+
+def test_runplz_detached_submission_and_status(monkeypatch, tmp_path, capsys):
+    """--detach submits cloud waves via runplz, persists detached_run.json, and inspects cleanly via --status (#964)."""
+    from topiary import inspect_proteome_status
+
+    spawned_payloads: list[dict[str, Any]] = []
+    bind_detach_vals: list[bool | None] = []
+
+    class _FakeImage:
+        @classmethod
+        def from_registry(cls, base):
+            return cls()
+
+        def pip_install(self, *pkgs):
+            return self
+
+        def env(self, env_map):
+            return self
+
+    class _FakeFn:
+        def spawn(self, payload):
+            spawned_payloads.append(payload)
+            return SimpleNamespace(id=f"job-{payload['shard_index']}")
+
+    class _FakeApp:
+        def __init__(self, name="app"):
+            self.name = name
+
+        def function(self, **kwargs):
+            return lambda fn: _FakeFn()
+
+        def bind(self, backend, **kwargs):
+            bind_detach_vals.append(kwargs.get("detach"))
+            return self
+
+    fake_runplz = SimpleNamespace(
+        App=_FakeApp,
+        Image=_FakeImage,
+        Retries=lambda **kw: kw,
+        resolve_backend=lambda backend="auto", **kw: backend,
+        reattach=lambda path: SimpleNamespace(status=lambda: "submitted"),
+    )
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz.monitor",
+        SimpleNamespace(group_status=lambda gid: {"group_id": gid, "jobs": [{"state": "running"}]}),
+    )
+
+    det_dir = tmp_path / "detached_archive"
+    arch = predict_proteome(
+        output_dir=det_dir,
+        species="human",
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        alleles=["HLA-A*02:01"],
+        predictors="fast",
+        lengths=(9,),
+        translation_model="none",
+        backend="modal",
+        detach=True,
+    )
+    assert isinstance(arch, ProteomeArchive)
+    assert bind_detach_vals == [True]
+    assert len(spawned_payloads) >= 1
+    assert arch.manifest["detached"] is not None
+    assert (det_dir / ".work" / "detached_run.json").is_file()
+
+    st = inspect_proteome_status(det_dir, reattach=True)
+    assert st["status"] == "detached"
+    assert st["reattach"]["reattached"] is True
+
+    rc = topiary_cli_main(["predict-proteome", "--status", str(det_dir)])
+    assert rc == 0
+    assert "DETACHED" in capsys.readouterr().out
+
 
 
 

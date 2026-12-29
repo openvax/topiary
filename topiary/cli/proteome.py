@@ -18,6 +18,9 @@ from ..proteome import (
     VALID_TRANSLATION_MODELS,
     ProteomeExecutionPlan,
     describe_cell_line,
+    format_proteome_status,
+    inspect_proteome_status,
+    is_cloud_storage_uri,
     list_allele_panels,
     list_cell_lines,
     predict_proteome,
@@ -511,7 +514,67 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
     exec_grp.add_argument(
         "--output-dir",
         default=None,
-        help="Destination directory for the normalized Parquet archive and manifest.json.",
+        help=(
+            "Destination local directory or cloud storage URI (s3://, r2://, gs://, "
+            "b2://, shared://, modal://) for the normalized Parquet archive and manifest.json."
+        ),
+    )
+    exec_grp.add_argument(
+        "--storage-profile",
+        default=None,
+        help="Named runplz.storage profile for cloud object-store output URIs.",
+    )
+    exec_grp.add_argument(
+        "--endpoint-url",
+        default=None,
+        help="Custom S3-compatible endpoint URL (e.g. Cloudflare R2 or Backblaze B2).",
+    )
+    exec_grp.add_argument(
+        "--local-staging-dir",
+        default=None,
+        help="Optional local staging directory when --output-dir is a cloud URI.",
+    )
+    exec_grp.add_argument(
+        "--keep-prefilter-scores",
+        action="store_true",
+        default=False,
+        help="Retain raw Stage-1 prefilter intermediate shards permanently instead of ephemeral cleanup.",
+    )
+    exec_grp.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Cap concurrent cloud workers per wave (overrides automatic GPU/CPU fan-out defaults).",
+    )
+    exec_grp.add_argument(
+        "--target-shard-minutes",
+        type=float,
+        default=5.0,
+        help="Target per-shard wall duration in minutes for cloud auto-sharding (default: 5.0).",
+    )
+    exec_grp.add_argument(
+        "--colocate-pepsickle-on-gpu",
+        action="store_true",
+        default=False,
+        help="Route Pepsickle onto an active PyTorch GPU wave instead of spawning a separate CPU wave.",
+    )
+    exec_grp.add_argument(
+        "--detach",
+        action="store_true",
+        default=False,
+        help="Submit cloud waves in detached mode (via runplz) and return immediately.",
+    )
+    exec_grp.add_argument(
+        "--status",
+        default=None,
+        metavar="ARCHIVE_URI",
+        help="Inspect progress, detached run state, and any failed shards for a local or cloud archive, then exit.",
+    )
+    exec_grp.add_argument(
+        "--reattach",
+        action="store_true",
+        default=False,
+        help="When used with --status, also call runplz.reattach() for a detached run.",
     )
     return parser
 
@@ -593,18 +656,35 @@ def main(args_list: list[str] | None = None) -> int:
             print(f"  Proteomics accessions: {', '.join(prof.hitlist_proteomics_accessions[:8])}")
         return 0
 
+    if args.status:
+        try:
+            st = inspect_proteome_status(
+                args.status,
+                reattach=args.reattach,
+                storage_profile=args.storage_profile,
+                endpoint_url=args.endpoint_url,
+                local_staging_dir=args.local_staging_dir,
+            )
+        except (OSError, ValueError, ImportError) as exc:
+            parser.exit(1, f"{parser.prog}: error: {exc}\n")
+        print(format_proteome_status(st))
+        return 0
+
     if not args.output_dir:
         parser.error("the following arguments are required: --output-dir")
 
     try:
-        planned_outputs = [
-            PlannedOutput(label="--output-dir", path=args.output_dir, is_dir=True),
-        ]
+        planned_outputs: list[PlannedOutput] = []
+        if not is_cloud_storage_uri(args.output_dir):
+            planned_outputs.append(
+                PlannedOutput(label="--output-dir", path=args.output_dir, is_dir=True)
+            )
         if args.materialize:
             planned_outputs.append(
                 PlannedOutput(label="--materialize", path=args.materialize, is_dir=False)
             )
-        validate_output_paths(planned_outputs, _collect_proteome_cli_inputs(args))
+        if planned_outputs:
+            validate_output_paths(planned_outputs, _collect_proteome_cli_inputs(args))
 
         alleles: list[str] = []
         if args.alleles:
@@ -705,6 +785,14 @@ def main(args_list: list[str] | None = None) -> int:
             compact_ids=args.compact_ids,
             backend=args.backend,
             backend_options=backend_options or None,
+            storage_profile=args.storage_profile,
+            endpoint_url=args.endpoint_url,
+            local_staging_dir=args.local_staging_dir,
+            keep_prefilter_scores=args.keep_prefilter_scores,
+            max_concurrency=args.max_concurrency,
+            target_shard_minutes=args.target_shard_minutes,
+            colocate_pepsickle_on_gpu=args.colocate_pepsickle_on_gpu,
+            detach=args.detach,
             resume=not args.no_resume,
             reuse_archives=args.reuse_archives,
             attach_hitlist_ligands=args.attach_hitlist_ligands,
