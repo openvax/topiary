@@ -58,6 +58,8 @@ from .archive import (
     write_parquet_atomic,
 )
 from .corpus import sample_reference_peptides
+from .dashboard import ProteomeProgressTracker, load_proteome_ledger, load_proteome_progress
+from .scheduling import build_runplz_workload
 from .planning import (
     CONTAINER_WAVES,
     PredictorCapability,
@@ -2380,7 +2382,7 @@ def _register_runplz_function(
     outputs: Sequence[Any] | None,
     stage_name: str,
 ) -> Any:
-    """Decorate a module-level worker function with exact ``runplz`` resource, retry, and storage kwargs."""
+    """Decorate a module-level worker function with exact ``runplz`` resource, retry, workload, and storage kwargs."""
     image = runplz_mod.Image.from_registry(spec.base_image)
     if spec.pip_packages and hasattr(image, "pip_install"):
         image = image.pip_install(*spec.pip_packages)
@@ -2388,6 +2390,12 @@ def _register_runplz_function(
         image = image.env(spec.env)
 
     retries_obj = _build_runplz_retries(runplz_mod, spec)
+    pred_tag = spec.predictors[0] if len(spec.predictors) == 1 else spec.wave_name
+    workload_obj = build_runplz_workload(
+        pred_tag,
+        max(1, int(spec.shard_items)),
+        unit="pair",
+    )
     raw_kwargs: dict[str, Any] = {
         "image": image,
         "gpu": spec.gpu,
@@ -2397,6 +2405,8 @@ def _register_runplz_function(
         "retries": retries_obj,
         "stage": stage_name,
     }
+    if workload_obj is not None:
+        raw_kwargs["workload"] = workload_obj
     if volumes:
         raw_kwargs["volumes"] = dict(volumes)
     if outputs:
@@ -2540,6 +2550,7 @@ def dispatch_runplz_dag(
     detach: bool = False,
     group_id: str | None = None,
     backend_options: Mapping[str, Any] | None = None,
+    progress_tracker: ProteomeProgressTracker | None = None,
 ) -> dict[str, Any]:
     """Execute the 4-stage concurrent ``runplz`` cloud DAG (#964).
 
@@ -2810,6 +2821,11 @@ def dispatch_runplz_dag(
         def _run_one_wave(spec: WaveExecutionSpec) -> tuple[str, dict[str, Any], list[dict[str, Any]], list[Path]]:
             t0 = time.monotonic()
             payloads = wave_payload_map[spec.wave_name]
+            if progress_tracker is not None:
+                for pname in spec.predictors:
+                    progress_tracker.start_predictor(
+                        pname, wave=spec.wave_name, shards_total=len(payloads)
+                    )
             succ, fail = _execute_decorated_wave(
                 wave_fns[spec.wave_name],
                 payloads,
@@ -2817,17 +2833,50 @@ def dispatch_runplz_dag(
                 detach=detach,
             )
             elapsed = round(time.monotonic() - t0, 3)
+            hw_label = f"{spec.gpu}/{spec.cpu}cpu" if spec.gpu else f"{spec.cpu}cpu/{spec.memory_gb}GB"
             pred_merged: dict[str, Any] = {}
             for item in succ:
+                shard_idx = int(item.get("shard_index", 0))
+                shard_sec = float(item.get("elapsed_seconds") or 0.0)
                 if isinstance(item.get("predictors"), Mapping):
                     for pname, pstats in item["predictors"].items():
+                        n_sc = int(pstats.get("n_scored", 0))
+                        n_re = int(pstats.get("n_reused", 0))
                         prev = pred_merged.get(pname, {"n_scored": 0, "n_reused": 0, "shards": 0})
                         pred_merged[pname] = {
                             **dict(pstats),
-                            "n_scored": int(prev.get("n_scored", 0)) + int(pstats.get("n_scored", 0)),
-                            "n_reused": int(prev.get("n_reused", 0)) + int(pstats.get("n_reused", 0)),
+                            "n_scored": int(prev.get("n_scored", 0)) + n_sc,
+                            "n_reused": int(prev.get("n_reused", 0)) + n_re,
                             "shards": int(prev.get("shards", 0)) + 1,
                         }
+                        if progress_tracker is not None and not detach:
+                            out_p = pstats.get("output_path")
+                            progress_tracker.record_shard_receipt(
+                                wave=spec.wave_name,
+                                predictor=pname,
+                                allele=None,
+                                shard=shard_idx,
+                                n_rows=n_sc,
+                                wall_seconds=shard_sec,
+                                hw=hw_label,
+                                output_path=out_p,
+                            )
+            if progress_tracker is not None and not detach:
+                for pname in spec.predictors:
+                    p_agg = pred_merged.get(pname, {})
+                    err_msg = (
+                        f"{len(fail)} shard(s) failed"
+                        if fail
+                        else None
+                    )
+                    progress_tracker.complete_predictor(
+                        pname,
+                        n_scored=int(p_agg.get("n_scored", 0)),
+                        n_reused=int(p_agg.get("n_reused", 0)),
+                        shards_completed=int(p_agg.get("shards", len(succ))),
+                        error=err_msg,
+                        wave=spec.wave_name,
+                    )
             dirs = [Path(p["shard_output_dir"]) for p in payloads]
             rec = {
                 "wave_name": spec.wave_name,
@@ -3077,12 +3126,27 @@ def inspect_proteome_status(
     root = target.local_root
     if target.is_cloud:
         root.mkdir(parents=True, exist_ok=True)
-        for rel in ("manifest.json", ".work/detached_run.json", ".work/failed_shards.json"):
+        for rel in (
+            "manifest.json",
+            "progress.json",
+            "progress.jsonl",
+            "dashboard.html",
+            ".work/detached_run.json",
+            ".work/failed_shards.json",
+        ):
             pull_file_from_cloud(target, rel, root / rel)
 
     manifest: dict[str, Any] = {}
     if (root / "manifest.json").is_file():
         manifest = read_manifest(root)
+    progress_snapshot: dict[str, Any] | None = None
+    if (root / "progress.json").is_file():
+        try:
+            progress_snapshot = load_proteome_progress(root)
+        except Exception:
+            progress_snapshot = None
+    ledger_entries = load_proteome_ledger(root)
+    shard_receipts = [e for e in ledger_entries if e.get("event") == "shard_receipt"]
     detached_info: dict[str, Any] | None = None
     det_path = work_dir_path(root) / "detached_run.json"
     if det_path.is_file():
@@ -3094,6 +3158,7 @@ def inspect_proteome_status(
 
     group_id = (
         (detached_info or {}).get("group_id")
+        or (progress_snapshot or {}).get("runplz_group_id")
         or manifest.get("group_id")
         or (manifest.get("dag") or {}).get("group_id")
     )
@@ -3136,22 +3201,32 @@ def inspect_proteome_status(
         overall_state = "partial_failure"
     elif detached_info is not None:
         overall_state = "detached"
+    elif progress_snapshot and progress_snapshot.get("status") in ("running", "budget_halted", "pilot_completed", "failed"):
+        overall_state = str(progress_snapshot["status"])
     elif manifest:
         overall_state = "completed"
+    elif progress_snapshot:
+        overall_state = str(progress_snapshot.get("status", "unknown"))
     else:
         overall_state = "not_found"
 
+    dashboard_path = root / "dashboard.html"
     return {
         "archive_uri": target.raw_uri,
         "local_root": str(root),
         "status": overall_state,
         "group_id": group_id,
-        "species": manifest.get("species"),
+        "species": manifest.get("species") or (progress_snapshot or {}).get("species"),
         "n_alleles": len(manifest.get("alleles", ())),
         "completed_pmhc_alleles": completed_pmhc,
         "completed_processing": completed_processing,
         "failed_shards": failed_shards,
         "detached": detached_info,
+        "progress": progress_snapshot,
+        "shard_receipts_count": len(shard_receipts),
+        "observed_cost_usd": float((progress_snapshot or {}).get("observed_cost_usd") or 0.0),
+        "estimated_cost_usd": float((progress_snapshot or {}).get("estimated_cost_usd") or 0.0),
+        "dashboard_html": str(dashboard_path) if dashboard_path.is_file() else None,
         "runplz_monitor": monitor_status,
         "reattach": reattach_info,
     }
@@ -3167,6 +3242,18 @@ def format_proteome_status(status: Mapping[str, Any]) -> str:
         lines.append(f"  Run group ID: {status['group_id']}")
     if status.get("species"):
         lines.append(f"  Species: {status['species']} | Target alleles: {status.get('n_alleles', 0)}")
+    if status.get("progress"):
+        prog = status["progress"]
+        obs_usd = float(prog.get("observed_cost_usd") or 0.0)
+        est_usd = float(prog.get("estimated_cost_usd") or 0.0)
+        elapsed_s = float(prog.get("elapsed_seconds") or 0.0)
+        n_rec = int(status.get("shard_receipts_count") or prog.get("shard_receipts_logged") or 0)
+        lines.append(
+            f"  Progress: elapsed {elapsed_s:.1f}s | spend ${obs_usd:.2f} / ${est_usd:.2f} USD | "
+            f"shard receipts: {n_rec}"
+        )
+    if status.get("dashboard_html"):
+        lines.append(f"  Dashboard: {status['dashboard_html']}")
     pmhc_map = status.get("completed_pmhc_alleles") or {}
     if pmhc_map:
         lines.append(

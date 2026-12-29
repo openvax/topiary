@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 import argcomplete
 
@@ -16,13 +17,16 @@ from ..proteome import (
     VALID_BACKENDS,
     VALID_FLOAT_PRECISIONS,
     VALID_TRANSLATION_MODELS,
+    PilotCalibrationReport,
     ProteomeExecutionPlan,
     describe_cell_line,
+    format_pilot_report,
     format_proteome_status,
     inspect_proteome_status,
     is_cloud_storage_uri,
     list_allele_panels,
     list_cell_lines,
+    load_proteome_run_spec,
     predict_proteome,
 )
 from .help import HelpArgumentParser
@@ -574,6 +578,54 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Submit cloud waves in detached mode (via runplz) and return immediately.",
     )
     exec_grp.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help=(
+            "Pre-launch budget ceiling in USD: abort cleanly before starting if the "
+            "upper-bound estimated cost (compute + transfer) exceeds this limit, and "
+            "halt new waves if accrued spend exceeds it."
+        ),
+    )
+    exec_grp.add_argument(
+        "--pilot",
+        action="store_true",
+        default=False,
+        help=(
+            "Run calibration shard(s) per wave first, measure real throughput and "
+            "compressed Parquet bytes/row, print revised full-run ETA + USD projection, "
+            "and require confirmation (or --yes) before launching the full sweep."
+        ),
+    )
+    exec_grp.add_argument(
+        "--pilot-shards",
+        type=int,
+        default=1,
+        help="Number of calibration shards per wave when --pilot is set (default: 1).",
+    )
+    exec_grp.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Auto-confirm launching the full sweep after --pilot calibration (if within --max-cost-usd).",
+    )
+    exec_grp.add_argument(
+        "--spec",
+        default=None,
+        metavar="SPEC_FILE",
+        help=(
+            "Replay a prior run identically from a frozen plan.json, manifest.json, "
+            "or YAML run spec. Explicit CLI flags override fields loaded from --spec."
+        ),
+    )
+    exec_grp.add_argument(
+        "--no-live-progress",
+        action="store_true",
+        default=False,
+        help="Suppress live terminal progress updates (progress.json, progress.jsonl, and dashboard.html are still written).",
+    )
+    exec_grp.add_argument(
         "--status",
         default=None,
         metavar="ARCHIVE_URI",
@@ -606,6 +658,7 @@ def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
         "transcript_tpm",
         "gene_tpm",
         "hitlist_bundle",
+        "spec",
     ):
         val = getattr(args, attr, None)
         if val:
@@ -680,14 +733,35 @@ def main(args_list: list[str] | None = None) -> int:
         print(format_proteome_status(st))
         return 0
 
-    if not args.output_dir:
-        parser.error("the following arguments are required: --output-dir")
+    def _cli_pilot_confirm(report: PilotCalibrationReport) -> bool:
+        print(format_pilot_report(report), file=sys.stderr)
+        if not sys.stdin.isatty():
+            print(
+                "Pilot calibration complete (non-interactive session). "
+                "Re-run with --yes to proceed to the full sweep.",
+                file=sys.stderr,
+            )
+            return False
+        try:
+            ans = input("Proceed with full proteome sweep? [y/N]: ")
+        except EOFError:
+            return False
+        return ans.strip().lower() in ("y", "yes")
 
     try:
+        defaults = parser.parse_args([])
+        spec_kwargs: dict[str, Any] = {}
+        if args.spec:
+            spec_kwargs = load_proteome_run_spec(args.spec)
+
+        effective_output_dir = args.output_dir or spec_kwargs.get("output_dir")
+        if not effective_output_dir:
+            parser.error("the following arguments are required: --output-dir (or set output_dir in --spec)")
+
         planned_outputs: list[PlannedOutput] = []
-        if not is_cloud_storage_uri(args.output_dir):
+        if not is_cloud_storage_uri(str(effective_output_dir)):
             planned_outputs.append(
-                PlannedOutput(label="--output-dir", path=args.output_dir, is_dir=True)
+                PlannedOutput(label="--output-dir", path=str(effective_output_dir), is_dir=True)
             )
         if args.materialize:
             planned_outputs.append(
@@ -742,76 +816,174 @@ def main(args_list: list[str] | None = None) -> int:
         if args.instance:
             backend_options["instance"] = args.instance
 
-        result = predict_proteome(
-            output_dir=args.output_dir,
-            species=args.species,
-            ensembl_release=args.ensembl_release,
-            assembly=args.assembly,
-            nc_orf_sources=nc_arg,
-            include_viral=args.include_viral,
-            collections=args.collections,
-            biotypes=args.biotypes,
-            exclude_noncoding=not args.include_noncoding,
-            proteome_fasta=args.proteome_fasta,
-            transcriptome_gtf=args.transcriptome_gtf,
-            transcript_fasta=args.transcript_fasta,
-            input_peptides=args.input_peptides,
-            extra_variants=args.extra_variants,
-            extra_proteins=args.extra_proteins,
-            extra_peptides=args.extra_peptides,
-            alleles=alleles or None,
-            allele_panels=args.allele_panels,
-            cell_lines=args.cell_lines,
-            samples_file=args.samples_file,
-            haplotype_mode=args.haplotype_mode,
-            use_cell_line_expression=not args.no_cell_line_expression,
-            predictors=predictors_arg,
-            add_predictors=args.add_predictors,
-            exclude_predictors=args.exclude_predictors,
-            strict_alleles=args.strict_alleles,
-            lengths=lengths,
-            class1_lengths=class1_lengths,
-            class2_lengths=class2_lengths,
-            flank_length=flank_length,
-            translation_model=args.translation_model,
-            translation_panel=args.translation_panel,
-            translation_weight_alpha=args.translation_weight_alpha,
-            transcript_translation=args.transcript_translation,
-            translation_units=args.translation_units,
-            translation_download=args.download_translation_assets,
-            transcript_tpm=args.transcript_tpm,
-            gene_tpm=args.gene_tpm,
-            cancer_type=args.cancer_type,
-            prefilter=prefilter,
-            prefilter_predictors=prefilter_predictors,
-            prefilter_max_rank=prefilter_max_rank,
-            prefilter_scope=args.prefilter_scope,
-            always_include_peptides=always_inc,
-            candidate_alleles_max_rank=args.candidate_alleles_max_rank,
-            calibrate_ranks=not args.no_calibrate_ranks,
-            rank_expr=args.rank_expr,
-            accept_noncommercial=args.accept_noncommercial,
-            netmhcpan_tarball=args.netmhcpan_tarball,
-            float_precision=args.float_precision,
-            compact_ids=args.compact_ids,
-            backend=args.backend,
-            backend_options=backend_options or None,
-            storage_profile=args.storage_profile,
-            endpoint_url=args.endpoint_url,
-            local_staging_dir=args.local_staging_dir,
-            keep_prefilter_scores=args.keep_prefilter_scores,
-            max_concurrency=args.max_concurrency,
-            target_shard_minutes=args.target_shard_minutes,
-            colocate_pepsickle_on_gpu=args.colocate_pepsickle_on_gpu,
-            detach=args.detach,
-            resume=not args.no_resume,
-            reuse_archives=args.reuse_archives,
-            attach_hitlist_ligands=args.attach_hitlist_ligands,
-            hitlist_bundle=args.hitlist_bundle,
-            hitlist_acquisition_modes=args.hitlist_acquisition_modes,
-            dry_run=bool(args.dry_run or args.dry_run_json),
-            materialize_output=args.materialize,
-        )
+        cli_kwargs: dict[str, Any] = {
+            "output_dir": effective_output_dir,
+            "species": args.species,
+            "ensembl_release": args.ensembl_release,
+            "assembly": args.assembly,
+            "nc_orf_sources": nc_arg,
+            "include_viral": args.include_viral,
+            "collections": args.collections,
+            "biotypes": args.biotypes,
+            "exclude_noncoding": not args.include_noncoding,
+            "proteome_fasta": args.proteome_fasta,
+            "transcriptome_gtf": args.transcriptome_gtf,
+            "transcript_fasta": args.transcript_fasta,
+            "input_peptides": args.input_peptides,
+            "extra_variants": args.extra_variants,
+            "extra_proteins": args.extra_proteins,
+            "extra_peptides": args.extra_peptides,
+            "alleles": alleles or None,
+            "allele_panels": args.allele_panels,
+            "cell_lines": args.cell_lines,
+            "samples_file": args.samples_file,
+            "haplotype_mode": args.haplotype_mode,
+            "use_cell_line_expression": not args.no_cell_line_expression,
+            "predictors": predictors_arg,
+            "add_predictors": args.add_predictors,
+            "exclude_predictors": args.exclude_predictors,
+            "strict_alleles": args.strict_alleles,
+            "lengths": lengths,
+            "class1_lengths": class1_lengths,
+            "class2_lengths": class2_lengths,
+            "flank_length": flank_length,
+            "translation_model": args.translation_model,
+            "translation_panel": args.translation_panel,
+            "translation_weight_alpha": args.translation_weight_alpha,
+            "transcript_translation": args.transcript_translation,
+            "translation_units": args.translation_units,
+            "translation_download": args.download_translation_assets,
+            "transcript_tpm": args.transcript_tpm,
+            "gene_tpm": args.gene_tpm,
+            "cancer_type": args.cancer_type,
+            "prefilter": prefilter,
+            "prefilter_predictors": prefilter_predictors,
+            "prefilter_max_rank": prefilter_max_rank,
+            "prefilter_scope": args.prefilter_scope,
+            "always_include_peptides": always_inc,
+            "candidate_alleles_max_rank": args.candidate_alleles_max_rank,
+            "calibrate_ranks": not args.no_calibrate_ranks,
+            "rank_expr": args.rank_expr,
+            "accept_noncommercial": args.accept_noncommercial,
+            "netmhcpan_tarball": args.netmhcpan_tarball,
+            "float_precision": args.float_precision,
+            "compact_ids": args.compact_ids,
+            "backend": args.backend,
+            "backend_options": backend_options or None,
+            "storage_profile": args.storage_profile,
+            "endpoint_url": args.endpoint_url,
+            "local_staging_dir": args.local_staging_dir,
+            "keep_prefilter_scores": args.keep_prefilter_scores,
+            "max_concurrency": args.max_concurrency,
+            "target_shard_minutes": args.target_shard_minutes,
+            "colocate_pepsickle_on_gpu": args.colocate_pepsickle_on_gpu,
+            "detach": args.detach,
+            "max_cost_usd": args.max_cost_usd,
+            "pilot": args.pilot,
+            "pilot_shards": args.pilot_shards,
+            "pilot_confirm": _cli_pilot_confirm if args.pilot and not args.yes else None,
+            "yes": args.yes,
+            "spec_source": str(Path(args.spec).expanduser()) if args.spec else None,
+            "live_progress": not args.no_live_progress,
+            "resume": not args.no_resume,
+            "reuse_archives": args.reuse_archives,
+            "attach_hitlist_ligands": args.attach_hitlist_ligands,
+            "hitlist_bundle": args.hitlist_bundle,
+            "hitlist_acquisition_modes": args.hitlist_acquisition_modes,
+            "dry_run": bool(args.dry_run or args.dry_run_json),
+            "materialize_output": args.materialize,
+        }
+
+        if spec_kwargs:
+            # Let --spec supply defaults; any CLI option that differs from parser defaults overrides it.
+            cli_to_kw_flag: dict[str, str] = {
+                "species": "species",
+                "ensembl_release": "ensembl_release",
+                "assembly": "assembly",
+                "nc_orf_sources": "orfdata_nc_orfs",
+                "include_viral": "include_viral",
+                "collections": "collections",
+                "biotypes": "biotypes",
+                "exclude_noncoding": "include_noncoding",
+                "proteome_fasta": "proteome_fasta",
+                "transcriptome_gtf": "transcriptome_gtf",
+                "transcript_fasta": "transcript_fasta",
+                "input_peptides": "input_peptides",
+                "extra_variants": "extra_variants",
+                "extra_proteins": "extra_proteins",
+                "extra_peptides": "extra_peptides",
+                "allele_panels": "allele_panels",
+                "cell_lines": "cell_lines",
+                "samples_file": "samples_file",
+                "haplotype_mode": "haplotype_mode",
+                "use_cell_line_expression": "no_cell_line_expression",
+                "add_predictors": "add_predictors",
+                "exclude_predictors": "exclude_predictors",
+                "strict_alleles": "strict_alleles",
+                "lengths": "lengths",
+                "class1_lengths": "class1_lengths",
+                "class2_lengths": "class2_lengths",
+                "flank_length": "flank_length",
+                "translation_model": "translation_model",
+                "translation_panel": "translation_panel",
+                "translation_weight_alpha": "translation_weight_alpha",
+                "transcript_translation": "transcript_translation",
+                "translation_units": "translation_units",
+                "translation_download": "download_translation_assets",
+                "transcript_tpm": "transcript_tpm",
+                "gene_tpm": "gene_tpm",
+                "cancer_type": "cancer_type",
+                "prefilter_predictors": "prefilter_predictors",
+                "prefilter_max_rank": "prefilter_max_rank",
+                "prefilter_scope": "prefilter_scope",
+                "always_include_peptides": "always_include_peptides",
+                "candidate_alleles_max_rank": "candidate_alleles_max_rank",
+                "calibrate_ranks": "no_calibrate_ranks",
+                "rank_expr": "rank_expr",
+                "accept_noncommercial": "accept_noncommercial",
+                "netmhcpan_tarball": "netmhcpan_tarball",
+                "float_precision": "float_precision",
+                "compact_ids": "compact_ids",
+                "backend": "backend",
+                "storage_profile": "storage_profile",
+                "endpoint_url": "endpoint_url",
+                "local_staging_dir": "local_staging_dir",
+                "keep_prefilter_scores": "keep_prefilter_scores",
+                "max_concurrency": "max_concurrency",
+                "target_shard_minutes": "target_shard_minutes",
+                "colocate_pepsickle_on_gpu": "colocate_pepsickle_on_gpu",
+                "detach": "detach",
+                "max_cost_usd": "max_cost_usd",
+                "pilot": "pilot",
+                "pilot_shards": "pilot_shards",
+                "yes": "yes",
+                "resume": "no_resume",
+                "reuse_archives": "reuse_archives",
+                "attach_hitlist_ligands": "attach_hitlist_ligands",
+                "hitlist_bundle": "hitlist_bundle",
+                "hitlist_acquisition_modes": "hitlist_acquisition_modes",
+                "materialize_output": "materialize",
+            }
+            merged_kwargs: dict[str, Any] = dict(spec_kwargs)
+            merged_kwargs["output_dir"] = effective_output_dir
+            merged_kwargs["dry_run"] = cli_kwargs["dry_run"]
+            merged_kwargs["spec_source"] = cli_kwargs["spec_source"]
+            merged_kwargs["live_progress"] = cli_kwargs["live_progress"]
+            merged_kwargs["backend_options"] = cli_kwargs["backend_options"]
+            if alleles:
+                merged_kwargs["alleles"] = alleles
+            if args.predictors != defaults.predictors or args.model_preset != defaults.model_preset:
+                merged_kwargs["predictors"] = predictors_arg
+            if prefilter is not None:
+                merged_kwargs["prefilter"] = prefilter
+            for kw_name, attr_name in cli_to_kw_flag.items():
+                if getattr(args, attr_name) != getattr(defaults, attr_name):
+                    merged_kwargs[kw_name] = cli_kwargs[kw_name]
+            if merged_kwargs.get("pilot") and not merged_kwargs.get("yes"):
+                merged_kwargs["pilot_confirm"] = _cli_pilot_confirm
+            result = predict_proteome(**merged_kwargs)
+        else:
+            result = predict_proteome(**cli_kwargs)
     except (OSError, ValueError, ImportError, NotImplementedError) as exc:
         parser.exit(1, f"{parser.prog}: error: {exc}\n")
 
@@ -823,6 +995,13 @@ def main(args_list: list[str] | None = None) -> int:
         return 0
 
     manifest = result.manifest
+    if manifest.get("status") == "pilot_completed":
+        print(
+            f"Completed pilot calibration in {result.root} "
+            f"(see {result.root / 'pilot_report.json'} and {result.root / 'dashboard.html'})",
+            file=sys.stderr,
+        )
+        return 0
     print(
         f"Wrote proteome archive to {result.root} "
         f"({manifest['extraction'].get('n_unique_contexts', 0)} distinct contexts, "

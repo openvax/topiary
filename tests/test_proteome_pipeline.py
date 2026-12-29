@@ -2473,3 +2473,435 @@ def test_runplz_detached_submission_and_status(monkeypatch, tmp_path, capsys):
 
 
 
+
+
+def test_predictor_capability_priors_and_two_layer_cost_estimation(monkeypatch):
+    """Layer-1 empirical priors + Layer-2 runplz.prices / plan_call / Workload produce distinct cloud estimates (#963)."""
+    from topiary import (
+        build_runplz_workload,
+        estimate_proteome_cost_and_schedule,
+        format_schedule_table,
+        resolve_predictor_capability,
+    )
+
+    cap_flurry = resolve_predictor_capability("mhcflurry")
+    cap_hlapollo = resolve_predictor_capability("hlapollo")
+    cap_pepsickle = resolve_predictor_capability("pepsickle")
+
+    assert cap_flurry.throughput_pairs_per_sec_gpu == 150_000.0
+    assert cap_flurry.scales_with_alleles is True
+    assert cap_flurry.min_vram_gb >= 8.0
+    assert cap_hlapollo.throughput_pairs_per_sec_gpu is None
+    assert cap_hlapollo.throughput_pairs_per_sec_cpu == 2_000.0
+    assert cap_pepsickle.scales_with_alleles is False
+
+    # Allele-independent processing stays 1x regardless of 1 vs 100 alleles; pMHC scales 100x
+    est_1al = estimate_proteome_cost_and_schedule(
+        [cap_flurry, cap_pepsickle],
+        backend="modal",
+        n_class1_contexts=500_000,
+        n_class1_alleles=1,
+        use_runplz_plan_call=False,
+    )
+    est_100al = estimate_proteome_cost_and_schedule(
+        [cap_flurry, cap_pepsickle],
+        backend="modal",
+        n_class1_contexts=500_000,
+        n_class1_alleles=100,
+        use_runplz_plan_call=False,
+    )
+    by_pred_1 = {p.predictor: p for p in est_1al.predictor_estimates}
+    by_pred_100 = {p.predictor: p for p in est_100al.predictor_estimates}
+    assert by_pred_1["pepsickle"].n_items == 500_000
+    assert by_pred_100["pepsickle"].n_items == 500_000
+    assert by_pred_100["mhcflurry"].n_items == 50_000_000
+    assert est_100al.estimated_cost_usd > est_1al.estimated_cost_usd
+
+    # Unfiltered >10M pair sweep triggers an explicit warning; prefiltering clears it
+    assert any("Unfiltered large sweep" in w for w in est_100al.warnings)
+    est_pf = estimate_proteome_cost_and_schedule(
+        [cap_flurry, cap_hlapollo],
+        backend="modal",
+        n_class1_contexts=500_000,
+        n_class1_alleles=100,
+        prefilter_predictors=["mhcflurry"],
+        use_runplz_plan_call=False,
+    )
+    assert not any("Unfiltered large sweep" in w for w in est_pf.warnings)
+    assert est_pf.estimated_cost_usd < estimate_proteome_cost_and_schedule(
+        [cap_flurry, cap_hlapollo],
+        backend="modal",
+        n_class1_contexts=500_000,
+        n_class1_alleles=100,
+        use_runplz_plan_call=False,
+    ).estimated_cost_usd
+
+    # Local backend is $0.00 whereas GCP and AWS carry distinct positive compute costs
+    est_local = estimate_proteome_cost_and_schedule(
+        [cap_flurry], backend="local", n_class1_contexts=200_000, n_class1_alleles=5, use_runplz_plan_call=False
+    )
+    est_gcp = estimate_proteome_cost_and_schedule(
+        [cap_flurry], backend="gcp", n_class1_contexts=200_000, n_class1_alleles=5, use_runplz_plan_call=False
+    )
+    est_aws = estimate_proteome_cost_and_schedule(
+        [cap_flurry], backend="aws", n_class1_contexts=200_000, n_class1_alleles=5, use_runplz_plan_call=False
+    )
+    assert est_local.estimated_cost_usd == 0.0
+    assert est_gcp.estimated_cost_usd > 0.0
+    assert est_aws.estimated_cost_usd > 0.0
+    assert est_gcp.estimated_cost_usd != est_aws.estimated_cost_usd
+
+    # Layer 2: mocked runplz.performance.Workload + runplz.prices + runplz.planning.plan_call
+    seen_workloads: list[Any] = []
+    seen_plan_calls: list[dict[str, Any]] = []
+
+    class _FakeWorkload:
+        def __init__(self, key, units=1, unit="job"):
+            self.key = key
+            self.units = units
+            self.unit = unit
+
+    class _FakeApp:
+        def __init__(self, name="app"):
+            self.name = name
+
+        def function(self, **kwargs):
+            if "workload" in kwargs:
+                seen_workloads.append(kwargs["workload"])
+            return lambda fn: SimpleNamespace(name=fn.__name__, kwargs=kwargs)
+
+    def _fake_plan_call(fn, backend, *, duration_seconds=None, n_shards=1, max_concurrency=1, preflight=False):
+        seen_plan_calls.append(
+            {"backend": backend, "n_shards": n_shards, "max_concurrency": max_concurrency, "preflight": preflight}
+        )
+        return {
+            "ok": True,
+            "candidates": [
+                {
+                    "estimate": {"as_of": "2026-12-29", "duration_source": "history"},
+                    "performance": {"status": "estimated", "samples": 5},
+                }
+            ],
+            "summary": {
+                "n_shards": n_shards,
+                "allocation_usd": [10.0, 14.0],
+                "transfer_usd": [1.5, 2.5],
+                "total_usd": [11.5, 16.5],
+                "wall_seconds": [120.0, 180.0],
+            },
+        }
+
+    def _fake_summarize_plans(waves):
+        return {
+            "ok": True,
+            "n_waves": len(waves),
+            "n_shards": sum(p["summary"]["n_shards"] for g in waves for p in g),
+            "total_usd": [11.5, 16.5],
+        }
+
+    monkeypatch.setitem(sys.modules, "runplz", SimpleNamespace(App=_FakeApp, Workload=_FakeWorkload))
+    monkeypatch.setitem(sys.modules, "runplz.performance", SimpleNamespace(Workload=_FakeWorkload))
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz.prices",
+        SimpleNamespace(
+            list_prices=lambda: {
+                "as_of": "2026-12-29",
+                "rates": {
+                    "modal/default/on_demand": {
+                        "as_of": "2026-12-29",
+                        "vcpu_second": 0.0000131 / 2,
+                        "memory_gib_second": 0.00000222,
+                        "gpu_second": {"L4": 0.000206},
+                    }
+                },
+            }
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz.planning",
+        SimpleNamespace(plan_call=_fake_plan_call, summarize_plans=_fake_summarize_plans),
+    )
+
+    wk = build_runplz_workload("mhcflurry", 250_000)
+    assert wk is not None and wk.key.startswith("topiary-mhcflurry-v") and wk.units == 250_000
+
+    est_l2 = estimate_proteome_cost_and_schedule(
+        [cap_flurry],
+        backend="modal",
+        n_class1_contexts=500_000,
+        n_class1_alleles=10,
+        max_cost_usd=15.0,
+        use_runplz_plan_call=True,
+    )
+    assert len(seen_workloads) == 1
+    assert len(seen_plan_calls) == 1
+    assert est_l2.pricing_source.startswith("runplz.plan_call:modal")
+    assert est_l2.estimated_transfer_usd == pytest.approx(2.5)
+    assert est_l2.total_cost_usd_high == pytest.approx(16.5)
+    assert est_l2.within_budget is False
+    assert est_l2.runplz_plan_summary is not None
+    assert est_l2.predictor_estimates[0].duration_source == "runplz.performance (5 shards)"
+    table_text = format_schedule_table(est_l2)
+    assert "Compute($)" in table_text and "Xfer($)" in table_text and "EXCEEDS BUDGET" in table_text
+
+
+def test_max_cost_usd_prelaunch_abort_and_dry_run_json(monkeypatch, tmp_path, capsys):
+    """--max-cost-usd aborts cleanly before launch when upper-bound USD exceeds cap; --dry-run-json exposes full table (#963)."""
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz",
+        SimpleNamespace(resolve_backend=lambda backend="auto", **kw: backend),
+    )
+    fasta = tmp_path / "mini.fa"
+    fasta.write_text(">P1\nAAAAMMMSIINFEKLAVVVVVV\n", encoding="utf-8")
+    out_dir = tmp_path / "budget_archive"
+
+    # Dry-run JSON succeeds even when over budget and reports within_budget=False
+    rc = topiary_cli_main([
+        "predict-proteome",
+        "--proteome-fasta", str(fasta),
+        "--alleles", "HLA-A*02:01", "HLA-B*07:02",
+        "--model-preset", "fast",
+        "--lengths", "9",
+        "--translation-model", "none",
+        "--backend", "modal",
+        "--max-cost-usd", "0.0001",
+        "--dry-run-json",
+        "--output-dir", str(out_dir),
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["cost_and_schedule"]["within_budget"] is False
+    assert payload["cost_and_schedule"]["estimated_total_usd_high"] > 0.0001
+    assert not out_dir.exists()
+
+    # Live run with the same tight cap aborts before creating the archive or launching workers
+    with pytest.raises(ValueError, match="exceeds max_cost_usd"):
+        predict_proteome(
+            output_dir=out_dir,
+            proteome_fasta=fasta,
+            alleles=["HLA-A*02:01", "HLA-B*07:02"],
+            predictors="fast",
+            lengths=(9,),
+            translation_model="none",
+            backend="modal",
+            max_cost_usd=0.0001,
+        )
+    assert not (out_dir / "manifest.json").exists()
+
+
+def test_pilot_calibration_gate_and_approved_full_run(tmp_path):
+    """--pilot runs 1 calibration shard per wave, gates full sweep without confirmation, and proceeds cleanly with yes=True (#963)."""
+    seqs = {"P1": "AAAAMMMSIINFEKLAVVVVVV", "P2": "GGGLLLYLSVILLKYPPPPP"}
+    pred = _StubMHCflurryPredictor()
+
+    # 1. Pilot with yes=False and no confirmation stops cleanly after calibration
+    pilot_only_dir = tmp_path / "pilot_only"
+    arch_pilot = predict_proteome(
+        output_dir=pilot_only_dir,
+        sequences=seqs,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        predictors=[pred],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+        pilot=True,
+        pilot_shards=1,
+        yes=False,
+    )
+    assert isinstance(arch_pilot, ProteomeArchive)
+    assert arch_pilot.manifest["status"] == "pilot_completed"
+    assert arch_pilot.manifest["pilot_calibration"]["approved_for_full_run"] is False
+    assert len(arch_pilot.manifest["pilot_calibration"]["measurements"]) == 1
+    assert (pilot_only_dir / "pilot_report.json").is_file()
+    assert (pilot_only_dir / "dashboard.html").is_file()
+    assert arch_pilot.pmhc_predictors() == []
+
+    # 2. Pilot with confirmation callback returning True runs calibration and then completes full sweep
+    seen_reports: list[Any] = []
+    full_dir = tmp_path / "pilot_approved"
+    arch_full = predict_proteome(
+        output_dir=full_dir,
+        sequences=seqs,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        predictors=[pred],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+        pilot=True,
+        pilot_shards=1,
+        pilot_confirm=lambda rep: (seen_reports.append(rep) or True),
+    )
+    assert isinstance(arch_full, ProteomeArchive)
+    assert len(seen_reports) == 1
+    assert seen_reports[0].measurements[0].n_pilot_rows > 0
+    assert seen_reports[0].measurements[0].observed_pairs_per_sec > 0
+    assert arch_full.manifest["pilot_calibration"]["approved_for_full_run"] is True
+    assert set(arch_full.pmhc_alleles("mhcflurry")) == {"HLA-A*02:01", "HLA-B*07:02"}
+    assert (full_dir / "plan.json").is_file()
+    assert (full_dir / "progress.json").is_file()
+    assert (full_dir / "progress.jsonl").is_file()
+    assert (full_dir / "dashboard.html").is_file()
+
+
+def test_progress_dashboard_ledger_runplz_timeline_and_status(monkeypatch, tmp_path, capsys):
+    """Progress tracker persists progress.json, progress.jsonl shard receipts, dashboard.html, and runplz_timeline.html (#963)."""
+    from topiary import (
+        ProteomeProgressTracker,
+        inspect_proteome_status,
+        load_proteome_ledger,
+        load_proteome_progress,
+    )
+
+    timeline_calls: list[dict[str, Any]] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz",
+        SimpleNamespace(),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz.monitor",
+        SimpleNamespace(
+            group_status=lambda gid: {
+                "group_id": gid,
+                "counts": {"succeeded": 2, "running": 1},
+                "in_progress": 1,
+                "known_allocated_gpus": 1,
+                "known_published_bytes": 4096,
+                "jobs": [{"stage": "stage2_mhcflurry_gpu", "state": "succeeded"}],
+            }
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz.dashboard",
+        SimpleNamespace(
+            render=lambda report, refresh=None: (
+                timeline_calls.append({"group": report["group_id"], "refresh": refresh})
+                or f"<html><body>runplz timeline {report['group_id']}</body></html>"
+            )
+        ),
+    )
+
+    arch_dir = tmp_path / "tracked_archive"
+    tracker = ProteomeProgressTracker(
+        arch_dir,
+        run_id="proteome-human-115-deadbeef",
+        species="homo_sapiens",
+        backend="modal",
+        runplz_group_id="proteome-human-115-deadbeef",
+    )
+    tracker.update_stage("corpus", "succeeded", detail="100 contexts")
+    tracker.start_predictor("mhcflurry", wave="mhcflurry_gpu", items_total=200)
+    sample_pq = arch_dir / "sample.parquet"
+    pd.DataFrame({"peptide": ["SIINFEKL"], "score": [0.9]}).to_parquet(sample_pq)
+    receipt = tracker.record_shard_receipt(
+        wave="mhcflurry_gpu",
+        predictor="mhcflurry",
+        allele="HLA-A*02:01",
+        shard=0,
+        n_rows=100,
+        wall_seconds=1.5,
+        est_usd=0.02,
+        hw="L4/4cpu",
+        output_path=sample_pq,
+    )
+    assert receipt["sha256"] and len(receipt["sha256"]) == 64
+    assert receipt["bytes_written"] > 0
+    tracker.complete_predictor("mhcflurry", n_scored=200, output_path=sample_pq)
+    tracker.finish(status="succeeded")
+
+    prog = load_proteome_progress(arch_dir)
+    ledger = load_proteome_ledger(arch_dir)
+    assert prog["status"] == "succeeded"
+    assert prog["runplz_timeline_html"] == "runplz_timeline.html"
+    assert (arch_dir / "dashboard.html").is_file()
+    assert (arch_dir / "runplz_timeline.html").is_file()
+    assert "Open runplz worker Gantt timeline" in (arch_dir / "dashboard.html").read_text(encoding="utf-8")
+    assert len(timeline_calls) >= 1
+    shard_events = [e for e in ledger if e.get("event") == "shard_receipt"]
+    assert len(shard_events) >= 1
+    assert shard_events[0]["wave"] == "mhcflurry_gpu"
+    assert shard_events[0]["predictor"] == "mhcflurry"
+
+    st = inspect_proteome_status(arch_dir)
+    assert st["status"] == "succeeded"
+    assert st["shard_receipts_count"] >= 1
+    assert st["dashboard_html"] == str((arch_dir / "dashboard.html").resolve())
+
+    rc = topiary_cli_main(["predict-proteome", "--status", str(arch_dir)])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "shard receipts:" in out_text
+    assert "Dashboard:" in out_text
+
+
+def test_spec_replay_from_plan_manifest_and_yaml_with_cli_overrides(tmp_path, capsys):
+    """--spec and predict_proteome_from_spec replay frozen plan.json, manifest.json, and YAML with overrides (#963)."""
+    from topiary import load_proteome_run_spec, predict_proteome_from_spec
+
+    fasta = tmp_path / "replay.fa"
+    fasta.write_text(">P1\nAAAAMMMSIINFEKLAVVVVVV\n", encoding="utf-8")
+    orig_dir = tmp_path / "orig_archive"
+
+    # 1. Run once and capture frozen plan.json + manifest.json
+    arch = predict_proteome(
+        output_dir=orig_dir,
+        proteome_fasta=fasta,
+        alleles=["HLA-A*02:01"],
+        predictors=[_StubMHCflurryPredictor()],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+    assert (orig_dir / "plan.json").is_file()
+    assert (orig_dir / "manifest.json").is_file()
+
+    # 2. Load specs from both plan.json and manifest.json
+    plan_spec = load_proteome_run_spec(orig_dir / "plan.json")
+    manifest_spec = load_proteome_run_spec(orig_dir / "manifest.json")
+    assert plan_spec["alleles"] == ["HLA-A*02:01"]
+    assert plan_spec["predictors"] == ["mhcflurry"]
+    assert plan_spec["lengths"] == [9]
+    assert manifest_spec["alleles"] == ["HLA-A*02:01"]
+    assert manifest_spec["predictors"] == ["mhcflurry"]
+
+    # 3. Replay via predict_proteome_from_spec with dry_run + output_dir override
+    replay_dir = tmp_path / "replay_archive"
+    replayed_plan = predict_proteome_from_spec(
+        orig_dir / "plan.json",
+        output_dir=replay_dir,
+        dry_run=True,
+    )
+    assert isinstance(replayed_plan, ProteomeExecutionPlan)
+    assert replayed_plan.alleles == ("HLA-A*02:01",)
+    assert [c.name for c in replayed_plan.capabilities] == ["mhcflurry"]
+    assert replayed_plan.spec_source == str(orig_dir / "plan.json")
+
+    # 4. Replay via CLI --spec from YAML with explicit --alleles override
+    yaml_spec = tmp_path / "run.yaml"
+    yaml_spec.write_text(
+        f"proteome_fasta: {fasta}\n"
+        f"output_dir: {tmp_path / 'yaml_out'}\n"
+        "alleles:\n"
+        "  - HLA-A*02:01\n"
+        "predictors: fast\n"
+        "lengths: [9]\n"
+        "translation_model: none\n"
+        "backend: local\n",
+        encoding="utf-8",
+    )
+    rc = topiary_cli_main([
+        "predict-proteome",
+        "--spec", str(yaml_spec),
+        "--alleles", "HLA-B*07:02",
+        "--dry-run-json",
+    ])
+    assert rc == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["alleles"] == ["HLA-B*07:02"]
+    assert cli_payload["spec_source"] == str(yaml_spec)

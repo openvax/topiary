@@ -706,6 +706,9 @@ def load_proteome_corpus(
         )
         provenance: dict[str, Any] = {
             "corpus_mode": "input_peptides",
+            "input_peptides": str(Path(input_peptides).expanduser())
+            if isinstance(input_peptides, (str, Path))
+            else None,
             "species": norm_species,
             "assembly": assembly,
             "ensembl_release": ensembl_release,
@@ -870,6 +873,12 @@ def load_proteome_corpus(
 
     provenance = {
         "corpus_mode": corpus_mode,
+        "proteome_fasta": str(Path(proteome_fasta).expanduser()) if proteome_fasta is not None else None,
+        "transcriptome_gtf": str(Path(transcriptome_gtf).expanduser()) if transcriptome_gtf is not None else None,
+        "transcript_fasta": str(Path(transcript_fasta).expanduser()) if transcript_fasta is not None else None,
+        "extra_variants": str(Path(extra_variants).expanduser()) if isinstance(extra_variants, (str, Path)) else None,
+        "extra_proteins": str(Path(extra_proteins).expanduser()) if isinstance(extra_proteins, (str, Path)) else None,
+        "extra_peptides": str(Path(extra_peptides).expanduser()) if isinstance(extra_peptides, (str, Path)) else None,
         "species": norm_species,
         "assembly": resolved_assembly,
         "ensembl_release": resolved_release,
