@@ -393,23 +393,29 @@ def to_wide(df):
     if df.empty:
         return _distinct_group_rows(df, group_cols)
 
-    # Determine model keys.  Include version only on collision.
+    # Determine model keys. Include version only when one method has multiple
+    # distinct *stated* versions (blank/null versions are unstated, #981).
     version_collision = False
     if "prediction_method_name" in df.columns and "predictor_version" in df.columns:
-        version_counts = (
-            df.dropna(subset=["prediction_method_name"])
-            .groupby("prediction_method_name")["predictor_version"]
-            .nunique()
-        )
-        if (version_counts > 1).any():
-            version_collision = True
-            colliding = version_counts[version_counts > 1].index.tolist()
-            warnings.warn(
-                f"Multiple predictor versions for {colliding}; "
-                "including version in wide column names",
-                UserWarning,
-                stacklevel=2,
-            )
+        named_df = df.dropna(subset=["prediction_method_name"])
+        if not named_df.empty:
+            normalized_versions = named_df["predictor_version"].map(model_version_str)
+            stated_mask = normalized_versions.astype(bool)
+            if stated_mask.any():
+                version_counts = (
+                    normalized_versions[stated_mask]
+                    .groupby(named_df.loc[stated_mask, "prediction_method_name"])
+                    .nunique()
+                )
+                if (version_counts > 1).any():
+                    version_collision = True
+                    colliding = version_counts[version_counts > 1].index.tolist()
+                    warnings.warn(
+                        f"Multiple predictor versions for {colliding}; "
+                        "including version in wide column names",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     work = df.copy()
 
@@ -487,8 +493,22 @@ def to_wide(df):
     else:
         group_index = pd.DataFrame({"_topiary_group_id": [0]})
 
-    # Melt each long field into wide column entries.
+    # Check and drop duplicate (group, model, kind) rows before melting so all
+    # wide fields come from the same first row rather than stitching non-NA
+    # cells across duplicate rows (#981).
     carried = ["_topiary_group_id", "_model_key", "_kind_short"]
+    dup_mask = work.duplicated(subset=carried, keep="first")
+    if dup_mask.any():
+        n_dupes = int(work.loc[dup_mask, carried].drop_duplicates().shape[0])
+        warnings.warn(
+            f"{n_dupes} duplicate (group, model, kind) entries found; "
+            "keeping first value",
+            UserWarning,
+            stacklevel=2,
+        )
+        work = work.loc[~dup_mask]
+
+    # Melt each long field into wide column entries.
     records = []
     context_wide_columns = set()
     for long_field, wide_field in LONG_TO_WIDE_FIELD.items():
@@ -513,18 +533,6 @@ def to_wide(df):
         return _distinct_group_rows(work, group_cols, ids=group_ids)
 
     melted = pd.concat(records, ignore_index=True)
-
-    # Check for duplicates that would silently collapse in the pivot.
-    dup_cols = ["_topiary_group_id", "_wide_col"]
-    dup_check = melted.groupby(dup_cols, dropna=False).size()
-    n_dupes = (dup_check > 1).sum()
-    if n_dupes > 0:
-        warnings.warn(
-            f"{n_dupes} duplicate (group, model, kind) entries found; "
-            "keeping first value",
-            UserWarning,
-            stacklevel=2,
-        )
 
     wide_values = melted.pivot_table(
         index="_topiary_group_id",

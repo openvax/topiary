@@ -90,11 +90,13 @@ class BinOp(DSLNode):
     def eval(self, ctx: EvalContext) -> pd.Series:
         a = self.left.eval(ctx)
         b = self.right.eval(ctx)
-        # Coerce booleans to numeric when mixing with numeric
-        if a.dtype == bool and b.dtype != bool:
-            a = a.astype(float)
-        if b.dtype == bool and a.dtype != bool:
-            b = b.astype(float)
+        # BinOp is strictly arithmetic (+, -, *, /, **): coerce numpy bool and
+        # pandas nullable boolean operands to float so (c1) + (c2) counts hits
+        # (2.0, not True) and (c1) - (c2) works under preserve_unknown (#981).
+        if pd.api.types.is_bool_dtype(a.dtype):
+            a = pd.Series(a.to_numpy(dtype=float, na_value=np.nan), index=a.index)
+        if pd.api.types.is_bool_dtype(b.dtype):
+            b = pd.Series(b.to_numpy(dtype=float, na_value=np.nan), index=b.index)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             return self.op(a, b)
 
@@ -961,32 +963,36 @@ class Comparison(DSLNode):
         if len(methods) <= 1:
             return None
 
-        left_per_method = []
-        right_per_method = []
+        left_kinds = _collect_unqualified_kinds(self.left)
+        right_kinds = _collect_unqualified_kinds(self.right)
         saved_override = ctx._method_override
+        fixed_left = None if kind_val in left_kinds else self.left.eval(ctx)
+        fixed_right = None if kind_val in right_kinds else self.right.eval(ctx)
+
+        per_method_results = []
         try:
             for m in methods:
                 ctx._method_override = (kind_val, m)
-                left_per_method.append(self.left.eval(ctx))
-                right_per_method.append(self.right.eval(ctx))
+                left_m = fixed_left if fixed_left is not None else self.left.eval(ctx)
+                right_m = fixed_right if fixed_right is not None else self.right.eval(ctx)
+                per_method_results.append(self._compare(left_m, right_m, ctx))
         finally:
             ctx._method_override = saved_override
 
-        left_df = pd.concat(left_per_method, axis=1)
-        right_df = pd.concat(right_per_method, axis=1)
+        # Reduce per-method comparisons with "any present method satisfies" so
+        # LHS from method A is never compared against RHS from method B (#981).
+        if not ctx.preserve_unknown:
+            combined = per_method_results[0].astype(bool)
+            for res in per_method_results[1:]:
+                combined = combined | res.astype(bool)
+            return combined
 
-        # For "lower is better" comparisons (<, <=), aggregate the LHS
-        # with nanmin and the RHS with nanmax — giving the "any method
-        # satisfies" interpretation the issue specifies.  Mirrored for
-        # >, >=.
-        if self.op in (operator.lt, operator.le):
-            left_agg = left_df.min(axis=1, skipna=True)
-            right_agg = right_df.max(axis=1, skipna=True)
-        else:
-            left_agg = left_df.max(axis=1, skipna=True)
-            right_agg = right_df.min(axis=1, skipna=True)
-
-        return self._compare(left_agg, right_agg, ctx)
+        any_true = pd.Series(False, index=ctx.group_index)
+        any_known = pd.Series(False, index=ctx.group_index)
+        for res in per_method_results:
+            any_true = any_true | res.fillna(False).astype(bool)
+            any_known = any_known | res.notna()
+        return any_true.astype("boolean").where(any_known)
 
     def __repr__(self):
         sym = _CMP_SYMBOLS.get(self.op, "?")

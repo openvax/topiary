@@ -12,8 +12,21 @@ from .context import (
     EvalContext,
     _missing_column_error,
     prediction_field_values,
+    stated_values,
 )
 from .kinds import split_allele_set
+
+
+def _group_level_series(ctx: EvalContext, col_name: str) -> pd.Series | None:
+    """Return *col_name* directly from ``ctx.group_index`` when it is a group key (#981)."""
+    if col_name not in ctx.group_keys:
+        return None
+    values = (
+        ctx.group_index
+        if len(ctx.group_keys) == 1
+        else ctx.group_index.get_level_values(col_name)
+    )
+    return pd.Series(values, index=ctx.group_index)
 
 
 # =============================================================================
@@ -449,15 +462,18 @@ class Includes(DSLNode):
         member = df[self.col_name].map(
             lambda cell: self.value in split_allele_set(cell)
         )
-        if self.negate:
-            member = ~member
         vals = member.groupby(
             [df[k] for k in ctx.group_keys], sort=False, dropna=False
         ).any()
-        result = vals.reindex(ctx.group_index).fillna(False).astype("boolean")
+        present = vals.reindex(ctx.group_index)
+        has_group = present.notna()
+        result = present.fillna(False).astype("boolean")
+        if self.negate:
+            result = (~result) & has_group
         if ctx.preserve_unknown:
-            known = df[self.col_name].notna().groupby(
-                [df[k] for k in ctx.group_keys], sort=False, dropna=False).any()
+            known = stated_values(df[self.col_name]).groupby(
+                [df[k] for k in ctx.group_keys], sort=False, dropna=False
+            ).any()
             result = result.where(known.reindex(ctx.group_index, fill_value=False))
         return result
 
@@ -532,10 +548,14 @@ class IsIn(DSLNode):
         if isinstance(self.target, str):
             if self.target not in df.columns:
                 raise _missing_column_error(self.target, df.columns)
-            vals = df.groupby(
-                ctx.group_keys, sort=False, dropna=False
-            )[self.target].first()
-            vals = vals.reindex(ctx.group_index)
+            level_vals = _group_level_series(ctx, self.target)
+            if level_vals is not None:
+                vals = level_vals
+            else:
+                vals = df.groupby(
+                    ctx.group_keys, sort=False, dropna=False
+                )[self.target].first()
+                vals = vals.reindex(ctx.group_index)
         else:
             vals = self.target.eval(ctx).reindex(ctx.group_index)
         mask = vals.isin(self.values)
@@ -734,7 +754,15 @@ class Len(DSLNode):
         vals = ctx.df.groupby(
             ctx.group_keys, sort=False, dropna=False
         )[col].first()
-        return vals.reindex(ctx.group_index).astype(float)
+        result = vals.reindex(ctx.group_index).astype(float)
+        if self.scope == "" and result.isna().any():
+            peptides = _group_level_series(ctx, "peptide")
+            if peptides is not None:
+                fallback = peptides.map(
+                    lambda p: float(len(p)) if isinstance(p, str) and p else float("nan")
+                ).astype(float)
+                result = result.where(result.notna(), fallback)
+        return result
 
     def __repr__(self):
         if self.scope:
@@ -757,10 +785,12 @@ class Count(DSLNode):
         peptide_col = self.scope + "peptide" if self.scope else "peptide"
         if ctx.df.empty or peptide_col not in ctx.df.columns:
             return ctx.empty_series()
-        peptides = ctx.df.groupby(
-            ctx.group_keys, sort=False, dropna=False
-        )[peptide_col].first()
-        peptides = peptides.reindex(ctx.group_index)
+        peptides = _group_level_series(ctx, peptide_col)
+        if peptides is None:
+            peptides = ctx.df.groupby(
+                ctx.group_keys, sort=False, dropna=False
+            )[peptide_col].first()
+            peptides = peptides.reindex(ctx.group_index)
         chars = self.chars
 
         def _count_chars(p):
@@ -802,10 +832,12 @@ class PeptideProperty(DSLNode):
         peptide_col = self.scope + "peptide" if self.scope else "peptide"
         if ctx.df.empty or peptide_col not in ctx.df.columns:
             return ctx.empty_series()
-        peptides = ctx.df.groupby(
-            ctx.group_keys, sort=False, dropna=False
-        )[peptide_col].first()
-        peptides = peptides.reindex(ctx.group_index)
+        peptides = _group_level_series(ctx, peptide_col)
+        if peptides is None:
+            peptides = ctx.df.groupby(
+                ctx.group_keys, sort=False, dropna=False
+            )[peptide_col].first()
+            peptides = peptides.reindex(ctx.group_index)
         valid = peptides.notna() & peptides.astype(str).str.len().gt(0)
         result = pd.Series(np.nan, index=ctx.group_index, dtype=float)
         if valid.any():

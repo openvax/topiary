@@ -234,7 +234,9 @@ class TopiaryResult:
     def __getitem__(self, key: Any) -> pd.Series | TopiaryResult:
         result = self.df[key]
         if isinstance(result, pd.DataFrame):
-            return TopiaryResult(result, **self._field_kwargs())
+            kwargs = self._field_kwargs()
+            kwargs["form"] = detect_form(result)
+            return TopiaryResult(result, **kwargs)
         return result
 
     def __contains__(self, key: Any) -> bool:
