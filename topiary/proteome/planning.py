@@ -348,6 +348,11 @@ class PredictorCapability:
     warns_on_hla_c: bool = False
     supports_haplotype_mode: bool = False
     max_haplotype_alleles: int | None = None
+    throughput_pairs_per_sec_gpu: float | None = None
+    throughput_pairs_per_sec_cpu: float = 4_000.0
+    cold_start_seconds: float = 30.0
+    bytes_per_row_zstd: float = 14.0
+    min_vram_gb: float = 0.0
 
     @property
     def uses_flanking_sequences(self) -> bool:
@@ -357,10 +362,16 @@ class PredictorCapability:
     def is_open_source(self) -> bool:
         return self.license_tier in ("builtin", "open")
 
+    @property
+    def scales_with_alleles(self) -> bool:
+        """Whether runtime scales with number of alleles (False for HLA-independent processing)."""
+        return self.is_allele_dependent
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["uses_flanking_sequences"] = self.uses_flanking_sequences
         data["is_open_source"] = self.is_open_source
+        data["scales_with_alleles"] = self.scales_with_alleles
         return data
 
 
@@ -831,6 +842,8 @@ _CALIBRATED_PREDICTORS: frozenset[str] = frozenset({
 
 
 def _decorate_capability(cap: PredictorCapability) -> PredictorCapability:
+    from .scheduling import get_throughput_profile
+
     role = cap.biological_role or _BIOLOGICAL_ROLES.get(
         cap.name,
         _BIOLOGICAL_ROLES.get(
@@ -850,6 +863,7 @@ def _decorate_capability(cap: PredictorCapability) -> PredictorCapability:
     if max_hap is None:
         max_hap = _HAPLOTYPE_MAX_ALLELES.get(cap.name, _HAPLOTYPE_MAX_ALLELES.get(cap.mhctools_name))
     supports_hap = cap.supports_haplotype_mode or (max_hap is not None)
+    prof = get_throughput_profile(cap.name)
     return replace(
         cap,
         biological_role=role,
@@ -857,6 +871,15 @@ def _decorate_capability(cap: PredictorCapability) -> PredictorCapability:
         warns_on_hla_c=warn_c,
         supports_haplotype_mode=supports_hap,
         max_haplotype_alleles=max_hap,
+        throughput_pairs_per_sec_gpu=(
+            cap.throughput_pairs_per_sec_gpu
+            if cap.throughput_pairs_per_sec_gpu is not None
+            else prof.throughput_pairs_per_sec_gpu
+        ),
+        throughput_pairs_per_sec_cpu=prof.throughput_pairs_per_sec_cpu,
+        cold_start_seconds=prof.cold_start_seconds,
+        bytes_per_row_zstd=prof.bytes_per_row_zstd,
+        min_vram_gb=prof.min_vram_gb,
     )
 
 
@@ -1671,6 +1694,11 @@ class ProteomeExecutionPlan:
     keep_prefilter_scores: bool = False
     max_concurrency: int | None = None
     target_shard_minutes: float = 5.0
+    cost_and_schedule: dict[str, Any] | None = None
+    max_cost_usd: float | None = None
+    pilot: bool = False
+    pilot_shards: int = 1
+    spec_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1694,6 +1722,11 @@ class ProteomeExecutionPlan:
             "keep_prefilter_scores": self.keep_prefilter_scores,
             "max_concurrency": self.max_concurrency,
             "target_shard_minutes": self.target_shard_minutes,
+            "max_cost_usd": self.max_cost_usd,
+            "pilot": self.pilot,
+            "pilot_shards": self.pilot_shards,
+            "spec_source": self.spec_source,
+            "cost_and_schedule": self.cost_and_schedule,
             "predictors": [c.to_dict() for c in self.capabilities],
             "allele_compatibility": self.allele_compatibility,
             "waves": {k: list(v) for k, v in self.waves.items()},
@@ -1801,6 +1834,51 @@ class ProteomeExecutionPlan:
             lines.append(f"  Note: {warn}")
         for twarn in self.transfer_warnings:
             lines.append(f"  Storage transfer warning: {twarn}")
+        if self.cost_and_schedule:
+            cs = self.cost_and_schedule
+            cost_rng = cs.get("cost_usd_range") or [0.0, 0.0]
+            wall_rng = cs.get("wall_minutes_range") or [0.0, 0.0]
+            xfer = float(cs.get("estimated_transfer_usd") or 0.0)
+            exp_total = float(cs.get("estimated_cost_usd") or 0.0) + xfer
+            hi_total = float(cs.get("estimated_total_usd_high") or (float(cost_rng[1]) + xfer))
+            budget_str = ""
+            if cs.get("max_cost_usd_budget") is not None:
+                bstat = "OK" if cs.get("within_budget", True) else "EXCEEDS BUDGET"
+                budget_str = f" | Budget cap: ${float(cs['max_cost_usd_budget']):,.2f} ({bstat})"
+            lines.append("")
+            lines.append(
+                f"  Pre-Flight Cost, Time & Storage Estimate ({cs.get('pricing_source', 'empirical')}){budget_str}:"
+            )
+            lines.append(
+                f"    Est. Wall Time: {float(cs.get('critical_path_wall_minutes') or 0.0):.1f} min "
+                f"(range {float(wall_rng[0]):.1f}-{float(wall_rng[1]):.1f} min) | "
+                f"Compute: {float(cs.get('total_compute_hours') or 0.0):.2f} worker-hr | "
+                f"Peak: {int(cs.get('peak_parallel_gpus') or 0)} GPUs, {int(cs.get('peak_parallel_cpus') or 0)} vCPUs"
+            )
+            lines.append(
+                f"    Est. Total Cost: ${exp_total:,.2f} USD (upper bound ${hi_total:,.2f}, "
+                f"transfer ${xfer:,.2f}) | Est. Parquet Storage: {float(cs.get('estimated_archive_gb') or 0.0):.3f} GiB"
+            )
+            pred_rows = cs.get("predictors") or []
+            if pred_rows:
+                lines.append(
+                    f"    {'Wave':<15} {'Predictor':<20} {'Units':>11} {'Hardware':<13} "
+                    f"{'Shards(Conc)':>12} {'Wall(m)':>8} {'Compute($)':>10} {'GiB':>7} {'Xfer($)':>8}"
+                )
+                lines.append("    " + "-" * 111)
+                for row in pred_rows:
+                    hw_s = f"{row['gpu']}/{row['cpu']}c" if row.get("gpu") else f"{row['cpu']}cpu/{row['memory_gb']}G"
+                    sh_s = f"{row['n_shards']}({row['parallel_workers']})"
+                    gib = float(row.get("estimated_output_mb") or 0.0) / 1024.0
+                    lines.append(
+                        f"    {str(row['wave_name']):<15} {str(row['predictor']):<20} "
+                        f"{int(row['n_items']):>11,} {hw_s:<13} {sh_s:>12} "
+                        f"{float(row['estimated_wall_minutes']):>8.1f} "
+                        f"{float(row['estimated_cost_usd']):>10.2f} "
+                        f"{gib:>7.3f} {float(row.get('estimated_transfer_usd') or 0.0):>8.2f}"
+                    )
+            for cwarn in cs.get("warnings") or ():
+                lines.append(f"  WARNING: {cwarn}")
         if self.output_dir:
             lines.append(f"  Output archive: {self.output_dir}")
         return "\n".join(lines)

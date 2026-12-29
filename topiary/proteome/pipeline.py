@@ -32,12 +32,17 @@ Connects all five stages into one composable, resumable, species-general Python 
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import math
 from pathlib import Path
+import resource
+import shutil
+import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -86,6 +91,7 @@ from .archive import (
     processing_parquet_path,
     read_manifest,
     samples_parquet_path,
+    work_dir_path,
     write_json_atomic,
     write_parquet_atomic,
 )
@@ -95,6 +101,7 @@ from .corpus import (
     load_proteome_corpus,
     sha256_file,
 )
+from .dashboard import ProteomeProgressTracker
 from .execution import (
     build_adaptive_prefilter,
     build_candidate_allele_mask,
@@ -118,10 +125,19 @@ from .planning import (
     resolve_required_flank_length,
     should_use_local_fast_path,
 )
+from .scheduling import (
+    PilotCalibrationReport,
+    PilotWaveMeasurement,
+    ProteomeCostAndScheduleEstimate,
+    calibrate_estimate_from_pilot,
+    estimate_proteome_cost_and_schedule,
+    format_pilot_report,
+)
 from .storage import (
     check_storage_transfer_warnings,
     parse_storage_target,
     sync_directory_to_cloud,
+    sync_file_to_cloud,
 )
 
 logger = logging.getLogger(__name__)
@@ -945,11 +961,20 @@ def plan_proteome_run(
     target_shard_minutes: float = 5.0,
     colocate_pepsickle_on_gpu: bool = False,
     detach: bool = False,
+    max_cost_usd: float | None = None,
+    pilot: bool = False,
+    pilot_shards: int = 1,
+    spec_source: str | None = None,
+    preflight: bool = False,
     corpus: ProteomeCorpus | None = None,
     contexts_df: pd.DataFrame | None = None,
     extraction_stats: dict[str, Any] | None = None,
 ) -> ProteomeExecutionPlan:
     """Build a complete dry-run :class:`ProteomeExecutionPlan` without executing predictors."""
+    if max_cost_usd is not None and float(max_cost_usd) < 0.0:
+        raise ValueError(f"max_cost_usd must be >= 0, got {max_cost_usd!r}.")
+    if int(pilot_shards) < 1:
+        raise ValueError(f"pilot_shards must be >= 1, got {pilot_shards!r}.")
     if float_precision not in VALID_FLOAT_PRECISIONS:
         raise ValueError(
             f"Unsupported float_precision {float_precision!r}; "
@@ -1114,6 +1139,7 @@ def plan_proteome_run(
     storage_target_dict: dict[str, Any] = {}
     transfer_warnings: tuple[str, ...] = ()
     resolved_output_str: str | None = None
+    starget = None
     if output_dir is not None:
         starget = parse_storage_target(
             output_dir,
@@ -1131,6 +1157,43 @@ def plan_proteome_run(
         )
         for tw in transfer_warnings:
             logger.warning("%s", tw)
+
+    n_c1_ctx = (
+        int(contexts_df["peptide"].str.len().isin(c1_lengths).sum())
+        if (not contexts_df.empty and c1_lengths)
+        else int(len(contexts_df))
+    )
+    n_c2_ctx = (
+        int(contexts_df["peptide"].str.len().isin(c2_lengths).sum())
+        if (not contexts_df.empty and c2_lengths)
+        else 0
+    )
+    cost_backend = str(
+        effective_backend_info.get("runplz_backend")
+        or effective_backend_info.get("resolved_backend")
+        or "local"
+    )
+    schedule_estimate = estimate_proteome_cost_and_schedule(
+        caps,
+        backend=cost_backend,
+        n_class1_contexts=n_c1_ctx,
+        n_class2_contexts=n_c2_ctx,
+        n_class1_alleles=len(allele_resolution.class1_alleles),
+        n_class2_alleles=len(allele_resolution.class2_alleles),
+        n_other_alleles=len(allele_resolution.other_alleles),
+        per_predictor_contexts={k: int(v.get("n_unique_inputs", 0)) for k, v in per_pred.items()},
+        compatible_alleles_by_predictor=compat_report.compatible_alleles_by_predictor,
+        prefilter_predictors=pf_norm[0] if pf_norm is not None else None,
+        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        max_workers=max_concurrency,
+        target_shard_minutes=float(target_shard_minutes),
+        max_cost_usd=max_cost_usd,
+        storage_target=starget,
+        use_runplz_plan_call=(effective_backend_info.get("execution_mode") == "runplz"),
+        preflight=preflight,
+    )
+    for cwarn in schedule_estimate.warnings:
+        logger.warning("%s", cwarn)
 
     return ProteomeExecutionPlan(
         species=norm_species,
@@ -1165,6 +1228,391 @@ def plan_proteome_run(
         keep_prefilter_scores=bool(keep_prefilter_scores),
         max_concurrency=max_concurrency,
         target_shard_minutes=float(target_shard_minutes),
+        cost_and_schedule=schedule_estimate.to_dict(),
+        max_cost_usd=max_cost_usd,
+        pilot=bool(pilot),
+        pilot_shards=max(1, int(pilot_shards)),
+        spec_source=spec_source,
+    )
+
+
+def load_proteome_run_spec(path: str | Path) -> dict[str, Any]:
+    """Load a reproducible proteome run specification from ``plan.json``, ``manifest.json``, or YAML (#963).
+
+    Accepts:
+    - A frozen ``plan.json`` written by ``predict_proteome()`` or ``--dry-run-json``.
+    - A completed archive ``manifest.json``.
+    - A user-authored YAML (``.yaml`` / ``.yml``) or JSON run specification file.
+
+    Returns a dictionary of keyword arguments compatible with :func:`predict_proteome`.
+    """
+    spec_path = Path(path).expanduser()
+    if not spec_path.is_file():
+        raise FileNotFoundError(f"Proteome run spec file not found: {spec_path}")
+
+    raw_text = spec_path.read_text(encoding="utf-8")
+    if spec_path.suffix.lower() in (".yaml", ".yml"):
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ImportError(
+                "PyYAML is required to load YAML proteome run specs (pip install pyyaml)."
+            ) from exc
+        data = yaml.safe_load(raw_text)
+    else:
+        data = json.loads(raw_text)
+
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Proteome run spec must be a JSON/YAML mapping, got {type(data).__name__}.")
+
+    kwargs: dict[str, Any] = {}
+
+    # Direct scalar / sequence fields shared across plan.json, manifest.json, and YAML specs
+    direct_keys = (
+        "output_dir",
+        "species",
+        "ensembl_release",
+        "assembly",
+        "nc_orf_sources",
+        "include_viral",
+        "collections",
+        "biotypes",
+        "exclude_noncoding",
+        "proteome_fasta",
+        "transcriptome_gtf",
+        "transcript_fasta",
+        "input_peptides",
+        "extra_variants",
+        "extra_proteins",
+        "extra_peptides",
+        "alleles",
+        "allele_panels",
+        "cell_lines",
+        "samples_file",
+        "haplotype_mode",
+        "use_cell_line_expression",
+        "add_predictors",
+        "exclude_predictors",
+        "strict_alleles",
+        "lengths",
+        "class1_lengths",
+        "class2_lengths",
+        "flank_length",
+        "translation_model",
+        "translation_panel",
+        "translation_weight_alpha",
+        "transcript_translation",
+        "translation_units",
+        "translation_download",
+        "transcript_tpm",
+        "gene_tpm",
+        "cancer_type",
+        "prefilter_predictors",
+        "prefilter_max_rank",
+        "prefilter_scope",
+        "always_include_peptides",
+        "candidate_alleles_max_rank",
+        "candidate_alleles_top_k",
+        "calibrate_ranks",
+        "calibration_n_peptides",
+        "calibration_seed",
+        "rank_expr",
+        "accept_noncommercial",
+        "netmhcpan_tarball",
+        "dtu_cache",
+        "float_precision",
+        "compact_ids",
+        "storage_profile",
+        "endpoint_url",
+        "local_staging_dir",
+        "keep_prefilter_scores",
+        "max_concurrency",
+        "target_shard_minutes",
+        "colocate_pepsickle_on_gpu",
+        "detach",
+        "resume",
+        "reuse_archives",
+        "attach_hitlist_ligands",
+        "hitlist_bundle",
+        "hitlist_acquisition_modes",
+        "max_cost_usd",
+        "pilot",
+        "pilot_shards",
+        "yes",
+        "materialize_output",
+    )
+    for key in direct_keys:
+        if key in data and data[key] is not None:
+            val = data[key]
+            # Avoid passing empty lists for optional filters like allele_panels/cell_lines
+            if key in ("allele_panels", "cell_lines", "reuse_archives", "alleles", "class1_lengths", "class2_lengths") and val == []:
+                continue
+            kwargs[key] = val
+
+    # Unpack predictors from plan.json (list of dicts), manifest.json (dict), or YAML (str / list[str])
+    if "predictors" in data and data["predictors"] is not None:
+        raw_preds = data["predictors"]
+        if isinstance(raw_preds, str):
+            kwargs["predictors"] = raw_preds
+        elif isinstance(raw_preds, Mapping):
+            kwargs["predictors"] = list(raw_preds.keys())
+        elif isinstance(raw_preds, Sequence):
+            pred_names: list[str] = []
+            for item in raw_preds:
+                if isinstance(item, Mapping) and "name" in item:
+                    pred_names.append(str(item["name"]))
+                elif isinstance(item, str):
+                    pred_names.append(item)
+            if pred_names:
+                kwargs["predictors"] = pred_names
+
+    # Unpack nested backend resolution from plan.json / manifest.json
+    if "backend" in data and data["backend"] is not None:
+        raw_b = data["backend"]
+        if isinstance(raw_b, str):
+            kwargs["backend"] = raw_b
+        elif isinstance(raw_b, Mapping):
+            chosen = raw_b.get("requested_backend") or raw_b.get("resolved_backend")
+            if chosen:
+                kwargs["backend"] = str(chosen)
+
+    # Unpack nested prefilter block from plan.json / manifest.json
+    if isinstance(data.get("prefilter"), Mapping):
+        pf = data["prefilter"]
+        pf_preds = pf.get("predictors") or ([pf["predictor"]] if pf.get("predictor") else None)
+        if pf_preds:
+            kwargs.setdefault("prefilter_predictors", list(pf_preds))
+        if pf.get("max_rank") is not None:
+            kwargs.setdefault("prefilter_max_rank", float(pf["max_rank"]))
+        if pf.get("scope"):
+            kwargs.setdefault("prefilter_scope", str(pf["scope"]))
+
+    # Unpack nested storage block from plan.json / manifest.json
+    if isinstance(data.get("storage"), Mapping):
+        st = data["storage"]
+        if st.get("float_precision") is not None:
+            kwargs.setdefault("float_precision", str(st["float_precision"]))
+        if st.get("compact_ids") is not None:
+            kwargs.setdefault("compact_ids", bool(st["compact_ids"]))
+        if st.get("keep_prefilter_scores") is not None:
+            kwargs.setdefault("keep_prefilter_scores", bool(st["keep_prefilter_scores"]))
+        if isinstance(st.get("target"), Mapping):
+            tgt = st["target"]
+            if tgt.get("raw_uri") and "output_dir" not in kwargs:
+                kwargs["output_dir"] = str(tgt["raw_uri"])
+            if tgt.get("storage_profile"):
+                kwargs.setdefault("storage_profile", str(tgt["storage_profile"]))
+            if tgt.get("endpoint_url"):
+                kwargs.setdefault("endpoint_url", str(tgt["endpoint_url"]))
+
+    # Unpack nested translation block from manifest.json
+    if isinstance(data.get("translation"), Mapping):
+        tr = data["translation"]
+        if tr.get("translation_model"):
+            kwargs.setdefault("translation_model", str(tr["translation_model"]))
+        if tr.get("translation_weight_alpha") is not None:
+            kwargs.setdefault("translation_weight_alpha", float(tr["translation_weight_alpha"]))
+
+    # Unpack sample_allele_sets when not driven by cell_lines
+    if isinstance(data.get("sample_allele_sets"), Mapping) and data["sample_allele_sets"]:
+        if not kwargs.get("cell_lines") and "allele_sets" not in kwargs:
+            kwargs["allele_sets"] = {
+                str(k): list(v) for k, v in data["sample_allele_sets"].items()
+            }
+
+    # Unpack provenance.reuse_archives from manifest.json
+    if isinstance(data.get("provenance"), Mapping):
+        reuse = data["provenance"].get("reuse_archives")
+        if reuse and "reuse_archives" not in kwargs:
+            kwargs["reuse_archives"] = list(reuse)
+
+    # Unpack corpus provenance paths when recorded
+    if isinstance(data.get("corpus"), Mapping):
+        corp = data["corpus"]
+        for ckey in (
+            "proteome_fasta",
+            "transcriptome_gtf",
+            "transcript_fasta",
+            "input_peptides",
+            "extra_variants",
+            "extra_proteins",
+            "extra_peptides",
+        ):
+            if corp.get(ckey) and ckey not in kwargs:
+                kwargs[ckey] = str(corp[ckey])
+        # Backward fallback for older archives that recorded only corpus_mode + input_digests
+        if (
+            corp.get("corpus_mode") == "proteome_fasta"
+            and "proteome_fasta" not in kwargs
+            and isinstance(corp.get("input_digests"), Mapping)
+            and corp["input_digests"]
+        ):
+            kwargs["proteome_fasta"] = str(next(iter(corp["input_digests"].keys())))
+        elif (
+            corp.get("corpus_mode") == "input_peptides"
+            and "input_peptides" not in kwargs
+            and isinstance(corp.get("input_digests"), Mapping)
+            and corp["input_digests"]
+        ):
+            kwargs["input_peptides"] = str(next(iter(corp["input_digests"].keys())))
+
+    # Auto-enable accept_noncommercial if any serialized predictor is non-open-source
+    if isinstance(data.get("predictors"), Sequence) and not isinstance(data["predictors"], str):
+        if any(
+            isinstance(item, Mapping) and item.get("is_open_source") is False
+            for item in data["predictors"]
+        ):
+            kwargs.setdefault("accept_noncommercial", True)
+    elif isinstance(data.get("predictors"), Mapping):
+        if any(
+            isinstance(v, Mapping) and v.get("is_open_source") is False
+            for v in data["predictors"].values()
+        ):
+            kwargs.setdefault("accept_noncommercial", True)
+
+    return kwargs
+
+
+def predict_proteome_from_spec(
+    spec_path: str | Path,
+    **overrides: Any,
+) -> ProteomeArchive | ProteomeExecutionPlan:
+    """Replay a proteome scan identically from a frozen ``plan.json``, ``manifest.json``, or YAML spec (#963).
+
+    Any explicit keyword arguments in *overrides* supersede values read from *spec_path*.
+    """
+    spec_kwargs = load_proteome_run_spec(spec_path)
+    merged: dict[str, Any] = {**spec_kwargs, **{k: v for k, v in overrides.items() if v is not None}}
+    if "output_dir" not in merged or not merged["output_dir"]:
+        raise ValueError(
+            f"Spec {spec_path} does not define output_dir; supply output_dir=... as an override."
+        )
+    merged["spec_source"] = str(Path(spec_path).expanduser())
+    return predict_proteome(**merged)
+
+
+def _measure_peak_rss_vram_mb() -> tuple[float | None, float | None]:
+    rss_mb: float | None = None
+    try:
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports bytes; Linux reports KiB
+        rss_mb = float(ru) / (1024.0 * 1024.0) if sys.platform == "darwin" else float(ru) / 1024.0
+    except Exception:
+        rss_mb = None
+    vram_mb: float | None = None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            vram_mb = float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
+    except Exception:
+        vram_mb = None
+    return rss_mb, vram_mb
+
+
+def _run_pilot_calibration(
+    *,
+    resolved_preds: Sequence[tuple[PredictorCapability, Any | None]],
+    enriched_contexts: pd.DataFrame,
+    compat_by_pred: Mapping[str, tuple[str, ...]],
+    c1_lengths: tuple[int, ...],
+    c2_lengths: tuple[int, ...],
+    all_lengths: tuple[int, ...],
+    initial_estimate: ProteomeCostAndScheduleEstimate,
+    out_root: Path,
+    species: str,
+    pilot_shards: int,
+    float_precision: str,
+    compact_ids: bool,
+    dtu_cache: str | Path | None,
+    netmhcpan_tarball: str | Path | None,
+    has_prefilter: bool,
+    max_cost_usd: float | None,
+) -> PilotCalibrationReport:
+    """Execute ``pilot_shards`` compact calibration shard(s) per active predictor to calibrate ETA & USD (#963)."""
+    pilot_dir = work_dir_path(out_root) / "pilot"
+    if pilot_dir.is_dir():
+        shutil.rmtree(pilot_dir, ignore_errors=True)
+    pilot_dir.mkdir(parents=True, exist_ok=True)
+
+    # Deterministic compact pilot slice (up to 500 contexts per pilot shard)
+    max_ctx = min(len(enriched_contexts), max(1, int(pilot_shards) * 500))
+    pilot_contexts = enriched_contexts.iloc[:max_ctx].reset_index(drop=True)
+
+    measurements: list[PilotWaveMeasurement] = []
+    for cap, live_obj in resolved_preds:
+        cap_alleles = compat_by_pred.get(cap.name, ()) if cap.is_allele_dependent else ()
+        if cap.is_allele_dependent and not cap_alleles:
+            continue
+        pilot_alleles = cap_alleles[: max(1, int(pilot_shards))] if cap.is_allele_dependent else ()
+        cap_allowed_lens = allowed_lengths_for_capability(
+            cap,
+            class1_lengths=c1_lengths,
+            class2_lengths=c2_lengths,
+            all_lengths=all_lengths,
+        )
+        t0 = time.monotonic()
+        _, pstats = run_predictor_local(
+            cap,
+            pilot_contexts,
+            pilot_alleles,
+            archive_dir=pilot_dir,
+            species=species,
+            live_predictor=live_obj,
+            resume=False,
+            allowed_lengths=cap_allowed_lens,
+            calibrate_ranks=False,
+            float_precision=float_precision,
+            compact_ids=compact_ids,
+            return_frame=False,
+            dtu_cache=dtu_cache,
+            netmhcpan_tarball=netmhcpan_tarball,
+        )
+        elapsed = max(1e-4, time.monotonic() - t0)
+        n_rows = int(pstats.get("n_scored", 0))
+        pq_bytes = 0
+        out_p = pstats.get("output_path")
+        if out_p:
+            p = Path(str(out_p))
+            if p.is_file():
+                pq_bytes = int(p.stat().st_size)
+            elif p.is_dir():
+                pq_bytes = sum(f.stat().st_size for f in p.rglob("*.parquet") if f.is_file())
+        bpr = float(pq_bytes) / float(n_rows) if n_rows > 0 else float(cap.bytes_per_row_zstd)
+        rss_mb, vram_mb = _measure_peak_rss_vram_mb()
+        measurements.append(
+            PilotWaveMeasurement(
+                predictor=cap.name,
+                wave_name=cap.wave_profile,
+                n_pilot_shards=max(1, int(pilot_shards)),
+                n_pilot_rows=n_rows,
+                wall_seconds=round(elapsed, 4),
+                observed_pairs_per_sec=round(float(max(1, n_rows)) / elapsed, 2),
+                parquet_bytes=pq_bytes,
+                bytes_per_row_zstd=round(bpr, 2),
+                peak_rss_mb=round(rss_mb, 1) if rss_mb is not None else None,
+                peak_vram_mb=round(vram_mb, 1) if vram_mb is not None else None,
+            )
+        )
+
+    shutil.rmtree(pilot_dir, ignore_errors=True)
+    n_c1_ctx = (
+        int(enriched_contexts["peptide"].str.len().isin(c1_lengths).sum())
+        if (not enriched_contexts.empty and c1_lengths)
+        else int(len(enriched_contexts))
+    )
+    n_c2_ctx = (
+        int(enriched_contexts["peptide"].str.len().isin(c2_lengths).sum())
+        if (not enriched_contexts.empty and c2_lengths)
+        else 0
+    )
+    return calibrate_estimate_from_pilot(
+        initial_estimate,
+        measurements,
+        n_class1_contexts=n_c1_ctx,
+        n_class2_contexts=n_c2_ctx,
+        has_prefilter=has_prefilter,
+        max_cost_usd=max_cost_usd,
     )
 
 
@@ -1241,6 +1689,13 @@ def predict_proteome(
     target_shard_minutes: float = 5.0,
     colocate_pepsickle_on_gpu: bool = False,
     detach: bool = False,
+    max_cost_usd: float | None = None,
+    pilot: bool = False,
+    pilot_shards: int = 1,
+    pilot_confirm: Callable[[PilotCalibrationReport], bool] | None = None,
+    yes: bool = False,
+    spec_source: str | None = None,
+    live_progress: bool = True,
     resume: bool = True,
     reuse_archives: str | Path | Sequence[str | Path] | None = None,
     attach_hitlist_ligands: bool = False,
@@ -1424,12 +1879,31 @@ def predict_proteome(
         target_shard_minutes=target_shard_minutes,
         colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
         detach=detach,
+        max_cost_usd=max_cost_usd,
+        pilot=pilot,
+        pilot_shards=pilot_shards,
+        spec_source=spec_source,
         corpus=corpus,
         contexts_df=contexts_df,
         extraction_stats=extraction_stats,
     )
     if dry_run:
         return plan
+
+    # Pre-launch budget guardrail (#963): abort before writing outputs or spawning workers
+    # if the conservative upper-bound total USD exceeds max_cost_usd.
+    if max_cost_usd is not None and plan.cost_and_schedule is not None:
+        if not plan.cost_and_schedule.get("within_budget", True):
+            hi_usd = float(plan.cost_and_schedule.get("estimated_total_usd_high") or 0.0)
+            exp_usd = float(plan.cost_and_schedule.get("estimated_cost_usd") or 0.0) + float(
+                plan.cost_and_schedule.get("estimated_transfer_usd") or 0.0
+            )
+            raise ValueError(
+                f"Estimated upper-bound proteome run cost (${hi_usd:,.2f} USD; expected "
+                f"${exp_usd:,.2f} USD) exceeds max_cost_usd=${float(max_cost_usd):,.2f}. "
+                "Aborting before launch. Increase --max-cost-usd, enable --prefilter-predictors, "
+                "or run --dry-run to inspect per-wave costs."
+            )
 
     storage_target = parse_storage_target(
         output_dir,
@@ -1447,6 +1921,78 @@ def predict_proteome(
         ensembl_release=plan.ensembl_release,
         lengths=plan.lengths,
         flank_length=plan.flank_length,
+    )
+    run_group_id = make_runplz_group_id(plan.species, plan.ensembl_release, corpus_fingerprint)
+
+    # Build typed schedule estimate for progress tracking and optional --pilot calibration
+    n_c1_ctx = (
+        int(contexts_df["peptide"].str.len().isin(c1_lengths).sum())
+        if (not contexts_df.empty and c1_lengths)
+        else int(len(contexts_df))
+    )
+    n_c2_ctx = (
+        int(contexts_df["peptide"].str.len().isin(c2_lengths).sum())
+        if (not contexts_df.empty and c2_lengths)
+        else 0
+    )
+    pf_spec_preview = _normalize_prefilter_spec(
+        prefilter=prefilter,
+        prefilter_predictors=prefilter_predictors,
+        prefilter_max_rank=prefilter_max_rank,
+        prefilter_scope=prefilter_scope,
+    )
+    cost_backend = str(
+        plan.backend_resolution.get("runplz_backend")
+        or plan.backend_resolution.get("resolved_backend")
+        or "local"
+    )
+    schedule_estimate = estimate_proteome_cost_and_schedule(
+        plan.capabilities,
+        backend=cost_backend,
+        n_class1_contexts=n_c1_ctx,
+        n_class2_contexts=n_c2_ctx,
+        n_class1_alleles=len(allele_resolution.class1_alleles),
+        n_class2_alleles=len(allele_resolution.class2_alleles),
+        n_other_alleles=len(allele_resolution.other_alleles),
+        per_predictor_contexts={
+            k: int(v.get("n_unique_inputs", 0)) for k, v in plan.per_predictor_stats.items()
+        },
+        compatible_alleles_by_predictor={
+            k: tuple(v)
+            for k, v in plan.allele_compatibility.get("compatible_alleles_by_predictor", {}).items()
+        },
+        prefilter_predictors=pf_spec_preview[0] if pf_spec_preview is not None else None,
+        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        max_workers=max_concurrency,
+        target_shard_minutes=float(target_shard_minutes),
+        max_cost_usd=max_cost_usd,
+        storage_target=storage_target,
+        use_runplz_plan_call=False,
+    )
+
+    # Persist frozen pre-run plan.json for 1-command --spec replay (#963)
+    plan_json_path = write_json_atomic(plan.to_dict(), out_root / "plan.json")
+    if storage_target.is_cloud:
+        try:
+            sync_file_to_cloud(plan_json_path, storage_target)
+        except Exception:
+            pass
+
+    tracker = ProteomeProgressTracker(
+        out_root,
+        run_id=run_group_id,
+        species=plan.species,
+        backend=cost_backend,
+        storage_target=storage_target,
+        schedule_estimate=schedule_estimate,
+        runplz_group_id=run_group_id,
+        max_cost_usd=max_cost_usd,
+        live_progress=live_progress,
+    )
+    tracker.update_stage(
+        "corpus",
+        "succeeded",
+        detail=f"{len(corpus.proteins_df):,} proteins, {len(contexts_df):,} unique contexts",
     )
     prior_manifest: dict[str, Any] | None = None
     if resume and (out_root / "manifest.json").is_file():
@@ -1608,6 +2154,11 @@ def predict_proteome(
 
     write_parquet_atomic(transcripts_summary, out_root / "transcripts.parquet")
     write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
+    tracker.update_stage(
+        "translation",
+        "succeeded",
+        detail=f"model={resolved_tmodel}, {len(enriched_contexts):,} enriched contexts",
+    )
 
     normalized_reuse_archives: list[Path] = []
     if reuse_archives is not None:
@@ -1626,6 +2177,92 @@ def predict_proteome(
         for k, v in plan.allele_compatibility.get("compatible_alleles_by_predictor", {}).items()
     }
 
+    # Optional Stage 2.5: --pilot 1-shard calibration + confirmation gate (#963)
+    pilot_report: PilotCalibrationReport | None = None
+    if pilot:
+        tracker.update_stage("pilot", "running", detail=f"{pilot_shards} shard(s) per predictor")
+        pilot_report = _run_pilot_calibration(
+            resolved_preds=resolved_preds,
+            enriched_contexts=enriched_contexts,
+            compat_by_pred=compat_by_pred,
+            c1_lengths=c1_lengths,
+            c2_lengths=c2_lengths,
+            all_lengths=all_lengths,
+            initial_estimate=schedule_estimate,
+            out_root=out_root,
+            species=norm_species,
+            pilot_shards=int(pilot_shards),
+            float_precision=float_precision,
+            compact_ids=compact_ids,
+            dtu_cache=dtu_cache,
+            netmhcpan_tarball=netmhcpan_tarball,
+            has_prefilter=pf_spec_preview is not None,
+            max_cost_usd=max_cost_usd,
+        )
+        write_json_atomic(pilot_report.to_dict(), out_root / "pilot_report.json")
+        logger.info("\n%s", format_pilot_report(pilot_report))
+        tracker.update_stage(
+            "pilot",
+            "succeeded",
+            detail=(
+                f"calibrated cost ${pilot_report.calibrated_estimate.estimated_cost_usd:,.2f}, "
+                f"wall {pilot_report.calibrated_estimate.critical_path_wall_minutes:.1f}m"
+            ),
+        )
+        if max_cost_usd is not None and not pilot_report.calibrated_estimate.within_budget:
+            cal_hi = pilot_report.calibrated_estimate.total_cost_usd_high
+            msg = (
+                f"Pilot-calibrated upper-bound cost (${cal_hi:,.2f} USD) exceeds "
+                f"max_cost_usd=${float(max_cost_usd):,.2f}; aborting before full launch."
+            )
+            tracker.finish(status="budget_halted", error=msg)
+            raise ValueError(msg)
+
+        approved = bool(yes)
+        if not approved and pilot_confirm is not None:
+            approved = bool(pilot_confirm(pilot_report))
+
+        pilot_report = PilotCalibrationReport(
+            pilot_shards=pilot_report.pilot_shards,
+            measurements=pilot_report.measurements,
+            initial_estimate=pilot_report.initial_estimate,
+            calibrated_estimate=pilot_report.calibrated_estimate,
+            approved_for_full_run=approved,
+        )
+        write_json_atomic(pilot_report.to_dict(), out_root / "pilot_report.json")
+
+        if not approved:
+            tracker.finish(status="pilot_completed")
+            pilot_manifest = {
+                "schema": "topiary.proteome_archive.v2",
+                "status": "pilot_completed",
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                "species": plan.species,
+                "assembly": plan.assembly,
+                "ensembl_release": plan.ensembl_release,
+                "alleles": list(plan.alleles),
+                "lengths": list(plan.lengths),
+                "flank_length": plan.flank_length,
+                "group_id": run_group_id,
+                "backend": plan.backend_resolution,
+                "cost_and_schedule": pilot_report.calibrated_estimate.to_dict(),
+                "pilot_calibration": pilot_report.to_dict(),
+                "progress_files": {
+                    "plan_json": "plan.json",
+                    "pilot_report": "pilot_report.json",
+                    "progress_json": "progress.json",
+                    "progress_jsonl": "progress.jsonl",
+                    "dashboard_html": "dashboard.html",
+                },
+                "predictors": {},
+            }
+            write_json_atomic(pilot_manifest, out_root / "manifest.json")
+            if storage_target.is_cloud:
+                sync_directory_to_cloud(storage_target, include_work=False)
+            return ProteomeArchive(out_root)
+
+        schedule_estimate = pilot_report.calibrated_estimate
+
     # Stage 3: Execute predictor waves (exhaustive by default; optional adaptive screen first)
     scoring_contexts = enriched_contexts
     prefilter_audit: dict[str, Any] | None = None
@@ -1642,7 +2279,11 @@ def predict_proteome(
     )
     wave_receipts: dict[str, Any] = {}
     dag_receipt: dict[str, Any] | None = None
-    run_group_id = make_runplz_group_id(plan.species, plan.ensembl_release, corpus_fingerprint)
+    tracker.update_stage(
+        "scoring",
+        "running",
+        detail=f"{len(resolved_preds)} predictor(s) on {cost_backend}",
+    )
 
     if plan.backend_resolution["execution_mode"] == "runplz":
         # Full 4-stage cloud DAG: calibration + optional remote prefilter + concurrent waves (#964)
@@ -1712,6 +2353,7 @@ def predict_proteome(
             detach=detach,
             group_id=run_group_id,
             backend_options=backend_options,
+            progress_tracker=tracker,
         )
         wave_receipts = dict(dag_receipt.get("waves", {}))
         if dag_receipt.get("stage1_prefilter") is not None:
@@ -1748,6 +2390,13 @@ def predict_proteome(
                     class2_lengths=c2_lengths,
                     all_lengths=all_lengths,
                 )
+                tracker.start_predictor(
+                    pf_cap.name,
+                    wave=pf_cap.wave_profile,
+                    mhc_class=pf_cap.mhc_class,
+                    is_allele_dependent=pf_cap.is_allele_dependent,
+                    items_total=len(enriched_contexts) * max(1, len(pf_alleles)),
+                )
                 _, pf_stats = run_predictor_local(
                     pf_cap,
                     enriched_contexts,
@@ -1767,6 +2416,14 @@ def predict_proteome(
                     dtu_cache=dtu_cache,
                     netmhcpan_tarball=netmhcpan_tarball,
                 )
+                tracker.complete_predictor(
+                    pf_cap.name,
+                    n_scored=int(pf_stats.get("n_scored", 0)),
+                    n_reused=int(pf_stats.get("n_reused", 0)),
+                    output_path=pf_stats.get("output_path"),
+                    wave=pf_cap.wave_profile,
+                )
+                tracker.check_budget_cap()
                 predictor_audit[pf_cap.name] = pf_stats
                 caps_by_name.setdefault(pf_cap.name, pf_cap)
                 already_scored.add(pf_cap.name)
@@ -1832,6 +2489,17 @@ def predict_proteome(
                 cap_contexts = scoring_contexts
                 cap_per_allele = None
 
+            tracker.start_predictor(
+                cap.name,
+                wave=cap.wave_profile,
+                mhc_class=cap.mhc_class,
+                is_allele_dependent=cap.is_allele_dependent,
+                items_total=(
+                    len(cap_contexts) * max(1, len(cap_alleles))
+                    if cap.is_allele_dependent
+                    else len(cap_contexts)
+                ),
+            )
             _, pstats = run_predictor_local(
                 cap,
                 cap_contexts,
@@ -1853,6 +2521,14 @@ def predict_proteome(
                 dtu_cache=dtu_cache,
                 netmhcpan_tarball=netmhcpan_tarball,
             )
+            tracker.complete_predictor(
+                cap.name,
+                n_scored=int(pstats.get("n_scored", 0)),
+                n_reused=int(pstats.get("n_reused", 0)),
+                output_path=pstats.get("output_path"),
+                wave=cap.wave_profile,
+            )
+            tracker.check_budget_cap()
             predictor_audit[cap.name] = pstats
 
     # Stage 3b: Joint allele-set (haplotype) execution for sample / cell-line genotypes
@@ -2006,6 +2682,15 @@ def predict_proteome(
         "prefilter": prefilter_audit,
         "waves": {k: list(v) for k, v in plan.waves.items()},
         "wave_receipts": wave_receipts,
+        "cost_and_schedule": schedule_estimate.to_dict(),
+        "pilot_calibration": pilot_report.to_dict() if pilot_report is not None else None,
+        "progress_files": {
+            "plan_json": "plan.json",
+            "progress_json": "progress.json",
+            "progress_jsonl": "progress.jsonl",
+            "dashboard_html": "dashboard.html",
+            "pilot_report": "pilot_report.json" if pilot_report is not None else None,
+        },
         "predictors": manifest_predictors,
         "rank_expr": None,
         "rankings_path": None,
@@ -2022,6 +2707,20 @@ def predict_proteome(
         manifest["rank_expr"] = rank_expr if isinstance(rank_expr, str) else repr(rank_expr)
         manifest["rankings_path"] = str(out_root / "rankings.parquet")
         write_json_atomic(manifest, out_root / "manifest.json")
+        tracker.update_stage("rankings", "succeeded", detail=f"{len(rankings_df):,} ranked rows")
+
+    failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
+    final_status = (
+        "detached"
+        if detach
+        else ("partial_failure" if failed_shards_list else "succeeded")
+    )
+    tracker.update_stage(
+        "scoring",
+        "succeeded" if final_status in ("succeeded", "detached") else "failed",
+        detail=f"{len(predictor_audit)} predictor(s) completed",
+    )
+    tracker.finish(status=final_status)
 
     if storage_target.is_cloud:
         sync_directory_to_cloud(storage_target, include_work=bool(detach))
@@ -2052,8 +2751,8 @@ def predict_cell_line(
 ) -> ProteomeArchive | ProteomeExecutionPlan:
     """High-level one-call entry point to score a cell line with automatic genotype, expression, reuse, and Hitlist MS provenance.
 
-    Resolves *cell_line*'s curated MHC Class I / II genotype (from ``hitlist``
-    or Topiary's benchmark registry), auto-infers *species* when omitted,
+    Resolves *cell_line*'s curated MHC Class I / II genotype (from
+    ``hitlist.mhc_genotypes``), auto-infers *species* when omitted,
     reuses any already-scored per-allele ``pmhc/``, allele-independent
     ``processing/``, or matching-genotype ``haplotype/`` tables from
     *reuse_archives* before computing only missing alleles/contexts, attaches

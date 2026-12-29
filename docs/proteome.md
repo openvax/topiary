@@ -261,7 +261,7 @@ plan = plan_proteome_run(
 )
 print(plan.format_summary())
 
-# Execute and slice a 6-allele patient table out of a 129-allele archive without loading other alleles
+# Execute and slice a 6-allele patient table out of a 127-allele archive without loading other alleles
 archive = predict_proteome(
     species="human",
     ensembl_release=115,
@@ -280,6 +280,51 @@ patient_df = materialize_sample_table(
     output_path="./patient_slice.parquet",
 )
 ```
+
+## Pre-flight cost estimation, budget caps, `--pilot`, dashboards, and `--spec` replay
+
+Every `--dry-run` / `--dry-run-json` plan runs Topiary's two-layer pre-flight
+estimator (`estimate_proteome_cost_and_schedule`):
+
+- **Layer 1 (Empirical priors):** per-predictor GPU/CPU `pairs/s`, cold-start
+  latency, minimum VRAM, and ZSTD compressed bytes/row (allele-independent
+  processing models always scale 1x, never times alleles).
+- **Layer 2 (`runplz`):** queries `runplz.prices.list_prices()` (Modal and GCP
+  rate cards), attaches versioned `runplz.performance.Workload` keys so
+  `performance.sqlite` refines estimates automatically after 3 shards, and calls
+  `runplz.planning.plan_call()` + `summarize_plans()` for compute and transfer
+  cost bounds on cloud backends.
+- Sweeps exceeding 10M pairs with no prefilter emit an explicit warning.
+
+Guardrails, live calibration, dashboards, and replay:
+
+```bash
+# Hard pre-launch budget cap + 1-shard live calibration before committing to a full sweep
+topiary predict-proteome \
+  --species human --ensembl-release 115 \
+  --allele-panels broad-human-class1 \
+  --model-preset class1-open \
+  --backend modal \
+  --max-cost-usd 25.0 \
+  --pilot --pilot-shards 1 \
+  --output-dir r2://my-bucket/human-class1
+
+# Inspect live progress, observed spend, shard receipts, and dashboard path from any machine
+topiary predict-proteome --status r2://my-bucket/human-class1
+
+# Replay an identical run from its frozen plan.json, manifest.json, or a YAML spec
+topiary predict-proteome --spec ./archive/plan.json --output-dir ./replay_archive
+```
+
+Every run writes biologist-readable top-level tracking files alongside the
+Parquet archive (and syncs them to cloud storage when `--output-dir` is a cloud
+URI):
+
+- `plan.json` — frozen pre-run plan and estimates (directly replayable via `--spec`)
+- `progress.json` — live machine-readable progress, throughput, ETA, and spend snapshot
+- `progress.jsonl` — append-only shard receipt and stage ledger (`wave`, `predictor`, `shard`, `n_rows`, `wall_seconds`, `est_usd`, `hw`, `bytes_written`, `sha256`)
+- `dashboard.html` — self-contained zero-CDN HTML progress report (plus `runplz_timeline.html` via `runplz.dashboard.render()` when `runplz.monitor` tracks cloud jobs)
+- `pilot_report.json` — measured pilot throughput, peak RSS/VRAM, bytes/row, and calibrated full-run projection (when `--pilot` is used)
 
 ## Model presets
 
