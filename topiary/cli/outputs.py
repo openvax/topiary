@@ -632,6 +632,8 @@ def write_outputs(
         _write_html(df, args.output_html)
 
     if args.output_csv:
+        from ..io import _format_delimited_header_if_comment_like
+
         destination = sys.stdout if csv_stdout else args.output_csv
         if not csv_stdout:
             print("Saving %s..." % args.output_csv, file=sys.stderr)
@@ -641,8 +643,28 @@ def write_outputs(
         separator = args.output_csv_sep
         if separator is None:
             separator = "\t" if str(args.output_csv).lower().endswith((".tsv", ".tsv.gz")) else ","
-        df.to_csv(destination, index=False, sep=separator,
-                  float_format=_format_float)
+        safe_header = _format_delimited_header_if_comment_like(
+            df, sep=separator, index=False
+        )
+        if safe_header is None:
+            df.to_csv(destination, index=False, sep=separator,
+                      float_format=_format_float)
+        elif csv_stdout:
+            sys.stdout.write(safe_header)
+            df.to_csv(sys.stdout, index=False, sep=separator,
+                      float_format=_format_float, header=False)
+        elif str(args.output_csv).lower().endswith(".gz"):
+            import gzip
+
+            with gzip.open(args.output_csv, "wt") as stream:
+                stream.write(safe_header)
+                df.to_csv(stream, index=False, sep=separator,
+                          float_format=_format_float, header=False)
+        else:
+            with open(args.output_csv, "w") as stream:
+                stream.write(safe_header)
+                df.to_csv(stream, index=False, sep=separator,
+                          float_format=_format_float, header=False)
 
     if not args.output_csv and not args.output_html and len(df):
         preview = df.head(_PREVIEW_ROWS).loc[:, preview_columns].to_string(index=False)

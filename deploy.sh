@@ -2,8 +2,24 @@
 set -euo pipefail
 
 # Deploy topiary to PyPI
-# Usage: ./deploy.sh
+# Usage: ./deploy.sh [--ci-verified]
+#   --ci-verified  Verify via GitHub Actions that HEAD (or an exact HEAD^{tree}
+#                  squash-merged PR commit) already passed the Tests workflow,
+#                  skipping the redundant local full-suite ./test.sh run.
 # Override the interpreter with PYTHON=/path/to/python ./deploy.sh
+
+CI_VERIFIED=0
+for arg in "$@"; do
+    case "${arg}" in
+        --ci-verified)
+            CI_VERIFIED=1
+            ;;
+        *)
+            echo "ERROR: Unknown argument: ${arg} (usage: ./deploy.sh [--ci-verified])" >&2
+            exit 2
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/scripts/resolve_python.sh"
@@ -60,8 +76,12 @@ git push --dry-run origin "HEAD:${RELEASE_REF}"
 # Lint
 ./lint.sh
 
-# Tests
-./test.sh
+# Tests (or verified green GitHub Actions CI for exact HEAD^{tree})
+if [ "${CI_VERIFIED}" -eq 1 ]; then
+    "${PYTHON}" scripts/check_ci_verified.py --workflow Tests --branch master
+else
+    ./test.sh
+fi
 
 # Build
 rm -rf dist build

@@ -1466,3 +1466,74 @@ def test_encode_text_column_ignores_unused_non_string_categories_900(tmp_path):
     to_tsv(df, path)
     reloaded = read_tsv(path).df
     assert reloaded["c"].tolist() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "suffix,writer,reader",
+    [
+        (".tsv", to_tsv, read_tsv),
+        (".csv", to_csv, read_csv),
+        (".tsv.gz", to_tsv, read_tsv),
+        (".csv.gz", to_csv, read_csv),
+    ],
+)
+def test_first_column_starting_with_hash_round_trips_csv_and_tsv_965(
+    tmp_path, suffix, writer, reader
+):
+    """A first column starting with '#' must not be mistaken for metadata or drop row 0 (#965)."""
+    # Exact #965 reproduction: numeric table with first column '#id'
+    table = pd.DataFrame({"#id": [10, 20], "count": [2, 3]})
+    p = tmp_path / f"counts{suffix}"
+    writer(table, p)
+    loaded = reader(p).df
+    assert list(loaded.columns[:2]) == ["#id", "count"]
+    assert loaded["#id"].tolist() == [10, 20]
+    assert loaded["count"].tolist() == [2, 3]
+
+    # Single-column table, leading whitespace before '#', and metadata-looking header
+    for col_name in ("#only", "  #spaced", "#topiary_version=0.0.0"):
+        df_case = pd.DataFrame({col_name: [1, 2], "val": [3, 4]})
+        p_case = tmp_path / f"case_{abs(hash(col_name))}{suffix}"
+        writer(df_case, p_case)
+        res = reader(p_case)
+        assert list(res.df.columns[:2]) == [col_name, "val"]
+        assert res.df[col_name].tolist() == [1, 2]
+        assert res.df["val"].tolist() == [3, 4]
+        assert res.topiary_version != "0.0.0"
+
+    # Empty table with '#id' preserves header
+    empty = pd.DataFrame({"#id": pd.Series([], dtype="int64"), "count": pd.Series([], dtype="int64")})
+    p_empty = tmp_path / f"empty{suffix}"
+    writer(empty, p_empty)
+    assert list(reader(p_empty).df.columns) == ["#id", "count"]
+
+    # index=True on a table whose first data column starts with '#' (especially TSV leading '\t#id')
+    p_idx = tmp_path / f"indexed{suffix}"
+    writer(table, p_idx, index=True)
+    loaded_idx = reader(p_idx).df
+    assert "#id" in loaded_idx.columns
+    assert loaded_idx["#id"].tolist() == [10, 20]
+    assert loaded_idx["count"].tolist() == [2, 3]
+
+
+def test_cli_write_outputs_quotes_hash_prefixed_first_column_965(tmp_path):
+    """CLI --rename-output-column to '#...' produces a TSV/CSV readable without losing row 0 (#965)."""
+    from topiary.cli.args import arg_parser
+    from topiary.cli.outputs import write_outputs
+
+    df = pd.DataFrame({
+        "peptide": ["SIINFEKL", "GILGFVFTL"],
+        "allele": ["HLA-A*02:01", "HLA-A*02:01"],
+        "affinity": [15.0, 25.0],
+    })
+    for suffix, reader in ((".tsv", read_tsv), (".csv", read_csv), (".tsv.gz", read_tsv)):
+        out = tmp_path / f"cli_hash{suffix}"
+        args = arg_parser.parse_args([
+            "--output", str(out),
+            "--rename-output-column", "peptide", "#peptide",
+        ])
+        write_outputs(df, args)
+        reloaded = reader(out).df
+        assert reloaded["#peptide"].tolist() == ["SIINFEKL", "GILGFVFTL"]
+        assert reloaded["affinity"].tolist() == [15.0, 25.0]
+
