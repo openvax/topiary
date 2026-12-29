@@ -1,43 +1,183 @@
-"""Normalized Parquet proteome archive I/O, incremental resume/append, and flat materialization (#956).
+"""Normalized Parquet proteome archive I/O, per-allele storage, and streaming materialization (#956, #962).
 
-Canonical archive directory layout::
+Canonical flat, human-readable archive layout (schema ``topiary.proteome_archive.v2``)::
 
     <output_dir>/
-      proteins.parquet              # (protein_id, transcript_id, gene_id, gene_symbol, biotype, orf_source, protein_length, seq_id)
-      transcripts.parquet           # transcript TPM + ln_translation_efficiency_residual / relative_translation_weight
-      peptide_occurrences.parquet   # (peptide, seq_id, start_pos, n_flank, c_flank)
-      contexts.parquet              # distinct (peptide, n_flank, c_flank) + peptide_tpm + synthesis rate + provenance
-      processing/<predictor>.parquet
-      pmhc/<predictor>.parquet
+      manifest.json                        # versions, species/release, allele compatibility, audit counts
+      proteins.parquet                     # (protein_id, transcript_id, gene_id, gene_symbol, biotype, orf_source, protein_length, seq_id)
+      transcripts.parquet                  # transcript TPM + ln_translation_efficiency_residual / relative_translation_weight
+      peptide_occurrences.parquet          # (peptide, seq_id, start_pos, n_flank, c_flank)
+      contexts.parquet                     # distinct (peptide, n_flank, c_flank) + context_id + abundance + context_source/is_mutant
+      alleles.parquet                      # canonical alleles, species, MHC class, gene, global frequency, panel source
+      processing/<predictor>.parquet       # allele-invariant: scored ONCE regardless of # alleles
+      pmhc/<predictor>/<SAFE_ALLELE>.parquet  # ONE immutable ZSTD+BYTE_STREAM_SPLIT file per allele
       calibration/<predictor>_ref10k.parquet
-      rankings.parquet              # optional Topiary DSL ranking output
-      manifest.json                 # full versions, species/release, SHA-256 digests, per-predictor audit counts
+      rankings.parquet                     # optional Topiary DSL ranking output
+      .work/                               # hidden ephemeral scratch/shard staging (auto-cleaned on finish)
 
-All writes use temp-file + ``os.replace`` atomic replacement so each completed
-predictor wave persists safely on disk and interrupted runs resume cleanly.
+Schema v1 archives (monolithic ``pmhc/<predictor>.parquet``) remain 100%
+readable via :class:`ProteomeArchive` and :func:`materialize_sample_table`.
+
+All writes use temp-file + ``os.replace`` atomic replacement with ZSTD
+compression, ``BYTE_STREAM_SPLIT`` float encoding, and dictionary-encoded
+categorical strings so multi-hundred-allele archives stay compact and never
+rewrite existing allele files when new alleles are appended.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..alleles import canonical_allele_name
 from ..serialization import normalize_python_types
 
+VALID_FLOAT_PRECISIONS: tuple[str, ...] = ("float32", "float16", "float64", "preserve")
 
-def write_parquet_atomic(df: pd.DataFrame, path: str | Path) -> Path:
-    """Write a DataFrame to Parquet atomically via a sibling temporary file."""
+# Columns whose values are bounded probabilities / percentile ranks / cleavage
+# probabilities safe to store in float16 when compact float16 precision is requested.
+# Unbounded nM affinities (*_ba) and logits (*_logit) always stay >= float32.
+_FLOAT16_SAFE_SUFFIXES: tuple[str, ...] = (
+    "_pr",
+    "_pres",
+    "_pres_no_flank",
+    "_el",
+    "_im",
+    "_score",
+    "_proc",
+    "_proc_no_flank",
+    "_cterm",
+    "_nterm_cterm",
+    "_internal_survival",
+    "_cterm_max_internal",
+    "_prec",
+    "_internal",
+    "_k0",
+    "_max_k0_4",
+    "_max_overhang",
+)
+
+_DEFAULT_DICT_COLUMNS: frozenset[str] = frozenset({
+    "allele",
+    "orf_source",
+    "primary_orf_source",
+    "context_source",
+    "biotype",
+    "mhc_class",
+    "mhc_gene",
+    "mhc_prefix",
+    "species",
+    "gene_expression_provenance",
+})
+
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_allele_filename(allele: str) -> str:
+    """Return a clean, readable, filesystem-safe filename stem for one MHC allele.
+
+    Examples
+    --------
+    - ``"HLA-A*02:01"`` -> ``"HLA-A_02_01"``
+    - ``"HLA-DQA1*01:01/DQB1*05:01"`` -> ``"HLA-DQA1_01_01__DQB1_05_01"``
+    - ``"H2-K*b"`` -> ``"H2-K_b"``
+    - ``"DLA-88*508:01"`` -> ``"DLA-88_508_01"``
+    """
+    text = str(allele).strip()
+    if not text:
+        raise ValueError("Allele name cannot be empty.")
+    try:
+        canon = canonical_allele_name(text)
+    except Exception:
+        canon = text
+    # Encode alpha/beta heterodimer '/' distinctly as '__' before replacing '*' and ':'
+    encoded = canon.replace("/", "__").replace("*", "_").replace(":", "_")
+    encoded = _SAFE_TOKEN_RE.sub("_", encoded).strip("_")
+    return encoded or "unknown_allele"
+
+
+def _downcast_floats_for_parquet(df: pd.DataFrame, float_precision: str) -> pd.DataFrame:
+    if float_precision not in VALID_FLOAT_PRECISIONS:
+        raise ValueError(
+            f"Unsupported float_precision {float_precision!r}; "
+            f"expected one of {VALID_FLOAT_PRECISIONS}."
+        )
+    if float_precision in ("preserve", "float64") or df.empty:
+        return df
+
+    out = df.copy()
+    for col in out.columns:
+        if not pd.api.types.is_float_dtype(out[col].dtype):
+            continue
+        if float_precision == "float32":
+            out[col] = out[col].astype("float32")
+        elif float_precision == "float16":
+            # Keep unbounded nM affinity (_ba) and logits (_logit) at float32 to prevent overflow
+            if col.endswith(_FLOAT16_SAFE_SUFFIXES) and not col.endswith(("_ba", "_logit")):
+                out[col] = out[col].astype("float16")
+            else:
+                out[col] = out[col].astype("float32")
+    return out
+
+
+def write_parquet_atomic(
+    df: pd.DataFrame,
+    path: str | Path,
+    *,
+    compression: str = "zstd",
+    compression_level: int | None = 3,
+    float_precision: str = "preserve",
+    use_byte_stream_split: bool = True,
+    dictionary_columns: Sequence[str] | None = None,
+) -> Path:
+    """Write a DataFrame to Parquet atomically with ZSTD compression and optional float downcasting.
+
+    Uses ``BYTE_STREAM_SPLIT`` on ``float32`` / ``float64`` columns and
+    dictionary encoding on low-cardinality categorical columns (``allele``,
+    ``orf_source``, ``context_source``, etc.) for ~2.5–3× smaller archives.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+
+    prepared = _downcast_floats_for_parquet(df, float_precision)
+    table = pa.Table.from_pandas(prepared, preserve_index=False)
+
+    dict_cols = set(_DEFAULT_DICT_COLUMNS)
+    if dictionary_columns is not None:
+        dict_cols.update(dictionary_columns)
+    active_dict_cols = [
+        f.name
+        for f in table.schema
+        if f.name in dict_cols and (pa.types.is_string(f.type) or pa.types.is_large_string(f.type))
+    ]
+
+    bss_cols: list[str] = []
+    if use_byte_stream_split:
+        for f in table.schema:
+            if pa.types.is_float32(f.type) or pa.types.is_float64(f.type):
+                bss_cols.append(f.name)
+
+    write_kwargs: dict[str, Any] = {
+        "compression": compression,
+        "use_dictionary": active_dict_cols if active_dict_cols else True,
+    }
+    if compression_level is not None and compression.lower() in ("zstd", "gzip", "brotli"):
+        write_kwargs["compression_level"] = int(compression_level)
+    if bss_cols:
+        write_kwargs["use_byte_stream_split"] = bss_cols
+
     try:
-        df.to_parquet(tmp_path, index=False)
+        pq.write_table(table, tmp_path, **write_kwargs)
         os.replace(tmp_path, target)
     except Exception:
         if tmp_path.exists():
@@ -70,6 +210,40 @@ def read_manifest(archive_dir: str | Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def safe_sample_filename(sample_name: str) -> str:
+    """Return a clean filesystem-safe filename stem for a sample or cell line."""
+    text = str(sample_name).strip()
+    if not text:
+        raise ValueError("Sample name cannot be empty.")
+    encoded = _SAFE_TOKEN_RE.sub("_", text).strip("_")
+    return encoded or "sample"
+
+
+def samples_parquet_path(archive_dir: str | Path) -> Path:
+    """Canonical path for ``samples.parquet`` sample / cell-line genotype catalog."""
+    return Path(archive_dir) / "samples.parquet"
+
+
+def haplotype_predictor_dir(archive_dir: str | Path, predictor_name: str) -> Path:
+    """Directory holding per-sample joint allele-set predictions under ``haplotype/<predictor>/``."""
+    safe = predictor_name.replace("/", "_")
+    return Path(archive_dir) / "haplotype" / safe
+
+
+def haplotype_sample_parquet_path(
+    archive_dir: str | Path,
+    predictor_name: str,
+    sample_name: str,
+) -> Path:
+    """Canonical path for one sample's joint haplotype predictions: ``haplotype/<predictor>/<SAFE_SAMPLE>.parquet``."""
+    return haplotype_predictor_dir(archive_dir, predictor_name) / f"{safe_sample_filename(sample_name)}.parquet"
+
+
+def alleles_parquet_path(archive_dir: str | Path) -> Path:
+    """Canonical path for ``alleles.parquet`` metadata catalog."""
+    return Path(archive_dir) / "alleles.parquet"
+
+
 def processing_parquet_path(archive_dir: str | Path, predictor_name: str) -> Path:
     """Canonical path for an allele-agnostic processing predictor Parquet file."""
     safe = predictor_name.replace("/", "_")
@@ -77,9 +251,24 @@ def processing_parquet_path(archive_dir: str | Path, predictor_name: str) -> Pat
 
 
 def pmhc_parquet_path(archive_dir: str | Path, predictor_name: str) -> Path:
-    """Canonical path for an allele-dependent pMHC predictor Parquet file."""
+    """Legacy v1 monolithic path for an allele-dependent pMHC predictor Parquet file."""
     safe = predictor_name.replace("/", "_")
     return Path(archive_dir) / "pmhc" / f"{safe}.parquet"
+
+
+def pmhc_predictor_dir(archive_dir: str | Path, predictor_name: str) -> Path:
+    """Schema v2 directory holding one Parquet file per allele under ``pmhc/<predictor>/``."""
+    safe = predictor_name.replace("/", "_")
+    return Path(archive_dir) / "pmhc" / safe
+
+
+def pmhc_allele_parquet_path(
+    archive_dir: str | Path,
+    predictor_name: str,
+    allele: str,
+) -> Path:
+    """Canonical schema v2 path for one allele of a pMHC predictor: ``pmhc/<predictor>/<SAFE_ALLELE>.parquet``."""
+    return pmhc_predictor_dir(archive_dir, predictor_name) / f"{safe_allele_filename(allele)}.parquet"
 
 
 def calibration_parquet_path(archive_dir: str | Path, predictor_name: str) -> Path:
@@ -88,11 +277,16 @@ def calibration_parquet_path(archive_dir: str | Path, predictor_name: str) -> Pa
     return Path(archive_dir) / "calibration" / f"{safe}_ref10k.parquet"
 
 
+def work_dir_path(archive_dir: str | Path) -> Path:
+    """Hidden ephemeral staging directory ``.work/`` used for in-flight cloud shards."""
+    return Path(archive_dir) / ".work"
+
+
 def clear_calibration_artifacts(archive_dir: str | Path) -> None:
     """Remove persisted ``calibration/*.parquet`` files when refitting on a changed corpus."""
     cal_dir = Path(archive_dir) / "calibration"
     if cal_dir.is_dir():
-        for path in cal_dir.glob("*.parquet"):
+        for path in cal_dir.rglob("*.parquet"):
             path.unlink(missing_ok=True)
 
 
@@ -104,20 +298,26 @@ def clear_archive_artifacts(archive_dir: str | Path) -> None:
         "transcripts.parquet",
         "peptide_occurrences.parquet",
         "contexts.parquet",
+        "alleles.parquet",
+        "samples.parquet",
+        "hitlist_ligands.parquet",
         "rankings.parquet",
         "manifest.json",
     ):
         (root / name).unlink(missing_ok=True)
-    for subdir in ("processing", "pmhc", "calibration"):
+    for subdir in ("processing", "pmhc", "haplotype", "calibration", ".work"):
         sub_path = root / subdir
         if sub_path.is_dir():
-            for path in sub_path.glob("*.parquet"):
-                path.unlink(missing_ok=True)
+            shutil.rmtree(sub_path, ignore_errors=True)
 
 
 def existing_key_frame(path: Path, key_columns: list[str]) -> pd.DataFrame | None:
     """Load only the key columns from an existing Parquet artifact for delta planning."""
     if not path.is_file():
+        return None
+    schema_cols = set(pq.read_schema(path).names)
+    available = [c for c in key_columns if c in schema_cols]
+    if len(available) != len(key_columns):
         return None
     df = pd.read_parquet(path, columns=key_columns)
     return df.drop_duplicates(subset=key_columns).reset_index(drop=True)
@@ -146,6 +346,8 @@ def merge_parquet_incremental(
     new_df: pd.DataFrame,
     path: Path,
     key_columns: list[str],
+    *,
+    float_precision: str = "float32",
 ) -> pd.DataFrame:
     """Merge *new_df* with any existing Parquet at *path* (deduped on *key_columns*) and write atomically."""
     if path.is_file():
@@ -159,12 +361,86 @@ def merge_parquet_incremental(
             combined = new_df
     else:
         combined = new_df
-    write_parquet_atomic(combined, path)
+    write_parquet_atomic(combined, path, float_precision=float_precision)
     return combined
 
 
+def _collect_pmhc_files_for_predictor(
+    root: Path,
+    predictor_name: str,
+    target_alleles: Sequence[str] | None = None,
+) -> tuple[list[Path], bool]:
+    """Locate per-allele v2 files (preferred) or legacy v1 monolithic file for *predictor_name*.
+
+    Returns ``(parquet_paths, is_v2_layout)``.
+    """
+    pred_dir = pmhc_predictor_dir(root, predictor_name)
+    if pred_dir.is_dir():
+        if target_alleles is not None:
+            matched: list[Path] = []
+            for al in target_alleles:
+                safe = safe_allele_filename(al)
+                direct = pred_dir / f"{safe}.parquet"
+                if direct.is_file():
+                    matched.append(direct)
+                    continue
+                sub_dir = pred_dir / safe
+                if sub_dir.is_dir():
+                    matched.extend(sorted(sub_dir.glob("*.parquet")))
+            return matched, True
+        files = sorted(
+            p for p in pred_dir.rglob("*.parquet") if p.is_file() and not p.name.startswith(".")
+        )
+        return files, True
+
+    legacy = pmhc_parquet_path(root, predictor_name)
+    if legacy.is_file():
+        return [legacy], False
+    return [], False
+
+
+def _restore_compact_context_columns(
+    df: pd.DataFrame,
+    archive_root: Path,
+    *,
+    contexts_lookup: pd.DataFrame | None = None,
+    include_flanks: bool | None = None,
+) -> pd.DataFrame:
+    """Restore ``peptide`` (and optional ``n_flank``/``c_flank``) when stored via compact ``context_id``."""
+    if df.empty or "peptide" in df.columns or "context_id" not in df.columns:
+        return df
+
+    if contexts_lookup is None:
+        ctx_path = archive_root / "contexts.parquet"
+        if not ctx_path.is_file():
+            return df
+        schema_names = set(pq.read_schema(ctx_path).names)
+        read_cols = ["context_id", "peptide"]
+        if include_flanks is not False and {"n_flank", "c_flank"}.issubset(schema_names):
+            read_cols.extend(["n_flank", "c_flank"])
+        if "context_id" not in schema_names:
+            return df
+        contexts_lookup = pd.read_parquet(ctx_path, columns=read_cols)
+
+    join_cols = [c for c in ("peptide", "n_flank", "c_flank") if c in contexts_lookup.columns and c not in df.columns]
+    if include_flanks is False:
+        join_cols = [c for c in join_cols if c == "peptide"]
+    if not join_cols:
+        return df
+
+    merged = df.merge(
+        contexts_lookup[["context_id", *join_cols]].drop_duplicates(subset=["context_id"]),
+        on="context_id",
+        how="left",
+    )
+    # Place biological key columns first for clean readability
+    lead = [c for c in ("peptide", "n_flank", "c_flank", "allele") if c in merged.columns]
+    rest = [c for c in merged.columns if c not in lead and c != "context_id"]
+    return merged[lead + rest]
+
+
 class ProteomeArchive:
-    """Handle for inspecting and materializing a normalized Topiary proteome archive."""
+    """Handle for inspecting and materializing a normalized Topiary proteome archive (v2 and v1)."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve()
@@ -204,11 +480,73 @@ class ProteomeArchive:
     def contexts(self) -> pd.DataFrame:
         return pd.read_parquet(self.root / "contexts.parquet")
 
+    def alleles(self) -> pd.DataFrame | None:
+        p = alleles_parquet_path(self.root)
+        return pd.read_parquet(p) if p.is_file() else None
+
+    def samples(self) -> pd.DataFrame | None:
+        p = samples_parquet_path(self.root)
+        return pd.read_parquet(p) if p.is_file() else None
+
+    def hitlist_ligands(self) -> pd.DataFrame | None:
+        """Read attached Hitlist observed MS MHC ligands (``hitlist_ligands.parquet``), if present."""
+        p = self.root / "hitlist_ligands.parquet"
+        return pd.read_parquet(p) if p.is_file() else None
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        """Return allele, expression, Hitlist MS ligand, and reuse provenance from ``manifest.json``."""
+        prov = self.manifest.get("provenance")
+        return dict(prov) if isinstance(prov, Mapping) else {}
+
+    def haplotype_predictors(self) -> list[str]:
+        hap_dir = self.root / "haplotype"
+        if not hap_dir.is_dir():
+            return []
+        stems = sorted(
+            entry.name
+            for entry in hap_dir.iterdir()
+            if entry.is_dir() and not entry.name.startswith(".") and any(entry.rglob("*.parquet"))
+        )
+        allowed = self._allowed_predictor_stems()
+        if allowed is not None:
+            stems = [s for s in stems if s in allowed]
+        return stems
+
+    def haplotype(
+        self,
+        predictor_name: str,
+        *,
+        samples: Iterable[str] | None = None,
+    ) -> pd.DataFrame:
+        """Read joint allele-set (haplotype) predictions for *predictor_name*."""
+        pred_dir = haplotype_predictor_dir(self.root, predictor_name)
+        if not pred_dir.is_dir():
+            raise FileNotFoundError(
+                f"No haplotype predictions found for {predictor_name!r} under {self.root / 'haplotype'}"
+            )
+        if samples is not None:
+            files = [
+                pred_dir / f"{safe_sample_filename(str(s))}.parquet"
+                for s in samples
+                if str(s).strip()
+            ]
+            files = [p for p in files if p.is_file()]
+        else:
+            files = sorted(
+                p for p in pred_dir.glob("*.parquet") if p.is_file() and not p.name.startswith(".")
+            )
+        if not files:
+            return pd.DataFrame()
+        frames = [pd.read_parquet(p) for p in files]
+        combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+        return _restore_compact_context_columns(combined, self.root)
+
     def processing_predictors(self) -> list[str]:
         proc_dir = self.root / "processing"
         if not proc_dir.is_dir():
             return []
-        stems = sorted(p.stem for p in proc_dir.glob("*.parquet"))
+        stems = sorted(p.stem for p in proc_dir.glob("*.parquet") if not p.name.startswith("."))
         allowed = self._allowed_predictor_stems()
         if allowed is not None:
             stems = [s for s in stems if s in allowed]
@@ -218,17 +556,127 @@ class ProteomeArchive:
         pmhc_dir = self.root / "pmhc"
         if not pmhc_dir.is_dir():
             return []
-        stems = sorted(p.stem for p in pmhc_dir.glob("*.parquet"))
+        stems_set: set[str] = set()
+        for entry in pmhc_dir.iterdir():
+            if entry.name.startswith("."):
+                continue
+            if entry.is_file() and entry.suffix == ".parquet":
+                stems_set.add(entry.stem)
+            elif entry.is_dir() and any(entry.rglob("*.parquet")):
+                stems_set.add(entry.name)
+        stems = sorted(stems_set)
         allowed = self._allowed_predictor_stems()
         if allowed is not None:
             stems = [s for s in stems if s in allowed]
         return stems
 
-    def processing(self, predictor_name: str) -> pd.DataFrame:
-        return pd.read_parquet(processing_parquet_path(self.root, predictor_name))
+    def pmhc_alleles(self, predictor_name: str) -> list[str]:
+        """List alleles persisted for *predictor_name* without loading full score tables."""
+        files, is_v2 = _collect_pmhc_files_for_predictor(self.root, predictor_name)
+        if not files:
+            return []
+        found: set[str] = set()
+        for p in files:
+            schema_cols = set(pq.read_schema(p).names)
+            if "allele" in schema_cols:
+                al_df = pd.read_parquet(p, columns=["allele"])
+                found.update(str(a) for a in al_df["allele"].dropna().unique().tolist())
+            elif is_v2:
+                found.add(p.stem)
+        return sorted(found)
 
-    def pmhc(self, predictor_name: str) -> pd.DataFrame:
-        return pd.read_parquet(pmhc_parquet_path(self.root, predictor_name))
+    def processing(self, predictor_name: str) -> pd.DataFrame:
+        df = pd.read_parquet(processing_parquet_path(self.root, predictor_name))
+        return _restore_compact_context_columns(df, self.root)
+
+    def pmhc(
+        self,
+        predictor_name: str,
+        *,
+        alleles: Iterable[str] | None = None,
+        columns: Sequence[str] | None = None,
+        restore_peptides: bool = True,
+    ) -> pd.DataFrame:
+        """Read pMHC predictions for *predictor_name* with per-allele selective Parquet I/O.
+
+        When *alleles* is supplied on a schema v2 archive, opens ONLY the
+        matching ``pmhc/<predictor>/<SAFE_ALLELE>.parquet`` files instead of
+        scanning the full archive. Seamlessly reads legacy v1 flat files with
+        PyArrow predicate pushdown as well.
+        """
+        target_alleles: list[str] | None = None
+        if alleles is not None:
+            target_alleles = list(
+                dict.fromkeys(
+                    canonical_allele_name(str(a).strip())
+                    for a in alleles
+                    if str(a).strip()
+                )
+            )
+            if not target_alleles:
+                return pd.DataFrame()
+
+        files, is_v2 = _collect_pmhc_files_for_predictor(
+            self.root, predictor_name, target_alleles=target_alleles
+        )
+        if not files:
+            pred_dir = pmhc_predictor_dir(self.root, predictor_name)
+            legacy_file = pmhc_parquet_path(self.root, predictor_name)
+            if not is_v2 and not pred_dir.is_dir() and not legacy_file.is_file():
+                raise FileNotFoundError(
+                    f"No pMHC predictions found for {predictor_name!r} under {self.root / 'pmhc'}"
+                )
+            # Preserve predictor column schema when requested allele(s) are absent from v2 dir
+            if pred_dir.is_dir():
+                any_files = sorted(
+                    p for p in pred_dir.rglob("*.parquet")
+                    if p.is_file() and not p.name.startswith(".")
+                )
+                if any_files:
+                    read_cols = list(columns) if columns is not None else None
+                    empty_df = pd.read_parquet(any_files[0], columns=read_cols).iloc[0:0]
+                    return _restore_compact_context_columns(empty_df, self.root) if restore_peptides else empty_df
+            return pd.DataFrame()
+
+        frames: list[pd.DataFrame] = []
+        read_cols = list(columns) if columns is not None else None
+        for path in files:
+            if not is_v2 and target_alleles is not None:
+                # Predicate pushdown on legacy v1 monolithic Parquet file
+                schema_names = set(pq.read_schema(path).names)
+                if "allele" in schema_names:
+                    part = pd.read_parquet(
+                        path,
+                        columns=read_cols,
+                        filters=[("allele", "in", target_alleles)],
+                    )
+                else:
+                    part = pd.read_parquet(path, columns=read_cols)
+            else:
+                part = pd.read_parquet(path, columns=read_cols)
+            if not part.empty:
+                frames.append(part)
+
+        if not frames:
+            # Preserve schema from first file when all requested slices are empty
+            first_df = pd.read_parquet(files[0], columns=read_cols).iloc[0:0]
+            return _restore_compact_context_columns(first_df, self.root) if restore_peptides else first_df
+
+        combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+        if restore_peptides:
+            manifest = self._manifest_or_none()
+            pred_meta = (
+                manifest.get("predictors", {}).get(predictor_name, {})
+                if isinstance(manifest, Mapping) and isinstance(manifest.get("predictors"), Mapping)
+                else {}
+            )
+            uses_flanks = pred_meta.get("uses_flanking_sequences") if isinstance(pred_meta, Mapping) else None
+            combined = _restore_compact_context_columns(
+                combined,
+                self.root,
+                include_flanks=uses_flanks,
+            )
+        return combined
 
     def calibration(self, predictor_name: str) -> pd.DataFrame | None:
         p = calibration_parquet_path(self.root, predictor_name)
@@ -247,25 +695,85 @@ class ProteomeArchive:
         p = self.root / "rankings.parquet"
         return pd.read_parquet(p) if p.is_file() else None
 
+    def sample(
+        self,
+        sample_name: str,
+        *,
+        output_path: str | Path | None = None,
+        attach_cell_line_expression: bool = True,
+        include_processing: bool = True,
+        include_pmhc: bool = True,
+        include_haplotype: bool = True,
+        include_rankings: bool = True,
+        only_mutants: bool = False,
+    ) -> pd.DataFrame:
+        """One-liner to materialize a cell line or sample's predictions, haplotype scores, and reference expression."""
+        return self.materialize_sample_table(
+            sample_name=sample_name,
+            output_path=output_path,
+            include_processing=include_processing,
+            include_pmhc=include_pmhc,
+            include_haplotype=include_haplotype,
+            include_rankings=include_rankings,
+            attach_cell_line_expression=attach_cell_line_expression,
+            only_mutants=only_mutants,
+        )
+
+    def cell_line(
+        self,
+        cell_line_name: str,
+        *,
+        output_path: str | Path | None = None,
+        attach_cell_line_expression: bool = True,
+        include_processing: bool = True,
+        include_pmhc: bool = True,
+        include_haplotype: bool = True,
+        include_rankings: bool = True,
+        only_mutants: bool = False,
+    ) -> pd.DataFrame:
+        """Alias of :meth:`sample` for retrieving a single cell line's flat joined table."""
+        return self.sample(
+            cell_line_name,
+            output_path=output_path,
+            attach_cell_line_expression=attach_cell_line_expression,
+            include_processing=include_processing,
+            include_pmhc=include_pmhc,
+            include_haplotype=include_haplotype,
+            include_rankings=include_rankings,
+            only_mutants=only_mutants,
+        )
+
     def materialize_sample_table(
         self,
         *,
         alleles: Iterable[str] | None = None,
+        sample_name: str | None = None,
         output_path: str | Path | None = None,
         include_processing: bool = True,
         include_pmhc: bool = True,
+        include_haplotype: bool = True,
         include_rankings: bool = True,
+        attach_cell_line_expression: bool = False,
         cta_gene_ids: Iterable[str] | None = None,
+        gene_ids: Iterable[str] | None = None,
+        context_sources: Iterable[str] | None = None,
+        only_mutants: bool = False,
     ) -> pd.DataFrame:
         """Convenience wrapper around :func:`materialize_sample_table`."""
         return materialize_sample_table(
             self.root,
             alleles=alleles,
+            sample_name=sample_name,
             output_path=output_path,
             include_processing=include_processing,
             include_pmhc=include_pmhc,
+            include_haplotype=include_haplotype,
             include_rankings=include_rankings,
+            attach_cell_line_expression=attach_cell_line_expression,
             cta_gene_ids=cta_gene_ids,
+            gene_ids=gene_ids,
+            context_sources=context_sources,
+            only_mutants=only_mutants,
         )
 
 
@@ -273,20 +781,26 @@ def materialize_sample_table(
     archive_dir: str | Path,
     *,
     alleles: Iterable[str] | None = None,
+    sample_name: str | None = None,
     output_path: str | Path | None = None,
     include_processing: bool = True,
     include_pmhc: bool = True,
+    include_haplotype: bool = True,
     include_rankings: bool = True,
+    attach_cell_line_expression: bool = False,
     cta_gene_ids: Iterable[str] | None = None,
+    gene_ids: Iterable[str] | None = None,
+    context_sources: Iterable[str] | None = None,
+    only_mutants: bool = False,
 ) -> pd.DataFrame:
-    """Join a normalized proteome archive into one flat sample table for exploration or downstream handoff.
+    """Join a normalized proteome archive into one flat sample table using per-allele streaming I/O.
 
-    Keeps canonical proteins, CTAs, and ncORFs unified with explicit
-    ``orf_source`` / ``is_cta`` flags rather than splitting them into separate
-    directories. When pMHC predictors are present, expands across the requested
-    (or recorded) alleles and joins both flank-sensitive ``(peptide, n_flank_R,
-    c_flank_R, allele)`` and flank-blind ``(peptide, allele)`` prediction
-    tables along with allele-agnostic processing tables.
+    Filters ``contexts.parquet`` up front (by *gene_ids*, *context_sources*, or
+    *only_mutants*), reads ONLY the requested ``pmhc/<predictor>/<SAFE_ALLELE>.parquet``
+    files on v2 archives (or applies PyArrow predicate pushdown on v1 archives),
+    and streams one allele at a time so slicing a 6-allele patient view out of a
+    150-allele archive never materializes an unfiltered ``contexts x all_alleles``
+    cross-join in memory.
 
     Parameters
     ----------
@@ -294,19 +808,25 @@ def materialize_sample_table(
         Directory created by :func:`predict_proteome`.
     alleles : iterable of str, optional
         Optional allele subset (canonicalized via ``mhcgnomes``). When omitted,
-        includes all alleles present in ``pmhc/*.parquet``.
+        includes all alleles present in the archive.
     output_path : str or Path, optional
         Optional Parquet (``.parquet``) or TSV/CSV destination path written
         atomically.
     include_processing : bool, default True
         Join ``processing/*.parquet`` tables.
     include_pmhc : bool, default True
-        Join ``pmhc/*.parquet`` tables.
+        Join ``pmhc/<predictor>/`` tables.
     include_rankings : bool, default True
         Join ``rankings.parquet`` if present.
     cta_gene_ids : iterable of str, optional
         Optional set of Ensembl gene IDs used to stamp a boolean ``is_cta``
         flag onto ``primary_gene_id`` (or ``gene_id``).
+    gene_ids : iterable of str, optional
+        Optional gene ID subset pushed down before joining pMHC tables.
+    context_sources : iterable of str, optional
+        Optional ``context_source`` filter (e.g. ``["somatic_variant", "ncorf"]``).
+    only_mutants : bool, default False
+        When ``True``, restrict to contexts with ``is_mutant == True``.
 
     Returns
     -------
@@ -314,6 +834,51 @@ def materialize_sample_table(
     """
     archive = ProteomeArchive(archive_dir)
     base = archive.contexts().copy()
+
+    # If sample_name is given, resolve its exact allele set from samples.parquet (or cell line registry)
+    if sample_name is not None and alleles is None:
+        samples_df = archive.samples()
+        if samples_df is not None and not samples_df.empty:
+            hit = samples_df.loc[samples_df["sample_name"] == str(sample_name)]
+            if not hit.empty:
+                from ..ranking import split_allele_set
+
+                raw_set = str(hit["allele_set"].iloc[0] or "")
+                alleles = list(split_allele_set(raw_set))
+        if alleles is None:
+            from .alleles import resolve_cell_line_profile
+
+            prof = resolve_cell_line_profile(sample_name)
+            alleles = list(prof.alleles)
+
+    # Optionally attach reference cell-line gene TPM on the fly for a specific sample/cell line
+    if attach_cell_line_expression and sample_name is not None and not base.empty:
+        from .alleles import load_cell_line_expression
+
+        expr_map, expr_meta = load_cell_line_expression(sample_name)
+        g_col = "primary_gene_id" if "primary_gene_id" in base.columns else (
+            "gene_id" if "gene_id" in base.columns else None
+        )
+        if expr_map is not None and g_col is not None:
+            base["cell_line_gene_tpm"] = base[g_col].fillna("").astype(str).map(expr_map).astype("float64")
+            base["cell_line_expression_source"] = str(expr_meta.get("source") or "")
+            if "gene_tpm" not in base.columns:
+                base["gene_tpm"] = base["cell_line_gene_tpm"]
+                base["gene_expression_provenance"] = "cell_line_reference"
+
+    # Early predicate filtering on contexts before any allele expansion
+    if only_mutants and "is_mutant" in base.columns:
+        base = base.loc[base["is_mutant"].fillna(False).astype(bool)].reset_index(drop=True)
+    if context_sources is not None and "context_source" in base.columns:
+        src_set = {str(s).strip() for s in context_sources if str(s).strip()}
+        base = base.loc[base["context_source"].fillna("").astype(str).isin(src_set)].reset_index(drop=True)
+    if gene_ids is not None:
+        g_set = {str(g).strip() for g in gene_ids if str(g).strip()}
+        g_col = "primary_gene_id" if "primary_gene_id" in base.columns else (
+            "gene_id" if "gene_id" in base.columns else None
+        )
+        if g_col is not None:
+            base = base.loc[base[g_col].fillna("").astype(str).isin(g_set)].reset_index(drop=True)
 
     if cta_gene_ids is not None:
         cta_set = {str(g).strip() for g in cta_gene_ids if str(g).strip()}
@@ -325,7 +890,7 @@ def materialize_sample_table(
         else:
             base["is_cta"] = False
 
-    # Join allele-agnostic processing tables onto base contexts first
+    # Join allele-agnostic processing tables onto filtered base contexts first
     if include_processing:
         for pred_name in archive.processing_predictors():
             proc_df = archive.processing(pred_name)
@@ -333,9 +898,16 @@ def materialize_sample_table(
                 continue
             base = _left_join_context_table(base, proc_df)
 
-    # Collect allele-bearing tables (pMHC predictions and/or allele-specific rankings)
-    # so the allele dimension is preserved identically regardless of include_pmhc or
-    # Parquet row order (#959).
+    # Join sample-level joint haplotype tables onto base contexts when sample_name is specified
+    if include_haplotype and sample_name is not None:
+        for pred_name in archive.haplotype_predictors():
+            hap_df = archive.haplotype(pred_name, samples=[sample_name])
+            if hap_df.empty:
+                continue
+            hap_join = hap_df.drop(columns=["allele"], errors="ignore")
+            base = _left_join_context_table(base, hap_join)
+
+    # Resolve target allele grid without loading unrelated alleles
     pmhc_names = archive.pmhc_predictors() if include_pmhc else []
     target_alleles: list[str] | None = None
     if alleles is not None:
@@ -352,20 +924,12 @@ def materialize_sample_table(
 
     observed_alleles_set: set[str] = set()
     has_allele_source = False
-    pmhc_frames: list[pd.DataFrame] = []
     for pred_name in pmhc_names:
-        p_df = _canonicalize_allele_column(archive.pmhc(pred_name))
-        if "allele" in p_df.columns:
+        files, is_v2 = _collect_pmhc_files_for_predictor(archive.root, pred_name)
+        if files:
             has_allele_source = True
-        if p_df.empty:
-            continue
-        if target_alleles is not None and "allele" in p_df.columns:
-            p_df = p_df.loc[p_df["allele"].isin(target_alleles)].reset_index(drop=True)
-        if p_df.empty:
-            continue
-        pmhc_frames.append(p_df)
-        if "allele" in p_df.columns:
-            observed_alleles_set.update(str(a) for a in p_df["allele"].dropna().unique().tolist())
+            if target_alleles is None:
+                observed_alleles_set.update(archive.pmhc_alleles(pred_name))
 
     rank_df: pd.DataFrame | None = None
     if include_rankings:
@@ -376,28 +940,61 @@ def materialize_sample_table(
                 has_allele_source = True
                 if target_alleles is not None:
                     rank_df = rank_df.loc[rank_df["allele"].isin(target_alleles)].reset_index(drop=True)
-                observed_alleles_set.update(
-                    str(a) for a in rank_df["allele"].dropna().unique().tolist()
-                )
+                else:
+                    observed_alleles_set.update(
+                        str(a) for a in rank_df["allele"].dropna().unique().tolist()
+                    )
 
     if has_allele_source:
         allele_grid = target_alleles if target_alleles is not None else sorted(observed_alleles_set)
-        if allele_grid and not base.empty:
-            allele_df = pd.DataFrame({"allele": allele_grid})
-            flat = base.merge(allele_df, how="cross")
-        elif target_alleles is not None and len(target_alleles) == 0:
+        if target_alleles is not None and len(target_alleles) == 0:
             flat = base.iloc[0:0].copy()
             flat["allele"] = pd.Series(dtype="object")
+            for pred_name in pmhc_names:
+                p_empty = archive.pmhc(pred_name, alleles=None).iloc[0:0]
+                if not p_empty.empty or len(p_empty.columns) > 0:
+                    flat = _left_join_context_table(flat, p_empty)
+            if rank_df is not None:
+                flat = _left_join_context_table(flat, rank_df.iloc[0:0])
+        elif allele_grid and not base.empty:
+            # Stream one allele at a time so each join is strictly O(len(base)), never O(len(base) x N_all_alleles)
+            allele_chunks: list[pd.DataFrame] = []
+            for al in allele_grid:
+                al_frame = base.copy()
+                al_frame["allele"] = al
+                for pred_name in pmhc_names:
+                    p_al = archive.pmhc(pred_name, alleles=[al])
+                    if not p_al.empty:
+                        p_al = _canonicalize_allele_column(p_al)
+                        if "allele" in p_al.columns:
+                            p_al = p_al.loc[p_al["allele"] == al].reset_index(drop=True)
+                    if not p_al.empty or len(p_al.columns) > 0:
+                        al_frame = _left_join_context_table(al_frame, p_al)
+                if rank_df is not None:
+                    r_al = (
+                        rank_df.loc[rank_df["allele"] == al].reset_index(drop=True)
+                        if "allele" in rank_df.columns
+                        else rank_df
+                    )
+                    al_frame = _left_join_context_table(al_frame, r_al)
+                allele_chunks.append(al_frame)
+            flat = (
+                allele_chunks[0]
+                if len(allele_chunks) == 1
+                else pd.concat(allele_chunks, ignore_index=True)
+            )
         else:
-            flat = base
+            flat = base.copy()
+            for pred_name in pmhc_names:
+                p_df = _canonicalize_allele_column(archive.pmhc(pred_name, alleles=target_alleles))
+                if not p_df.empty:
+                    flat = _left_join_context_table(flat, p_df)
+            if rank_df is not None and not rank_df.empty:
+                flat = _left_join_context_table(flat, rank_df)
     else:
         flat = base
-
-    for p_df in pmhc_frames:
-        flat = _left_join_context_table(flat, p_df)
-
-    if rank_df is not None and (not rank_df.empty or has_allele_source):
-        flat = _left_join_context_table(flat, rank_df)
+        if rank_df is not None and not rank_df.empty:
+            flat = _left_join_context_table(flat, rank_df)
 
     if output_path is not None:
         out_p = Path(output_path).expanduser()
@@ -442,7 +1039,10 @@ def _left_join_context_table(base: pd.DataFrame, right: pd.DataFrame) -> pd.Data
     if has_allele:
         key_cols.append("allele")
 
-    val_cols = [c for c in right.columns if c not in key_cols and c not in base.columns]
+    val_cols = [
+        c for c in right.columns
+        if c not in key_cols and c != "context_id" and c not in base.columns
+    ]
     if not val_cols:
         return base
     if right.empty:

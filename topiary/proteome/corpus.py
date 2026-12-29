@@ -77,7 +77,13 @@ class ProteomeCorpus:
         ``biotype``) used for live ``orfdata`` translation-efficiency scoring.
     preextracted_peptides_df : pandas.DataFrame or None
         Optional pre-extracted candidate peptide+flank table supplied via
-        ``--input-peptides`` (somatic mutant / custom table mode).
+        ``--input-peptides`` (standalone somatic mutant / custom table mode).
+    extra_peptides_df : pandas.DataFrame or None
+        Optional additive mutant peptide+flank overlay supplied via
+        ``--extra-peptides`` composed ON TOP of a reference proteome.
+    extra_fragments : tuple
+        Optional additive somatic mutant :class:`topiary.ProteinFragment`
+        overlays translated from ``--extra-variants`` (VCF/MAF/VariantCollection).
     provenance : dict
         JSON-serializable provenance metadata recorded in ``manifest.json``
         (species, assembly, Ensembl release, ``orfdata`` version and ncORF
@@ -87,6 +93,8 @@ class ProteomeCorpus:
     proteins_df: pd.DataFrame
     transcripts_df: pd.DataFrame | None = None
     preextracted_peptides_df: pd.DataFrame | None = None
+    extra_peptides_df: pd.DataFrame | None = None
+    extra_fragments: tuple[Any, ...] = ()
     provenance: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -486,6 +494,95 @@ def _load_preextracted_peptides(
     return df, digest_map
 
 
+def _load_extra_proteins_overlay(
+    extra_proteins: str | Path | Mapping[str, str],
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Load additive custom proteoform/fusion sequences (FASTA path or mapping)."""
+    digests: dict[str, str] = {}
+    if isinstance(extra_proteins, Mapping):
+        seq_map = {str(k): str(v) for k, v in extra_proteins.items()}
+    else:
+        path = Path(extra_proteins).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"extra_proteins file not found: {path}")
+        digests[str(path)] = sha256_file(path)
+        seq_map = read_fasta(str(path))
+    rows = [
+        {
+            "protein_id": str(pid),
+            "transcript_id": "",
+            "gene_id": "",
+            "gene_symbol": "",
+            "biotype": "extra_protein",
+            "orf_source": "extra_protein",
+            "sequence": str(seq),
+        }
+        for pid, seq in seq_map.items()
+        if str(seq).strip()
+    ]
+    return pd.DataFrame(rows), digests
+
+
+def _load_extra_variants_overlay(
+    extra_variants: str | Path | Any,
+    *,
+    genome: Any = None,
+) -> tuple[tuple[Any, ...], dict[str, str]]:
+    """Resolve additive somatic variants (VCF/MAF/VariantCollection/ProteinFragments) into fragments."""
+    from ..io_isovar import fragments_from_variants
+    from ..protein_fragment import ProteinFragment
+
+    digests: dict[str, str] = {}
+    if isinstance(extra_variants, (str, Path)):
+        path = Path(extra_variants).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"extra_variants file not found: {path}")
+        digests[str(path)] = sha256_file(path)
+        import varcode
+
+        lower_name = path.name.lower()
+        if lower_name.endswith(".maf") or lower_name.endswith(".maf.gz"):
+            variants_obj = varcode.load_maf(str(path))
+        else:
+            variants_obj = varcode.load_vcf(
+                str(path), genome=genome, parse_structural_variants=True
+            )
+        frags = fragments_from_variants(
+            variants_obj,
+            alignment_file=None,
+            padding_around_mutation=30,
+            all_isoforms=True,
+        )
+        return tuple(frags), digests
+
+    # Already a single ProteinFragment or iterable of ProteinFragments
+    if isinstance(extra_variants, ProteinFragment):
+        return (extra_variants,), digests
+    if isinstance(extra_variants, Iterable) and not isinstance(extra_variants, (bytes, Mapping)):
+        items = list(extra_variants)
+        if not items:
+            return (), digests
+        if all(isinstance(x, ProteinFragment) for x in items):
+            return tuple(items), digests
+        # Otherwise treat as iterable of varcode.Variant / VariantCollection
+        frags = fragments_from_variants(
+            items,
+            alignment_file=None,
+            padding_around_mutation=30,
+            all_isoforms=True,
+        )
+        return tuple(frags), digests
+
+    # varcode.VariantCollection or compatible object
+    frags = fragments_from_variants(
+        extra_variants,
+        alignment_file=None,
+        padding_around_mutation=30,
+        all_isoforms=True,
+    )
+    return tuple(frags), digests
+
+
 def load_proteome_corpus(
     *,
     species: str = "human",
@@ -503,6 +600,9 @@ def load_proteome_corpus(
     sequences: Mapping[str, str] | None = None,
     transcript_metadata: pd.DataFrame | None = None,
     input_peptides: str | Path | pd.DataFrame | None = None,
+    extra_variants: str | Path | Any | None = None,
+    extra_proteins: str | Path | Mapping[str, str] | None = None,
+    extra_peptides: str | Path | pd.DataFrame | None = None,
     include_transcript_sequences: bool = False,
     orf_source: str = "custom",
 ) -> ProteomeCorpus:
@@ -589,8 +689,14 @@ def load_proteome_corpus(
                 raise FileNotFoundError(f"Companion transcriptome file not found: {p}")
             input_digests[str(p)] = sha256_file(p)
 
-    # Mode 1: pre-extracted somatic / custom peptide table
+    # Mode 1: pre-extracted somatic / custom peptide table (standalone mode)
     if input_peptides is not None:
+        if any(x is not None for x in (extra_variants, extra_proteins, extra_peptides)):
+            raise ValueError(
+                "input_peptides runs in standalone pre-extracted mode; use "
+                "extra_variants / extra_proteins / extra_peptides alongside a "
+                "reference proteome instead of combining them with input_peptides."
+            )
         pep_df, pep_digests = _load_preextracted_peptides(input_peptides)
         input_digests.update(pep_digests)
         transcripts_df = (
@@ -620,6 +726,7 @@ def load_proteome_corpus(
     orfdata_meta: dict[str, Any] = {}
     resolved_release = ensembl_release
     resolved_assembly = assembly
+    resolved_genome = genome
 
     # Mode 2 or 3: custom FASTA or in-memory sequences
     if proteome_fasta is not None or sequences is not None:
@@ -720,6 +827,34 @@ def load_proteome_corpus(
         if not nc_df.empty:
             raw_proteins_df = pd.concat([raw_proteins_df, nc_df], ignore_index=True)
 
+    # Optional additive overlays (extra_proteins, extra_variants, extra_peptides)
+    # composed cleanly ON TOP of the reference proteome (#962).
+    n_extra_proteins = 0
+    if extra_proteins is not None:
+        ep_df, ep_digests = _load_extra_proteins_overlay(extra_proteins)
+        input_digests.update(ep_digests)
+        n_extra_proteins = int(len(ep_df))
+        if not ep_df.empty:
+            raw_proteins_df = pd.concat([raw_proteins_df, ep_df], ignore_index=True)
+
+    extra_fragments: tuple[Any, ...] = ()
+    if extra_variants is not None:
+        extra_fragments, var_digests = _load_extra_variants_overlay(
+            extra_variants,
+            genome=resolved_genome,
+        )
+        input_digests.update(var_digests)
+
+    extra_peptides_df: pd.DataFrame | None = None
+    if extra_peptides is not None:
+        extra_peptides_df, xp_digests = _load_preextracted_peptides(extra_peptides)
+        input_digests.update(xp_digests)
+        extra_peptides_df = extra_peptides_df.copy()
+        if "context_source" not in extra_peptides_df.columns:
+            extra_peptides_df["context_source"] = "somatic_variant"
+        if "is_mutant" not in extra_peptides_df.columns:
+            extra_peptides_df["is_mutant"] = True
+
     filtered_df = _filter_biotypes(
         raw_proteins_df,
         biotypes=biotypes,
@@ -744,12 +879,17 @@ def load_proteome_corpus(
         "protein_count": int(len(proteins_df)),
         "unique_sequence_count": n_unique_seqs,
         "transcript_count": n_transcripts,
+        "extra_protein_count": n_extra_proteins,
+        "extra_variant_fragment_count": len(extra_fragments),
+        "extra_peptide_rows": int(len(extra_peptides_df)) if extra_peptides_df is not None else 0,
         **orfdata_meta,
     }
     return ProteomeCorpus(
         proteins_df=proteins_df,
         transcripts_df=transcripts_df,
         preextracted_peptides_df=None,
+        extra_peptides_df=extra_peptides_df,
+        extra_fragments=extra_fragments,
         provenance=provenance,
     )
 
@@ -771,6 +911,139 @@ def _normalize_lengths(lengths: Sequence[int]) -> tuple[int, ...]:
 
 def _is_canonical_aa_string(text: str) -> bool:
     return bool(text) and set(text).issubset(CANONICAL_AMINO_ACID_SET)
+
+
+def _classify_context_source(orf_source: Any) -> str:
+    text = str(orf_source or "").strip().lower()
+    if text == "extra_protein":
+        return "extra_protein"
+    if text == "somatic_variant":
+        return "somatic_variant"
+    if text == "orfdata:viral" or "viral" in text:
+        return "viral"
+    if text.startswith("orfdata:") or text == "ncorf":
+        return "ncorf"
+    return "reference"
+
+
+def _extract_overlay_fragment_contexts(
+    extra_fragments: Sequence[Any],
+    *,
+    length_tuple: tuple[int, ...],
+    flank_length: int,
+    drop_nonstandard_aa: bool,
+) -> tuple[pd.DataFrame, int]:
+    """Extract mutation-overlapping ``(peptide, n_flank, c_flank)`` rows from somatic ProteinFragments."""
+    rows: list[dict[str, Any]] = []
+    n_nonstandard = 0
+    for frag in extra_fragments:
+        seq = str(
+            getattr(frag, "sequence", None) or getattr(frag, "amino_acids", "") or ""
+        ).strip().upper().rstrip("*")
+        if not seq:
+            continue
+        seq_len = len(seq)
+        intervals = list(getattr(frag, "target_intervals", ()) or ())
+        frag_id = str(getattr(frag, "fragment_id", "") or "")
+        tx_id = str(
+            getattr(frag, "transcript_id", None)
+            or getattr(frag, "source_transcript_id", "")
+            or ""
+        )
+        gene_id = str(getattr(frag, "gene_id", "") or "")
+        gene_sym = str(getattr(frag, "gene", "") or "")
+        variant_label = str(getattr(frag, "variant", "") or "")
+
+        for length in length_tuple:
+            if seq_len < length:
+                continue
+            for start in range(seq_len - length + 1):
+                end = start + length
+                if intervals and not any(start < int(iv_end) and end > int(iv_start) for iv_start, iv_end in intervals):
+                    continue
+                pep = seq[start:end]
+                if drop_nonstandard_aa and not set(pep).issubset(CANONICAL_AMINO_ACID_SET):
+                    n_nonstandard += 1
+                    continue
+                nf = seq[max(0, start - flank_length) : start] if flank_length > 0 else ""
+                cf = seq[end : min(seq_len, end + flank_length)] if flank_length > 0 else ""
+                rows.append({
+                    "peptide": pep,
+                    "n_flank": nf,
+                    "c_flank": cf,
+                    "peptide_length": int(length),
+                    "n_occurrences": 1,
+                    "n_unique_sequences": 1,
+                    "primary_seq_id": -1,
+                    "primary_protein_id": frag_id,
+                    "primary_gene_id": gene_id,
+                    "primary_gene_symbol": gene_sym,
+                    "primary_orf_source": "somatic_variant",
+                    "transcript_id": tx_id,
+                    "gene_id": gene_id,
+                    "gene_symbol": gene_sym,
+                    "mutation_summary": variant_label,
+                    "context_source": "somatic_variant",
+                    "is_mutant": True,
+                    "always_include": True,
+                })
+    if not rows:
+        return pd.DataFrame(), n_nonstandard
+    df = pd.DataFrame(rows).drop_duplicates(
+        subset=["peptide", "n_flank", "c_flank"], keep="first"
+    ).reset_index(drop=True)
+    return df, n_nonstandard
+
+
+def _normalize_extra_peptides_overlay(
+    extra_peptides_df: pd.DataFrame,
+    *,
+    flank_length: int,
+    drop_nonstandard_aa: bool,
+) -> tuple[pd.DataFrame, int]:
+    raw = extra_peptides_df.copy().reset_index(drop=True)
+    n_nonstandard = 0
+    if drop_nonstandard_aa:
+        valid_mask = raw["peptide"].map(_is_canonical_aa_string)
+        n_nonstandard = int((~valid_mask).sum())
+        raw = raw.loc[valid_mask].reset_index(drop=True)
+    if raw.empty:
+        return raw, n_nonstandard
+    raw["peptide_length"] = raw["peptide"].str.len().astype("int64")
+    if flank_length > 0:
+        raw["n_flank"] = raw["n_flank"].str[-flank_length:]
+        raw["c_flank"] = raw["c_flank"].str[:flank_length]
+    else:
+        raw["n_flank"] = ""
+        raw["c_flank"] = ""
+    if "context_source" not in raw.columns:
+        raw["context_source"] = "somatic_variant"
+    if "is_mutant" not in raw.columns:
+        raw["is_mutant"] = True
+    else:
+        raw["is_mutant"] = raw["is_mutant"].fillna(True).astype(bool)
+    raw["always_include"] = True
+    if "n_occurrences" not in raw.columns:
+        raw["n_occurrences"] = 1
+    if "n_unique_sequences" not in raw.columns:
+        raw["n_unique_sequences"] = 1
+    if "primary_seq_id" not in raw.columns:
+        raw["primary_seq_id"] = -1
+    if "primary_protein_id" not in raw.columns:
+        raw["primary_protein_id"] = raw["transcript_id"].fillna("").astype(str) if "transcript_id" in raw.columns else ""
+    if "primary_gene_id" not in raw.columns:
+        raw["primary_gene_id"] = raw["gene_id"].fillna("").astype(str) if "gene_id" in raw.columns else ""
+    if "primary_gene_symbol" not in raw.columns:
+        raw["primary_gene_symbol"] = raw["gene_symbol"].fillna("").astype(str) if "gene_symbol" in raw.columns else ""
+    if "primary_orf_source" not in raw.columns:
+        raw["primary_orf_source"] = raw["orf_source"].fillna("somatic_variant").astype(str)
+    return raw.drop_duplicates(subset=["peptide", "n_flank", "c_flank"], keep="first").reset_index(drop=True), n_nonstandard
+
+
+def _assign_context_ids(contexts_df: pd.DataFrame) -> pd.DataFrame:
+    out = contexts_df.copy().reset_index(drop=True)
+    out.insert(0, "context_id", np.arange(len(out), dtype="uint32"))
+    return out
 
 
 def extract_peptide_contexts(
@@ -842,7 +1115,15 @@ def extract_peptide_contexts(
         else:
             raw["n_flank"] = ""
             raw["c_flank"] = ""
-        raw["always_include"] = raw["peptide"].isin(always_set)
+        if "context_source" not in raw.columns:
+            raw["context_source"] = raw["orf_source"].map(
+                lambda x: "somatic_variant" if str(x or "").strip().lower() in ("", "input_peptides", "somatic", "snv", "indel", "fusion") else str(x)
+            )
+        if "is_mutant" not in raw.columns:
+            raw["is_mutant"] = True
+        else:
+            raw["is_mutant"] = raw["is_mutant"].fillna(True).astype(bool)
+        raw["always_include"] = raw["peptide"].isin(always_set) | raw["is_mutant"]
         if "n_occurrences" not in raw.columns:
             counts = (
                 raw.groupby(["peptide", "n_flank", "c_flank"], sort=False)
@@ -858,6 +1139,7 @@ def extract_peptide_contexts(
             contexts_df = raw.drop_duplicates(
                 subset=["peptide", "n_flank", "c_flank"], keep="first"
             ).reset_index(drop=True)
+        contexts_df = _assign_context_ids(contexts_df)
         occurrences_df = pd.DataFrame({
             "peptide": raw["peptide"],
             "seq_id": np.full(len(raw), -1, dtype="int64"),
@@ -872,6 +1154,7 @@ def extract_peptide_contexts(
             "n_occurrences": int(len(occurrences_df)),
             "n_unique_contexts": int(len(contexts_df)),
             "n_unique_peptides": int(contexts_df["peptide"].nunique()) if not contexts_df.empty else 0,
+            "n_mutant_contexts": int(contexts_df["is_mutant"].sum()) if not contexts_df.empty else 0,
             "n_nonstandard_skipped": n_nonstandard,
             "n_always_include_matched": int(contexts_df["always_include"].sum()) if not contexts_df.empty else 0,
         }
@@ -879,10 +1162,11 @@ def extract_peptide_contexts(
 
     # Protein-scanning mode: extract one peptide length L at a time
     unique_seqs = corpus.unique_sequences
-    if unique_seqs.empty:
+    if unique_seqs.empty and not corpus.extra_fragments and corpus.extra_peptides_df is None:
         empty_occ = pd.DataFrame(columns=list(OCCURRENCE_COLUMNS))
         empty_ctx = pd.DataFrame(
             columns=[
+                "context_id",
                 "peptide",
                 "n_flank",
                 "c_flank",
@@ -894,6 +1178,9 @@ def extract_peptide_contexts(
                 "primary_gene_id",
                 "primary_gene_symbol",
                 "primary_orf_source",
+                "context_source",
+                "is_mutant",
+                "matches_reference_proteome",
                 "always_include",
             ]
         )
@@ -903,6 +1190,7 @@ def extract_peptide_contexts(
             "n_occurrences": 0,
             "n_unique_contexts": 0,
             "n_unique_peptides": 0,
+            "n_mutant_contexts": 0,
             "n_nonstandard_skipped": 0,
             "n_always_include_matched": 0,
         }
@@ -1008,7 +1296,130 @@ def extract_peptide_contexts(
             )
         )
         contexts_df = contexts_df.merge(primary_meta, on="primary_seq_id", how="left")
-        contexts_df["always_include"] = contexts_df["peptide"].isin(always_set)
+        contexts_df["context_source"] = contexts_df["primary_orf_source"].map(_classify_context_source)
+        contexts_df["is_mutant"] = contexts_df["context_source"] == "extra_protein"
+        ref_peptides = set(
+            contexts_df.loc[~contexts_df["is_mutant"], "peptide"].tolist()
+        )
+        contexts_df["matches_reference_proteome"] = contexts_df["peptide"].isin(ref_peptides)
+        contexts_df["always_include"] = contexts_df["peptide"].isin(always_set) | contexts_df["is_mutant"]
+
+    # Compose additive overlays (extra_variants fragments + extra_peptides table)
+    overlay_frames: list[pd.DataFrame] = []
+    if corpus.extra_fragments:
+        frag_ctx, frag_ns = _extract_overlay_fragment_contexts(
+            corpus.extra_fragments,
+            length_tuple=length_tuple,
+            flank_length=flank_length,
+            drop_nonstandard_aa=drop_nonstandard_aa,
+        )
+        n_nonstandard += frag_ns
+        if not frag_ctx.empty:
+            overlay_frames.append(frag_ctx)
+    if corpus.extra_peptides_df is not None and not corpus.extra_peptides_df.empty:
+        xp_ctx, xp_ns = _normalize_extra_peptides_overlay(
+            corpus.extra_peptides_df,
+            flank_length=flank_length,
+            drop_nonstandard_aa=drop_nonstandard_aa,
+        )
+        n_nonstandard += xp_ns
+        if not xp_ctx.empty:
+            overlay_frames.append(xp_ctx)
+
+    if overlay_frames:
+        if "context_source" not in contexts_df.columns:
+            contexts_df["context_source"] = "reference"
+        if "is_mutant" not in contexts_df.columns:
+            contexts_df["is_mutant"] = False
+        ref_peptides = (
+            set(contexts_df.loc[~contexts_df["is_mutant"].fillna(False).astype(bool), "peptide"].tolist())
+            if not contexts_df.empty
+            else set()
+        )
+        if "matches_reference_proteome" not in contexts_df.columns:
+            contexts_df["matches_reference_proteome"] = contexts_df["peptide"].isin(ref_peptides)
+
+        overlay_all = pd.concat(overlay_frames, ignore_index=True)
+        overlay_all["matches_reference_proteome"] = overlay_all["peptide"].isin(ref_peptides)
+        overlay_all["always_include"] = True
+
+        # Deduplicate overlays against existing reference contexts on (peptide, n_flank, c_flank),
+        # upgrading matching rows' always_include=True so requested overlay peptides are never dropped.
+        if not contexts_df.empty:
+            overlay_keys = set(
+                zip(
+                    overlay_all["peptide"].tolist(),
+                    overlay_all["n_flank"].tolist(),
+                    overlay_all["c_flank"].tolist(),
+                    strict=True,
+                )
+            )
+            existing_keys = set(
+                zip(
+                    contexts_df["peptide"].tolist(),
+                    contexts_df["n_flank"].tolist(),
+                    contexts_df["c_flank"].tolist(),
+                    strict=True,
+                )
+            )
+            hit_existing = [
+                (p, nf, cf) in overlay_keys
+                for p, nf, cf in zip(
+                    contexts_df["peptide"].tolist(),
+                    contexts_df["n_flank"].tolist(),
+                    contexts_df["c_flank"].tolist(),
+                    strict=True,
+                )
+            ]
+            if any(hit_existing):
+                contexts_df["always_include"] = contexts_df["always_include"] | pd.Series(hit_existing, index=contexts_df.index)
+            novel_mask = [
+                (p, nf, cf) not in existing_keys
+                for p, nf, cf in zip(
+                    overlay_all["peptide"].tolist(),
+                    overlay_all["n_flank"].tolist(),
+                    overlay_all["c_flank"].tolist(),
+                    strict=True,
+                )
+            ]
+            overlay_novel = overlay_all.loc[novel_mask].reset_index(drop=True)
+            if not overlay_novel.empty:
+                contexts_df = pd.concat([contexts_df, overlay_novel], ignore_index=True)
+        else:
+            contexts_df = overlay_all.reset_index(drop=True)
+
+        contexts_df["is_mutant"] = contexts_df["is_mutant"].fillna(False).astype(bool)
+        contexts_df["always_include"] = contexts_df["always_include"].fillna(False).astype(bool)
+        contexts_df["matches_reference_proteome"] = (
+            contexts_df["matches_reference_proteome"].fillna(False).astype(bool)
+        )
+        # Also record overlay occurrences (seq_id=-1) for complete provenance
+        ov_occ = pd.DataFrame({
+            "peptide": overlay_all["peptide"],
+            "seq_id": np.full(len(overlay_all), -1, dtype="int64"),
+            "start_pos": np.full(len(overlay_all), -1, dtype="int64"),
+            "n_flank": overlay_all["n_flank"],
+            "c_flank": overlay_all["c_flank"],
+        })
+        occurrences_df = (
+            pd.concat([occurrences_df, ov_occ], ignore_index=True)
+            if not occurrences_df.empty
+            else ov_occ
+        )
+
+    if "context_source" not in contexts_df.columns:
+        contexts_df["context_source"] = pd.Series(dtype="object")
+    if "is_mutant" not in contexts_df.columns:
+        contexts_df["is_mutant"] = pd.Series(dtype="bool")
+    if "matches_reference_proteome" not in contexts_df.columns:
+        contexts_df["matches_reference_proteome"] = pd.Series(dtype="bool")
+
+    contexts_df = _assign_context_ids(contexts_df)
+    source_counts = (
+        contexts_df["context_source"].value_counts().to_dict()
+        if not contexts_df.empty and "context_source" in contexts_df.columns
+        else {}
+    )
 
     stats = {
         "lengths": list(length_tuple),
@@ -1016,6 +1427,8 @@ def extract_peptide_contexts(
         "n_occurrences": int(len(occurrences_df)),
         "n_unique_contexts": int(len(contexts_df)),
         "n_unique_peptides": int(contexts_df["peptide"].nunique()) if not contexts_df.empty else 0,
+        "n_mutant_contexts": int(contexts_df["is_mutant"].sum()) if not contexts_df.empty else 0,
+        "context_source_counts": {str(k): int(v) for k, v in source_counts.items()},
         "n_nonstandard_skipped": n_nonstandard,
         "n_always_include_matched": int(contexts_df["always_include"].sum()) if not contexts_df.empty else 0,
     }
