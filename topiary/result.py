@@ -7,6 +7,7 @@ AST form (for programmatic use without re-parsing).
 
 from __future__ import annotations
 
+import hashlib
 import warnings
 from collections import OrderedDict
 from collections.abc import Mapping, Iterable, Iterator
@@ -16,6 +17,7 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from .ranking import DSLNode, KindAccessor
 
+import numpy as np
 import pandas as pd
 
 from .io import Metadata, model_version_str, _models_from_dataframe, _version_from_rows
@@ -41,22 +43,31 @@ _SOURCE_CONTEXT_IDENTITY_COLUMNS = (
 )
 
 
+def _hash_frame_rows(df: pd.DataFrame) -> bytes:
+    """Return an order-sensitive digest of row values and index labels."""
+    row_hashes = pd.util.hash_pandas_object(df, index=True).to_numpy(
+        dtype="uint64", copy=False
+    )
+    return hashlib.blake2b(
+        np.ascontiguousarray(row_hashes).tobytes(), digest_size=16
+    ).digest()
+
+
 def _dataframe_fingerprint(df):
-    """Return a cheap-ish fingerprint for detecting active-frame mutation."""
+    """Return a cheap, order-sensitive fingerprint for detecting active-frame mutation (#966)."""
     columns = tuple(str(column) for column in df.columns)
     dtypes = tuple(str(dtype) for dtype in df.dtypes)
     try:
-        value_hash: int | None = int(pd.util.hash_pandas_object(df, index=True).sum())
+        value_hash: bytes | object = _hash_frame_rows(df)
     except (TypeError, ValueError):
         # Some object columns may carry unhashable values. Fall back to a
-        # stringified hash so converted views are still invalidated for common
-        # in-place edits without making all DataFrame access defensive copies.
+        # stringified order-sensitive hash so converted views are still
+        # invalidated for common in-place edits and reorders without making
+        # all DataFrame access defensive copies.
         try:
-            value_hash = int(
-                pd.util.hash_pandas_object(df.astype(str), index=True).sum()
-            )
+            value_hash = _hash_frame_rows(df.astype(str))
         except (TypeError, ValueError):
-            value_hash = None
+            value_hash = object()
     return (id(df), df.shape, columns, dtypes, value_hash)
 
 

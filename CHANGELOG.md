@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.55.1
+
+- Fix `ty check --error-on-warning` failure at `topiary/proteome/storage.py:424` when optional `topiary[cloud]` (`modal`) is installed by validating `target.bucket_or_volume` is a non-empty `str` before calling `modal.Volume.from_name()` (#975).
+- Fix stale cached `TopiaryResult.wide_df` / `TopiaryResult.long_df` row ordering after in-place sorting of the active DataFrame by replacing the commutative `.sum()` in `_dataframe_fingerprint()` with an order-sensitive `blake2b` digest over the contiguous `uint64` row-hash buffer (#966).
+- Preserve CSV/TSV headers unambiguously when the first header field would otherwise start with `#` (for example `#id`, `  #id`, `#topiary_version=...`, or a TSV with `index=True` whose first data column begins with `#`) by quoting field 0 on write in `_write_delimited()` and CLI `write_outputs()`, preventing `_read_delimited()` from mistaking the header for a metadata comment and dropping the first data row (#965).
+- Add `--ci-verified` support to `./deploy.sh` via `scripts/check_ci_verified.py` to verify that `HEAD` (or an exact `HEAD^{tree}` squash-merged PR commit) already passed GitHub Actions `Tests`, avoiding redundant local full-suite re-runs during release deploys.
+
 ## 6.55.0
 
 - Reorganize and streamline the `topiary` CLI for readability, consistent biological terminology, and reduced flag clutter (#973):

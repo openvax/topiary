@@ -2905,3 +2905,24 @@ def test_spec_replay_from_plan_manifest_and_yaml_with_cli_overrides(tmp_path, ca
     cli_payload = json.loads(capsys.readouterr().out)
     assert cli_payload["alleles"] == ["HLA-B*07:02"]
     assert cli_payload["spec_source"] == str(yaml_spec)
+
+
+def test_sync_file_to_cloud_modal_validates_volume_name_975(tmp_path):
+    """Modal volume upload validates bucket_or_volume is a non-empty str (#975)."""
+    from topiary.proteome.storage import ProteomeStorageTarget, sync_file_to_cloud
+
+    artifact = tmp_path / "manifest.json"
+    artifact.write_text("{}", encoding="utf-8")
+
+    for bad_volume in (None, "", "   "):
+        target = ProteomeStorageTarget(
+            raw_uri="modal:///archive",
+            scheme="modal",
+            is_cloud=True,
+            local_root=tmp_path,
+            bucket_or_volume=bad_volume,
+            prefix="archive",
+        )
+        with pytest.raises(ValueError, match="non-empty volume name"):
+            sync_file_to_cloud(artifact, target)
+

@@ -419,9 +419,14 @@ def sync_file_to_cloud(
 
     # Modal volume URI sync via modal SDK if installed
     if target.scheme == "modal":
+        volume_name = target.bucket_or_volume
+        if not isinstance(volume_name, str) or not volume_name.strip():
+            raise ValueError(
+                f"Modal volume URI {dest_uri!r} requires a non-empty volume name."
+            )
         try:
             modal_mod = importlib.import_module("modal")
-            vol = modal_mod.Volume.from_name(target.bucket_or_volume, create_if_missing=True)
+            vol = modal_mod.Volume.from_name(volume_name, create_if_missing=True)
             remote_path = f"/{target.prefix}/{rel.as_posix()}" if target.prefix else f"/{rel.as_posix()}"
             with vol.batch_upload(force=True) as batch:
                 batch.put_file(str(local_file), remote_path)

@@ -850,3 +850,58 @@ def test_filter_by_preserves_persisted_filter_by_str_after_read_tsv_898(tmp_path
 
     r3 = r2.filter_by("affinity.rank <= 1.0")
     assert r3.filter_by_str == "(affinity <= 500) & (affinity.rank <= 1.0)"
+
+
+def test_converted_view_cache_tracks_inplace_row_order_both_directions_966():
+    """In-place sorting preserving index labels must invalidate cached wide_df and long_df (#966)."""
+    import warnings
+
+    def _sort_inplace(frame: pd.DataFrame) -> None:
+        # Exercise pandas 3.x sort_values(inplace=True) directly (reproducing #966)
+        # while suppressing pandas 3.1's Pandas4Warning deprecation notice.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            frame.sort_values("peptide", inplace=True)
+
+    # Long -> wide direction (exact #966 reproduction)
+    long_df = pd.DataFrame({
+        "peptide": ["B", "A"],
+        "allele": ["X", "X"],
+        "prediction_method_name": ["demo", "demo"],
+        "kind": ["affinity", "affinity"],
+        "value": [20.0, 10.0],
+    })
+    res_long = TopiaryResult(long_df, form="long")
+    assert res_long.wide_df["peptide"].tolist() == ["B", "A"]
+
+    _sort_inplace(res_long.df)
+    fresh_wide = TopiaryResult(res_long.df.copy(), form="long").wide_df
+    assert res_long.wide_df["peptide"].tolist() == fresh_wide["peptide"].tolist() == ["A", "B"]
+
+    # Wide -> long direction
+    wide_df = pd.DataFrame({
+        "peptide": ["B", "A"],
+        "allele": ["X", "X"],
+        "demo_affinity_value": [20.0, 10.0],
+    })
+    res_wide = TopiaryResult(wide_df, form="wide")
+    assert res_wide.long_df["peptide"].tolist() == ["B", "A"]
+
+    _sort_inplace(res_wide.df)
+    fresh_long = TopiaryResult(res_wide.df.copy(), form="wide").long_df
+    assert res_wide.long_df["peptide"].tolist() == fresh_long["peptide"].tolist() == ["A", "B"]
+
+    # Unhashable object columns (dicts) also respect row order via stringified fallback
+    long_unhashable = pd.DataFrame({
+        "peptide": ["B", "A"],
+        "allele": ["X", "X"],
+        "prediction_method_name": ["demo", "demo"],
+        "kind": ["affinity", "affinity"],
+        "value": [20.0, 10.0],
+        "ctx": [{"rank": 2}, {"rank": 1}],
+    })
+    res_ctx = TopiaryResult(long_unhashable, form="long")
+    assert res_ctx.wide_df["peptide"].tolist() == ["B", "A"]
+    _sort_inplace(res_ctx.df)
+    assert res_ctx.wide_df["peptide"].tolist() == ["A", "B"]
+

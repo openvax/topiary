@@ -1056,6 +1056,43 @@ def _prepare_write_frame_and_metadata(
     return frame, metadata
 
 
+def _format_delimited_header_if_comment_like(
+    df: pd.DataFrame, *, sep: str, index: bool
+) -> str | None:
+    """Return a quoted header block if pandas' default header could be read as a '#' comment (#965).
+
+    ``_read_delimited`` skips leading lines whose stripped text starts with ``#``.
+    When the serialized header line starts with optional whitespace followed by
+    ``#`` (for example a first column named ``#id`` or ``  #id``, or a TSV with
+    ``index=True`` whose first data column starts with ``#``), quoting the first
+    header field prevents readers from treating the header as a comment line and
+    dropping the first data row.
+    """
+    if len(df.columns) == 0 and not index:
+        return None
+    header_text = df.iloc[:0].to_csv(sep=sep, index=index)
+    first_nl = header_text.find("\n")
+    if first_nl == -1:
+        first_line, rest = header_text, ""
+    else:
+        first_line, rest = header_text[:first_nl], header_text[first_nl:]
+    if not first_line.lstrip().startswith("#"):
+        return None
+    cr = "\r" if first_line.endswith("\r") else ""
+    body = first_line[:-1] if cr else first_line
+    # Pandas QUOTE_MINIMAL already quotes any field containing sep, '"', '\n',
+    # or '\r'. Reaching here means field 0 was emitted unquoted and therefore
+    # cannot contain sep, so body.find(sep) marks its exact end.
+    sep_pos = body.find(sep)
+    if sep_pos == -1:
+        quoted_first = '"' + body.replace('"', '""') + '"'
+        remainder = ""
+    else:
+        quoted_first = '"' + body[:sep_pos].replace('"', '""') + '"'
+        remainder = body[sep_pos:]
+    return f"{quoted_first}{remainder}{cr}{rest}"
+
+
 def _write_delimited(df, path, sep, metadata, index):
     df, metadata = _prepare_write_frame_and_metadata(df, metadata)
     path = Path(path)
@@ -1084,17 +1121,23 @@ def _write_delimited(df, path, sep, metadata, index):
         topiary_json_encoding=dict(version=_MIXED_JSON_ENCODING if mixed_json else _JSON_ENCODING,
                                   columns=json_columns) if json_columns else None)
     comment_block = _format_comment_block(file_metadata)
+    safe_header = _format_delimited_header_if_comment_like(df, sep=sep, index=index)
+
+    def _emit(stream: TextIO) -> None:
+        if comment_block:
+            stream.write(comment_block + "\n")
+        if safe_header is not None:
+            stream.write(safe_header)
+            df.to_csv(stream, sep=sep, index=index, header=False)
+        else:
+            df.to_csv(stream, sep=sep, index=index)
 
     if path.suffix == ".gz":
-        with gzip.open(path, "wt", compresslevel=1) as f:
-            if comment_block:
-                f.write(comment_block + "\n")
-            df.to_csv(f, sep=sep, index=index)
+        with gzip.open(path, "wt", compresslevel=1) as raw_f:
+            _emit(cast(TextIO, raw_f))
     else:
         with open(path, "w") as f:
-            if comment_block:
-                f.write(comment_block + "\n")
-            df.to_csv(f, sep=sep, index=index)
+            _emit(f)
 
 
 def _encode_parquet_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -> pd.Series:
