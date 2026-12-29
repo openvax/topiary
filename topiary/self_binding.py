@@ -186,7 +186,14 @@ def _measurement(records, metric):
     # Repeated source observations may repeat one prediction. Distinct flank
     # contexts and distinct measurement values cannot be collapsed as coverage.
     fields = ("value", "score", "percentile_rank", "value_unit", "n_flank", "c_flank")
-    identities = {_digest({field: record.get(field) for field in fields}) for record in records}
+    def _norm_field(val):
+        if isinstance(val, Real) and not isinstance(val, bool):
+            return float(val)
+        return val
+    identities = {
+        _digest({field: _norm_field(record.get(field)) for field in fields})
+        for record in records
+    }
     if len(identities) != 1:
         return None, "ambiguous"
     record = records[0]

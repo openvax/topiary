@@ -11,7 +11,7 @@ engine loads when a run needs it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace as _replace_dataclass
 import math
 from numbers import Integral
@@ -964,6 +964,7 @@ def nc_orf_fragments_from_isovar_result(
                 target_intervals=target_intervals,
                 variant=variant_label,
                 gene=cand.get("gene_name"),
+                gene_id=cand_gene_id,
                 transcript_id=cand_tx_id,
                 gene_expression=_resolve_expression_value(gene_expression, cand_gene_id),
                 transcript_expression=_resolve_expression_value(
@@ -2299,12 +2300,12 @@ def fragments_from_orf_annotations(
 
             tx_expr = (
                 transcript_expression.get(transcript_id)
-                if isinstance(transcript_expression, dict) and transcript_id
+                if isinstance(transcript_expression, Mapping) and transcript_id
                 else None
             )
             gene_expr_scalar = (
                 gene_expression.get(gene_id)
-                if isinstance(gene_expression, dict) and gene_id
+                if isinstance(gene_expression, Mapping) and gene_id
                 else None
             )
 
@@ -2338,7 +2339,7 @@ def fragments_from_orf_annotations(
         if variant_report is not None:
             variant_report.record_orf_annotation(ann, records, fragments[before:], assessments=assessments)
 
-    if gene_expression is not None and not isinstance(gene_expression, dict):
+    if gene_expression is not None and not isinstance(gene_expression, Mapping):
         from .rna.proxy_expression import attach_expression_to_fragments
 
         fragments = attach_expression_to_fragments(fragments, gene_expression)
@@ -2877,6 +2878,8 @@ def fragments_from_variants(
                 f"without one there is no isovar run to configure. Drop "
                 f"them, or pass the alignment file.{extra_hint}"
             )
+        if nc_orf_catalog is not None and isinstance(variants, Iterator):
+            variants = list(variants)
         effects = _resolve_effects(
             variants,
             output_effects_json=output_effects_json,
@@ -3181,12 +3184,20 @@ def fragments_from_variants(
             outcome["selected_fragment_ids"] = [f.fragment_id for f in fragments[before:]]
             variant_report.record_fragments(result.variant, fragments[before:])
         if not emitted_any:
-            variant = getattr(result, "variant", None)
-            unsupported.append(variant)
-            if variant is not None:
-                unsupported_results.append(result)
-                if extracted["normal_rna"]:
-                    fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
+            # Never resurrect a variant whose Isovar RNA assembly succeeded
+            # but explicitly failed Isovar's filter thresholds (#980).
+            filtered_out_assembled = (
+                require_passing_filters
+                and extracted["protein_sequence"] is not None
+                and extracted["passes_all_filters"] is not True
+            )
+            if not filtered_out_assembled:
+                variant = getattr(result, "variant", None)
+                unsupported.append(variant)
+                if variant is not None:
+                    unsupported_results.append(result)
+                    if extracted["normal_rna"]:
+                        fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
 
     if unsupported and reference_fallback == "always":
         fallback_variants = [v for v in unsupported if v is not None]

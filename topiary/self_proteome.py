@@ -349,6 +349,20 @@ class SelfProteome:
                 f"metric must be 'blosum62' or 'hamming'; got {metric!r}."
             )
         peptides = [str(p) for p in peptides]
+        if not peptides:
+            empty_cols = [
+                "peptide",
+                "self_nearest_peptide",
+                "self_nearest_peptide_length",
+                "self_nearest_edit_distance",
+                "self_nearest_gene_id",
+                "self_nearest_transcript_id",
+                "self_nearest_reference_offset",
+                "self_nearest_reference_version",
+            ]
+            if metric == "blosum62":
+                empty_cols.append("self_nearest_blosum_distance")
+            return pd.DataFrame(columns=empty_cols)
         by_length: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
         for idx, pep in enumerate(peptides):
             by_length[len(pep)].append((idx, pep))
@@ -484,22 +498,37 @@ class SelfProteome:
             rows = np.arange(len(q_chunk))
             ref_step = max(1, max_pairs // len(q_chunk))
             best_dist = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
+            best_hamming = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
             best_idx = np.zeros(len(q_chunk), dtype=np.intp)
             for offset in range(0, len(ref_arr), ref_step):
                 reference = ref_arr[offset:offset + ref_step]
                 if costs is None:
                     distances = (q_chunk[:, None, :] != reference[None, :, :]).sum(axis=2, dtype=np.int64)
+                    local_idx = distances.argmin(axis=1)
+                    local_dist = distances[rows, local_idx]
+                    del distances
+                    # Strict improvement preserves the first reference on ties.
+                    improved = local_dist < best_dist
+                    best_dist[improved] = local_dist[improved]
+                    best_hamming[improved] = local_dist[improved]
+                    best_idx[improved] = offset + local_idx[improved]
                 else:
                     distances = costs[q_chunk[:, None, :], reference[None, :, :]].sum(axis=2, dtype=np.int64)
-                local_idx = distances.argmin(axis=1)
-                local_dist = distances[rows, local_idx]
-                del distances
-                # Strict improvement preserves the first reference on ties.
-                improved = local_dist < best_dist
-                best_dist[improved] = local_dist[improved]
-                best_idx[improved] = offset + local_idx[improved]
-
-            best_hamming = (q_chunk != ref_arr[best_idx]).sum(axis=1) if use_blosum else best_dist
+                    hamming = (q_chunk[:, None, :] != reference[None, :, :]).sum(axis=2, dtype=np.int64)
+                    # Tie-break equal BLOSUM62 distances by strictly lower Hamming
+                    # distance so exact AA21 selenocysteine (U) self matches beat
+                    # 1-mismatch neighbors even when (U, U) carries fixed cost 15 (#980).
+                    composite = distances * (L + 1) + hamming
+                    local_idx = composite.argmin(axis=1)
+                    local_dist = distances[rows, local_idx]
+                    local_ham = hamming[rows, local_idx]
+                    del distances, hamming, composite
+                    improved = (local_dist < best_dist) | (
+                        (local_dist == best_dist) & (local_ham < best_hamming)
+                    )
+                    best_dist[improved] = local_dist[improved]
+                    best_hamming[improved] = local_ham[improved]
+                    best_idx[improved] = offset + local_idx[improved]
 
             for k, (orig_idx, orig_pep) in enumerate(items[start:end]):
                 ref_pep = ref_peps[int(best_idx[k])]

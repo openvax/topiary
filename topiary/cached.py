@@ -30,6 +30,7 @@ Fallback semantics
 from __future__ import annotations
 
 from copy import copy
+import gzip
 import inspect
 from collections import Counter
 from itertools import repeat
@@ -243,9 +244,12 @@ class CachedPredictor:
                 f"kind would collide across kinds."
             )
         # peptide is the other half of the cache key and is never
-        # legitimately absent — reject it the same way rather than
-        # letting astype(str) turn it into the string "None".
-        na_mask = ~stated_values(df["peptide"])
+        # legitimately absent — reject missing or blank entries rather than
+        # letting astype(str) turn None into "None", while preserving valid
+        # amino-acid sequences like "NAN" / "NAT" (#980).
+        na_mask = df["peptide"].map(
+            lambda v: (not isinstance(v, str)) or (not v.strip())
+        )
         if na_mask.any():
             raise ValueError(
                 f"CachedPredictor: column 'peptide' must be a non-empty "
@@ -254,6 +258,26 @@ class CachedPredictor:
             )
         keep = [c for c in _CACHE_COLUMNS if c in df.columns]
         out = df[keep].copy()
+        flags = out.get("prediction_flanks_supplied", pd.Series(None, index=out.index, dtype=object))
+        flags = flags.map(_flank_flag)
+        # Validate explicit flanks before _flank_key coerces missing values to ""
+        # so None/NaN cannot masquerade as a protein terminus when
+        # prediction_flanks_supplied=True (#980).
+        if bool(flags.eq(True).any()):
+            for flank_col in ("n_flank", "c_flank"):
+                if flank_col not in out.columns:
+                    raise ValueError(
+                        f"CachedPredictor: prediction_flanks_supplied=True requires "
+                        f"explicit string {flank_col!r} values (use '' for a protein "
+                        f"terminus, not missing/NaN)."
+                    )
+                missing_flank = out[flank_col].map(lambda v: not isinstance(v, str))
+                if bool((flags.eq(True) & missing_flank).any()):
+                    raise ValueError(
+                        f"CachedPredictor: prediction_flanks_supplied=True requires "
+                        f"explicit string {flank_col!r} values (use '' for a protein "
+                        f"terminus, not missing/NaN)."
+                    )
         # n_flank / c_flank are part of the composite key — backfill
         # with empty string when the source file doesn't provide them
         # so every row has a well-defined key shape and there's no
@@ -263,8 +287,6 @@ class CachedPredictor:
                 out[flank_col] = ""
             else:
                 out[flank_col] = out[flank_col].map(_flank_key)
-        flags = out.get("prediction_flanks_supplied", pd.Series(None, index=out.index, dtype=object))
-        flags = flags.map(_flank_flag)
         inferred = out.n_flank.ne("") & out.c_flank.ne("")
         out["prediction_flanks_supplied"] = pd.Series(flags.where(flags.notna(), inferred.where(inferred)), dtype="boolean")
         limits = []
@@ -293,9 +315,7 @@ class CachedPredictor:
         if "allele_set" not in out.columns:
             out["allele_set"] = ""
         else:
-            out["allele_set"] = out["allele_set"].where(
-                stated_values(out["allele_set"]), ""
-            ).astype(str).str.strip()
+            out["allele_set"] = out["allele_set"].map(_allele_set_key).astype(str)
         out["peptide"] = out["peptide"].astype(str)
         # Normalize optional PeptideInput records and derive the canonical
         # inference_identity_sha256 cache key. Missing context stays None in
@@ -1015,19 +1035,43 @@ class CachedPredictor:
                 for peptide, n_flank, c_flank, peptide_input in missing
                 for row in contextual_rows(self, peptide, n_flank, c_flank, peptide_input).to_dict("records")
             }
-            novel = normalized.loc[[
-                (
+            existing_keys = set(self._index)
+            seen_novel_keys: set[tuple] = set()
+            novel_mask: list[bool] = []
+            for key, row in zip(
+                self._row_keys_from_frame(normalized),
+                normalized.to_dict("records"),
+                strict=True,
+            ):
+                semantic = (
                     row["peptide"],
                     _norm_flank(row.get("n_flank")),
                     _norm_flank(row.get("c_flank")),
                     row["kind"],
                     self._row_mhc_scope(row)[1],
                     row.get("peptide_inference_identity", ""),
-                ) not in existing
-                for row in normalized.to_dict("records")
-            ]]
+                )
+                is_novel = (
+                    key not in existing_keys
+                    and key not in seen_novel_keys
+                    and semantic not in existing
+                )
+                if is_novel:
+                    seen_novel_keys.add(key)
+                novel_mask.append(is_novel)
+            novel = normalized.loc[novel_mask]
             if not novel.empty:
-                trial._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
+                combined = (
+                    novel.copy()
+                    if self._df.empty
+                    else pd.concat([self._df, novel], ignore_index=True)
+                )
+                combined_conflicts = conflicting_predictions(combined)
+                if not combined_conflicts.empty:
+                    raise ValueError(
+                        _conflict_message("Contextual fallback", combined_conflicts)
+                    )
+                trial._df = combined
                 trial._index, trial._prefix_index = self._build_index(trial._df)
                 trial._records = None
                 trial._alleles_cache = None
@@ -1338,17 +1382,24 @@ class CachedPredictor:
         fb_df = self._conform_predictor_output(fb_df)
         self._verify_fallback_version(fb_df)
         new_rows = self._normalize(fb_df)
+        conflicts = conflicting_predictions(new_rows)
+        if not conflicts.empty:
+            raise ValueError(_conflict_message("Fallback", conflicts))
 
-        # Filter to only keys not already in the cache.  The fallback
+        # Filter to only keys not already in the cache (and deduplicate any
+        # repeated agreeing keys returned by the fallback).  The fallback
         # typically predicts across all its alleles for each missed
         # peptide; without this guard, a partial-allele cache (peptide
         # P present for allele A, missing for allele B) would see its
         # (P, A) row silently overwritten by the fallback's output
         # when (P, B) triggers a fallback call.  Preserve user intent.
-        novel_mask = [
-            key not in self._index
-            for key in self._row_keys_from_frame(new_rows)
-        ]
+        seen_new: set[tuple] = set()
+        novel_mask: list[bool] = []
+        for key in self._row_keys_from_frame(new_rows):
+            is_novel = key not in self._index and key not in seen_new
+            if is_novel:
+                seen_new.add(key)
+            novel_mask.append(is_novel)
         novel_rows = new_rows[novel_mask].copy()
 
         if len(novel_rows) == 0:
@@ -1357,11 +1408,15 @@ class CachedPredictor:
         # __init__; concatenating through it trips a pandas FutureWarning.
         # Assign directly instead when there's nothing to preserve.
         if len(self._df) == 0:
-            self._df = novel_rows.copy()
+            combined = novel_rows.copy()
         else:
-            self._df = pd.concat(
+            combined = pd.concat(
                 [self._df, novel_rows], ignore_index=True,
             )
+        combined_conflicts = conflicting_predictions(combined)
+        if not combined_conflicts.empty:
+            raise ValueError(_conflict_message("Fallback", combined_conflicts))
+        self._df = combined
         self._index, self._prefix_index = self._build_index(self._df)
         self._records = None
         self._alleles_cache = None
@@ -1443,7 +1498,9 @@ class CachedPredictor:
             )
         path_str = str(path)
         if path_str.endswith((".parquet", ".pq")):
-            self._df.to_parquet(path_str, index=False, engine="pyarrow")
+            from .io import to_parquet
+
+            to_parquet(self._df, path)
         else:
             from .io import to_tsv, to_csv
             writer = to_tsv if path_str.endswith((".tsv", ".tsv.gz")) else to_csv
@@ -1546,7 +1603,9 @@ class CachedPredictor:
         path_str = str(path)
         try:
             if path_str.endswith((".parquet", ".pq")):
-                df = pd.read_parquet(path_str, engine="pyarrow")
+                from .io import read_parquet
+
+                df = read_parquet(path).df
             else:
                 from .io import read_tsv, read_csv
                 reader = read_tsv if path_str.endswith((".tsv", ".tsv.gz")) else read_csv
@@ -1598,7 +1657,17 @@ class CachedPredictor:
             from .io import read_tsv, read_csv
             df = (read_tsv if sep == "\t" else read_csv)(path).df
         else:
-            df = pd.read_csv(path, sep=sep, converters={
+            # Skip leading Topiary/metadata '#' comment lines before reading (#980).
+            path_str = str(path)
+            opener = gzip.open if path_str.endswith(".gz") else open
+            n_comment = 0
+            with opener(path, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.lstrip().startswith("#"):
+                        n_comment += 1
+                    else:
+                        break
+            df = pd.read_csv(path, sep=sep, skiprows=n_comment, converters={
                 (columns or {}).get(column, column): str
                 for column in ("prediction_method_name", "predictor_version", *MODEL_IDENTITY_COLUMNS)
             }, **_float_precision_kwargs())

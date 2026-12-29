@@ -757,6 +757,8 @@ def _classify_delimited_columns(
         # as mixed JSON status is established.
         arr = series.to_numpy(copy=False)
         has_stated = False
+        has_str = False
+        has_float = False
         all_str = True
         has_structured = False
         all_structured = True
@@ -767,8 +769,9 @@ def _classify_delimited_columns(
             t = type(value)
             if t is str:
                 has_stated = True
+                has_str = True
                 all_structured = False
-                if has_structured or has_typed_scalar:
+                if has_structured or has_typed_scalar or has_float:
                     break
                 continue
             if t is dict or t is list:
@@ -782,9 +785,10 @@ def _classify_delimited_columns(
                 if value != value:
                     continue
                 has_stated = True
+                has_float = True
                 all_str = False
                 all_structured = False
-                if has_structured or has_typed_scalar:
+                if has_structured or has_typed_scalar or has_str:
                     break
                 continue
             if t is int or t is bool:
@@ -804,15 +808,21 @@ def _classify_delimited_columns(
                 continue
             has_stated = True
             if isinstance(value, str):
+                has_str = True
                 all_structured = False
-                if has_structured or has_typed_scalar:
+                if has_structured or has_typed_scalar or has_float:
                     break
             else:
                 all_str = False
                 all_structured = False
-                if isinstance(normalize_python_types(value), (int, bool)):
+                norm_val = normalize_python_types(value)
+                if isinstance(norm_val, (int, bool)):
                     has_typed_scalar = True
                     break
+                if isinstance(norm_val, float):
+                    has_float = True
+                    if has_str:
+                        break
                 if has_structured:
                     break
 
@@ -820,7 +830,7 @@ def _classify_delimited_columns(
             continue
         if all_str:
             text_columns.append(column)
-        elif has_structured or has_typed_scalar:
+        elif has_structured or has_typed_scalar or (has_str and has_float):
             json_columns.append(column)
             if not all_structured:
                 mixed_json = True

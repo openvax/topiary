@@ -238,6 +238,11 @@ def attach_rna_evidence_columns(df: pd.DataFrame) -> pd.DataFrame:
     not describe it truthfully.
     """
     out = df.copy()
+    existing_subject = (
+        out["rna_evidence_subject"].copy()
+        if "rna_evidence_subject" in out.columns
+        else pd.Series([pd.NA] * len(out), index=out.index, dtype="object")
+    )
     subject = pd.Series([pd.NA] * len(out), index=out.index, dtype="object")
     for target, (fragment_col, read_col) in RNA_EVIDENCE_PREFERENCE.items():
         fragments = (
@@ -274,8 +279,20 @@ def attach_rna_evidence_columns(df: pd.DataFrame) -> pd.DataFrame:
             values.isna() | subject.notna(),
             candidate_subject,
         )
-    if subject.notna().any():
-        out["rna_evidence_subject"] = subject
+    conflict_existing = (
+        subject.notna()
+        & existing_subject.notna()
+        & subject.fillna("").ne(existing_subject.fillna(""))
+    )
+    if conflict_existing.any():
+        rows = list(out.index[conflict_existing][:5])
+        raise ValueError(
+            f"Rows {rows} have rna_evidence_subject contradicting unit-specific "
+            f"n_rna_* columns."
+        )
+    merged_subject = subject.where(subject.notna(), existing_subject)
+    if merged_subject.notna().any():
+        out["rna_evidence_subject"] = merged_subject
     elif (
         "rna_evidence_subject" in out.columns
         and not out["rna_evidence_subject"].notna().any()
