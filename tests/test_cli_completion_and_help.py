@@ -267,7 +267,7 @@ def test_subprocess_import_topiary_is_lazy():
 
 
 def test_subprocess_help_version_and_print_columns_stay_import_light():
-    for argv in (["--help"], ["--version"], ["--print-columns"]):
+    for argv in (["--help"], ["--version"], ["--print-columns"], ["list-predictors"], ["list-columns"]):
         code = textwrap.dedent(
             f"""
             import sys
@@ -584,4 +584,83 @@ def test_cold_import_every_lazy_export_module_has_no_circular_import():
             if rc != 0
         ]
     assert not failures, f"Cold import failures: {failures}"
+
+
+def test_cli_overhaul_help_structure_and_discovery_subcommands(capsys):
+    """Verify #973 CLI help organization, discovery subcommands, output aliases, and retired flags."""
+    from topiary.cli.script import main
+
+    help_text = arg_parser.format_help()
+    for expected in (
+        "Subcommands:",
+        "topiary predict-proteome",
+        "topiary list-predictors",
+        "topiary list-columns",
+        "Direct Inputs:",
+        "RNA, Fusions & External Reports:",
+        "RNA Assembly (Isovar, --bam only):",
+        "Self-Proteome Exclusion & Nearest-Self:",
+        "Reference, Phasing & Variant Translation:",
+        "Variant Audit & Translation Initiation:",
+        "Output & Error Handling:",
+        "--translation-initiation",
+        "--output ",
+        "--output-sep ",
+    ):
+        assert expected in help_text, f"Missing {expected!r} in topiary --help"
+
+    for retired_or_clutter in (
+        "Target ORFs, Hybrid Expression",
+        "Protein Changes:",
+        "Protein Sequence Options:",
+        "Determine coding sequence from RNA:",
+        "--compare-normal-dna",
+        "--assess-initiation",
+        "--titer-weights-dir",
+        "--immunoproteasome-weight",
+        "--mhc-epitope-lengths",
+        "--mixmhcpred-python",
+        "--skip-errors",
+    ):
+        assert retired_or_clutter not in help_text, (
+            f"Unexpected retired/suppressed item {retired_or_clutter!r} in topiary --help"
+        )
+
+    assert main(["list-predictors"]) == 0
+    pred_out = capsys.readouterr().out
+    assert "MHC Class I" in pred_out
+    assert "MHC Class II" in pred_out
+    assert "Antigen Processing & Composites" in pred_out
+    assert "mhcflurry" in pred_out
+    assert "mouse-class1-processing" in pred_out
+
+    assert main(["list-columns"]) == 0
+    list_cols_out = capsys.readouterr().out
+    assert main(["--print-columns"]) == 0
+    print_cols_out = capsys.readouterr().out
+    assert list_cols_out == print_cols_out
+    assert "peptide" in list_cols_out
+
+    # Canonical output aliases map cleanly to output_csv / output_csv_sep.
+    parsed = arg_parser.parse_args(["--output", "results.tsv", "--output-sep", ","])
+    assert parsed.output_csv == "results.tsv"
+    assert parsed.output_csv_sep == ","
+
+    # Suppressed compatibility aliases still parse without error when invoked.
+    compat = arg_parser.parse_args(["--mhc-epitope-lengths", "9", "--skip-errors"])
+    assert compat.mhc_epitope_lengths == [9]
+    assert compat.skip_errors is True
+
+    # Retired flags are cleanly rejected by the parser.
+    for bad_argv in (
+        ["--compare-normal-dna"],
+        ["--assess-initiation"],
+        ["--titer"],
+        ["--titer-weights-dir", "/tmp/titer"],
+        ["--immunoproteasome-weight", "0.5"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            arg_parser.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+
 

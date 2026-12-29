@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.55.0
+
+- Reorganize and streamline the `topiary` CLI for readability, consistent biological terminology, and reduced flag clutter (#973):
+  - **Automatic matched-normal DNA comparison**: remove `--compare-normal-dna`; passing both `--germline-vcf` and `--output-variants` on genomic variant runs now always includes `normal_dna_status` and `normal_dna` automatically.
+  - **Model-agnostic translation initiation flag**: replace `--assess-initiation`, `--titer`, and `--titer-weights-dir` with a single `--translation-initiation [{noderer,titer}]` option (defaulting to fast Noderer 2014 + Kozak + scanning-flux competition; pass `--translation-initiation titer` for optional experimental TITER scoring using `ORFDATA_TITER_WEIGHTS_DIR` or the local `orfdata` cache), aligned with Varcode's `translation_start_sites()` and `openvax/orfdata#270`/`#273`.
+  - **Unified proteasome regime/weight control**: merge `--immunoproteasome-weight` into `--proteasome-regime`, which now accepts either a named regime (`constitutive`, `mixed`, `immunoproteasome`) or an explicit numeric blend weight in `[0, 1]`.
+  - **Discovery subcommands and output aliases**: add import-light `topiary list-predictors` (categorized by MHC Class I, MHC Class II, Antigen Processing & Composites, Immunogenicity/Foreignness/PK, and Legacy/Version Aliases) and `topiary list-columns` subcommands, surface `predict-proteome`, `list-predictors`, and `list-columns` at the top of `topiary --help`, condense `--predictor`'s 60+-model inline help wall into a concise summary, and add `--output` / `--output-sep` canonical aliases alongside `--output-csv` / `--output-csv-sep`.
+  - **Pipeline-ordered `topiary --help` groups**: reorganize 18 scattered sections into clean workflow-ordered groups (eliminating 1-flag orphan groups and 28-flag catch-alls, unifying Expression with `--cancer-type`, Self-Proteome Exclusion with Nearest-Self, Variant Audit with Translation Initiation, and collapsing Isovar's three reconstruction groups into a single `RNA Assembly (Isovar, --bam only)` section) while suppressing deprecated/duplicate upstream aliases (`--mhc-epitope-lengths`, `--mixmhcpred-python`, `--skip-errors`) from `--help` without breaking scripts that pass them.
+
 ## 6.54.0
 
 - Add pre-flight time/cost/storage estimation, `--max-cost-usd` budget caps, `--pilot` 1-shard live calibration, persistent progress/HTML dashboards, and `--spec` replay to `topiary.proteome` / `topiary predict-proteome` (#963):

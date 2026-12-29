@@ -228,14 +228,19 @@ def _write_html(df, path):
 
 def add_output_args(arg_parser):
     output_group = arg_parser.add_argument_group(
-        title="Output", description=(
-            "How and where to write results. With no output path, show the "
-            "first 20 prediction rows as a compact table."
-        )
+        title="Output & Error Handling",
+        description=(
+            "How and where to write prediction results, plus error policies. "
+            "With no output path, show the first 20 prediction rows as a compact table."
+        ),
     )
 
     output_group.add_argument(
-        "--output-csv", default=None,
+        "--output",
+        "--output-csv",
+        dest="output_csv",
+        default=None,
+        metavar="PATH",
         help="Write CSV or TSV (.tsv) predictions. Append .gz to compress "
              "(.csv.gz or .tsv.gz), or use '-' for CSV on stdout.",
     )
@@ -245,7 +250,11 @@ def add_output_args(arg_parser):
     )
 
     output_group.add_argument(
-        "--output-csv-sep", type=_single_character,
+        "--output-sep",
+        "--output-csv-sep",
+        dest="output_csv_sep",
+        type=_single_character,
+        metavar="CHAR",
         help="Override the separator (one character). Defaults to a tab "
              "for .tsv and .tsv.gz, otherwise a comma.",
     )
@@ -268,7 +277,7 @@ def add_output_args(arg_parser):
         "--print-columns",
         default=False,
         action="store_true",
-        help="Print available output columns (works standalone without an input; "
+        help="Print available output columns (or run 'topiary list-columns'; "
              "writes to stderr when CSV uses stdout)",
     )
 

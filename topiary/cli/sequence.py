@@ -16,8 +16,8 @@ Commandline arguments related to translated variant protein sequences.
 """
 
 
-def add_sequence_args(arg_parser):
-    sequence_group = arg_parser.add_argument_group(
+def add_sequence_args(arg_parser, *, group=None):
+    sequence_group = group or arg_parser.add_argument_group(
         title="Protein Sequence Options",
         description="Parameters related to the mutant protein sequence",
     )

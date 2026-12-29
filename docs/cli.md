@@ -9,20 +9,31 @@ without scoring peptides.
 ```bash
 topiary \
   --fasta proteins.fasta \
-  --mhc-predictor netmhcpan \
+  --predictor netmhcpan \
   --mhc-alleles 'HLA-A*02:01,HLA-B*07:02' \
   --ic50-cutoff 500 \
-  --output-csv results.csv
+  --output results.csv
+```
+
+Discovery subcommands print reference information without loading heavy ML or
+genomic libraries:
+
+```bash
+topiary list-predictors       # grouped list of every supported --predictor name
+topiary list-columns          # default output columns (same as --print-columns)
+topiary predict-proteome -h   # whole-proteome multi-model sweep CLI
 ```
 
 ## Predictors and alleles
 
-Name one or more predictors with `--mhc-predictor` and alleles with
+Name one or more predictors with `--predictor` (or `--mhc-predictor`) and alleles with
 `--mhc-alleles`:
 
 ```bash
---mhc-predictor netmhcpan mhcflurry --mhc-alleles 'HLA-A*02:01,HLA-B*07:02'
+--predictor netmhcpan mhcflurry --mhc-alleles 'HLA-A*02:01,HLA-B*07:02'
 ```
+
+Run `topiary list-predictors` to list every available predictor grouped by biological role.
 
 All predictors come from [mhctools](https://github.com/openvax/mhctools), which
 also handles their installation and licensing. Quote allele lists: `*` is a
@@ -405,15 +416,17 @@ to both reference translation and RNA assembly.
 
 ```bash
 topiary --vcf tumor.vcf --germline-vcf normal.vcf \
-  --genome-fasta reference.fa --compare-normal-dna \
+  --genome-fasta reference.fa \
   --output-variants variants.tsv.gz
 ```
 
-With `--compare-normal-dna`, the report includes `normal_dna_status` and
-`normal_dna` even if no tumor alleles pass the input filters. In that
-case, the file contains only the header. Check the exit status before
-using a report. If comparison or exon annotation fails, Topiary exits
-with status 1 and leaves any previous variant and exon tables in place.
+Whenever both `--germline-vcf` and `--output-variants` are provided on a
+genomic variant run, Topiary automatically compares tumor calls against local
+matched-normal DNA and includes `normal_dna_status` and `normal_dna` in the
+report (even if no tumor alleles pass the input filters, in which case the file
+contains only the header). Check the exit status before using a report. If
+comparison or exon annotation fails, Topiary exits with status 1 and leaves any
+previous variant and exon tables in place.
 
 For eligible tumor alleles, Topiary reads nearby calls from the original normal
 VCF, including structural alleles and calls excluded from the translation
@@ -466,14 +479,15 @@ missed. No comparison establishes somatic origin, normal expression
 or absence from the normal. Topiary keeps the tumor calls and RNA support
 unchanged.
 
-### Inspect competing translation starts
+### Inspect competing translation initiation sites
 
-Add `--assess-initiation` to compare candidate starts on each predicted
-transcript or observed RNA path. The [initiation fields](api.md#compare-competing-starts)
+Add `--translation-initiation` to score competing translation initiation sites
+(TIS) on each predicted transcript or observed RNA path using Noderer 2014 +
+Kozak + scanning-flux competition. The [initiation fields](api.md#compare-competing-starts)
 are available for filtering and ranking. Protein selection stays the same.
 
 ```bash
-topiary --vcf tumor.vcf --genome GRCh38 --assess-initiation \
+topiary --vcf tumor.vcf --genome GRCh38 --translation-initiation \
   --output-variants variants.tsv.gz --output-fragments fragments.tsv.gz
 ```
 
@@ -482,11 +496,11 @@ preserve the supporting paths. For peptide output, use `--output-provenance
 paths.json` to save details once per fragment or `--include-provenance`
 to include them on every row.
 
-For an additional [TITER](https://doi.org/10.1093/bioinformatics/btx247)
-context score, install `topiary[titer]`. Use `--titer` with the local
-ORFdata cache or `ORFDATA_TITER_WEIGHTS_DIR`, or specify
-`--titer-weights-dir DIR`. Both options enable initiation assessment.
-Topiary loads the verified weights once per run without downloading them.
+For optional experimental [TITER](https://doi.org/10.1093/bioinformatics/btx247)
+context scores alongside Noderer/Kozak, install `topiary[titer]` and pass
+`--translation-initiation titer`. Topiary loads verified weights once per run
+from `ORFDATA_TITER_WEIGHTS_DIR` or the local ORFdata cache without downloading
+them.
 
 ### Compare transcript products
 
@@ -533,8 +547,8 @@ is `equivalent`. A complete comparison without a match is `different`.
 An incomplete prediction or normal panel can leave the answer
 `unresolved`. A record with `status=unassessed` gives a reason, such as
 `no_transcript`. An empty list means no DNA effect was available for
-comparison. The separate `--compare-normal-dna` option compares local
-genomic sequences. Neither analysis measures RNA expression.
+comparison. Passing `--germline-vcf` with `--output-variants` also runs
+local genomic sequence comparison automatically. Neither analysis measures RNA expression.
 
 DNA catalog runs also include [ORF outcomes](api.md#inspect-predicted-initiation)
 in `orf_outcomes`, including silent changes and unavailable predictions.
@@ -653,12 +667,14 @@ apply before export and retain the other prediction kinds for passing
 candidates. Use `--subset-output-columns` to reduce the table width,
 `--rename-output-column` to rename columns, or `--output-html` for an HTML table.
 
-`--output-csv -` sends every result row to stdout for a shell pipeline;
-progress messages, `--print-columns` and the summary then go to stderr:
+`--output -` (or `--output-csv -`) sends every result row to stdout for a shell
+pipeline; progress messages, `topiary list-columns` / `--print-columns` and the
+summary then go to stderr (`--output-sep` / `--output-csv-sep` overrides the
+delimiter):
 
 ```bash
-topiary --peptide-csv peptides.csv --mhc-predictor netmhcpan41 \
-  --mhc-alleles 'HLA-A*02:01' --output-csv - > results.csv
+topiary --peptide-csv peptides.csv --predictor netmhcpan42 \
+  --mhc-alleles 'HLA-A*02:01' --output - > results.csv
 ```
 
 ### Columns

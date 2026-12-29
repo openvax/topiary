@@ -24,14 +24,29 @@ class SingleControlPath(Action):
         setattr(namespace, self.dest, values)
 
 
-def add_target_space_args(arg_parser):
-    """Add unified target-ORF, hybrid expression, and external-report CLI flags."""
+def _collapse_isovar_reconstruction_groups(arg_parser):
+    """Collapse Isovar's three low-level reconstruction groups into one tidy group (#973)."""
+    before = len(arg_parser._action_groups)
+    add_reconstruction_args(arg_parser)
+    added_groups = arg_parser._action_groups[before:]
+    if len(added_groups) <= 1:
+        return added_groups[0] if added_groups else None
+
+    combined = arg_parser.add_argument_group(
+        title="RNA Assembly (Isovar, --bam only)",
+        description="cDNA assembly, reading-frame matching, and protein-support tuning when --bam is passed",
+    )
+    for sub in added_groups:
+        combined._group_actions.extend(sub._group_actions)
+        arg_parser._action_groups.remove(sub)
+    return combined
+
+
+def add_rna_and_external_args(arg_parser):
+    """Add RNA BAM/CRAM, Isovar JSON, fusion, and external epitope-report flags."""
     group = arg_parser.add_argument_group(
-        title="Target ORFs, Hybrid Expression & External Reports",
-        description=(
-            "RNA-backed Isovar inputs, DNA-only ncORFs, bulk/cohort-proxy expression, "
-            "LENS/pVACseq/Exacto ingestion, and ProteinFragment export"
-        ),
+        title="RNA, Fusions & External Reports",
+        description="Tumor/normal RNA BAMs, Isovar candidates, RNA fusions, and LENS/pVACseq/Exacto ingestion",
     )
     group.add_argument(
         "--bam",
@@ -52,11 +67,12 @@ def add_target_space_args(arg_parser):
         default=None,
         help="Reference genome FASTA for decoding CRAM alignments passed to --bam (when REF_PATH / @SQ UR headers do not resolve locally).",
     )
+    add_reference_fallback_args(group)
     group.add_argument(
-        "--output-isovar-dir",
-        metavar="DIR",
-        help="Save native Isovar results, protein hypotheses and candidate files in a new directory "
-             "before fragment filtering. Requires --bam and genomic variants.",
+        "--min-flank-aa",
+        default=None,
+        type=int,
+        help="Extend verified matching flanks of truncated Isovar RNA fragments from predicted_effect up to this many amino acids per side (requires --bam, e.g. 14).",
     )
     group.add_argument(
         "--input-isovar",
@@ -83,33 +99,6 @@ def add_target_space_args(arg_parser):
         default=False,
         help="Keep only representative protein hypotheses when loading --input-isovar.",
     )
-    add_nc_orf_catalog_arg(
-        group, default=None,
-        help_text="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
-                  "Isovar annotation, pass bundled to emit candidates or none to disable.",
-    )
-    group.add_argument(
-        "--sample-name",
-        default=None,
-        help="Sample label attached to emitted ProteinFragments and prediction rows.",
-    )
-    group.add_argument(
-        "--cancer-type",
-        default=None,
-        help="Human OncoRef cancer code or alias (e.g. SKCM, melanoma, SARC_OS) for cohort surrogate expression (approximated).",
-    )
-    group.add_argument(
-        "--external-input",
-        action="append",
-        default=[],
-        help="External epitope report (LENS, pVACseq, Exacto, or Topiary TSV; format auto-detected from headers; repeatable).",
-    )
-    group.add_argument(
-        "--external-policy",
-        default=None,
-        choices=("keep", "augment", "rescore"),
-        help="Scoring policy for --external-input: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
-    )
     group.add_argument(
         "--fusions",
         action="append",
@@ -128,15 +117,97 @@ def add_target_space_args(arg_parser):
         type=int,
         help="Optional amino-acid flank padding around the fusion junction for --fusions.",
     )
-    add_reference_fallback_args(group)
-    add_reconstruction_args(arg_parser)
     group.add_argument(
-        "--min-flank-aa",
-        default=None,
-        type=int,
-        help="Extend verified matching flanks of truncated Isovar RNA fragments from predicted_effect up to this many amino acids per side (requires --bam, e.g. 14).",
+        "--external-input",
+        action="append",
+        default=[],
+        help="External epitope report (LENS, pVACseq, Exacto, or Topiary TSV; format auto-detected from headers; repeatable).",
     )
     group.add_argument(
+        "--external-policy",
+        default=None,
+        choices=("keep", "augment", "rescore"),
+        help="Scoring policy for --external-input: 'keep' historical scores (default), 'augment' with additional predictors, or 'rescore' freshly.",
+    )
+    group.add_argument(
+        "--sample-name",
+        default=None,
+        help="Sample label attached to emitted ProteinFragments and prediction rows.",
+    )
+    _collapse_isovar_reconstruction_groups(arg_parser)
+    return group
+
+
+def add_variant_audit_args(arg_parser):
+    """Add single-pass variant accounting, transcript comparison, and translation initiation flags (#973)."""
+    group = arg_parser.add_argument_group(
+        title="Variant Audit & Translation Initiation",
+        description=(
+            "Per-variant accounting, intermediate exports, isoform/germline comparison, "
+            "and competing translation initiation site (TIS) assessment without changing peptide selection"
+        ),
+    )
+    group.add_argument(
+        "--output-variants",
+        help="Write one outcome per genomic input to TSV[.gz], including untranslated calls. "
+             "When --germline-vcf is also supplied, automatically compares each call against "
+             "matched-normal DNA. Can run without an MHC predictor.",
+    )
+    group.add_argument(
+        "--output-variant-exons",
+        help="Write reference exon contexts to a separate TSV[.gz]. Requires --output-variants.",
+    )
+    group.add_argument(
+        "--output-effects-json",
+        help="Write the complete Varcode DNA annotation before transcript selection "
+             "on DNA-only or --bam RNA runs. Requires genomic variants.",
+    )
+    group.add_argument(
+        "--output-fragments",
+        default=None,
+        help="Write constructed ProteinFragment records to this TSV path (can run standalone without --predictor).",
+    )
+    group.add_argument(
+        "--output-isovar-dir",
+        metavar="DIR",
+        help="Save native Isovar results, protein hypotheses and candidate files in a new directory "
+             "before fragment filtering. Requires --bam and genomic variants.",
+    )
+    group.add_argument(
+        "--compare-transcript-products", action="store_true",
+        help="Compare predicted cDNA, proteins, and peptide windows against all annotated WT isoforms "
+             "of the gene (and patient germline copies with --germline-vcf) in --output-variants. "
+             "Runs an additional Varcode transcript model without changing fragment selection.",
+    )
+    group.add_argument(
+        "--translation-initiation",
+        nargs="?",
+        const="noderer",
+        default=None,
+        choices=("noderer", "titer"),
+        metavar="{noderer,titer}",
+        help="Evaluate competing translation initiation sites (TIS) on predicted DNA transcript products "
+             "and observed RNA paths via ORFdata, adding evidence without changing protein selection. "
+             "Defaults to 'noderer' (Noderer 2014 AUG context + Kozak + scanning-flux competition); "
+             "pass 'titer' to also attach experimental TITER context scores (requires topiary[titer] "
+             "and local ORFdata weights or ORFDATA_TITER_WEIGHTS_DIR).",
+    )
+    return group
+
+
+def add_target_space_args(arg_parser):
+    """Add unified target-ORF, RNA, external-report, and variant-audit flags (standalone helper)."""
+    add_rna_and_external_args(arg_parser)
+    extra = arg_parser.add_argument_group(
+        title="Variant Translation & Surrogate Expression",
+        description="ncORF catalog, multi-isoform emission, and cohort surrogate expression",
+    )
+    add_nc_orf_catalog_arg(
+        extra, default=None,
+        help_text="Catalog path for DNA or RNA ncORF translation. With --bam, omit to inherit "
+                  "Isovar annotation, pass bundled to emit candidates or none to disable.",
+    )
+    extra.add_argument(
         "--all-isoforms",
         action="store_true",
         default=False,
@@ -146,51 +217,12 @@ def add_target_space_args(arg_parser):
             "--reference-fallback mode instead of selecting a single top transcript per variant."
         ),
     )
-    group.add_argument(
-        "--output-effects-json",
-        help="Write the complete Varcode DNA annotation before transcript selection "
-             "on DNA-only or --bam RNA runs. Requires genomic variants.",
-    )
-    group.add_argument(
-        "--output-variants",
-        help="Write one outcome per genomic input to TSV[.gz], including untranslated calls. "
-             "Can run without an MHC predictor.",
-    )
-    group.add_argument(
-        "--compare-normal-dna", action="store_true",
-        help="Annotate local sequence equivalence in --output-variants using --germline-vcf. "
-             "Leaves translation, overlap policy, RNA counts and filtering unchanged.",
-    )
-    group.add_argument(
-        "--assess-initiation", action="store_true",
-        help="Assess competing starts on DNA transcript products and observed RNA paths. "
-             "Adds evidence without changing protein selection.",
-    )
-    group.add_argument(
-        "--titer", action="store_true",
-        help="Include TITER context scores in --assess-initiation (implied). Requires topiary[titer] "
-             "and local ORFdata weights in its cache or ORFDATA_TITER_WEIGHTS_DIR.",
-    )
-    group.add_argument(
-        "--titer-weights-dir", metavar="DIR", type=Path,
-        help="Look for verified TITER weights in DIR before the ORFdata cache. Implies --titer.",
-    )
-    group.add_argument(
-        "--compare-transcript-products", action="store_true",
-        help="Compare cDNA, proteins and peptide windows with annotated isoforms and each paired "
-             "baseline in --output-variants. With --germline-vcf also report patient copies "
-             "separately. Runs an additional Varcode transcript model.",
-    )
-    group.add_argument(
-        "--output-variant-exons",
-        help="Write reference exon contexts to a separate TSV[.gz]. Requires --output-variants.",
-    )
-    group.add_argument(
-        "--output-fragments",
+    extra.add_argument(
+        "--cancer-type",
         default=None,
-        help="Write constructed ProteinFragment records to this TSV path (can run standalone without --mhc-predictor).",
+        help="Human OncoRef cancer code or alias (e.g. SKCM, melanoma, SARC_OS) for cohort surrogate expression (approximated).",
     )
-    return group
+    return add_variant_audit_args(arg_parser)
 
 
 def has_target_space_input(args) -> bool:
@@ -236,8 +268,8 @@ def mhc_source_optional(args) -> bool:
 
 
 def initiation_requested(args) -> bool:
-    """Whether any initiation option requests assessment of the variant inputs."""
-    return any(getattr(args, key, None) for key in ("assess_initiation", "titer", "titer_weights_dir"))
+    """Whether translation initiation site (TIS) assessment was requested."""
+    return bool(getattr(args, "translation_initiation", None))
 
 
 def validate_target_space_args(args) -> None:
@@ -245,15 +277,15 @@ def validate_target_space_args(args) -> None:
     genomic_input = any(getattr(args, key, None) for key in ("vcf", "maf", "variant", "json_variants"))
     if getattr(args, "compare_transcript_products", False) and not getattr(args, "output_variants", None):
         raise ValueError("--compare-transcript-products requires --output-variants.")
-    if getattr(args, "compare_normal_dna", False) and not (
-        getattr(args, "output_variants", None) and getattr(args, "germline_vcf", None)
-    ):
-        raise ValueError("--compare-normal-dna requires --output-variants and --germline-vcf.")
     if getattr(args, "output_variant_exons", None) and not getattr(args, "output_variants", None):
         raise ValueError("--output-variant-exons requires --output-variants.")
     if getattr(args, "output_variants", None) or initiation_requested(args):
         if not genomic_input:
-            option = "--output-variants" if getattr(args, "output_variants", None) else "--assess-initiation"
+            option = (
+                "--output-variants"
+                if getattr(args, "output_variants", None)
+                else "--translation-initiation"
+            )
             raise ValueError(f"{option} requires genomic variants.")
     if getattr(args, "output_effects_json", None) is not None:
         if not genomic_input:

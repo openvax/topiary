@@ -41,6 +41,8 @@ from .args import (
     CommandLineError,
     _has_prediction_input,
     arg_parser,
+    available_cli_predictors,
+    format_predictor_catalog,
     predict_epitopes_from_args,
 )
 from .cached_predictor import cached_predictor_in_use
@@ -148,7 +150,6 @@ _CLI_STRICT_INPUT_ATTRS = frozenset({
     "input_isovar", "external_input", "fusions",
     "apm_expression", "mhc_alleles_file", "mhc_cache_file",
     "mhc_cache_directory", "exclude_fasta", "nearest_self_fasta",
-    "titer_weights_dir",
 })
 
 # Flags that accept either a preset/program name or a filesystem path
@@ -190,7 +191,7 @@ def _cli_input_paths(args) -> list[tuple[str, Path, bool]]:
                 continue
             candidate = Path(item).expanduser()
             if is_strict or candidate.exists():
-                is_dir = name in ("mhc_cache_directory", "titer_weights_dir") or candidate.is_dir()
+                is_dir = name == "mhc_cache_directory" or candidate.is_dir()
                 inputs.append((flag, candidate, is_dir))
     return inputs
 
@@ -261,6 +262,16 @@ def main(args_list=None):
         from .proteome import main as proteome_main
 
         return proteome_main(effective_args[1:])
+    if effective_args and effective_args[0] == "list-predictors":
+        print(format_predictor_catalog(available_cli_predictors(arg_parser)))
+        return 0
+    if effective_args and effective_args[0] == "list-columns":
+        args = parse_args(["--print-columns", *effective_args[1:]])
+        try:
+            print_default_columns(args)
+        except actionable_error_types() as e:
+            _exit_with_error(format_actionable_error(e))
+        return 0
 
     args = parse_args(effective_args)
     if (

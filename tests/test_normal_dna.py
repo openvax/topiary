@@ -187,16 +187,15 @@ def test_normal_dna_requires_named_control_for_multiple_samples(tmp_path):
             assert result["reason"] == "ambiguous_normal_sample"
 
 
-def test_compare_normal_dna_requires_a_control_and_report():
-    from topiary.cli.args import arg_parser, predict_epitopes_from_args
+def test_compare_normal_dna_flag_is_retired():
+    from topiary.cli.args import arg_parser
 
-    for options in (["--germline-vcf", "normal.vcf"], ["--output-variants", "variants.tsv"]):
-        args = arg_parser.parse_args([
-            "--vcf", "tumor.vcf", "--output-fragments", "products.tsv",
-            "--compare-normal-dna", *options,
+    with pytest.raises(SystemExit) as exc_info:
+        arg_parser.parse_args([
+            "--vcf", "tumor.vcf", "--germline-vcf", "normal.vcf",
+            "--output-variants", "variants.tsv", "--compare-normal-dna",
         ])
-        with pytest.raises(ValueError, match="requires --output-variants and --germline-vcf"):
-            predict_epitopes_from_args(args)
+    assert exc_info.value.code == 2
 
 
 def test_cli_reads_normal_symbolic_alleles_separately_from_baseline(tmp_path):
@@ -217,7 +216,7 @@ def test_cli_reads_normal_symbolic_alleles_separately_from_baseline(tmp_path):
     with pytest.warns(UserWarning) as seen:
         assert main([
             "--vcf", str(tumor), "--germline-vcf", str(normal), "--genome-fasta", str(fasta),
-            "--compare-normal-dna", "--output-variants", str(output),
+            "--output-variants", str(output),
         ]) == 0
     assert all("symbolic" in str(w.message) or "Limiting the germline" in str(w.message) for w in seen)
     with output.open() as stream:

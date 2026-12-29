@@ -16,8 +16,8 @@ import logging
 import re
 
 
-def add_protein_change_args(arg_parser):
-    protein_change_group = arg_parser.add_argument_group(
+def add_protein_change_args(arg_parser, *, group=None):
+    protein_change_group = group or arg_parser.add_argument_group(
         title="Protein Changes",
         description="Input protein changes without associated genomic variants",
     )

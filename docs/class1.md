@@ -261,8 +261,9 @@ any unconditioned default weights:
    `class1_processing_expression(mode="mechanistic", ...)` blends human
    `Pepsickle(model_type="in-vitro-2", human_only=True, proteasome_type="C")`
    and `proteasome_type="I"` while keeping both underlying component cleavage
-   scores separately inspectable. At the CLI, pass `--proteasome-regime`,
-   `--immunoproteasome-weight`, or `--apm-expression PATH` (with optional
+   scores separately inspectable. At the CLI, pass `--proteasome-regime`
+   (`constitutive`, `mixed`, `immunoproteasome`, or a numeric weight in `[0, 1]`),
+   or `--apm-expression PATH` (with optional
    `--apm-expression-source deconvolved_tumor|cell_type_specific`).
 2. **ER trimming context (`infer_er_trimming_state`, `ERTrimmingState`)**:
    uses `ERAP1`/`ERAP2` expression, optional explicit `erap2_null` genotype

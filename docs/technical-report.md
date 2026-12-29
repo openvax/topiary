@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v6.54.0 (Python 3.11+, pandas 3.x), 2026-12-29</span>
+<span><strong>Software:</strong> Topiary v6.55.0 (Python 3.11+, pandas 3.x), 2026-12-29</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -12,7 +12,7 @@
 
 ### Abstract
 
-Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants (including structural variants partitioned automatically from `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, Isovar JSON), DNA/RNA noncanonical ORFs (`orfdata`), protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto, and Topiary TSV), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors or `mhctools.Panel` compositions through `mhctools` (defaulting to 8–12-mer Class I coverage), and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's v6.54.0 architecture, unified `ProteinFragment` target space, hybrid measured/cohort-proxy expression, standardized 4-quantity protein synthesis rate vocabulary and multi-rank/odds-space ranking DSL, whole-proteome `topiary predict-proteome` pipeline, human and murine Class I processing and RNA-conditioned APM profiling, ranking expressions, multi-species OncoRef self-proteome and antigen annotation, and related-work comparisons, alongside a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.45, WEIRDO 2.9.7, Varcode 15.21.1, and the 12,107,483-unique-9-mer human AA21 OncoRef proteome bundle (`oncoref 1.67.38`).
+Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It accepts somatic DNA variants (including structural variants partitioned automatically from `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, Isovar JSON), DNA/RNA noncanonical ORFs (`orfdata`), protein sequences, and reports from external pipelines (pVACseq, LENS, Exacto, and Topiary TSV), normalizes MHC alleles across species with `mhcgnomes`, runs one or more predictors or `mhctools.Panel` compositions through `mhctools` (defaulting to 8–12-mer Class I coverage), and returns a single long or wide pandas DataFrame. Ranking and filtering rules share a single Python and string expression syntax across 19 prediction kinds with explicit MHC-dependence tracking (`single_allele`, `haplotype`, `none`), and can be saved in TSV/CSV file headers so rankings can be replayed later without re-running predictors. This living technical report documents Topiary's v6.55.0 architecture, unified `ProteinFragment` target space, hybrid measured/cohort-proxy expression, standardized 4-quantity protein synthesis rate vocabulary and multi-rank/odds-space ranking DSL, whole-proteome `topiary predict-proteome` pipeline, human and murine Class I processing and RNA-conditioned APM profiling, ranking expressions, multi-species OncoRef self-proteome and antigen annotation, and related-work comparisons, alongside a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes with NetMHCpan 4.2c, MHCflurry 2.5.45, WEIRDO 2.9.7, Varcode 15.21.1, and the 12,107,483-unique-9-mer human AA21 OncoRef proteome bundle (`oncoref 1.67.38`).
 
 ---
 
@@ -564,15 +564,17 @@ All 18 sequence properties are pure functions of the peptide string, available v
 
 | Area | CLI Flags |
 |---|---|
+| Subcommands | `topiary predict-proteome`, `topiary list-predictors`, `topiary list-columns` |
 | Genomic & RNA inputs | `--vcf` (repeatable; auto-partitions SVs), `--maf`, `--variant`, `--genome`, `--bam`, `--input-isovar` (repeatable), `--isovar-kinds`, `--isovar-passing-only`, `--isovar-representatives-only`, `--nc-orf-catalog` |
 | Fusions & RNA recovery | `--fusions` (repeatable, auto-detected), `--min-fusion-reads`, `--fusion-padding`, `--reference-fallback {never,rna_alt,always}`, `--min-rna-alt-reads`, `--min-flank-aa` |
 | External reports | `--external-input` (repeatable, auto-detected: LENS, pVACseq, Exacto, Topiary TSV), `--external-policy {keep,augment,rescore}` |
 | Expression & context | `--gene-expression`, `--transcript-expression`, `--variant-expression`, `--cancer-type`, `--sample-name` |
 | Phasing, germline & Varcode | `--germline-vcf` (repeatable, inherited from `varcode`), `--phase-sample`, `--phase-vcf`, `--annotate-noncanonical-coding`, `--cryptic-splice`, `--cryptic-splice-min-delta` |
-| Predictors, Class I & APM | `--mhc-predictor`, `--mhc-alleles`, `--mhc-alleles-file`, `--mhc-peptide-lengths`, `--mhc-cache-file`, `--mhc-cache-directory`, `--mhc-cache-format`, `--class1-processing-mode`, `--class1-processing-weights`, `--class1-include-eramer`, `--class1-include-pepsickle`, `--proteasome-regime`, `--immunoproteasome-weight`, `--apm-expression`, `--apm-expression-source` |
+| Variant audit & TIS | `--output-variants`, `--output-variant-exons`, `--output-effects-json`, `--output-fragments`, `--output-isovar-dir`, `--compare-transcript-products`, `--translation-initiation [{noderer,titer}]` |
+| Predictors, Class I & APM | `--predictor` / `--mhc-predictor`, `--mhc-alleles`, `--mhc-alleles-file`, `--mhc-peptide-lengths`, `--mhc-cache-file`, `--mhc-cache-directory`, `--mhc-cache-format`, `--class1-processing-mode`, `--class1-processing-weights`, `--class1-include-eramer`, `--class1-include-pepsickle`, `--proteasome-regime`, `--apm-expression`, `--apm-expression-source` |
 | Filtering, sorting & policies | `--filter-by`, `--sort-by`, `--sort-direction`, `--selection-policy`, `--only-novel-epitopes` |
 | Self-proteome & antigens | `--cta`, `--exclude-ensembl`, `--exclude-non-cta`, `--exclude-tissues`, `--exclude-fasta`, `--nearest-self-oncoref`, `--nearest-self-ensembl`, `--nearest-self-fasta`, `--predict-self-nearest` |
-| Outputs | `--output-csv`, `--output-csv-sep`, `--output-html`, `--output-fragments`, `--output-provenance`, `--output-effects-json`, `--output-isovar-dir` |
+| Outputs | `--output` / `--output-csv`, `--output-sep` / `--output-csv-sep`, `--output-html`, `--output-provenance` |
 
 ```bash
 # Run full live benchmark suite (regenerates benchmark_results.json + 6 SVGs)

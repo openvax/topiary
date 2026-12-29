@@ -5462,7 +5462,7 @@ def test_initiation_model_conflict_on_mlh1_without_creating_a_protein(tmp_path, 
 
     loads = []
 
-    def load_model(*, weights_dir):
+    def load_model(*, weights_dir=None):
         loads.append(weights_dir)
         return score
 
@@ -5472,7 +5472,11 @@ def test_initiation_model_conflict_on_mlh1_without_creating_a_protein(tmp_path, 
     assert main(args) == 0
     default = pd.read_csv(table, sep="\t")
     assert "initiation_assessments" not in default
-    for options, scorers in ((["--assess-initiation"], ()), (["--titer-weights-dir", str(tmp_path)], (score,))):
+    for options, scorers in (
+        (["--translation-initiation"], ()),
+        (["--translation-initiation", "noderer"], ()),
+        (["--translation-initiation", "titer"], (score,)),
+    ):
         assert main(args + options) == 0
         assessed = pd.read_csv(table, sep="\t")
         pd.testing.assert_frame_equal(default, assessed.drop(columns="initiation_assessments"))
@@ -5485,7 +5489,7 @@ def test_initiation_model_conflict_on_mlh1_without_creating_a_protein(tmp_path, 
         assert fields["initiation_model_conflict"] == bool(direct.model_conflicts) == bool(scorers)
         assert fields["initiation_leading_noderer"] == (None if scorers else 92)
         assert fields["initiation_leading_titer"] is None
-    assert loads == [tmp_path]
+    assert loads == [None]
     assert path["leading_initiation"]["alternative_offsets"] == [short, long]
     site, = [s for s in path["paired_sites"] if s["alt_offset"] == short]
     delta, = [s for s in site["score_deltas"] if s["model"] == "titer_context"]
@@ -5703,7 +5707,7 @@ def test_transcript_products_cli_keeps_patient_copies_separate(tmp_path):
     path = tmp_path / "variants.tsv.gz"
     args = [
         "--vcf", str(tumor), "--genome", "GRCh37", "--germline-vcf", str(normal),
-        "--compare-normal-dna", "--germline-overlap", "drop", "--compare-transcript-products",
+        "--germline-overlap", "drop", "--compare-transcript-products",
         "--output-variants", str(path), "--mhc-peptide-lengths", "8,10",
     ]
     for extra, expected in [
@@ -5752,11 +5756,10 @@ def test_normal_dna_audit_does_not_change_patient_products(tmp_path):
         row, = pd.read_csv(output, sep="\t").to_dict("records")
         return row
 
-    products = run("--compare-transcript-products")
-    audited = run("--compare-transcript-products", "--compare-normal-dna")
-    dna_only = run("--compare-normal-dna")
-    assert audited["fragment_ids"] == products["fragment_ids"] == dna_only["fragment_ids"]
-    assert json.loads(audited["transcript_products"]) == json.loads(products["transcript_products"])
+    audited = run("--compare-transcript-products")
+    dna_only = run()
+    assert audited["fragment_ids"] == dna_only["fragment_ids"]
+    assert json.loads(audited["transcript_products"])
     comparison = json.loads(audited["normal_dna"])
     assert comparison == json.loads(dna_only["normal_dna"])
     assert comparison["sample"] == "N"
@@ -6621,8 +6624,8 @@ def test_variant_report_rejects_overwrites_and_dangling_options(tmp_path):
 
 
 @pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz"])
-@pytest.mark.parametrize("compare", [False, True])
-def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix, compare):
+@pytest.mark.parametrize("with_germline", [False, True])
+def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix, with_germline):
     from topiary.cli.script import main
     from .test_cli_variant_context_and_nearest_self import _write_vcf
 
@@ -6640,11 +6643,14 @@ def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix
         output = tmp_path / f"{name}{suffix}"
         args = [
             "--genome", "GRCh37", "--genome-fasta", str(fasta), "--vcf", str(tumor),
-            "--germline-vcf", str(normal), "--output-variants", str(output),
+            "--output-variants", str(output),
         ]
-        if compare:
-            args.append("--compare-normal-dna")
-        with pytest.warns(UserWarning, match="Limiting the germline|Skipped 1 VCF record"):
+        if with_germline:
+            args.extend(["--germline-vcf", str(normal)])
+        if with_germline or name == "filtered":
+            with pytest.warns(UserWarning, match="Limiting the germline|Skipped 1 VCF record"):
+                assert main(args) == 0
+        else:
             assert main(args) == 0
         reports.append(pd.read_csv(output, sep="\t"))
 
@@ -6652,7 +6658,7 @@ def test_variant_report_schema_survives_empty_and_filtered_vcfs(tmp_path, suffix
     assert len(populated) == 1
     assert filtered.empty and empty.empty
     assert populated.columns.tolist() == filtered.columns.tolist() == empty.columns.tolist()
-    if compare:
+    if with_germline:
         assert populated.normal_dna_status.tolist() == ["equivalent"]
         assert populated.normal_dna.notna().all()
     else:
@@ -6738,7 +6744,7 @@ def test_normal_dna_cli_uses_joint_phase_in_either_direction(tmp_path):
         (["mnv"], ["a", "hom"], None, "equivalent"),
     ]:
         args = ["--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
-                "--compare-normal-dna", "--output-variants", str(output)]
+                "--output-variants", str(output)]
         for flag, inputs in [("--vcf", tumor), ("--germline-vcf", normal)]:
             for key in inputs:
                 args.extend([flag, paths[key]])
@@ -6788,7 +6794,7 @@ def test_repeated_phased_calls_in_normal_dna_reports(tmp_path, reverse, second_a
         with pytest.warns(UserWarning, match="Limiting the germline|Kept the first record"):
             assert main([
                 "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
-                "--vcf", str(tumor), "--germline-vcf", str(normal), "--compare-normal-dna",
+                "--vcf", str(tumor), "--germline-vcf", str(normal),
                 "--output-variants", str(output),
             ]) == 0
         table = pd.read_csv(output, sep="\t")
@@ -6846,7 +6852,7 @@ def test_normal_dna_repeated_across_files_retains_both_depths(tmp_path, compound
         assert main([
             "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
             "--vcf", str(tumor), "--germline-vcf", paths[0], "--germline-vcf", paths[1],
-            "--compare-normal-dna", "--output-variants", str(output),
+            "--output-variants", str(output),
         ]) == 0
     row, = pd.read_csv(output, sep="\t").to_dict("records")
     assert row["normal_dna_status"] == result["status"] == "equivalent"
@@ -6890,7 +6896,7 @@ def test_normal_dna_genotype_conflict_preserves_report(tmp_path, suffix, existin
         main([
             "--genome", "GRCh37", "--genome-fasta", str(fasta), "--phase-sample", "TUMOR",
             "--vcf", str(tumor), "--germline-vcf", str(joint), "--germline-vcf", str(ref),
-            "--compare-normal-dna", "--output-variants", str(target),
+            "--output-variants", str(target),
         ])
     assert exit_info.value.code == 1
     stderr = capsys.readouterr().err
@@ -6989,7 +6995,7 @@ def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypa
         assert main(argv) == 0
     expected = read_tsv(peptides).df
     with pytest.warns(UserWarning, match="Dropping"):
-        assert main(argv + ["--output-variants", str(output), "--compare-normal-dna"]) == 0
+        assert main(argv + ["--output-variants", str(output)]) == 0
     observed = read_tsv(peptides).df
     assert not expected.empty
     assert expected.peptide.tolist() == observed.peptide.tolist()
@@ -8032,7 +8038,7 @@ def test_class1_dna_only_inline_processing_works_with_full_mhcflurry_and_standal
 
 
 def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatch):
-    """End-to-end #829 CLI & policy workflow: --apm-expression / --proteasome-regime / --immunoproteasome-weight."""
+    """End-to-end #829/#973 CLI & policy workflow: --apm-expression / --proteasome-regime."""
     from topiary import (
         Class1Processing,
         PEPSICKLE_CONSTITUTIVE_METHOD,
@@ -8049,7 +8055,7 @@ def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatc
     monkeypatch.setattr(class1_processing, "DeepTAP", _StubDeepTAP)
     parser = create_arg_parser()
 
-    # 1. CLI --proteasome-regime and --immunoproteasome-weight configure blended Class1Processing.
+    # 1. CLI --proteasome-regime accepts named regimes or a numeric blend weight in [0, 1].
     args_regime = parser.parse_args([
         "--fasta", "dummy.fa",
         "--predictor", "class1-processing",
@@ -8061,6 +8067,16 @@ def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatc
     assert model_regime.proteasome_state is not None
     assert model_regime.proteasome_state.immunoproteasome_weight == 1.0
     assert set(model_regime.components) >= {"pepsickle_constitutive", "pepsickle_immunoproteasome", "deeptap"}
+
+    args_numeric = parser.parse_args([
+        "--fasta", "dummy.fa",
+        "--predictor", "class1-processing",
+        "--class1-processing-mode", "mechanistic",
+        "--proteasome-regime", "0.7",
+    ])
+    model_numeric, = predictors_from_args(args_numeric)
+    assert model_numeric.proteasome_state is not None
+    assert model_numeric.proteasome_state.immunoproteasome_weight == pytest.approx(0.7)
 
     # 2. CLI --apm-expression infers ProteasomeState from a real TPM file.
     expr_file = tmp_path / "sample_tpm.tsv"
@@ -8083,15 +8099,25 @@ def test_apm_expression_conditioned_cli_and_policy_workflow(tmp_path, monkeypatc
     assert model_apm.proteasome_state.expression_source == "deconvolved_tumor"
     assert model_apm.proteasome_state.thymoproteasome_detected is False
 
-    # 3. Conflict validation: multiple proteasome sources or wrong predictor fail loudly.
+    # 3. Conflict and range validation: multiple proteasome sources, out-of-range weights, or wrong predictor fail loudly.
     with pytest.raises(ValueError, match="at most one proteasome conditioning source"):
         predictors_from_args(parser.parse_args([
             "--fasta", "dummy.fa",
             "--predictor", "class1-processing",
             "--class1-processing-mode", "mechanistic",
             "--proteasome-regime", "constitutive",
-            "--immunoproteasome-weight", "0.5",
+            "--apm-expression", str(expr_file),
         ]))
+    with pytest.raises(ValueError, match="in \\[0, 1\\]"):
+        predictors_from_args(parser.parse_args([
+            "--fasta", "dummy.fa",
+            "--predictor", "class1-processing",
+            "--class1-processing-mode", "mechanistic",
+            "--proteasome-regime", "1.5",
+        ]))
+    with pytest.raises(SystemExit) as retired_exc:
+        parser.parse_args(["--fasta", "dummy.fa", "--immunoproteasome-weight", "0.5"])
+    assert retired_exc.value.code == 2
     with pytest.raises(ValueError, match="--apm-expression-source requires --apm-expression"):
         predictors_from_args(parser.parse_args([
             "--fasta", "dummy.fa",

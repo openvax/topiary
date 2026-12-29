@@ -144,7 +144,7 @@ def test_cli_germline_scopes_and_exact_overlaps(synthetic_rna_phasing_fixture, t
     with pytest.warns(UserWarning, match="with 0 bp"):
         zero, excluded = scan("--germline-window-bp", "0")
     full, included = scan("--germline-window-bp", "all")
-    assessed, products = scan("--germline-window-bp", "all", "--assess-initiation")
+    assessed, products = scan("--germline-window-bp", "all", "--translation-initiation")
     assert sorted(full.peptide) == sorted(assessed.peptide)
     assert [f.fragment_id for f in included] == [f.fragment_id for f in products]
     assert "initiation_assessments" not in assessed
