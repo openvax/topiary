@@ -697,7 +697,7 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         min_c_flank_length=3,
         is_allele_dependent=False,
         mhc_class="II",
-        license_tier="open",
+        license_tier="unlicensed",
         wave_profile="proc_cpu",
     ),
     "pepsickle": PredictorCapability(
@@ -723,7 +723,7 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         min_c_flank_length=3,
         is_allele_dependent=False,
         mhc_class="I",
-        license_tier="open",
+        license_tier="unlicensed",
         wave_profile="proc_cpu",
     ),
     "deeptap": PredictorCapability(

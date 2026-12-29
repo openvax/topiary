@@ -263,5 +263,5 @@ Class I alleles are requested (and vice versa).
 | `class2-full` | `class2-core` + `deepmhciipro-el`, `deepmhciipro-ba`, `caphla-el`, `aegis`, `hlaiipred`, `mixmhc2pred`, `graph-pmhc`, `merops` | Requires `--accept-noncommercial` |
 | `proteome-open` | Broad open-source Class I + Class II + stability + processing (`mhcflurry`, `mhcflurry-no-flank`, `mhcprime`, `spearmint`, `caphla-el`, `caphla-ba`, `deepmhciipro-el`, `deepmhciipro-ba`, `aegis`, `pepsickle`, `deeptap`, `eramer`, `human-tapsmm`, `merops`) | Open-source |
 | `proteome-full` | `proteome-open` + `netmhcpan42-el`, `netmhcpan42-ba`, `netmhcstabpan`, `bigmhc-el`, `bigmhc-im`, `hlapollo`, `netmhciipan43-el`, `netmhciipan43-ba`, `mixmhc2pred`, `netcleave-i` | Requires `--accept-noncommercial` |
-| `processing-full` | `pepsickle`, `netcleave-i`, `deeptap`, `eramer`, `human-tapsmm`, `merops` | Open-source |
+| `processing-full` | `pepsickle`, `netcleave-i`, `deeptap`, `eramer`, `human-tapsmm`, `merops` | Requires `--accept-noncommercial` (`netcleave-i`) |
 | `all-installed` | All open-source predictors from `proteome-full` (plus licensed models with `--accept-noncommercial`) | Controlled by `--accept-noncommercial` |

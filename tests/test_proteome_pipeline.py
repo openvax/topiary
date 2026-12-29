@@ -1398,16 +1398,25 @@ def test_preset_add_exclude_and_auto_pruning_for_broad_presets():
             has_class1_alleles=True,
             has_class2_alleles=False,
             exclude_predictors=["merops", "mhcflurry-no-flank"],
-            add_predictors=["netcleave-i"],
+            add_predictors=["mhcflurry-processing"],
         )
     ]
     assert "mhcflurry" in c1_only
     assert "spearmint" in c1_only
-    assert "netcleave-i" in c1_only
+    assert "mhcflurry-processing" in c1_only
     assert "merops" not in c1_only
     assert "mhcflurry-no-flank" not in c1_only
     assert "deepmhciipro-el" not in c1_only  # auto-pruned since no Class II alleles
     assert "aegis" not in c1_only
+
+    # Adding an unlicensed predictor like netcleave-i still enforces accept_noncommercial=True
+    with pytest.raises(ValueError, match="accept_noncommercial"):
+        resolve_predictor_list(
+            "proteome-open",
+            has_class1_alleles=True,
+            has_class2_alleles=False,
+            add_predictors=["netcleave-i"],
+        )
 
     both_classes = [
         c.name
