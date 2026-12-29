@@ -96,7 +96,14 @@ ignore = ["E501", "E721"]
 "test*/*" = ["F401"]
 
 [tool.pytest.ini_options]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Upstream isovar (openvax/isovar#1093) and varcode (openvax/varcode#1024)
+    # still import deprecated orfdata 0.x shims under orfdata>=0.89.
+    "ignore:'predict_initiation_efficiency' is a legacy compatibility alias:DeprecationWarning",
+    "ignore:orfdata\\.models is deprecated:DeprecationWarning",
+    "ignore:Importing '.*' from top-level 'orfdata' is deprecated:DeprecationWarning",
+]
 markers = [
     "weirdo: exercises the installed WEIRDO model integration",
     "isovar: exercises RNA assembly with Isovar",
