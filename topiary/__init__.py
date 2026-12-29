@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.52.0"
+__version__ = "6.53.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -513,8 +513,10 @@ if TYPE_CHECKING:
         Metadata as Metadata,
         model_version_str as model_version_str,
         read_csv as read_csv,
+        read_parquet as read_parquet,
         read_tsv as read_tsv,
         to_csv as to_csv,
+        to_parquet as to_parquet,
         to_tsv as to_tsv,
     )
     from .io_protein_fragment import (
@@ -1069,10 +1071,12 @@ LAZY_EXPORTS = {
     'load_external_source': ('.external_sources', 'load_external_source'),
     'read_csv': ('.io', 'read_csv'),
     'read_lens': ('.io_lens', 'read_lens'),
+    'read_parquet': ('.io', 'read_parquet'),
     'read_pvacseq': ('.io_pvacseq', 'read_pvacseq'),
     'parse_prediction_metric': ('.prediction_columns', 'parse_prediction_metric'),
     'read_tsv': ('.io', 'read_tsv'),
     'to_csv': ('.io', 'to_csv'),
+    'to_parquet': ('.io', 'to_parquet'),
     'to_tsv': ('.io', 'to_tsv'),
     'concat_frames': ('.wide', 'concat_frames'),
     'detect_form': ('.wide', 'detect_form'),
