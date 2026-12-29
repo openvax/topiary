@@ -1721,7 +1721,35 @@ def test_predict_orfdata_translation_weights_simplete_offline_and_dna_expression
     with pytest.raises(ValueError, match="Unknown orfdata CPU translation model panel"):
         predict_orfdata_translation_weights(tx_rows, species="human", panel="MissingCell")
     with pytest.raises(ValueError, match="human and mouse"):
-        predict_orfdata_translation_weights(tx_rows, species="dog")
+        predict_orfdata_translation_weights(tx_rows, species="dog", model_mode="simple")
+
+    # Cross-species dog transfer via model_mode="auto"/"joint" averages human+mouse with transfer=True
+    class FakeJointModel:
+        name = "joint"
+        model_version = "3"
+        training_revision = "c765f17b584a"
+
+        def predict(self, transcripts: pd.DataFrame, *, species: str | None = None) -> pd.DataFrame:
+            val = 0.10 if species == "human" else 0.30
+            return pd.DataFrame(
+                {"mean_ln_translation_efficiency_residual": [val] * len(transcripts)},
+                index=transcripts["transcript_id"],
+            )
+
+    dog_w = predict_orfdata_translation_weights(
+        tx_rows,
+        species="dog",
+        model=FakeJointModel(),
+        model_mode="auto",
+        weight_alpha=0.5,
+    )
+    assert dog_w.attrs["transfer"] is True
+    assert dog_w.loc[0, LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN] == pytest.approx(0.20)
+    assert dog_w.loc[0, RELATIVE_TRANSLATION_WEIGHT_COLUMN] == pytest.approx(math.exp(0.10))
+    assert dog_w.loc[0, "human_mean_ln_translation_efficiency_residual"] == pytest.approx(0.10)
+    assert dog_w.loc[0, "mouse_mean_ln_translation_efficiency_residual"] == pytest.approx(0.30)
+    with pytest.raises(ValueError, match="Cross-species transfer"):
+        predict_orfdata_translation_weights(tx_rows, species="dog", model=FakeJointModel(), panel="HepG2")
 
     synth = predict_protein_synthesis_rate(
         {"P1": ["ENST00000290219.11"], "P2": ["ENST00000007722.11"]},

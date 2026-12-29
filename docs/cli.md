@@ -787,3 +787,26 @@ No Topiary installation extras are needed. See the
 [consumer guide](consumer-guide.md#fragments) for the Isovar version rules.
 Reference genomes, model assets and licensed executables remain explicit
 inputs; installing Topiary does not download them.
+
+## Whole-proteome multi-model sweeps (`topiary predict-proteome`)
+
+For full-proteome or pre-extracted somatic multi-model pMHC, antigen
+processing, translation efficiency, and RNA expression archives (with
+`runplz` cloud execution or local `mhctools.hardware` auto-detection), use the
+`topiary predict-proteome` subcommand:
+
+```bash
+topiary predict-proteome \
+  --species human --ensembl-release 115 \
+  --alleles HLA-A*02:01 HLA-B*07:02 \
+  --model-preset class1-core \
+  --transcript-tpm salmon_quant.sf \
+  --backend auto \
+  --dry-run \
+  --output-dir ./human_e115_archive
+```
+
+Run `topiary predict-proteome --help` or see the
+[Whole-Proteome Pipeline guide](proteome.md) for presets, `--input-peptides`
+somatic mode, license gates, incremental resume/append, and flat Parquet
+materialization.

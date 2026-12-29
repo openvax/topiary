@@ -1531,6 +1531,28 @@ def attach_protein_synthesis_rate(
     return out
 
 
+def _resolve_orfdata_attr(orfdata_mod: Any, *names: str) -> Any:
+    """Look up a function/symbol on top-level ``orfdata`` or ``orfdata.translation``."""
+    for name in names:
+        val = getattr(orfdata_mod, name, None)
+        if val is not None:
+            return val
+    try:
+        submod = getattr(orfdata_mod, "translation", None)
+        if submod is None and getattr(orfdata_mod, "__file__", None):
+            import importlib
+
+            submod = importlib.import_module("orfdata.translation")
+    except Exception:
+        submod = None
+    if submod is not None:
+        for name in names:
+            val = getattr(submod, name, None)
+            if val is not None:
+                return val
+    return None
+
+
 def _resolve_orfdata_scope(
     orfdata_mod: Any,
     norm_species: str,
@@ -1544,7 +1566,7 @@ def _resolve_orfdata_scope(
             raise ValueError("assembly must be a non-empty string.")
         return clean_asm, ensembl_release
 
-    releases_fn = getattr(orfdata_mod, "translation_releases", None)
+    releases_fn = _resolve_orfdata_attr(orfdata_mod, "translation_releases")
     if releases_fn is None:
         raise ValueError(
             "Explicit assembly and ensembl_release are required for "
@@ -1717,7 +1739,7 @@ def load_orfdata_translation_table(
         alpha_val, DEFAULT_TRANSLATION_EFFICIENCY_ALPHA, rel_tol=0.0, abs_tol=1e-12
     )
 
-    table_loader = getattr(orfdata, "load_translation_table", None)
+    table_loader = _resolve_orfdata_attr(orfdata, "load_translation_table")
     if table_loader is not None:
         include_tissues = selected_panel != "mean"
         if path is not None:
@@ -2068,6 +2090,8 @@ def predict_orfdata_translation_weights(
     species: str = "human",
     panel: str | None = None,
     model: Any = None,
+    model_mode: str = "auto",
+    weight_alpha: float = 1.0,
     assembly: str | None = None,
     ensembl_release: int | None = None,
     download: bool = False,
@@ -2080,7 +2104,7 @@ def predict_orfdata_translation_weights(
     explicit ``NaN`` scores and ``unavailable_reason`` rather than failing the
     entire batch. Preserves native ``ln_translation_efficiency_residual`` scores
     alongside dimensionless
-    ``relative_translation_weight = exp(ln_translation_efficiency_residual)``
+    ``relative_translation_weight = exp(weight_alpha * ln_translation_efficiency_residual)``
     and scope metadata.
 
     Parameters
@@ -2090,14 +2114,24 @@ def predict_orfdata_translation_weights(
         ``utr5_size``, and ``cds_size`` (in nucleotides, including the terminal
         stop codon in ``cds_size``).
     species : str, default "human"
-        Target species (``"human"`` or ``"mouse"``; the CPU model does not
-        support cross-species dog transfer).
+        Target species (e.g. ``"human"``, ``"mouse"``, ``"dog"``, or any
+        non-human mammal supported via ``model_mode="joint"`` / ``"auto"``).
     panel : str, optional
         Cell-line panel column (e.g. ``"HepG2"``, ``"K562"``). Defaults to
-        ``"mean"``.
+        ``"mean"``. Not valid for cross-species transfer.
     model : object, optional
         Preloaded ``orfdata`` CPU translation model reused across worker
         batches. When omitted, loads via ``orfdata``.
+    model_mode : {"auto", "simple", "joint"}, default "auto"
+        Model variant selection: ``"simple"`` uses a single-species human or
+        mouse fit; ``"joint"`` uses the joint human+mouse fit (averaging human
+        and mouse mean residuals with ``transfer=True`` for other mammals such
+        as dog); ``"auto"`` selects ``"simple"`` on human/mouse and ``"joint"``
+        on other mammals.
+    weight_alpha : float, default 1.0
+        Optional damping exponent applied inside
+        ``exp(weight_alpha * ln_translation_efficiency_residual)`` (for example
+        ``0.5`` to dampen atypical-UTR somatic neoantigen variance).
     assembly : str, optional
         Optional genome assembly label recorded in provenance metadata.
     ensembl_release : int, optional
@@ -2128,22 +2162,40 @@ def predict_orfdata_translation_weights(
         raise ValueError(
             f"transcripts DataFrame missing required spliced-transcript columns: {missing_cols}."
         )
+    if model_mode not in ("auto", "simple", "joint"):
+        raise ValueError(
+            f"model_mode must be 'auto', 'simple', or 'joint', got {model_mode!r}."
+        )
+    alpha_val = _validate_finite_number("weight_alpha", weight_alpha)
+    if alpha_val < 0.0:
+        raise ValueError(f"weight_alpha must be non-negative, got {weight_alpha!r}.")
+
     norm_species = normalize_species_name(species)
     native_map = {"homo_sapiens": "human", "mus_musculus": "mouse"}
-    if norm_species not in native_map:
+    native_sp = native_map.get(norm_species)
+    is_transfer = native_sp is None
+
+    if model_mode == "simple" and is_transfer:
         raise ValueError(
-            f"orfdata CPU translation model supports human and mouse transcripts "
-            f"(got species={species!r}); use load_orfdata_translation_table() "
-            "for dog transfer tables."
+            f"orfdata single-species CPU translation model supports human and mouse transcripts "
+            f"(got species={species!r}); pass model_mode='joint' / 'auto' or use "
+            "load_orfdata_translation_table() for cross-species transfer."
         )
-    native_sp = native_map[norm_species]
+    resolved_mode = (
+        ("joint" if is_transfer else "simple") if model_mode == "auto" else model_mode
+    )
     selected_panel = _resolve_panel_name(panel, None)
+    if is_transfer and selected_panel != "mean":
+        raise ValueError(
+            f"Cross-species transfer for species={species!r} has no native tissue panels "
+            f"(got panel={panel!r}); omit panel or pass panel='mean'."
+        )
     if ensembl_release is not None:
         ensembl_release = _coerce_ensembl_release_int(ensembl_release, label="requested")
 
     if model is None:
-        loader = getattr(orfdata, "load_simple_translation_efficiency", None) or getattr(
-            orfdata, "load_simple_te", None
+        loader = _resolve_orfdata_attr(
+            orfdata, "load_simple_translation_efficiency", "load_simple_te"
         )
         if loader is None:
             raise NotImplementedError(
@@ -2153,9 +2205,10 @@ def predict_orfdata_translation_weights(
         load_kwargs: dict[str, Any] = {"download": download}
         if cache_root is not None:
             load_kwargs["cache_root"] = cache_root
-        model = loader(native_sp, **load_kwargs)
+        target_key = "joint" if resolved_mode == "joint" else str(native_sp)
+        model = loader(target_key, **load_kwargs)
 
-    exclusion_fn = getattr(orfdata, "ribonn_exclusion", None)
+    exclusion_fn = _resolve_orfdata_attr(orfdata, "ribonn_exclusion")
     rows_df = transcripts.reset_index(drop=True).copy()
     if rows_df["transcript_id"].isna().any():
         raise ValueError("transcripts['transcript_id'] cannot contain missing values.")
@@ -2194,7 +2247,14 @@ def predict_orfdata_translation_weights(
             reasons.append("incomplete_cds")
             continue
         if exclusion_fn is not None:
-            reason = exclusion_fn(seq, utr5_int, utr5_int + cds_int, norm_species)
+            try:
+                reason = exclusion_fn(seq, utr5_int, utr5_int + cds_int, norm_species)
+            except ValueError:
+                # Non-human/mouse/dog mammals still check 15-nt leader and canonical CDS via human rules.
+                if utr5_int < 15:
+                    reason = "missing_5utr"
+                else:
+                    reason = exclusion_fn(seq, utr5_int, utr5_int + cds_int, "homo_sapiens")
             if reason is not None:
                 reasons.append(str(reason))
                 continue
@@ -2207,54 +2267,74 @@ def predict_orfdata_translation_weights(
             "cds_size": cds_int,
         })
 
+    mean_candidates = (
+        "mean_ln_translation_efficiency_residual",
+        "mean_translation_efficiency_residual",
+        "mean_translation_efficiency",
+        "mean_te",
+    )
+
     residual_scores = np.full(len(rows_df), np.nan, dtype="float64")
+    human_transfer_scores: np.ndarray | None = (
+        np.full(len(rows_df), np.nan, dtype="float64") if is_transfer else None
+    )
+    mouse_transfer_scores: np.ndarray | None = (
+        np.full(len(rows_df), np.nan, dtype="float64") if is_transfer else None
+    )
     if cleaned_batch_rows:
         batch_df = pd.DataFrame(cleaned_batch_rows)
-        try:
-            pred_df = model.predict(batch_df, species=native_sp)
-        except TypeError:
-            pred_df = model.predict(batch_df)
-        if selected_panel == "mean":
-            mean_candidates = (
-                "mean_ln_translation_efficiency_residual",
-                "mean_translation_efficiency_residual",
-                "mean_translation_efficiency",
-                "mean_te",
-            )
-            score_col = next((c for c in mean_candidates if c in pred_df.columns), None)
-            if score_col is None:
+        if is_transfer:
+            pred_human = model.predict(batch_df, species="human")
+            pred_mouse = model.predict(batch_df, species="mouse")
+            h_col = next((c for c in mean_candidates if c in pred_human.columns), None)
+            m_col = next((c for c in mean_candidates if c in pred_mouse.columns), None)
+            if h_col is None or m_col is None:
                 raise ValueError(
                     "orfdata CPU translation model prediction frame missing mean score column "
-                    f"(tried {mean_candidates}); available: {list(pred_df.columns)}"
+                    f"(tried {mean_candidates})."
                 )
+            h_vals = pd.to_numeric(pred_human[h_col], errors="coerce").to_numpy(dtype="float64")
+            m_vals = pd.to_numeric(pred_mouse[m_col], errors="coerce").to_numpy(dtype="float64")
+            assert human_transfer_scores is not None and mouse_transfer_scores is not None
+            for out_idx, hv, mv in zip(valid_indices, h_vals, m_vals, strict=True):
+                human_transfer_scores[out_idx] = hv
+                mouse_transfer_scores[out_idx] = mv
+                residual_scores[out_idx] = 0.5 * (hv + mv)
             panel_label = "mean"
         else:
-            bare = _strip_panel_prefix(selected_panel)
-            if bare in pred_df.columns:
-                score_col = bare
-                panel_label = bare
-            elif selected_panel in pred_df.columns:
-                score_col = selected_panel
-                panel_label = bare
-            else:
-                avail = [
-                    str(c)
-                    for c in pred_df.columns
-                    if c
-                    not in (
-                        "mean_te",
-                        "mean_translation_efficiency",
-                        "mean_translation_efficiency_residual",
-                        "mean_ln_translation_efficiency_residual",
+            try:
+                pred_df = model.predict(batch_df, species=native_sp)
+            except TypeError:
+                pred_df = model.predict(batch_df)
+            if selected_panel == "mean":
+                score_col = next((c for c in mean_candidates if c in pred_df.columns), None)
+                if score_col is None:
+                    raise ValueError(
+                        "orfdata CPU translation model prediction frame missing mean score column "
+                        f"(tried {mean_candidates}); available: {list(pred_df.columns)}"
                     )
-                ]
-                raise ValueError(
-                    f"Unknown orfdata CPU translation model panel {selected_panel!r}; "
-                    f"available panels: {avail}."
-                )
-        scored_vals = pd.to_numeric(pred_df[score_col], errors="coerce").to_numpy(dtype="float64")
-        for out_idx, val in zip(valid_indices, scored_vals, strict=True):
-            residual_scores[out_idx] = val
+                panel_label = "mean"
+            else:
+                bare = _strip_panel_prefix(selected_panel)
+                if bare in pred_df.columns:
+                    score_col = bare
+                    panel_label = bare
+                elif selected_panel in pred_df.columns:
+                    score_col = selected_panel
+                    panel_label = bare
+                else:
+                    avail = [
+                        str(c)
+                        for c in pred_df.columns
+                        if c not in mean_candidates
+                    ]
+                    raise ValueError(
+                        f"Unknown orfdata CPU translation model panel {selected_panel!r}; "
+                        f"available panels: {avail}."
+                    )
+            scored_vals = pd.to_numeric(pred_df[score_col], errors="coerce").to_numpy(dtype="float64")
+            for out_idx, val in zip(valid_indices, scored_vals, strict=True):
+                residual_scores[out_idx] = val
     else:
         panel_label = "mean" if selected_panel == "mean" else _strip_panel_prefix(selected_panel)
 
@@ -2267,16 +2347,16 @@ def predict_orfdata_translation_weights(
         versions.append(ver if ver is not None else pd.NA)
         versioned_ids.append(_format_versioned_transcript_id(stable, ver))
 
-    model_name = str(getattr(model, "name", "simple"))
+    model_name = str(getattr(model, "name", resolved_mode))
     model_version = str(getattr(model, "model_version", ""))
     training_revision = getattr(model, "training_revision", None)
 
-    out = pd.DataFrame({
+    out_dict: dict[str, Any] = {
         "transcript_id": stables,
         "transcript_version": versions,
         "versioned_transcript_id": versioned_ids,
         LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN: residual_scores,
-        RELATIVE_TRANSLATION_WEIGHT_COLUMN: np.exp(residual_scores).astype("float64"),
+        RELATIVE_TRANSLATION_WEIGHT_COLUMN: np.exp(alpha_val * residual_scores).astype("float64"),
         "unavailable_reason": [r if r is not None else pd.NA for r in reasons],
         "species": norm_species,
         "model": model_name,
@@ -2284,8 +2364,12 @@ def predict_orfdata_translation_weights(
         "training_revision": training_revision if training_revision is not None else pd.NA,
         "units": LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
         "panel": panel_label,
-        "transfer": False,
-    })
+        "transfer": is_transfer,
+    }
+    if is_transfer and human_transfer_scores is not None and mouse_transfer_scores is not None:
+        out_dict["human_mean_ln_translation_efficiency_residual"] = human_transfer_scores
+        out_dict["mouse_mean_ln_translation_efficiency_residual"] = mouse_transfer_scores
+    out = pd.DataFrame(out_dict)
     if assembly is not None:
         out["assembly"] = assembly.strip()
     if ensembl_release is not None:
@@ -2297,7 +2381,8 @@ def predict_orfdata_translation_weights(
         "units": LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
         "translation_score_units": LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
         "panel": panel_label,
-        "transfer": False,
+        "transfer": is_transfer,
+        "topiary_translation_weight_alpha": alpha_val,
     }
     if training_revision is not None:
         out.attrs["training_revision"] = training_revision

@@ -254,9 +254,15 @@ def _check_paths_before_predicting(args):
 def main(args_list=None):
     """
     Script entry-point to predict neo-epitopes from genomic variants using
-    Topiary.
+    Topiary, or run ``topiary predict-proteome`` for whole-proteome sweeps.
     """
-    args = parse_args(args_list)
+    effective_args = sys.argv[1:] if args_list is None else list(args_list)
+    if effective_args and effective_args[0] == "predict-proteome":
+        from .proteome import main as proteome_main
+
+        return proteome_main(effective_args[1:])
+
+    args = parse_args(effective_args)
     if (
         getattr(args, "print_columns", False)
         and not _has_prediction_input(args)

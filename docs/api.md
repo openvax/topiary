@@ -1195,6 +1195,21 @@ MS proteomics `protein_abundance`; see
 | `odds_synthesis_expression(...)` / `inv_rank_synthesis_expression(...)` | Composable odds-space and inverse-rank consensus DSL builders defaulting to `protein_synthesis_rate` in RNA mode and `translation_rate.fillna(1.0)` in DNA-only mode. |
 | `ABUNDANCE_VOCABULARY_COLUMNS`, `SUPPORTED_TRANSLATION_UNITS`, `LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS`, `LN_TRANSLATION_EFFICIENCY_UNITS`, `LOG2_TRANSLATION_EFFICIENCY_UNITS`, `LINEAR_TRANSLATION_RATE_UNITS`, `RELATIVE_TRANSLATION_WEIGHT_UNITS`, `LINEAR_MEAN_RIBOSOME_LOAD_UNITS` | Canonical column and unit constants shared across OpenVax / PIRL-UNC consumers. |
 
+## Whole-proteome pipeline (`topiary.proteome`)
+
+Species-general full-proteome and pre-extracted somatic multi-model pMHC,
+antigen processing, translation efficiency, and expression orchestration (see
+[Whole-Proteome Pipeline](proteome.md)):
+
+| Function / Class | Purpose |
+|------------------|---------|
+| `predict_proteome(*, output_dir, species="human", ensembl_release=None, alleles=None, predictors="fast", backend="auto", dry_run=False, ...)` | Runs all five stages (corpus & multi-context extraction, translation efficiency & RNA expression, local/`runplz` predictor waves with prefiltering/calibration/resume, optional DSL ranking, and atomic `manifest.json`), returning `ProteomeArchive` (or `ProteomeExecutionPlan` on `dry_run=True`). |
+| `plan_proteome_run(...)` | Builds a declarative `ProteomeExecutionPlan` (validating alleles, license/DTU gates, per-predictor capability envelopes, container waves, and backend resolution) without running models. |
+| `load_proteome_corpus(...)` / `extract_peptide_contexts(...)` | Resolves Ensembl, `orfdata` ncORF/viral, custom FASTA, or `--input-peptides` corpora with deterministic `seq_id` deduplication and per-length lossless `(peptide, n_flank, c_flank)` extraction. |
+| `materialize_sample_table(archive_dir, *, alleles=None, output_path=None, ...)` | Joins normalized archive Parquet tables (`contexts`, `processing/*`, `pmhc/*`, `rankings`) into one flat sample table keeping CTAs (`is_cta`) and ncORFs (`orf_source`) unified. |
+| `resolve_predictor_capability(name_or_predictor)` / `resolve_execution_backend(backend="auto")` | Resolves declarative predictor flanking/length/license envelopes (delegating to `mhctools.metadata.predictor_metadata`) and `runplz` vs. local `mhctools.hardware` backends. |
+| `ProteomeArchive`, `ProteomeCorpus`, `ProteomeExecutionPlan`, `PredictorCapability`, `MODEL_PRESETS`, `RANKING_PRESETS` | Public archive handle, dataclasses, and multi-model / ranking presets. |
+
 ## External reports (`LENS`, `pVACseq`, `Exacto`)
 
 | Function / Class | Returns |

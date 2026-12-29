@@ -52,6 +52,7 @@ nav:
       - Report-wide ranking terms: report-wide-ranking.md
       - Protein Fragments: fragments.md
       - RNA Expression: expression.md
+      - Whole-Proteome Pipeline: proteome.md
       - Peptide Properties: properties.md
       - Cleavage Evidence: cleavage.md
       - Cross-reactivity: self_proteome.md
