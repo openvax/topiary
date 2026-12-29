@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.49.0"
+__version__ = "6.50.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -157,6 +157,21 @@ if TYPE_CHECKING:
         odds_synthesis_expression as odds_synthesis_expression,
         predict_orfdata_translation_weights as predict_orfdata_translation_weights,
         predict_protein_synthesis_rate as predict_protein_synthesis_rate,
+    )
+    from .proteome import (
+        MODEL_PRESETS as MODEL_PRESETS,
+        RANKING_PRESETS as RANKING_PRESETS,
+        PredictorCapability as PredictorCapability,
+        ProteomeArchive as ProteomeArchive,
+        ProteomeCorpus as ProteomeCorpus,
+        ProteomeExecutionPlan as ProteomeExecutionPlan,
+        extract_peptide_contexts as extract_peptide_contexts,
+        load_proteome_corpus as load_proteome_corpus,
+        materialize_sample_table as materialize_sample_table,
+        plan_proteome_run as plan_proteome_run,
+        predict_proteome as predict_proteome,
+        resolve_execution_backend as resolve_execution_backend,
+        resolve_predictor_capability as resolve_predictor_capability,
     )
     from .class1_presentation import (
         Class1Presentation as Class1Presentation,
@@ -729,6 +744,19 @@ LAZY_EXPORTS = {
     'odds_synthesis_expression': ('.protein_synthesis', 'odds_synthesis_expression'),
     'predict_orfdata_translation_weights': ('.protein_synthesis', 'predict_orfdata_translation_weights'),
     'predict_protein_synthesis_rate': ('.protein_synthesis', 'predict_protein_synthesis_rate'),
+    'MODEL_PRESETS': ('.proteome', 'MODEL_PRESETS'),
+    'RANKING_PRESETS': ('.proteome', 'RANKING_PRESETS'),
+    'PredictorCapability': ('.proteome', 'PredictorCapability'),
+    'ProteomeArchive': ('.proteome', 'ProteomeArchive'),
+    'ProteomeCorpus': ('.proteome', 'ProteomeCorpus'),
+    'ProteomeExecutionPlan': ('.proteome', 'ProteomeExecutionPlan'),
+    'extract_peptide_contexts': ('.proteome', 'extract_peptide_contexts'),
+    'load_proteome_corpus': ('.proteome', 'load_proteome_corpus'),
+    'materialize_sample_table': ('.proteome', 'materialize_sample_table'),
+    'plan_proteome_run': ('.proteome', 'plan_proteome_run'),
+    'predict_proteome': ('.proteome', 'predict_proteome'),
+    'resolve_execution_backend': ('.proteome', 'resolve_execution_backend'),
+    'resolve_predictor_capability': ('.proteome', 'resolve_predictor_capability'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),

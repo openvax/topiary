@@ -50,6 +50,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cloud = ["runplz>=5.26.0"]
 titer = ["orfdata[titer]"]
 dev = [
     # The Panel integration test runs this optional MHCTools backend.

@@ -48,7 +48,7 @@ def check_runtime_metadata(metadata):
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo", "serializable"):
         assert any(value.startswith(name + ">=") or value.startswith(name + "<")
                    for value in requirements if ";" not in value), name
-    assert sorted(metadata.get_all("Provides-Extra", [])) == ["dev", "titer"]
+    assert sorted(metadata.get_all("Provides-Extra", [])) == ["cloud", "dev", "titer"]
 
 
 def check_distributions(dist_dir, source_root):

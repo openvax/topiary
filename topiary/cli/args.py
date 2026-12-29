@@ -587,8 +587,10 @@ def create_arg_parser(
             "  topiary --mhc-predictor random --mhc-alleles A0201 "
             "--peptide-csv peptides.csv --output-csv predictions.csv\n"
             "  topiary --mhc-cache-file predictions.tsv "
-            "--mhc-cache-format topiary_output --peptide-csv peptides.csv\n\n"
-            "Run 'topiary --help' to see all options."
+            "--mhc-cache-format topiary_output --peptide-csv peptides.csv\n"
+            "  topiary predict-proteome --species human --ensembl-release 115 "
+            "--alleles HLA-A*02:01 --model-preset class1-core --output-dir ./archive\n\n"
+            "Run 'topiary --help' or 'topiary predict-proteome --help' to see all options."
         ),
     )
     arg_parser.add_argument(
