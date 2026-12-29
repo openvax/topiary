@@ -3552,15 +3552,15 @@ def test_osteosarc_h1_read_identity_preserves_default_floor_and_diagnostic(
         options = dict(protein_context_peptide_length=25)
         if isovar_2_39_3_plus:
             # Isovar 2.39.3 (#1061) rescues 3 independent templates (6 alt reads) for H1-2
-            # via microhomology soft-clip rescue; verify both default floor (passes with 3
-            # fragments) and strict floor=4 (rejected).
+            # via microhomology soft-clip rescue; verify both default floor (passes with 6
+            # reads / 3 fragments) and strict per-base read floor=7 (rejected).
             with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
                 default_frag, = door([variants["H1-2"]], bam, **options)
             assert_expected_fragment(default_frag, expected["H1-2"])
             assert default_frag.n_rna_alt_reads == 6
             assert default_frag.n_rna_alt_fragments == 3
             with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
-                assert door([variants["H1-2"]], bam, min_variant_sequence_coverage=4, **options) == []
+                assert door([variants["H1-2"]], bam, min_variant_sequence_coverage=7, **options) == []
         else:
             with pysam.AlignmentFile(bams["bulk_star_t0"]) as bam:
                 assert door([variants["H1-2"]], bam, **options) == []
