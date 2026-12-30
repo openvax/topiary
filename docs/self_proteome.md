@@ -367,16 +367,35 @@ which is the same on every run; the digest tells two filters apart.
 ## Algorithm
 
 Reference and query peptides use the public `encode_amino_acids()` integer
-encoding. The default metric uses NCBI's
+encoding. During index construction, source proteins are concatenated once into
+flat integer arrays, k-mers of length 1 to 12 over the 27-symbol encoded
+alphabet are packed losslessly into 5-bit `uint64` keys (general lengths > 12
+use fixed-width byte windows), and unique peptides plus their per-occurrence
+provenance `(gene_id, transcript_id, offset)` are stored in insertion-ordered
+flat CSR buckets rather than upfront Python string and provenance dictionaries.
+`ref.provenance(peptide)` and `peptide in ref` resolve exact origins in
+`O(log M)` via binary search over sorted keys, and single-edit neighborhoods
+(1-substitution, 1-deletion, 1-insertion) probe sorted `uint64` keys directly.
+
+The default metric uses NCBI's
 [BLOSUM62 matrix](https://www.ncbi.nlm.nih.gov/IEB/ToolBox/C_DOC/lxr/source/data/BLOSUM62).
 Canonical pairs retain Topiary's established distance behavior. NCBI's B/J/Z
 ambiguity scores use a symmetric conservative transformation, while O/U/X/*
 and unrecognized characters receive the symmetric worst-case canonical
-distance (15). This prevents missing substitution evidence from looking like
-an exact match. `metric="hamming"` counts encoded residue mismatches instead.
-For a query of length L, the same-length search is vectorized against that
-reference bucket, with 1aa insertion/deletion neighbors checked separately
-when enabled.
+distance (15). Equal BLOSUM62 distances break ties by lower Hamming distance
+(so exact selenocysteine `U` matches beat 1-mismatch neighbors) and then by
+first occurrence in reference order. `metric="hamming"` counts encoded residue
+mismatches instead.
+
+Numerical kernels live in `topiary.self_kernels` and run through
+[Parakeet](https://github.com/iskandr/parakeet) (`par.allpairs` + `par.fold`
+for `nearest()`, early-exit `par.parfor` for bounded Hamming scans, and Myers'
+64-bit bit-parallel edit distance for bounded Levenshtein scans up to 64 aa)
+across CPU threads or CUDA GPUs without materializing 3D pair tensors or
+multi-gigabyte seed dictionaries. Tiny inputs (`< 4096` pairs or occurrences)
+and environments without a native compiled backend fall back automatically to
+identical pure-NumPy implementations; `parakeet` is imported lazily so
+`import topiary` pays no JIT-compiler startup overhead.
 
 ### Performance notes
 

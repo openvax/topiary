@@ -1,5 +1,20 @@
 # Changelog
 
+## 6.63.0
+
+- Simplify and accelerate `SelfProteome` index construction, `nearest()`, and `self_evidence` bounded searches with [Parakeet](https://github.com/iskandr/parakeet) (`parakeet>=2.1.0`):
+  - **New `topiary/self_kernels.py`**:
+    - `encode_kmer_keys()`, `decode_kmer_keys()`, and `extract_byte_windows()` for parallel flat-array k-mer extraction (lossless 5-bit `uint64` packing for lengths 1–12 over all 27 encoded symbols; raw ASCII byte windows for lengths > 12 or non-alphabet symbols).
+    - `nearest_blosum62()` and `nearest_hamming()` using fused `par.allpairs` + `par.fold` with strictly associative `(composite, index)` tie-breaking, eliminating 3D `(Q, R, L)` temporary tensors while preserving exact AA21 selenocysteine (`U`) and first-occurrence tie-breaking.
+    - `hamming_within_radius()` (early-exit `par.parfor` with inline AA21 residue filtering) and `levenshtein_within_radius()` (Myers' 64-bit bit-parallel edit distance for queries up to 64 aa, zero per-peptide DP allocations, with 2-row DP fallback for > 64 aa).
+    - `packed_1sub_neighbors()`, `packed_1del_neighbors()`, `packed_1ins_neighbors()`, and `pack_single_peptide()` for O(log M) exact and single-edit lookups over sorted `uint64` keys.
+    - Lazy `parakeet` import (`parakeet_available()`, auto-enabled above 4,096 work units) so `import topiary` incurs zero JIT-compiler startup overhead, with identical pure-NumPy fallbacks when inputs are tiny or no native compiler is available.
+  - **Simplified `topiary/self_proteome.py` and `topiary/self_evidence.py`**:
+    - Replaced per-peptide Python string/provenance dictionaries in `_build_index()` with compact flat CSR buckets (`_LengthBucket`, lazy `_PeptideSequence` and `_ProvenanceView`) and added public `SelfProteome.provenance(peptide)` and `peptide in ref` membership lookup.
+    - Removed `_reference_set`, `_reference_index_map`, `_hamming_seed_index`, `_kmer_seed_index`, all four lazy dict caches, the 3D chunking loop in `_resolve_length()`, and the nested Python `_levenshtein_chunk()` loop.
+    - Benchmark on 2,000 proteins x 300 aa (584k unique 9-mers / 1.75M 8–10-mers, CPU): index build 626 ms -> 161 ms (**3.9x** faster, 26.8 MiB resident), `nearest(blosum62)` 2,720 ms -> 127 ms (**21.3x**), `nearest(hamming)` 475 ms -> 40 ms (**11.9x**), `match_candidates(max_mismatches=2)` 1,661 ms -> 10 ms (**166x**), and `match_candidates(max_edits=2)` 2,077 ms -> 65 ms (**32x**).
+  - Added `parakeet>=2.1.0` to `pyproject.toml` and `tests/check_distributions.py`, plus comprehensive Parakeet-vs-NumPy twin-conformance and end-to-end tests in `tests/test_self_kernels.py`.
+
 ## 6.62.0
 
 - Support latest `mhctools>=4.52.36` versioned NetMHCpan / NetMHCIIpan launcher releases and 3-aa protein flanking context across `topiary.proteome` and `topiary predict-proteome`:
