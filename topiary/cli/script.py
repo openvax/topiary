@@ -262,6 +262,10 @@ def main(args_list=None):
         from .proteome import main as proteome_main
 
         return proteome_main(effective_args[1:])
+    if effective_args and effective_args[0] == "proteome-report":
+        from .proteome import report_main as proteome_report_main
+
+        return proteome_report_main(effective_args[1:])
     if effective_args and effective_args[0] == "list-predictors":
         print(format_predictor_catalog(available_cli_predictors(arg_parser)))
         return 0

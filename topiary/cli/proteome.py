@@ -545,6 +545,20 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Optional flat joined sample Parquet/TSV/CSV output path.",
     )
     exec_grp.add_argument(
+        "--report",
+        action="store_true",
+        default=False,
+        help=(
+            "Automatically generate a scientific PDF + 300-DPI component PNG + JSON "
+            "diagnostic report into <output_dir>/report/ on completion (requires topiary[report])."
+        ),
+    )
+    exec_grp.add_argument(
+        "--report-dir",
+        default=None,
+        help="Optional custom directory for --report output (defaults to <output_dir>/report/).",
+    )
+    exec_grp.add_argument(
         "--output-dir",
         default=None,
         help=(
@@ -789,6 +803,15 @@ def main(args_list: list[str] | None = None) -> int:
             )
         if planned_outputs:
             validate_output_paths(planned_outputs, _collect_proteome_cli_inputs(args))
+        if args.report_dir:
+            report_targets = [
+                PlannedOutput(label="--report-dir", path=args.report_dir, is_dir=True)
+            ]
+            if args.materialize:
+                report_targets.append(
+                    PlannedOutput(label="--materialize", path=args.materialize, is_dir=False)
+                )
+            validate_output_paths(report_targets, _collect_proteome_cli_inputs(args))
 
         alleles: list[str] = []
         if args.alleles:
@@ -914,6 +937,8 @@ def main(args_list: list[str] | None = None) -> int:
             "hitlist_acquisition_modes": args.hitlist_acquisition_modes,
             "dry_run": bool(args.dry_run or args.dry_run_json),
             "materialize_output": args.materialize,
+            "report": bool(args.report or args.report_dir),
+            "report_dir": args.report_dir,
         }
 
         if spec_kwargs:
@@ -987,6 +1012,8 @@ def main(args_list: list[str] | None = None) -> int:
                 "hitlist_bundle": "hitlist_bundle",
                 "hitlist_acquisition_modes": "hitlist_acquisition_modes",
                 "materialize_output": "materialize",
+                "report": "report",
+                "report_dir": "report_dir",
             }
             merged_kwargs: dict[str, Any] = dict(spec_kwargs)
             merged_kwargs["output_dir"] = effective_output_dir
@@ -1030,6 +1057,129 @@ def main(args_list: list[str] | None = None) -> int:
         f"Wrote proteome archive to {result.root} "
         f"({manifest['extraction'].get('n_unique_contexts', 0)} distinct contexts, "
         f"{len(manifest.get('predictors', {}))} predictor(s))",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def create_proteome_report_arg_parser() -> HelpArgumentParser:
+    """Build the ``topiary proteome-report`` argument parser (#979)."""
+    parser = HelpArgumentParser(
+        prog="topiary proteome-report",
+        description=(
+            "Generate a scientific proteome-wide epitope presentation report "
+            "(multi-page PDF, independent 300-DPI single-panel PNG figures, "
+            "and machine-readable JSON summary) from a ProteomeArchive "
+            "directory or flat Parquet/TSV/CSV prediction table."
+        ),
+    )
+    parser.add_argument(
+        "input_path",
+        help=(
+            "Path to a topiary predict-proteome archive directory or a flat "
+            "Parquet/TSV/CSV proteome prediction table."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Destination directory for proteome_report.pdf, figures/*.png, and proteome_report_summary.json.",
+    )
+    parser.add_argument(
+        "--sample-id",
+        default=None,
+        help="Display identifier for the sample or cohort (inferred from manifest or filename when omitted).",
+    )
+    parser.add_argument(
+        "--ms-col",
+        default=None,
+        help="Explicit binary mass-spectrometry detection column name (auto-detected when omitted).",
+    )
+    parser.add_argument(
+        "--exclude-alleles",
+        nargs="+",
+        default=None,
+        help="Additional MHC alleles to mask/exclude as LOH or unexpressed (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--auto-loh",
+        dest="auto_loh",
+        action="store_true",
+        default=True,
+        help="Automatically detect and mask severely depleted / functionally lost MHC alleles in MS mode (default).",
+    )
+    parser.add_argument(
+        "--no-auto-loh",
+        dest="auto_loh",
+        action="store_false",
+        help="Disable automatic LOH allele masking (still runs the allele depletion audit).",
+    )
+    parser.add_argument(
+        "--target-prevalence",
+        type=float,
+        default=0.0025,
+        help="Reference prevalence for analytical prevalence-matched AUPRC and P@k (default: 0.0025 = 0.25%%).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=500,
+        help="Top-k cutoff for precision@k evaluation (default: 500).",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Output resolution in DPI for independent PNG figures (default: 300).",
+    )
+    return parser
+
+
+def report_main(args_list: list[str] | None = None) -> int:
+    """Entry point for ``topiary proteome-report``."""
+    from ..proteome.report import generate_proteome_report
+
+    parser = create_proteome_report_arg_parser()
+    if args_list is None:
+        args_list = sys.argv[1:]
+    argcomplete.autocomplete(parser)
+    args = parser.parse_args(args_list)
+
+    try:
+        in_p = Path(args.input_path).expanduser()
+        out_p = Path(args.output_dir).expanduser()
+        if in_p.is_file():
+            validate_output_paths(
+                [PlannedOutput(label="--output-dir", path=str(out_p), is_dir=True)],
+                [("input_path", in_p, False)],
+            )
+        elif in_p.is_dir():
+            # Allow writing into a subdirectory such as <archive>/report/, while
+            # refusing to write directly into the archive root or an enclosing parent.
+            in_resolved = in_p.resolve()
+            out_resolved = out_p.resolve()
+            if out_resolved == in_resolved or out_resolved in in_resolved.parents:
+                raise ValueError(
+                    f"--output-dir ({out_p}) must not overwrite or enclose input archive directory ({in_p})."
+                )
+        res = generate_proteome_report(
+            in_p,
+            out_p,
+            sample_id=args.sample_id,
+            ms_col=args.ms_col,
+            exclude_alleles=args.exclude_alleles,
+            auto_loh=bool(args.auto_loh),
+            target_prevalence=float(args.target_prevalence),
+            top_k=int(args.top_k),
+            dpi=int(args.dpi),
+        )
+    except (OSError, ValueError, ImportError) as exc:
+        parser.exit(1, f"{parser.prog}: error: {exc}\n")
+
+    print(
+        f"Wrote proteome report ({res.mode}) to {res.pdf_path} "
+        f"({len(res.figure_paths)} figure(s) in {res.output_dir / 'figures'}, "
+        f"summary in {res.summary_json_path})",
         file=sys.stderr,
     )
     return 0
