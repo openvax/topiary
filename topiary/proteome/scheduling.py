@@ -454,9 +454,31 @@ DEFAULT_THROUGHPUT_PROFILE = PredictorThroughputProfile(
 
 
 def get_throughput_profile(predictor_name: str) -> PredictorThroughputProfile:
-    """Return the calibrated Layer-1 throughput profile for *predictor_name*."""
+    """Return the calibrated Layer-1 throughput profile for *predictor_name*.
+
+    Resolves versioned NetMHCpan and NetMHCIIpan release names (for example
+    ``netmhcpan-4.2f-el``, ``netMHCpan-4.2c``, ``netmhciipan43k-static-el``,
+    or ``netmhcpan42-el-no-flank``) onto their matching CPU-only DTU family
+    throughput profile rather than falling back to the generic default.
+    """
     key = str(predictor_name).strip().lower()
-    return PREDICTOR_THROUGHPUT_PROFILES.get(key, DEFAULT_THROUGHPUT_PROFILE)
+    if key in PREDICTOR_THROUGHPUT_PROFILES:
+        return PREDICTOR_THROUGHPUT_PROFILES[key]
+
+    from .planning import parse_pan_release_spec
+
+    pan_spec = parse_pan_release_spec(key)
+    if pan_spec is not None:
+        if pan_spec.family == "netmhciipan":
+            fallback_key = "netmhciipan43-ba" if pan_spec.mode == "ba" else "netmhciipan43-el"
+        else:
+            fallback_key = (
+                "netmhcpan42-ba"
+                if (pan_spec.mode == "ba" or pan_spec.mode is None)
+                else "netmhcpan42-el"
+            )
+        return PREDICTOR_THROUGHPUT_PROFILES[fallback_key]
+    return DEFAULT_THROUGHPUT_PROFILE
 
 
 def _sanitize_runplz_label(raw: str) -> str:

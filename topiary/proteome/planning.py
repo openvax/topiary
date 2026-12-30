@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 import importlib
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import pandas as pd
@@ -220,8 +221,17 @@ CANONICAL_PREDICTOR_COLUMNS: dict[str, tuple[str, ...]] = {
         "mhcflurry_proc_no_flank",
     ),
     "netmhcpan": ("netmhcpan_el", "netmhcpan_el_pr", "netmhcpan_ba", "netmhcpan_ba_pr"),
+    "netmhcpan42": ("netmhcpan_el", "netmhcpan_el_pr", "netmhcpan_ba", "netmhcpan_ba_pr"),
     "netmhcpan42-el": ("netmhcpan_el", "netmhcpan_el_pr"),
     "netmhcpan42-ba": ("netmhcpan_ba", "netmhcpan_ba_pr"),
+    "netmhcpan42-no-flank": (
+        "netmhcpan_el_no_flank",
+        "netmhcpan_el_no_flank_pr",
+        "netmhcpan_ba_no_flank",
+        "netmhcpan_ba_no_flank_pr",
+    ),
+    "netmhcpan42-el-no-flank": ("netmhcpan_el_no_flank", "netmhcpan_el_no_flank_pr"),
+    "netmhcpan42-ba-no-flank": ("netmhcpan_ba_no_flank", "netmhcpan_ba_no_flank_pr"),
     "netmhcpan41-el": ("netmhcpan_el", "netmhcpan_el_pr"),
     "netmhcpan41-ba": ("netmhcpan_ba", "netmhcpan_ba_pr"),
     "mhcprime": ("mhcprime_score", "mhcprime_pr"),
@@ -242,8 +252,12 @@ CANONICAL_PREDICTOR_COLUMNS: dict[str, tuple[str, ...]] = {
     "human-tapsmm": ("tapsmm_k0", "tapsmm_max_k0_4"),
     "mouse-tapsmm": ("tapsmm_k0", "tapsmm_max_k0_4"),
     "merops": ("merops_ctsl",),
+    "netmhciipan43": ("netmhciipan_el", "netmhciipan_el_pr"),
     "netmhciipan43-el": ("netmhciipan_el", "netmhciipan_el_pr"),
     "netmhciipan43-ba": ("netmhciipan_ba", "netmhciipan_ba_pr"),
+    "netmhciipan43-no-flank": ("netmhciipan_el_no_flank", "netmhciipan_el_no_flank_pr"),
+    "netmhciipan43-el-no-flank": ("netmhciipan_el_no_flank", "netmhciipan_el_no_flank_pr"),
+    "netmhciipan43-ba-no-flank": ("netmhciipan_ba_no_flank", "netmhciipan_ba_no_flank_pr"),
     "deepmhciipro-el": ("deepmhciipro_el", "deepmhciipro_el_pr"),
     "deepmhciipro-ba": ("deepmhciipro_ba",),
     "spearmint": ("spearmint_score", "spearmint_pr"),
@@ -273,14 +287,22 @@ _BIOLOGICAL_ROLES: dict[str, str] = {
     "mixmhcpred": "MHC-I presentation",
     "spearmint": "MHC-I complex stability",
     "netmhcpan": "MHC-I presentation & binding affinity",
-    "netmhcpan42-el": "MHC-I eluted ligand presentation",
-    "netmhcpan42-ba": "MHC-I binding affinity",
+    "netmhcpan42": "MHC-I presentation & binding affinity (3-aa flanks)",
+    "netmhcpan42-el": "MHC-I eluted ligand presentation (3-aa flanks)",
+    "netmhcpan42-ba": "MHC-I binding affinity (3-aa flanks)",
+    "netmhcpan42-no-flank": "MHC-I presentation & binding affinity (flank-blind)",
+    "netmhcpan42-el-no-flank": "MHC-I eluted ligand presentation (flank-blind)",
+    "netmhcpan42-ba-no-flank": "MHC-I binding affinity (flank-blind)",
     "netmhcpan41-el": "MHC-I eluted ligand presentation",
     "netmhcpan41-ba": "MHC-I binding affinity",
     "netmhcstabpan": "MHC-I complex stability",
     "netmhciipan": "MHC-II presentation & binding affinity",
-    "netmhciipan43-el": "MHC-II eluted ligand presentation",
-    "netmhciipan43-ba": "MHC-II binding affinity",
+    "netmhciipan43": "MHC-II eluted ligand presentation (3-aa flanks)",
+    "netmhciipan43-el": "MHC-II eluted ligand presentation (3-aa flanks)",
+    "netmhciipan43-ba": "MHC-II binding affinity (3-aa flanks)",
+    "netmhciipan43-no-flank": "MHC-II eluted ligand presentation (flank-blind)",
+    "netmhciipan43-el-no-flank": "MHC-II eluted ligand presentation (flank-blind)",
+    "netmhciipan43-ba-no-flank": "MHC-II binding affinity (flank-blind)",
     "deepmhciipro-el": "MHC-II eluted ligand presentation (3-aa flanks)",
     "deepmhciipro-ba": "MHC-II binding affinity (3-aa flanks)",
     "aegis": "MHC-II eluted ligand presentation",
@@ -326,11 +348,211 @@ _HAPLOTYPE_MAX_ALLELES: dict[str, int] = {
 
 
 @dataclass(frozen=True)
+class PanReleaseSpec:
+    """Parsed NetMHCpan / NetMHCIIpan versioned release and flank specification.
+
+    Delegates versioned launcher parsing to :func:`mhctools.metadata.pan_release`
+    so spellings like ``netMHCpan-4.2c``, ``netmhcpan42f``,
+    ``netmhcpan-4.2f-el``, ``netmhcpan_4_2f-ba``, ``NetMHCIIpan43h``, and
+    ``netmhciipan43k-static-el`` (plus optional ``-no-flank`` overrides) map
+    cleanly onto exact DTU launcher executables and 3-aa flanking rules.
+    """
+
+    canonical_name: str
+    mhctools_name: str
+    program_name: str | None
+    family: str
+    mode: str | None
+    release_version: str | None
+    supports_flanks: bool
+    no_flank_requested: bool
+
+    @property
+    def uses_flanking_sequences(self) -> bool:
+        return self.supports_flanks and not self.no_flank_requested
+
+
+_VALID_PAN_MHCTOOLS_KEYS: frozenset[str] = frozenset({
+    "netmhcpan",
+    "netmhcpan28",
+    "netmhcpan3",
+    "netmhcpan4",
+    "netmhcpan4-ba",
+    "netmhcpan4-el",
+    "netmhcpan41",
+    "netmhcpan41-ba",
+    "netmhcpan41-el",
+    "netmhcpan42",
+    "netmhcpan42-ba",
+    "netmhcpan42-el",
+    "netmhcpan-iedb",
+    "netmhciipan",
+    "netmhciipan3",
+    "netmhciipan4",
+    "netmhciipan4-ba",
+    "netmhciipan4-el",
+    "netmhciipan43",
+    "netmhciipan43-ba",
+    "netmhciipan43-el",
+    "netmhciipan-iedb",
+})
+
+_NO_FLANK_SUFFIX_RE = re.compile(r"[-_]?no[-_]?flank$", re.IGNORECASE)
+_PAN_UNSUPPORTED_42_PATCH_RE = re.compile(r"^4\.2[ab](?:-.*)?$", re.IGNORECASE)
+_PAN_42_CONTEXT_RE = re.compile(r"^4\.2(?:[c-z](?:-.*)?)?$", re.IGNORECASE)
+_PAN_43_CONTEXT_RE = re.compile(r"^4\.3(?:[a-z](?:-.*)?)?$", re.IGNORECASE)
+
+
+def _mhctools_pan_release(name: str) -> tuple[str, str | None]:
+    """Call ``mhctools.metadata.pan_release`` with a local regex fallback."""
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        fn = getattr(meta_mod, "pan_release", None)
+        if callable(fn):
+            key, launcher = fn(name)
+            return str(key), (str(launcher) if launcher is not None else None)
+    except Exception:
+        pass
+    token = re.sub(
+        r"^(netmhcpan|netmhciipan)_?4_?([0-9])(?=[a-z])",
+        r"\1-4.\2",
+        name.lower(),
+    )
+    match = re.fullmatch(
+        r"(netmhcpan|netmhciipan)-([0-9])\.([0-9])([a-z](?:-static)?)?(-ba|-el)?",
+        token,
+    )
+    if not match:
+        return name, None
+    family, major, minor, build, mode = match.groups("")
+    if build and major != "4":
+        return name, None
+    suffix = major if minor == "0" else major + minor
+    if family == "netmhciipan" and suffix in ("31", "32"):
+        suffix = "3"
+    tool = "netMHCpan" if family == "netmhcpan" else "netMHCIIpan"
+    return family + suffix + mode, f"{tool}-{major}.{minor}{build}"
+
+
+def parse_pan_release_spec(name: str) -> PanReleaseSpec | None:
+    """Parse a NetMHCpan or NetMHCIIpan predictor name into a :class:`PanReleaseSpec`.
+
+    Returns ``None`` for non-NetMHCpan/NetMHCIIpan predictors or invalid
+    release strings. Preserves exact minor/patch/build launchers (e.g.
+    ``netMHCpan-4.2f``, ``netMHCIIpan-4.3k-static``), enforces 3-aa flanking
+    support strictly on context-capable releases (NetMHCpan 4.2c+ and
+    NetMHCIIpan 4.3a+, excluding 4.2a/4.2b and older versions), and supports
+    explicit ``-no-flank`` overrides on flank-capable releases.
+
+    Parameters
+    ----------
+    name : str
+        Predictor name or launcher spelling (e.g. ``"netmhcpan42-el"``,
+        ``"netMHCpan-4.2c"``, ``"netmhcpan42f-el"``, ``"netmhcpan_4_2f-ba"``,
+        ``"netmhcpan-4.2f-el-no-flank"``, ``"NetMHCIIpan43h"``,
+        ``"netmhciipan43k-static-el"``, ``"netmhciipan-3.2"``).
+
+    Returns
+    -------
+    PanReleaseSpec or None
+    """
+    raw = str(name).strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if not (lower.startswith("netmhcpan") or lower.startswith("netmhciipan")):
+        return None
+
+    no_flank = False
+    base_raw = raw
+    nf_match = _NO_FLANK_SUFFIX_RE.search(base_raw)
+    if nf_match is not None:
+        no_flank = True
+        base_raw = base_raw[: nf_match.start()]
+        if not base_raw:
+            return None
+
+    # Normalize compact/underscore 4.x patch spellings (e.g. netmhcpan42f,
+    # netmhcpan_4_2f, NetMHCIIpan43h, netmhciipan43k-static-el) into the
+    # hyphenated dotted launcher form accepted by mhctools>=4.52.36 pan_release().
+    norm_for_pan = re.sub(r"_iedb$", "-iedb", base_raw, flags=re.IGNORECASE)
+    norm_for_pan = re.sub(
+        r"_static(?=(?:[-_](?:el|ba))?$)",
+        "-static",
+        norm_for_pan,
+        flags=re.IGNORECASE,
+    )
+    norm_for_pan = re.sub(r"_(el|ba)$", r"-\1", norm_for_pan, flags=re.IGNORECASE)
+    norm_for_pan = re.sub(
+        r"^(netmhcpan|netmhciipan)_?4_?([0-9])(?=[a-z])",
+        r"\1-4.\2",
+        norm_for_pan,
+        flags=re.IGNORECASE,
+    )
+
+    mhctools_key, launcher = _mhctools_pan_release(norm_for_pan)
+    mhctools_key_lower = mhctools_key.lower()
+    if mhctools_key_lower not in _VALID_PAN_MHCTOOLS_KEYS:
+        return None
+
+    family = "netmhciipan" if mhctools_key_lower.startswith("netmhciipan") else "netmhcpan"
+    mode: str | None = None
+    if mhctools_key_lower.endswith("-el"):
+        mode = "el"
+    elif mhctools_key_lower.endswith("-ba"):
+        mode = "ba"
+
+    release_version: str | None = None
+    if launcher is not None and "-" in launcher:
+        release_version = launcher.split("-", 1)[1]
+    elif mhctools_key_lower.startswith("netmhcpan42"):
+        release_version = "4.2"
+    elif mhctools_key_lower.startswith("netmhciipan43"):
+        release_version = "4.3"
+
+    is_flank_series = (
+        mhctools_key_lower.startswith("netmhcpan42")
+        or mhctools_key_lower.startswith("netmhciipan43")
+    )
+    if no_flank and not is_flank_series:
+        return None
+
+    supports_flanks = False
+    if family == "netmhcpan" and mhctools_key_lower.startswith("netmhcpan42"):
+        if release_version is None or (
+            not _PAN_UNSUPPORTED_42_PATCH_RE.match(release_version)
+            and bool(_PAN_42_CONTEXT_RE.match(release_version))
+        ):
+            supports_flanks = True
+    elif family == "netmhciipan" and mhctools_key_lower.startswith("netmhciipan43"):
+        if release_version is None or bool(_PAN_43_CONTEXT_RE.match(release_version)):
+            supports_flanks = True
+
+    if launcher is not None:
+        base_canon = launcher.lower() + (f"-{mode}" if mode else "")
+    else:
+        base_canon = mhctools_key_lower
+    canonical_name = f"{base_canon}-no-flank" if no_flank else base_canon
+
+    return PanReleaseSpec(
+        canonical_name=canonical_name,
+        mhctools_name=mhctools_key_lower,
+        program_name=launcher,
+        family=family,
+        mode=mode,
+        release_version=release_version,
+        supports_flanks=supports_flanks,
+        no_flank_requested=no_flank,
+    )
+
+
+@dataclass(frozen=True)
 class PredictorCapability:
     """Declarative capability envelope and wave assignment for one proteome predictor."""
 
     name: str
     mhctools_name: str
+    program_name: str | None = None
     flank_radius_n: int = 0
     flank_radius_c: int = 0
     min_peptide_length: int | None = None
@@ -506,9 +728,50 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         wave_profile="dtu_cpu",
         use_flanks=False,
     ),
+    "netmhcpan42": PredictorCapability(
+        name="netmhcpan42",
+        mhctools_name="netmhcpan42",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="I",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
     "netmhcpan42-el": PredictorCapability(
         name="netmhcpan42-el",
         mhctools_name="netmhcpan42-el",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="I",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
+    "netmhcpan42-ba": PredictorCapability(
+        name="netmhcpan42-ba",
+        mhctools_name="netmhcpan42-ba",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="I",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
+    "netmhcpan42-no-flank": PredictorCapability(
+        name="netmhcpan42-no-flank",
+        mhctools_name="netmhcpan42",
+        flank_radius_n=0,
+        flank_radius_c=0,
         min_peptide_length=8,
         max_peptide_length=15,
         is_allele_dependent=True,
@@ -517,9 +780,24 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         wave_profile="dtu_cpu",
         use_flanks=False,
     ),
-    "netmhcpan42-ba": PredictorCapability(
-        name="netmhcpan42-ba",
+    "netmhcpan42-el-no-flank": PredictorCapability(
+        name="netmhcpan42-el-no-flank",
+        mhctools_name="netmhcpan42-el",
+        flank_radius_n=0,
+        flank_radius_c=0,
+        min_peptide_length=8,
+        max_peptide_length=15,
+        is_allele_dependent=True,
+        mhc_class="I",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=False,
+    ),
+    "netmhcpan42-ba-no-flank": PredictorCapability(
+        name="netmhcpan42-ba-no-flank",
         mhctools_name="netmhcpan42-ba",
+        flank_radius_n=0,
+        flank_radius_c=0,
         min_peptide_length=8,
         max_peptide_length=15,
         is_allele_dependent=True,
@@ -572,9 +850,50 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         wave_profile="dtu_cpu",
         use_flanks=False,
     ),
+    "netmhciipan43": PredictorCapability(
+        name="netmhciipan43",
+        mhctools_name="netmhciipan43",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=9,
+        max_peptide_length=None,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
     "netmhciipan43-el": PredictorCapability(
         name="netmhciipan43-el",
         mhctools_name="netmhciipan43-el",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=9,
+        max_peptide_length=None,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
+    "netmhciipan43-ba": PredictorCapability(
+        name="netmhciipan43-ba",
+        mhctools_name="netmhciipan43-ba",
+        flank_radius_n=3,
+        flank_radius_c=3,
+        min_peptide_length=9,
+        max_peptide_length=None,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=True,
+    ),
+    "netmhciipan43-no-flank": PredictorCapability(
+        name="netmhciipan43-no-flank",
+        mhctools_name="netmhciipan43",
+        flank_radius_n=0,
+        flank_radius_c=0,
         min_peptide_length=9,
         max_peptide_length=None,
         is_allele_dependent=True,
@@ -583,9 +902,24 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         wave_profile="dtu_cpu",
         use_flanks=False,
     ),
-    "netmhciipan43-ba": PredictorCapability(
-        name="netmhciipan43-ba",
+    "netmhciipan43-el-no-flank": PredictorCapability(
+        name="netmhciipan43-el-no-flank",
+        mhctools_name="netmhciipan43-el",
+        flank_radius_n=0,
+        flank_radius_c=0,
+        min_peptide_length=9,
+        max_peptide_length=None,
+        is_allele_dependent=True,
+        mhc_class="II",
+        license_tier="dtu",
+        wave_profile="dtu_cpu",
+        use_flanks=False,
+    ),
+    "netmhciipan43-ba-no-flank": PredictorCapability(
+        name="netmhciipan43-ba-no-flank",
         mhctools_name="netmhciipan43-ba",
+        flank_radius_n=0,
+        flank_radius_c=0,
         min_peptide_length=9,
         max_peptide_length=None,
         is_allele_dependent=True,
@@ -894,6 +1228,9 @@ def _wave_for_name(name: str, license_tier: str) -> str:
 
 
 def _normalize_predictor_alias(name: str) -> str:
+    pan_spec = parse_pan_release_spec(name)
+    if pan_spec is not None:
+        return pan_spec.canonical_name
     cleaned = name.strip().lower().replace("_", "-")
     aliases = {
         "mhcflurry-noflank": "mhcflurry-no-flank",
@@ -905,17 +1242,102 @@ def _normalize_predictor_alias(name: str) -> str:
     return aliases.get(cleaned, cleaned)
 
 
+def _pan_biological_role(spec: PanReleaseSpec) -> str:
+    mhc_label = "MHC-II" if spec.family == "netmhciipan" else "MHC-I"
+    if spec.mode == "el":
+        mode_desc = "eluted ligand presentation"
+    elif spec.mode == "ba":
+        mode_desc = "binding affinity"
+    elif spec.family == "netmhciipan" and spec.mhctools_name in ("netmhciipan4", "netmhciipan43"):
+        mode_desc = "eluted ligand presentation"
+    elif spec.mhctools_name in ("netmhcpan3", "netmhcpan28", "netmhciipan3"):
+        mode_desc = "binding affinity"
+    else:
+        mode_desc = "presentation & binding affinity"
+
+    qualifiers: list[str] = []
+    if spec.program_name:
+        qualifiers.append(spec.program_name)
+    if spec.uses_flanking_sequences:
+        qualifiers.append("3-aa flanks")
+    elif spec.no_flank_requested:
+        qualifiers.append("flank-blind")
+    suffix = f" ({', '.join(qualifiers)})" if qualifiers else ""
+    return f"{mhc_label} {mode_desc}{suffix}"
+
+
+def _capability_from_pan_spec(spec: PanReleaseSpec) -> PredictorCapability:
+    min_len: int | None = 9 if spec.family == "netmhciipan" else 8
+    max_len: int | None = None if spec.family == "netmhciipan" else 15
+    mhc_class = "II" if spec.family == "netmhciipan" else "I"
+    license_tier = "dtu"
+    flank_n = 0
+    flank_c = 0
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        meta = meta_mod.predictor_metadata(spec.mhctools_name)
+        min_len = meta.min_peptide_length
+        max_len = meta.max_peptide_length
+        mhc_class = meta.mhc_class
+        license_tier = meta.license_tier
+        flank_n = int(meta.flank_radius_n or 0)
+        flank_c = int(meta.flank_radius_c or 0)
+    except Exception:
+        static_base = _STATIC_CAPABILITIES.get(spec.mhctools_name)
+        if static_base is not None:
+            min_len = static_base.min_peptide_length
+            max_len = static_base.max_peptide_length
+            mhc_class = static_base.mhc_class
+            license_tier = static_base.license_tier
+
+    # mhctools 4.52.34+ NetMHCpan42 (4.2c+) and NetMHCIIpan43 (4.3a+) use
+    # 3-aa N/C flanking context (mhctools/metadata.py tracked in openvax/mhctools#970).
+    if spec.uses_flanking_sequences:
+        flank_n = max(3, flank_n)
+        flank_c = max(3, flank_c)
+        use_flanks = True
+    else:
+        flank_n = 0
+        flank_c = 0
+        use_flanks = False
+
+    return _decorate_capability(
+        PredictorCapability(
+            name=spec.canonical_name,
+            mhctools_name=spec.mhctools_name,
+            program_name=spec.program_name,
+            flank_radius_n=flank_n,
+            flank_radius_c=flank_c,
+            min_peptide_length=min_len,
+            max_peptide_length=max_len,
+            is_allele_dependent=True,
+            mhc_class=mhc_class,
+            license_tier=license_tier,
+            wave_profile="dtu_cpu",
+            requires_calibration=False,
+            use_flanks=use_flanks,
+            biological_role=_pan_biological_role(spec),
+        )
+    )
+
+
 def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     """Resolve declarative :class:`PredictorCapability` for a name, class, or live instance.
 
-    Consults :func:`mhctools.metadata.predictor_metadata` when available
-    (``mhctools>=4.52.23``), refining live instances and falling back cleanly
-    for Topiary's ``mhcflurry-no-flank`` variant and custom test predictors.
+    Consults :func:`mhctools.metadata.predictor_metadata` and
+    :func:`parse_pan_release_spec` for versioned NetMHCpan/NetMHCIIpan
+    releases and 3-aa flanking context, refining live instances and falling
+    back cleanly for Topiary's ``*-no-flank`` variants and custom test
+    predictors.
     """
     if isinstance(predictor_or_name, PredictorCapability):
         return _decorate_capability(predictor_or_name)
 
     if isinstance(predictor_or_name, str):
+        pan_spec = parse_pan_release_spec(predictor_or_name)
+        if pan_spec is not None:
+            return _capability_from_pan_spec(pan_spec)
+
         key = _normalize_predictor_alias(predictor_or_name)
         if key == "mhcflurry-no-flank":
             return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
@@ -976,12 +1398,77 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     try:
         meta_mod = importlib.import_module("mhctools.metadata")
         meta = meta_mod.predictor_metadata(predictor_or_name)
+        cap_name = meta.name
+        cap_mhctools_name = meta.name
+        cap_program_name: str | None = None
+        flank_n = int(meta.flank_radius_n or 0)
+        flank_c = int(meta.flank_radius_c or 0)
+        use_flanks = bool(meta.uses_flanking_sequences)
+        bio_role = ""
+
+        # Preserve pinned DTU release launchers (e.g. NetMHCpan42(program_name="netMHCpan-4.2f"))
+        # and 3-aa protein flanking context on live NetMHCpan42 / NetMHCIIpan43 instances.
+        live_prog = getattr(predictor_or_name, "program_name", None)
+        live_pan_spec: PanReleaseSpec | None = None
+        if isinstance(live_prog, str) and live_prog.strip():
+            prog_base = os.path.basename(live_prog.strip())
+            mode_suffix = (
+                "-el"
+                if meta.name.endswith("-el")
+                else ("-ba" if meta.name.endswith("-ba") else "")
+            )
+            live_pan_spec = parse_pan_release_spec(prog_base + mode_suffix)
+            if live_pan_spec is not None and live_pan_spec.program_name is not None:
+                # Only promote to versioned archive name when caller pinned a specific patch/build
+                # (e.g. netMHCpan-4.2f or netMHCIIpan-4.3k-static), keeping default "netMHCpan-4.2"
+                # under its canonical meta.name ("netmhcpan42" / "netmhcpan42-el").
+                default_prog = {
+                    "netmhcpan42": "netMHCpan-4.2",
+                    "netmhcpan42-el": "netMHCpan-4.2",
+                    "netmhcpan42-ba": "netMHCpan-4.2",
+                    "netmhcpan41": "netMHCpan-4.1",
+                    "netmhcpan41-el": "netMHCpan-4.1",
+                    "netmhcpan41-ba": "netMHCpan-4.1",
+                    "netmhcpan4": "netMHCpan-4.0",
+                    "netmhcpan4-el": "netMHCpan-4.0",
+                    "netmhcpan4-ba": "netMHCpan-4.0",
+                    "netmhciipan43": "netMHCIIpan-4.3",
+                    "netmhciipan43-el": "netMHCIIpan-4.3",
+                    "netmhciipan43-ba": "netMHCIIpan-4.3",
+                    "netmhciipan4": "netMHCIIpan-4.0",
+                    "netmhciipan4-el": "netMHCIIpan-4.0",
+                    "netmhciipan4-ba": "netMHCIIpan-4.0",
+                    "netmhciipan3": "netMHCIIpan-3.0",
+                }.get(meta.name)
+                if live_pan_spec.program_name != default_prog:
+                    cap_name = live_pan_spec.canonical_name
+                    cap_program_name = live_pan_spec.program_name
+                    bio_role = _pan_biological_role(live_pan_spec)
+
+        # Reflect live NetMHCpan42 / NetMHCIIpan43 uses_flanking_sequences & flank_length
+        # while honoring explicit use_flanks=False and 4.2a/4.2b non-context patches.
+        if getattr(predictor_or_name, "use_flanks", True) is False:
+            flank_n = 0
+            flank_c = 0
+            use_flanks = False
+        elif live_pan_spec is not None and not live_pan_spec.uses_flanking_sequences:
+            flank_n = 0
+            flank_c = 0
+            use_flanks = False
+        elif getattr(predictor_or_name, "uses_flanking_sequences", False):
+            live_flank = int(getattr(predictor_or_name, "flank_length", 0) or 0)
+            if live_flank > 0 and flank_n == 0 and flank_c == 0:
+                flank_n = live_flank
+                flank_c = live_flank
+                use_flanks = True
+
         return _decorate_capability(
             PredictorCapability(
-                name=meta.name,
-                mhctools_name=meta.name,
-                flank_radius_n=meta.flank_radius_n,
-                flank_radius_c=meta.flank_radius_c,
+                name=cap_name,
+                mhctools_name=cap_mhctools_name,
+                program_name=cap_program_name,
+                flank_radius_n=flank_n,
+                flank_radius_c=flank_c,
                 min_peptide_length=meta.min_peptide_length,
                 max_peptide_length=meta.max_peptide_length,
                 max_precursor_length=meta.max_precursor_length,
@@ -991,7 +1478,8 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
                 license_tier=meta.license_tier,
                 wave_profile=_wave_for_name(meta.name, meta.license_tier),
                 requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
-                use_flanks=meta.uses_flanking_sequences,
+                use_flanks=use_flanks,
+                biological_role=bio_role,
                 supports_haplotype_mode=live_hap,
                 max_haplotype_alleles=live_max_hap,
             )

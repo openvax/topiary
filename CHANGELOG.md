@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.62.0
+
+- Support latest `mhctools>=4.52.36` versioned NetMHCpan / NetMHCIIpan launcher releases and 3-aa protein flanking context across `topiary.proteome` and `topiary predict-proteome`:
+  - **Versioned NetMHCpan / NetMHCIIpan release parsing (`topiary/proteome/planning.py`, `scheduling.py`)**:
+    - Added public `PanReleaseSpec` and `parse_pan_release_spec()` (exported from `topiary.proteome`), delegating to `mhctools.metadata.pan_release()` and supporting both hyphenated launchers (`netMHCpan-4.2c`, `netmhcpan-4.2f-el`, `netmhcpan-4.2f-ba`, `netMHCpan-4.1b-el`, `netMHCIIpan-4.3h`, `netmhciipan-4.3k-static-el`, `netmhciipan-3.2`) and compact/underscore shorthands (`netmhcpan42f`, `netmhcpan_4_2f`, `NetMHCIIpan43h`, `netmhciipan43k-static-el`), as well as explicit `-no-flank` overrides (`netmhcpan42-el-no-flank`, `netmhcpan-4.2f-el-no-flank`, `netmhciipan43-el-no-flank`).
+    - Added `program_name` on `PredictorCapability`, preserved pinned launchers and flanking radii on live `NetMHCpan42` / `NetMHCIIpan43` instances, and routed versioned NetMHCpan/NetMHCIIpan names onto their CPU-only DTU throughput profiles in `get_throughput_profile()`.
+  - **3-aa flanking context & collision-free multi-release archives (`topiary/proteome/execution.py`, `archive.py`, `pipeline.py`, `report.py`)**:
+    - Enabled 3-aa N/C flanking context (`flank_radius_n=3, flank_radius_c=3`) by default for context-capable `NetMHCpan42` (`4.2` / `4.2c+`) and `NetMHCIIpan43` (`4.3` / `4.3a+`), auto-promoting `--flank-length auto` (`flank_length=None`) to `>= 3` aa while strictly omitting flanks for `4.2a`/`4.2b`, `4.1*`, `4.0*`, `3.x`, and explicit `*-no-flank` variants (tracked upstream for `mhctools.metadata` in `openvax/mhctools#970`).
+    - Instantiated pinned releases with exact `program_name` via `mhctools.cli.args.resolve_predictor`, isolated per-release output directories (`pmhc/netmhcpan-4.2c/`, `pmhc/netmhcpan-4.2f-el/`, `pmhc/netmhciipan-4.3k-static-el/`) and release-prefixed columns (`netmhcpan_4_2c_*`, `netmhcpan_4_2f_*`, `netmhcpan_4_2f_el_no_flank*`, `netmhciipan_4_3k_static_*`) so multiple releases and flanked vs. unflanked runs compare side-by-side without colliding, and kept `_ba_no_flank` at `float32` under `--float-precision float16`.
+    - Fixed a bug in `_assign_canonical_prediction_fields()` where piggybacked `pMHC_presentation` rows from `-BA` runs could overwrite `*_ba` / `*_ba_pr` on `netmhcpan*-ba` and `netmhciipan*-ba`, and propagated manifest flank radii into `_left_join_context_table()` and `report.py` context matching.
+    - Extended `_evaluate_archive_rankings()` and `topiary/proteome/report.py` (`detect_proteome_columns()`, `_load_archive_as_best_allele_wide()`) to recognize release-specific and `-no-flank` NetMHCpan/NetMHCIIpan columns and alias a single unambiguous pinned release to `netmhcpan` for built-in ranking presets.
+  - Bumped `mhctools>=4.52.36` in `pyproject.toml` and `tests/check_distributions.py`.
+
 ## 6.61.0
 
 - Add scientific proteome diagnostic report mode (`topiary proteome-report` and `predict-proteome --report`, #979):
