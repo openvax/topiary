@@ -458,16 +458,21 @@ def get_throughput_profile(predictor_name: str) -> PredictorThroughputProfile:
 
     Resolves versioned NetMHCpan and NetMHCIIpan release names (for example
     ``netmhcpan-4.2f-el``, ``netMHCpan-4.2c``, ``netmhciipan43k-static-el``,
-    or ``netmhcpan42-el-no-flank``) onto their matching CPU-only DTU family
-    throughput profile rather than falling back to the generic default.
+    or ``netmhcpan42-el-no-flank``) and generic ``<model>-flank<N>`` /
+    ``<model>-no-flank`` variants onto their matching base predictor profile
+    rather than falling back to the generic default.
     """
     key = str(predictor_name).strip().lower()
     if key in PREDICTOR_THROUGHPUT_PROFILES:
         return PREDICTOR_THROUGHPUT_PROFILES[key]
 
-    from .planning import parse_pan_release_spec
+    from .planning import parse_flank_variant_spec, parse_pan_release_spec
 
-    pan_spec = parse_pan_release_spec(key)
+    base_name, _ = parse_flank_variant_spec(key)
+    if base_name != key and base_name in PREDICTOR_THROUGHPUT_PROFILES:
+        return PREDICTOR_THROUGHPUT_PROFILES[base_name]
+
+    pan_spec = parse_pan_release_spec(key) or parse_pan_release_spec(base_name)
     if pan_spec is not None:
         if pan_spec.family == "netmhciipan":
             fallback_key = "netmhciipan43-ba" if pan_spec.mode == "ba" else "netmhciipan43-el"
@@ -742,7 +747,7 @@ def _try_runplz_plan_refinement(
         plan_mod = importlib.import_module("runplz.planning")
         plan_call = getattr(plan_mod, "plan_call", None)
         summarize_plans = getattr(plan_mod, "summarize_plans", None)
-        if not callable(plan_call):
+        if not callable(plan_call) or not callable(getattr(runplz_mod, "App", None)):
             return estimates, None, None
     except Exception:
         return estimates, None, None

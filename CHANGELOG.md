@@ -1,5 +1,19 @@
 # Changelog
 
+## 6.66.0
+
+- Add generic `<model>-flank<N>` / `<model>-no-flank` proteome predictor variants and wire runnable cloud `runplz` execution for GCP/AWS/Modal/Brev (#1001, #1003, #1007):
+  - **Generic flank-radius variants & live-instance auto-suffixing (`topiary/proteome/planning.py`, `execution.py`, `pipeline.py`, `report.py`, `scheduling.py`)**:
+    - Added public `parse_flank_variant_spec()` (exported from `topiary` and `topiary.proteome`) supporting `<model>-flank<N>` and `<model>-no-flank` on any flank-aware predictor (for example `mhcflurry` 15 aa, `mhcflurry-flank5` 5 aa, `mhcflurry-no-flank` 0 aa, `hlapollo-no-flank`, `hlapollo-flank5`, `pepsickle-flank4`, `deeptap-flank2`), rejecting negative/out-of-range radii or flank overrides on flank-blind models.
+    - Auto-suffixed live predictor instances whose flanking configuration (`use_flanks=False`, `use_context=False`, or narrower `flank_length`) differs from the model default so distinct flank conditions write to isolated `pmhc/<name>/` or `processing/<name>.parquet` paths with non-colliding columns (`mhcflurry_flank5_pres`, `mhcflurry_no_flank_pres`, `hlapollo_no_flank_logit`, etc.) recognized by rankings and `topiary proteome-report`.
+  - **Cloud `runplz` worker I/O, storage contracts, and Stage 1b prefilter forwarding (`topiary/proteome/cloud_worker.py`, `storage.py`, `execution.py`)**:
+    - Added standalone, zero-relative-import `topiary/proteome/cloud_worker.py` with dedicated per-wave module-level `@app.function` entrypoints matching `runplz.bootstrap`'s `spec_from_file_location` contract without `App.functions` collisions or full-repo upload bloat.
+    - Fixed remote worker outputs to write into `$RUNPLZ_OUT`, collect `ShardResult.outputs_dir` / `.runplz/publication.json` receipts via `runplz.storage.publication.collect_from_receipt()`, pass `retention="retain"` (replacing invalid `"permanent"`) and `kind="prefix"` on cloud directory volumes, pass explicit `lifetime_seconds`/`idle_seconds`/`max_concurrency` to `app.reuse_workers()`, and persist/forward Stage 1b `per_allele_passing.json` into Stage 2 workers under `prefilter_scope="per-allele"`.
+  - **Runnable container specs, DTU/tool archive staging, GCP VM packing, and per-model allele compatibility (`topiary/proteome/planning.py`, `execution.py`, `pipeline.py`, `topiary/cli/proteome.py`)**:
+    - Added public `build_wave_container_spec()` (exported from `topiary` and `topiary.proteome`) deriving `system_packages`, `pip_packages`, `model_download_commands` (gating `--accept-license` on `accept_noncommercial=True`), `manual_assets`, and isolated worker venvs (`PEPSICKLE_PYTHON`, `NETCLEAVE_PYTHON`, `MIXMHCPRED_PYTHON`) from `mhctools.metadata.runtime_requirements()`, and upgraded `CONTAINER_WAVES` (Python 3.12+ for `hlapollo_cpu`, `tcsh`/`gawk` for `dtu_cpu`, `.apt_install()`/`.run_commands()`/`env=` wiring).
+    - Added `--tools-dir` / `--dtu-tarballs` (local or cloud URIs) staging into `/inputs/dtu` with automatic worker extraction and `PATH` / `NETMHC_BUNDLE_HOME` / `MHCTOOLS_DTU_CACHE` / `HLAPOLLO_HOME` wiring.
+    - Packed CPU waves onto fat multi-core VMs (16 vCPU / 32 GB RAM, capped default concurrency) on VM backends (`gcp`, `aws`, `brev`), added public `parse_backend_options()` plus `--backend-option KEY=VAL` and `--gcp-*` CLI flags constructing typed `runplz.GcpConfig`/`AwsConfig` (auto-defaulting `scopes="cloud-platform"` for GCS), and integrated `mhctools.metadata.filter_supported_alleles()` into planning and worker execution (preserving `"unverified:"` alleles when remote catalogs are absent on the planning host).
+
 ## 6.65.0
 
 - Replace Python-loop proteome extraction, k-mer exclusion, synthesis aggregation, and AUROC tie handling with bounded-memory pure-NumPy and PyArrow streaming implementations (no Parakeet dependency required):

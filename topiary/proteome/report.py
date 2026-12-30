@@ -487,10 +487,10 @@ def detect_proteome_columns(
             "is_ba": is_ba,
         }
 
-    # Dynamically detect versioned and -no-flank NetMHCpan / NetMHCIIpan columns
+    # Dynamically detect versioned and -no-flank / -flank<N> NetMHCpan / NetMHCIIpan columns
     # (e.g. netmhcpan_4_2f_el_pr, netmhcpan_el_no_flank_pr, netmhciipan_4_3k_static_el_pr).
     _pan_pr_re = re.compile(
-        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank)?_pr$"
+        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank|_flank\d+)?_pr$"
     )
     used_rank_cols = {p["rank_col"] for p in predictors.values()}
     for col in cols_list:
@@ -514,7 +514,12 @@ def detect_proteome_columns(
             else:
                 ver_label = " " + ver_tag.lstrip("_")
         mode_label = "BA" if mode_tag == "ba" else "EL"
-        nf_label = " (no-flank)" if nf_tag else ""
+        if nf_tag == "_no_flank":
+            nf_label = " (no-flank)"
+        elif nf_tag.startswith("_flank"):
+            nf_label = f" ({nf_tag[len('_flank'):]}-aa flanks)"
+        else:
+            nf_label = ""
         label = f"{fam_label}{ver_label} {mode_label}{nf_label}"
         acol = _first((f"{base_id}_best_allele", f"{fam}{ver_tag}_best_allele"))
         if acol is None and "allele" in cols:
@@ -526,6 +531,50 @@ def detect_proteome_columns(
             "allele_col": acol,
             "score_col": base_id if base_id in cols else None,
             "is_ba": mode_tag == "ba",
+        }
+        used_rank_cols.add(col)
+
+    # Dynamically detect generic <model>_flank<N> / <model>_no_flank rank columns (#1007)
+    _generic_flank_pr_re = re.compile(
+        r"^(mhcflurry|hlapollo|deepmhciipro|mixmhc2pred|graph_pmhc)(_flank\d+|_no_flank)_(pres|ba|el|per_allele|global|score)?_?pr$"
+    )
+    _pretty_family = {
+        "mhcflurry": "MHCflurry",
+        "hlapollo": "HLApollo",
+        "deepmhciipro": "DeepMHCIIpro",
+        "mixmhc2pred": "MixMHC2pred",
+        "graph_pmhc": "Graph-pMHC",
+    }
+    for col in cols_list:
+        if col in used_rank_cols:
+            continue
+        gm = _generic_flank_pr_re.match(col)
+        if not gm:
+            continue
+        fam, fl_tag, metric = gm.groups("")
+        base_id = col[: -len("_pr")]
+        if base_id in predictors:
+            continue
+        fl_label = (
+            "no-flank" if fl_tag == "_no_flank" else f"{fl_tag[len('_flank'):]}-aa flanks"
+        )
+        metric_label = f" {metric.upper()}" if metric in ("ba", "el") else ""
+        label = f"{_pretty_family.get(fam, fam)}{metric_label} ({fl_label})"
+        score_cand = (
+            f"{fam}{fl_tag}_logit"
+            if fam == "hlapollo"
+            else (base_id if base_id in cols else f"{fam}{fl_tag}_score")
+        )
+        acol = _first((f"{base_id}_best_allele", f"{fam}{fl_tag}_best_allele"))
+        if acol is None and "allele" in cols:
+            acol = "allele"
+        predictors[base_id] = {
+            "id": base_id,
+            "label": label,
+            "rank_col": col,
+            "allele_col": acol,
+            "score_col": score_cand if score_cand in cols else None,
+            "is_ba": metric == "ba",
         }
         used_rank_cols.add(col)
 
@@ -806,7 +855,7 @@ def _load_archive_as_best_allele_wide(
         else {}
     )
     _pan_archive_pr_re = re.compile(
-        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank)?_pr$"
+        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank|_flank\d+)?_pr$"
     )
     has_base_flanks = "n_flank" in base.columns and "c_flank" in base.columns
 
@@ -827,17 +876,15 @@ def _load_archive_as_best_allele_wide(
             or (spec[0] == "bigmhc-el" and norm_pred in ("bigmhc", "bigmhc-el", "bigmhc_el"))
             or (spec[0] == "caphla-el" and norm_pred in ("caphla", "caphla-el", "caphla_el"))
         ]
-        # Also inspect schema of the first allele file to pick up versioned or
-        # -no-flank NetMHCpan / NetMHCIIpan columns dynamically (e.g. netmhcpan_4_2f_el_pr).
-        if norm_pred.startswith(("netmhcpan", "netmhciipan")):
-            sample_part = archive.pmhc(pred_name, alleles=[alleles[0]], restore_peptides=False)
-            seen_in_rcols = {spec[1][0] for spec in matched_specs}
-            for col in sample_part.columns:
-                if col in seen_in_rcols:
-                    continue
-                m = _pan_archive_pr_re.match(col)
-                if not m:
-                    continue
+        # Also inspect schema of the first allele file to pick up versioned,
+        # -no-flank, or -flank<N> predictor columns dynamically (#1007).
+        sample_part = archive.pmhc(pred_name, alleles=[alleles[0]], restore_peptides=False)
+        seen_in_rcols = {spec[1][0] for spec in matched_specs}
+        for col in sample_part.columns:
+            if col in seen_in_rcols or not col.endswith("_pr"):
+                continue
+            m = _pan_archive_pr_re.match(col)
+            if m:
                 _, _, mode_tag, _ = m.groups("")
                 base_col = col[: -len("_pr")]
                 matched_specs.append((
@@ -847,6 +894,28 @@ def _load_archive_as_best_allele_wide(
                     base_col,
                     f"{base_col}_best_allele",
                     mode_tag,
+                ))
+                seen_in_rcols.add(col)
+            elif not matched_specs or "_flank" in col or "_no_flank" in col:
+                base_col = col[: -len("_pr")]
+                kind_tag = "ba" if base_col.endswith("_ba") else "el"
+                sc_col = base_col
+                if sc_col not in sample_part.columns:
+                    # e.g. hlapollo_flank5_per_allele_pr -> hlapollo_flank5_logit
+                    for cand_sc in (
+                        re.sub(r"_(per_allele|global)$", "_logit", base_col),
+                        f"{base_col}_score",
+                    ):
+                        if cand_sc in sample_part.columns:
+                            sc_col = cand_sc
+                            break
+                matched_specs.append((
+                    norm_pred,
+                    (col, sc_col),
+                    col,
+                    sc_col,
+                    f"{base_col}_best_allele",
+                    kind_tag,
                 ))
                 seen_in_rcols.add(col)
 

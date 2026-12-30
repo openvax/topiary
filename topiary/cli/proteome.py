@@ -27,6 +27,7 @@ from ..proteome import (
     list_allele_panels,
     list_cell_lines,
     load_proteome_run_spec,
+    parse_backend_options,
     predict_proteome,
 )
 from .help import HelpArgumentParser
@@ -416,7 +417,24 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
     models.add_argument(
         "--netmhcpan-tarball",
         default=None,
-        help="Optional DTU Linux binary tarball staged for remote NetMHCpan waves.",
+        help="Optional DTU Linux binary tarball (local path or cloud URI) staged for remote NetMHCpan waves.",
+    )
+    models.add_argument(
+        "--dtu-tarballs",
+        nargs="+",
+        default=None,
+        help=(
+            "One or more licensed DTU / academic binary tarballs (local paths or "
+            "gs:// / s3:// / r2:// URIs) staged into /inputs/dtu on remote workers."
+        ),
+    )
+    models.add_argument(
+        "--tools-dir",
+        default=None,
+        help=(
+            "Directory or cloud URI prefix (gs:// / s3:// / r2://) containing "
+            "DTU/academic archives or pre-extracted binaries staged into /inputs/dtu."
+        ),
     )
 
     expr = parser.add_argument_group("Translation efficiency, RNA expression, and ranking")
@@ -499,6 +517,83 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         "--instance",
         default=None,
         help="Optional existing Brev instance name forwarded to runplz when --backend brev.",
+    )
+    exec_grp.add_argument(
+        "--backend-option",
+        dest="backend_options",
+        action="append",
+        default=None,
+        metavar="KEY=VAL",
+        help=(
+            "Repeatable runplz backend configuration option (e.g. "
+            "--backend-option project=my-proj --backend-option zone=us-east1-b "
+            "--backend-option spot=true --backend-option no_address=true)."
+        ),
+    )
+    exec_grp.add_argument(
+        "--gcp-project",
+        default=None,
+        help="GCP project ID for --backend gcp (or set GOOGLE_CLOUD_PROJECT).",
+    )
+    exec_grp.add_argument(
+        "--gcp-zone",
+        default=None,
+        help="GCP Compute Engine zone for --backend gcp (e.g. us-east1-b; or set CLOUDSDK_COMPUTE_ZONE).",
+    )
+    exec_grp.add_argument(
+        "--gcp-machine-type",
+        default=None,
+        help="Optional explicit GCE machine type override for --backend gcp (e.g. g2-standard-8, n2-standard-16).",
+    )
+    exec_grp.add_argument(
+        "--gcp-no-address",
+        action="store_true",
+        default=False,
+        help="Omit external IP on GCE VMs (--no-address, routing SSH through IAP tunnel).",
+    )
+    exec_grp.add_argument(
+        "--gcp-scopes",
+        default=None,
+        help="GCE OAuth scopes string (defaults to 'cloud-platform' automatically when gs:// storage is used).",
+    )
+    exec_grp.add_argument(
+        "--gcp-spot",
+        action="store_true",
+        default=False,
+        help="Use GCP Spot (preemptible) VMs with automatic retry support.",
+    )
+    exec_grp.add_argument(
+        "--gcp-no-docker",
+        action="store_true",
+        default=False,
+        help="Run natively in a Python venv on GCE instead of Docker (use_docker=False).",
+    )
+    exec_grp.add_argument(
+        "--gcp-service-account",
+        default=None,
+        help="Optional GCP service account email attached to GCE worker VMs.",
+    )
+    exec_grp.add_argument(
+        "--gcp-network",
+        default=None,
+        help="Optional existing GCP VPC network name.",
+    )
+    exec_grp.add_argument(
+        "--gcp-subnet",
+        default=None,
+        help="Optional existing GCP VPC subnet name.",
+    )
+    exec_grp.add_argument(
+        "--gcp-boot-disk-gb",
+        type=int,
+        default=None,
+        help="Optional GCE boot disk size in GB.",
+    )
+    exec_grp.add_argument(
+        "--gcp-on-finish",
+        default=None,
+        choices=["delete", "stop", "leave"],
+        help="GCE VM teardown policy after completion (default: delete).",
     )
     exec_grp.add_argument(
         "--no-resume",
@@ -717,6 +812,7 @@ def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
         "samples_file",
         "always_include_peptides",
         "netmhcpan_tarball",
+        "tools_dir",
         "transcript_translation",
         "transcript_tpm",
         "gene_tpm",
@@ -724,9 +820,13 @@ def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
         "spec",
     ):
         val = getattr(args, attr, None)
-        if val:
+        if val and not is_cloud_storage_uri(str(val)):
             p = Path(val).expanduser()
             pairs.append(("--" + attr.replace("_", "-"), p, p.is_dir()))
+    for raw_tb in getattr(args, "dtu_tarballs", None) or ():
+        if raw_tb and not is_cloud_storage_uri(str(raw_tb)):
+            p = Path(raw_tb).expanduser()
+            pairs.append(("--dtu-tarballs", p, p.is_dir()))
     for raw_arch in getattr(args, "reuse_archives", None) or ():
         p = Path(raw_arch).expanduser()
         pairs.append(("--reuse-archives", p, True))
@@ -882,11 +982,35 @@ def main(args_list: list[str] | None = None) -> int:
             5.0 if args.prefilter_max_rank is None else float(args.prefilter_max_rank)
         )
 
-        backend_options: dict[str, object] = {}
+        backend_options: dict[str, Any] = parse_backend_options(args.backend_options)
         if args.host:
             backend_options["host"] = args.host
         if args.instance:
             backend_options["instance"] = args.instance
+        if args.gcp_project:
+            backend_options["project"] = args.gcp_project
+        if args.gcp_zone:
+            backend_options["zone"] = args.gcp_zone
+        if args.gcp_machine_type:
+            backend_options["machine_type"] = args.gcp_machine_type
+        if args.gcp_no_address:
+            backend_options["no_address"] = True
+        if args.gcp_scopes:
+            backend_options["scopes"] = args.gcp_scopes
+        if args.gcp_spot:
+            backend_options["spot"] = True
+        if args.gcp_no_docker:
+            backend_options["use_docker"] = False
+        if args.gcp_service_account:
+            backend_options["service_account"] = args.gcp_service_account
+        if args.gcp_network:
+            backend_options["network"] = args.gcp_network
+        if args.gcp_subnet:
+            backend_options["subnet"] = args.gcp_subnet
+        if args.gcp_boot_disk_gb is not None:
+            backend_options["boot_disk_gb"] = int(args.gcp_boot_disk_gb)
+        if args.gcp_on_finish:
+            backend_options["on_finish"] = args.gcp_on_finish
 
         cli_kwargs: dict[str, Any] = {
             "output_dir": effective_output_dir,
@@ -940,6 +1064,8 @@ def main(args_list: list[str] | None = None) -> int:
             "rank_expr": args.rank_expr,
             "accept_noncommercial": args.accept_noncommercial,
             "netmhcpan_tarball": args.netmhcpan_tarball,
+            "dtu_tarballs": args.dtu_tarballs,
+            "tools_dir": args.tools_dir,
             "float_precision": args.float_precision,
             "compact_ids": args.compact_ids,
             "occurrences_storage": args.occurrences_storage,
@@ -1022,6 +1148,8 @@ def main(args_list: list[str] | None = None) -> int:
                 "rank_expr": "rank_expr",
                 "accept_noncommercial": "accept_noncommercial",
                 "netmhcpan_tarball": "netmhcpan_tarball",
+                "dtu_tarballs": "dtu_tarballs",
+                "tools_dir": "tools_dir",
                 "float_precision": "float_precision",
                 "compact_ids": "compact_ids",
                 "occurrences_storage": "occurrences_storage",

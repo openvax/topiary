@@ -21,6 +21,7 @@ from typing import Any
 import pandas as pd
 from pyensembl import normalize_species_name
 
+from .. import __version__ as TOPIARY_VERSION
 from ..alleles import canonical_allele_name
 from .alleles import AlleleClassification, classify_alleles_for_planning
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
@@ -151,6 +152,9 @@ MODEL_PRESETS: dict[str, tuple[str, ...]] = {
 }
 
 #: Conflict-free container wave profiles for heterogeneous runplz cloud execution.
+#: Runtime packages, Debian dependencies, model download commands, and isolated
+#: worker venvs are refined dynamically from ``mhctools.metadata.runtime_requirements()``
+#: via :func:`build_wave_container_spec`.
 CONTAINER_WAVES: dict[str, dict[str, Any]] = {
     "mhcflurry_gpu": {
         "description": "MHCflurry presentation, affinity, and processing (flanked + no-flank)",
@@ -158,16 +162,20 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "gpu": "L4",
         "memory_gb": 24,
         "cpu": 4,
-        "pip_packages": ["topiary", "mhctools", "mhcflurry"],
+        "system_packages": [],
+        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz", "mhcflurry"],
+        "setup_commands": ["mhcflurry-downloads fetch models_class1_presentation"],
         "env": {},
     },
     "torch_pmhc_gpu": {
-        "description": "PyTorch pMHC/TAP models (MHCPrime, BigMHC, CapHLA, DeepTAP, optional RiboNN)",
-        "base_image": "pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime",
+        "description": "PyTorch pMHC/TAP models (MHCPrime, BigMHC, CapHLA, SPEARMINT, DeepTAP, DeepMHCIIpro, AEGIS, HLAIIPred, Graph-pMHC)",
+        "base_image": "python:3.12-slim",
         "gpu": "L4",
         "memory_gb": 24,
         "cpu": 4,
-        "pip_packages": ["topiary", "mhctools"],
+        "system_packages": ["git"],
+        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz", "torch>=2"],
+        "setup_commands": [],
         "env": {},
     },
     "proc_cpu": {
@@ -176,34 +184,176 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "gpu": None,
         "memory_gb": 16,
         "cpu": 4,
-        "pip_packages": ["topiary", "mhctools", "pepsickle==0.1.3"],
+        "system_packages": ["git"],
+        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "setup_commands": [],
         "env": {},
     },
     "hlapollo_cpu": {
-        "description": "HLApollo single-thread ONNX high-fanout containers",
-        "base_image": "ubuntu:20.04",
+        "description": "HLApollo single-thread ONNX containers (Python 3.12 host + ONNX runtime libs)",
+        "base_image": "python:3.12-slim",
         "gpu": None,
-        "memory_gb": 3,
+        "memory_gb": 4,
         "cpu": 1,
-        "pip_packages": ["topiary", "mhctools"],
+        "system_packages": ["libatlas-base-dev", "libgomp1"],
+        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "setup_commands": [],
         "env": {
             "OMP_NUM_THREADS": "1",
             "ORT_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
             "MKL_NUM_THREADS": "1",
         },
-        "cwd": "/opt/HLApollo",
+        "cwd": None,
     },
     "dtu_cpu": {
-        "description": "Licensed DTU binaries (NetMHCpan, NetMHCIIpan, NetMHC, NetMHCstabpan)",
+        "description": "Licensed DTU / MixMHC binaries (NetMHCpan, NetMHCIIpan, NetMHC, NetMHCstabpan, MixMHCpred, MixMHC2pred)",
         "base_image": "python:3.12-slim",
         "gpu": None,
         "memory_gb": 8,
         "cpu": 2,
-        "pip_packages": ["topiary", "mhctools"],
+        "system_packages": ["tcsh", "gawk", "libgomp1"],
+        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "setup_commands": [],
         "env": {},
     },
 }
+
+
+def build_wave_container_spec(
+    wave_name: str,
+    predictors: Sequence[str],
+    *,
+    accept_noncommercial: bool = False,
+    topiary_spec: str | None = None,
+) -> dict[str, Any]:
+    """Build a runnable ``runplz`` container image specification for one predictor wave (#1003).
+
+    Queries :func:`mhctools.metadata.runtime_requirements` (available in
+    ``mhctools>=4.53.1``) for every predictor assigned to *wave_name*, taking
+    the union of Debian/Ubuntu ``system_packages``, host ``pip_packages``,
+    ``model_download_commands`` (respecting *accept_noncommercial* for
+    ``--accept-license`` fetches), ``manual_assets``, and isolated worker
+    virtualenvs (for example ``PEPSICKLE_PYTHON``, ``NETCLEAVE_PYTHON``, and
+    ``MIXMHCPRED_PYTHON``). Falls back cleanly to :data:`CONTAINER_WAVES` when
+    ``mhctools.metadata.runtime_requirements`` is unavailable.
+
+    Parameters
+    ----------
+    wave_name : str
+        Wave profile key in :data:`CONTAINER_WAVES` (e.g. ``"mhcflurry_gpu"``,
+        ``"torch_pmhc_gpu"``, ``"proc_cpu"``, ``"hlapollo_cpu"``, ``"dtu_cpu"``).
+    predictors : sequence of str
+        Predictor names scheduled onto this wave.
+    accept_noncommercial : bool, default False
+        Whether non-commercial / academic ``--accept-license`` model download
+        commands are permitted in container setup.
+    topiary_spec : str, optional
+        Optional pip requirement string for ``topiary`` (defaults to ``"topiary"``).
+
+    Returns
+    -------
+    dict
+        Keys: ``wave_name``, ``base_image``, ``gpu``, ``memory_gb``, ``cpu``,
+        ``system_packages``, ``pip_packages``, ``setup_commands``,
+        ``manual_assets``, ``env``, ``cwd``.
+    """
+    base_cfg = CONTAINER_WAVES.get(wave_name, CONTAINER_WAVES["proc_cpu"])
+    sys_pkgs: list[str] = list(base_cfg.get("system_packages", ()))
+    pip_pkgs: list[str] = []
+    setup_cmds: list[str] = []
+    manual_assets: list[str] = []
+    env_map: dict[str, str] = dict(base_cfg.get("env", {}))
+
+    def _add_unique(target_list: list[str], items: Iterable[str]) -> None:
+        for item in items:
+            tok = str(item).strip()
+            if tok and tok not in target_list:
+                target_list.append(tok)
+
+    _add_unique(pip_pkgs, [topiary_spec or f"topiary>={TOPIARY_VERSION}", "mhctools>=4.53.1", "runplz"])
+
+    rt_fn = None
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        candidate = getattr(meta_mod, "runtime_requirements", None)
+        if callable(candidate):
+            rt_fn = candidate
+    except Exception:
+        rt_fn = None
+
+    worker_venvs: dict[str, list[str]] = {}
+    resolved_any_rt = False
+    for raw_pred in predictors:
+        try:
+            cap = resolve_predictor_capability(raw_pred)
+            lookup_name = cap.program_name or cap.mhctools_name
+        except Exception:
+            lookup_name = str(raw_pred).strip()
+        if rt_fn is None:
+            continue
+        rt = None
+        for cand_name in (lookup_name, str(raw_pred).strip()):
+            try:
+                rt = rt_fn(cand_name)
+                break
+            except Exception:
+                continue
+        if rt is None:
+            continue
+        resolved_any_rt = True
+        _add_unique(sys_pkgs, getattr(rt, "system_packages", ()) or ())
+        for pkg in getattr(rt, "pip_packages", ()) or ():
+            if pkg == "mhctools":
+                continue
+            _add_unique(pip_pkgs, [pkg])
+        for cmd in getattr(rt, "model_download_commands", ()) or ():
+            cmd_str = str(cmd).strip()
+            if not cmd_str:
+                continue
+            if "--accept-license" in cmd_str and not accept_noncommercial:
+                continue
+            _add_unique(setup_cmds, [cmd_str])
+        _add_unique(manual_assets, getattr(rt, "manual_assets", ()) or ())
+
+        w_env = str(getattr(rt, "worker_python_env", "") or "").strip()
+        w_pkgs = tuple(getattr(rt, "worker_pip_packages", ()) or ())
+        if w_env and w_pkgs:
+            bucket = worker_venvs.setdefault(w_env, [])
+            _add_unique(bucket, w_pkgs)
+
+    if not resolved_any_rt:
+        _add_unique(pip_pkgs, base_cfg.get("pip_packages", ()))
+        _add_unique(setup_cmds, base_cfg.get("setup_commands", ()))
+
+    # Materialize isolated worker virtualenvs inside the container image so
+    # pandas<3 / TensorFlow / legacy Pepsickle packages never conflict with
+    # Topiary's numpy>=2 / pandas>=3 host environment.
+    for w_env, w_pkgs in sorted(worker_venvs.items()):
+        venv_slug = re.sub(r"[^a-z0-9]+", "_", w_env.lower()).strip("_")
+        venv_dir = f"/opt/topiary-venvs/{venv_slug}"
+        quoted_pkgs = " ".join(f"'{p}'" for p in w_pkgs)
+        _add_unique(
+            setup_cmds,
+            [
+                f"python3 -m venv {venv_dir} && {venv_dir}/bin/pip install --no-cache-dir {quoted_pkgs}"
+            ],
+        )
+        env_map[w_env] = f"{venv_dir}/bin/python"
+
+    return {
+        "wave_name": wave_name,
+        "base_image": str(base_cfg["base_image"]),
+        "gpu": base_cfg.get("gpu"),
+        "memory_gb": int(base_cfg["memory_gb"]),
+        "cpu": int(base_cfg["cpu"]),
+        "system_packages": tuple(sys_pkgs),
+        "pip_packages": tuple(pip_pkgs),
+        "setup_commands": tuple(setup_cmds),
+        "manual_assets": tuple(manual_assets),
+        "env": env_map,
+        "cwd": base_cfg.get("cwd"),
+    }
 
 #: Canonical emitted column mapping per predictor across OpenVax archives.
 CANONICAL_PREDICTOR_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -399,9 +549,36 @@ _VALID_PAN_MHCTOOLS_KEYS: frozenset[str] = frozenset({
 })
 
 _NO_FLANK_SUFFIX_RE = re.compile(r"[-_]?no[-_]?flank$", re.IGNORECASE)
+_FLANK_N_SUFFIX_RE = re.compile(r"[-_]flank[-_]?(\d+)$", re.IGNORECASE)
 _PAN_UNSUPPORTED_42_PATCH_RE = re.compile(r"^4\.2[ab](?:-.*)?$", re.IGNORECASE)
 _PAN_42_CONTEXT_RE = re.compile(r"^4\.2(?:[c-z](?:-.*)?)?$", re.IGNORECASE)
 _PAN_43_CONTEXT_RE = re.compile(r"^4\.3(?:[a-z](?:-.*)?)?$", re.IGNORECASE)
+
+
+def parse_flank_variant_spec(name: str) -> tuple[str, int | None]:
+    """Parse an optional trailing ``-no-flank`` or ``-flank<N>`` suffix from a predictor name (#1007).
+
+    Returns ``(base_name, flank_override)`` where ``flank_override`` is:
+
+    - ``None`` when no explicit flank suffix is present,
+    - ``0`` for ``-no-flank``, ``_no_flank``, ``-noflank``, or ``-flank0``,
+    - a positive ``int`` ``N`` for ``-flank<N>`` or ``_flank<N>`` (e.g.
+      ``"mhcflurry-flank5"`` -> ``("mhcflurry", 5)``).
+    """
+    raw = str(name).strip()
+    if not raw:
+        return raw, None
+    nf_match = _NO_FLANK_SUFFIX_RE.search(raw)
+    if nf_match is not None:
+        base = raw[: nf_match.start()].rstrip("-_")
+        if base:
+            return base, 0
+    fn_match = _FLANK_N_SUFFIX_RE.search(raw)
+    if fn_match is not None:
+        base = raw[: fn_match.start()].rstrip("-_")
+        if base:
+            return base, int(fn_match.group(1))
+    return raw, None
 
 
 def _mhctools_pan_release(name: str) -> tuple[str, str | None]:
@@ -1232,7 +1409,14 @@ def _normalize_predictor_alias(name: str) -> str:
     pan_spec = parse_pan_release_spec(name)
     if pan_spec is not None:
         return pan_spec.canonical_name
-    cleaned = name.strip().lower().replace("_", "-")
+    base_raw, flank_override = parse_flank_variant_spec(name)
+    if flank_override is not None:
+        pan_base = parse_pan_release_spec(base_raw)
+        if pan_base is not None:
+            if flank_override == 0:
+                return f"{pan_base.canonical_name}-no-flank"
+            return f"{pan_base.canonical_name}-flank{flank_override}"
+    cleaned_base = base_raw.strip().lower().replace("_", "-")
     aliases = {
         "mhcflurry-noflank": "mhcflurry-no-flank",
         "mhcflurry-pres": "mhcflurry",
@@ -1240,7 +1424,75 @@ def _normalize_predictor_alias(name: str) -> str:
         "tapsmm": "human-tapsmm",
         "merops-ctsl": "merops",
     }
-    return aliases.get(cleaned, cleaned)
+    norm_base = aliases.get(cleaned_base, cleaned_base)
+    if flank_override is None:
+        return norm_base
+    if flank_override == 0:
+        return f"{norm_base}-no-flank"
+    return f"{norm_base}-flank{flank_override}"
+
+
+def _apply_flank_override_to_capability(
+    base_cap: PredictorCapability,
+    flank_override: int,
+    *,
+    requested_name: str,
+) -> PredictorCapability:
+    """Validate and apply an explicit ``-no-flank`` (0) or ``-flank<N>`` override to *base_cap* (#1007)."""
+    native_max = max(base_cap.flank_radius_n, base_cap.flank_radius_c)
+    if not base_cap.uses_flanking_sequences or native_max <= 0:
+        raise ValueError(
+            f"Unknown proteome predictor {requested_name!r}: base predictor "
+            f"{base_cap.name!r} is flank-blind and does not accept -no-flank or -flank<N> overrides."
+        )
+    if flank_override == 0:
+        if base_cap.min_c_flank_length > 0:
+            raise ValueError(
+                f"Predictor {requested_name!r} cannot disable flanks: {base_cap.name!r} requires "
+                f"at least {base_cap.min_c_flank_length} C-terminal flanking residue(s)."
+            )
+        role_base = re.sub(r"\s*\([^)]*flank[^)]*\)", "", base_cap.biological_role, flags=re.IGNORECASE).strip()
+        new_role = f"{role_base} (flank-blind)" if role_base else f"{base_cap.name} (flank-blind)"
+        return _decorate_capability(
+            replace(
+                base_cap,
+                name=f"{base_cap.name}-no-flank",
+                flank_radius_n=0,
+                flank_radius_c=0,
+                use_flanks=False,
+                biological_role=new_role,
+            )
+        )
+    if flank_override > native_max:
+        raise ValueError(
+            f"Requested flank radius {flank_override} for {requested_name!r} exceeds "
+            f"{base_cap.name!r}'s native maximum flank radius ({native_max} aa)."
+        )
+    new_rn = min(base_cap.flank_radius_n, flank_override)
+    new_rc = min(base_cap.flank_radius_c, flank_override)
+    if base_cap.min_c_flank_length > 0 and new_rc < base_cap.min_c_flank_length:
+        raise ValueError(
+            f"Requested flank radius {flank_override} for {requested_name!r} is below "
+            f"{base_cap.name!r}'s minimum C-terminal flank length ({base_cap.min_c_flank_length} aa)."
+        )
+    if new_rn == base_cap.flank_radius_n and new_rc == base_cap.flank_radius_c:
+        return _decorate_capability(base_cap)
+    role_base = re.sub(r"\s*\([^)]*flank[^)]*\)", "", base_cap.biological_role, flags=re.IGNORECASE).strip()
+    new_role = (
+        f"{role_base} ({flank_override}-aa flanks)"
+        if role_base
+        else f"{base_cap.name} ({flank_override}-aa flanks)"
+    )
+    return _decorate_capability(
+        replace(
+            base_cap,
+            name=f"{base_cap.name}-flank{flank_override}",
+            flank_radius_n=new_rn,
+            flank_radius_c=new_rc,
+            use_flanks=True,
+            biological_role=new_role,
+        )
+    )
 
 
 def _pan_biological_role(spec: PanReleaseSpec) -> str:
@@ -1322,14 +1574,58 @@ def _capability_from_pan_spec(spec: PanReleaseSpec) -> PredictorCapability:
     )
 
 
+def _resolve_base_string_capability(key: str, *, original_name: str) -> PredictorCapability:
+    pan_spec = parse_pan_release_spec(key)
+    if pan_spec is not None:
+        return _capability_from_pan_spec(pan_spec)
+
+    norm_key = _normalize_predictor_alias(key)
+    if norm_key == "mhcflurry-no-flank":
+        return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        meta = meta_mod.predictor_metadata(norm_key)
+        return _decorate_capability(
+            PredictorCapability(
+                name=norm_key,
+                mhctools_name=meta.name,
+                flank_radius_n=meta.flank_radius_n,
+                flank_radius_c=meta.flank_radius_c,
+                min_peptide_length=meta.min_peptide_length,
+                max_peptide_length=meta.max_peptide_length,
+                max_precursor_length=meta.max_precursor_length,
+                min_c_flank_length=meta.min_c_flank_length,
+                is_allele_dependent=meta.is_allele_dependent,
+                mhc_class=meta.mhc_class,
+                license_tier=meta.license_tier,
+                wave_profile=_wave_for_name(meta.name, meta.license_tier),
+                requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
+                use_flanks=meta.uses_flanking_sequences,
+            )
+        )
+    except Exception:
+        pass
+    if norm_key in _STATIC_CAPABILITIES:
+        return _decorate_capability(_STATIC_CAPABILITIES[norm_key])
+    raise ValueError(
+        f"Unknown proteome predictor {original_name!r}; "
+        f"known predictors: {sorted(_STATIC_CAPABILITIES)}, "
+        f"presets: {sorted(MODEL_PRESETS)}."
+    )
+
+
 def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     """Resolve declarative :class:`PredictorCapability` for a name, class, or live instance.
 
-    Consults :func:`mhctools.metadata.predictor_metadata` and
-    :func:`parse_pan_release_spec` for versioned NetMHCpan/NetMHCIIpan
-    releases and 3-aa flanking context, refining live instances and falling
-    back cleanly for Topiary's ``*-no-flank`` variants and custom test
-    predictors.
+    Consults :func:`mhctools.metadata.predictor_metadata`,
+    :func:`parse_pan_release_spec`, and :func:`parse_flank_variant_spec` so
+    versioned NetMHCpan/NetMHCIIpan releases and generic ``<model>-flank<N>`` /
+    ``<model>-no-flank`` variants (for example ``mhcflurry-flank5``,
+    ``mhcflurry-no-flank``, ``hlapollo-no-flank``, ``hlapollo-flank5``,
+    ``pepsickle-flank4``) resolve to distinct, non-colliding entries (#1007).
+    Live predictor instances configured with ``use_flanks=False`` /
+    ``use_context=False`` or a narrower flank radius are automatically suffixed
+    so they never overwrite the default flanked entry.
     """
     if isinstance(predictor_or_name, PredictorCapability):
         return _decorate_capability(predictor_or_name)
@@ -1339,39 +1635,18 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
         if pan_spec is not None:
             return _capability_from_pan_spec(pan_spec)
 
-        key = _normalize_predictor_alias(predictor_or_name)
-        if key == "mhcflurry-no-flank":
-            return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
-        try:
-            meta_mod = importlib.import_module("mhctools.metadata")
-            meta = meta_mod.predictor_metadata(key)
-            return _decorate_capability(
-                PredictorCapability(
-                    name=key,
-                    mhctools_name=meta.name,
-                    flank_radius_n=meta.flank_radius_n,
-                    flank_radius_c=meta.flank_radius_c,
-                    min_peptide_length=meta.min_peptide_length,
-                    max_peptide_length=meta.max_peptide_length,
-                    max_precursor_length=meta.max_precursor_length,
-                    min_c_flank_length=meta.min_c_flank_length,
-                    is_allele_dependent=meta.is_allele_dependent,
-                    mhc_class=meta.mhc_class,
-                    license_tier=meta.license_tier,
-                    wave_profile=_wave_for_name(meta.name, meta.license_tier),
-                    requires_calibration=meta.name in _CALIBRATED_PREDICTORS,
-                    use_flanks=meta.uses_flanking_sequences,
-                )
+        base_raw, flank_override = parse_flank_variant_spec(predictor_or_name)
+        if flank_override is not None:
+            if flank_override == 0 and _normalize_predictor_alias(base_raw) == "mhcflurry":
+                return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
+            base_cap = _resolve_base_string_capability(base_raw, original_name=predictor_or_name)
+            return _apply_flank_override_to_capability(
+                base_cap,
+                flank_override,
+                requested_name=predictor_or_name,
             )
-        except Exception:
-            pass
-        if key in _STATIC_CAPABILITIES:
-            return _decorate_capability(_STATIC_CAPABILITIES[key])
-        raise ValueError(
-            f"Unknown proteome predictor {predictor_or_name!r}; "
-            f"known predictors: {sorted(_STATIC_CAPABILITIES)}, "
-            f"presets: {sorted(MODEL_PRESETS)}."
-        )
+
+        return _resolve_base_string_capability(predictor_or_name, original_name=predictor_or_name)
 
     # Live predictor instance or class
     explicit_cap = getattr(predictor_or_name, "proteome_capability", None)
@@ -1399,6 +1674,14 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     try:
         meta_mod = importlib.import_module("mhctools.metadata")
         meta = meta_mod.predictor_metadata(predictor_or_name)
+        # Retrieve class-level default flank radii so live use_flanks=False or custom
+        # flank_length overrides auto-suffix cleanly without colliding with defaults (#1007).
+        default_meta = None
+        try:
+            default_meta = meta_mod.predictor_metadata(meta.name)
+        except Exception:
+            default_meta = None
+
         cap_name = meta.name
         cap_mhctools_name = meta.name
         cap_program_name: str | None = None
@@ -1420,9 +1703,6 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
             )
             live_pan_spec = parse_pan_release_spec(prog_base + mode_suffix)
             if live_pan_spec is not None and live_pan_spec.program_name is not None:
-                # Only promote to versioned archive name when caller pinned a specific patch/build
-                # (e.g. netMHCpan-4.2f or netMHCIIpan-4.3k-static), keeping default "netMHCpan-4.2"
-                # under its canonical meta.name ("netmhcpan42" / "netmhcpan42-el").
                 default_prog = {
                     "netmhcpan42": "netMHCpan-4.2",
                     "netmhcpan42-el": "netMHCpan-4.2",
@@ -1446,9 +1726,13 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
                     cap_program_name = live_pan_spec.program_name
                     bio_role = _pan_biological_role(live_pan_spec)
 
-        # Reflect live NetMHCpan42 / NetMHCIIpan43 uses_flanking_sequences & flank_length
-        # while honoring explicit use_flanks=False and 4.2a/4.2b non-context patches.
-        if getattr(predictor_or_name, "use_flanks", True) is False:
+        # Reflect live NetMHCpan42 / NetMHCIIpan43 / MHCflurry / DeepMHCIIpro flank settings
+        # while honoring explicit use_flanks=False / use_context=False and 4.2a/4.2b patches.
+        explicit_no_flank = (
+            getattr(predictor_or_name, "use_flanks", None) is False
+            or getattr(predictor_or_name, "use_context", None) is False
+        )
+        if explicit_no_flank:
             flank_n = 0
             flank_c = 0
             use_flanks = False
@@ -1456,12 +1740,38 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
             flank_n = 0
             flank_c = 0
             use_flanks = False
-        elif getattr(predictor_or_name, "uses_flanking_sequences", False):
-            live_flank = int(getattr(predictor_or_name, "flank_length", 0) or 0)
-            if live_flank > 0 and flank_n == 0 and flank_c == 0:
-                flank_n = live_flank
-                flank_c = live_flank
-                use_flanks = True
+        else:
+            live_flank_attr = getattr(predictor_or_name, "flank_length", None)
+            if isinstance(live_flank_attr, int) and not isinstance(live_flank_attr, bool) and live_flank_attr > 0:
+                if flank_n == 0 and flank_c == 0 and getattr(predictor_or_name, "uses_flanking_sequences", False):
+                    flank_n = live_flank_attr
+                    flank_c = live_flank_attr
+                    use_flanks = True
+                elif use_flanks and live_flank_attr < max(flank_n, flank_c):
+                    flank_n = min(flank_n, live_flank_attr)
+                    flank_c = min(flank_c, live_flank_attr)
+
+        # Auto-suffix live instances whose flanking mode differs from the class default (#1007).
+        default_supports_flanks = bool(
+            (live_pan_spec.supports_flanks if live_pan_spec is not None else None)
+            if live_pan_spec is not None
+            else (default_meta.uses_flanking_sequences if default_meta is not None else False)
+        )
+        default_max_flank = (
+            max(int(default_meta.flank_radius_n or 0), int(default_meta.flank_radius_c or 0))
+            if default_meta is not None
+            else (3 if (live_pan_spec is not None and live_pan_spec.supports_flanks) else 0)
+        )
+        if default_supports_flanks and explicit_no_flank and not cap_name.endswith("-no-flank"):
+            cap_name = f"{cap_name}-no-flank"
+        elif (
+            default_supports_flanks
+            and use_flanks
+            and default_max_flank > 0
+            and 0 < max(flank_n, flank_c) < default_max_flank
+            and not _FLANK_N_SUFFIX_RE.search(cap_name)
+        ):
+            cap_name = f"{cap_name}-flank{max(flank_n, flank_c)}"
 
         return _decorate_capability(
             PredictorCapability(
@@ -1495,13 +1805,30 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
     norm_name = _normalize_predictor_alias(raw_name)
     if norm_name in _STATIC_CAPABILITIES:
         base = _STATIC_CAPABILITIES[norm_name]
-        if getattr(predictor_or_name, "use_flanks", True) is False:
+        if (
+            getattr(predictor_or_name, "use_flanks", True) is False
+            or getattr(predictor_or_name, "use_context", True) is False
+        ):
+            new_name = base.name
+            if base.uses_flanking_sequences and not new_name.endswith("-no-flank"):
+                new_name = f"{new_name}-no-flank"
             base = replace(
                 base,
+                name=new_name,
                 flank_radius_n=0,
                 flank_radius_c=0,
                 use_flanks=False,
             )
+        else:
+            live_flank = getattr(predictor_or_name, "flank_length", None)
+            native_max = max(base.flank_radius_n, base.flank_radius_c)
+            if (
+                isinstance(live_flank, int)
+                and not isinstance(live_flank, bool)
+                and base.uses_flanking_sequences
+                and 0 < live_flank < native_max
+            ):
+                base = _apply_flank_override_to_capability(base, live_flank, requested_name=raw_name)
         explicit_sp = getattr(predictor_or_name, "supported_species", None)
         if explicit_sp is not None:
             base = replace(base, supported_species=str(explicit_sp))
@@ -1552,6 +1879,8 @@ def resolve_predictor_list(
     species: str = "human",
     accept_noncommercial: bool = False,
     netmhcpan_tarball: str | Path | None = None,
+    dtu_tarballs: Sequence[str | Path] | None = None,
+    tools_dir: str | Path | None = None,
     dtu_cache: str | Path | None = None,
     require_dtu_staging: bool = False,
     add_predictors: Sequence[Any] | None = None,
@@ -1671,16 +2000,30 @@ def resolve_predictor_list(
         )
 
     if dtu_names and require_dtu_staging:
+        from .storage import is_cloud_storage_uri
+
+        def _asset_available(candidate: str | Path | None) -> bool:
+            if candidate is None or not str(candidate).strip():
+                return False
+            if is_cloud_storage_uri(candidate):
+                return True
+            return Path(candidate).expanduser().exists()
+
         env_cache = os.environ.get("MHCTOOLS_DTU_CACHE", "").strip()
-        staged_tarball = Path(netmhcpan_tarball).expanduser() if netmhcpan_tarball else None
-        staged_cache = Path(dtu_cache).expanduser() if dtu_cache else (Path(env_cache).expanduser() if env_cache else None)
-        has_tarball = staged_tarball is not None and staged_tarball.is_file()
-        has_cache = staged_cache is not None and staged_cache.exists()
-        if not (has_tarball or has_cache):
+        staged_candidates: list[str | Path | None] = [
+            netmhcpan_tarball,
+            tools_dir,
+            dtu_cache,
+            env_cache or None,
+        ]
+        if dtu_tarballs:
+            staged_candidates.extend(dtu_tarballs)
+        if not any(_asset_available(item) for item in staged_candidates):
             raise ValueError(
                 f"DTU predictor(s) {dtu_names} require staged Linux binaries for remote "
-                "execution: supply netmhcpan_tarball=... (--netmhcpan-tarball) or set "
-                "MHCTOOLS_DTU_CACHE."
+                "execution: supply tools_dir=... (--tools-dir), dtu_tarballs=... "
+                "(--dtu-tarballs), netmhcpan_tarball=... (--netmhcpan-tarball), or set "
+                "MHCTOOLS_DTU_CACHE (local paths or gs:// / s3:// / r2:// URIs)."
             )
 
     return resolved
@@ -1995,20 +2338,61 @@ class AlleleCompatibilityReport:
         }
 
 
+def _mhctools_filter_supported_alleles(
+    cap: PredictorCapability,
+    alleles: Sequence[str],
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Delegate per-model allele eligibility to ``mhctools.metadata.filter_supported_alleles`` (#1003).
+
+    Returns ``(supported, definitively_rejected, unverified)``. Alleles marked
+    ``"unverified: ..."`` (when a remote model's local catalog is absent on the
+    planning laptop) are separated from definitive rejections so cloud jobs are
+    not stripped at plan time while invalid alleles (e.g. ``HLA-E*01:03`` on
+    classical-HLA-only models) are caught before launch.
+    """
+    if not alleles:
+        return [], [], []
+    try:
+        meta_mod = importlib.import_module("mhctools.metadata")
+        filter_fn = getattr(meta_mod, "filter_supported_alleles", None)
+        if not callable(filter_fn):
+            return list(alleles), [], []
+    except Exception:
+        return list(alleles), [], []
+
+    lookup_name = cap.program_name or cap.mhctools_name
+    try:
+        supported, rejected = filter_fn(lookup_name, list(alleles))
+    except Exception:
+        return list(alleles), [], []
+
+    definitive: list[tuple[str, str]] = []
+    unverified: list[tuple[str, str]] = []
+    for raw_al, reason in rejected:
+        reason_str = str(reason or "").strip()
+        if reason_str.lower().startswith("unverified:"):
+            unverified.append((str(raw_al), reason_str))
+        else:
+            definitive.append((str(raw_al), reason_str))
+    return [str(a) for a in supported], definitive, unverified
+
+
 def build_allele_compatibility_matrix(
     capabilities: Sequence[PredictorCapability],
     alleles: Sequence[str],
     *,
     strict_alleles: bool = False,
 ) -> AlleleCompatibilityReport:
-    """Route each predictor strictly to the MHC class and species alleles it supports.
+    """Route each predictor strictly to the MHC class, species, and model-catalog alleles it supports (#962, #1003).
 
     Classifies all requested alleles through ``mhcgnomes`` via
-    :func:`classify_alleles_for_planning` and checks every
-    ``(predictor, allele)`` pair before execution so human-only models
-    (``MHCPrime``, ``HLApollo``, ``BigMHC``, ``MixMHCpred``, ``SPEARMINT``,
-    ``AEGIS``) never receive non-human alleles and Class I / Class II models
-    stay strictly separated.
+    :func:`classify_alleles_for_planning`, then consults
+    :func:`mhctools.metadata.filter_supported_alleles` (when ``mhctools>=4.53.1``
+    is installed) so definitively unsupported alleles (e.g. non-classical
+    ``HLA-E*01:03`` / ``HLA-G*01:01`` or alleles outside an installed catalog)
+    are skipped cleanly at planning time before launching workers. Alleles
+    whose catalog is unavailable on the local planning host (``unverified:``)
+    remain scheduled with an explicit warning and are re-checked on the worker.
 
     Raises
     ------
@@ -2061,6 +2445,31 @@ def build_allele_compatibility_matrix(
                 matched.append(al.allele)
                 if cap.warns_on_hla_c and al.mhc_gene == "C":
                     hla_c_warned.append(al.allele)
+
+        # Refine with mhctools per-model allele rules & local catalogs (#1003)
+        if matched:
+            mhctools_supported, definitive_rej, unverified_rej = _mhctools_filter_supported_alleles(
+                cap, matched
+            )
+            if definitive_rej:
+                rej_set = {a for a, _ in definitive_rej}
+                for rej_al, rej_reason in definitive_rej:
+                    skipped.append({
+                        "predictor": cap.name,
+                        "allele": rej_al,
+                        "reason": f"{cap.name} rejected {rej_al}: {rej_reason}",
+                    })
+                matched = [a for a in matched if a not in rej_set]
+                hla_c_warned = [a for a in hla_c_warned if a not in rej_set]
+            elif mhctools_supported:
+                # Preserve exact order including any unverified alleles for remote hosts
+                pass
+            if unverified_rej:
+                sample_reason = unverified_rej[0][1]
+                warnings_list.append(
+                    f"{cap.name}: {len(unverified_rej)} allele(s) could not be verified locally "
+                    f"({sample_reason}); will be checked on the executing worker."
+                )
 
         compatible_map[cap.name] = tuple(matched)
         if not matched:

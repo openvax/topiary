@@ -999,6 +999,57 @@ def _evaluate_archive_rankings(
             _, kname, sc_col, pr_col = flanked_matches[0]
             method_specs.append((fam, kname, sc_col, pr_col))
 
+    # Surface generic <model>_flank<N> and <model>_no_flank variants (e.g.
+    # mhcflurry_flank5_pres, mhcflurry_no_flank_pres, hlapollo_no_flank_logit) (#1007).
+    _flank_variant_patterns: tuple[tuple[re.Pattern[str], str, str, str, str], ...] = (
+        (
+            re.compile(r"^(mhcflurry_(?:flank\d+|no_flank))_pres(?:_pr)?$"),
+            "pMHC_presentation",
+            "{pfx}_pres",
+            "{pfx}_pres_pr",
+            "mhcflurry",
+        ),
+        (
+            re.compile(r"^(mhcflurry_(?:flank\d+|no_flank))_ba(?:_pr)?$"),
+            "pMHC_affinity",
+            "{pfx}_ba",
+            "{pfx}_ba_pr",
+            "mhcflurry",
+        ),
+        (
+            re.compile(r"^(hlapollo_(?:flank\d+|no_flank))_(?:logit|per_allele_pr)$"),
+            "pMHC_presentation",
+            "{pfx}_logit",
+            "{pfx}_per_allele_pr",
+            "hlapollo",
+        ),
+        (
+            re.compile(r"^(deepmhciipro_(?:flank\d+|no_flank))_el(?:_pr)?$"),
+            "pMHC_presentation",
+            "{pfx}_el",
+            "{pfx}_el_pr",
+            "deepmhciipro",
+        ),
+        (
+            re.compile(r"^(deepmhciipro_(?:flank\d+|no_flank))_ba(?:_pr)?$"),
+            "pMHC_affinity",
+            "{pfx}_ba",
+            "{pfx}_ba_pr",
+            "deepmhciipro",
+        ),
+    )
+    seen_specs = {(s[0], s[1]) for s in method_specs}
+    for col in flat.columns:
+        for pat, kind_name, sc_tpl, pr_tpl, _ in _flank_variant_patterns:
+            m = pat.match(col)
+            if not m:
+                continue
+            pfx = m.group(1)
+            key = (pfx, kind_name)
+            if key not in seen_specs:
+                seen_specs.add(key)
+                method_specs.append((pfx, kind_name, sc_tpl.format(pfx=pfx), pr_tpl.format(pfx=pfx)))
+
     active_specs = [
         spec for spec in method_specs
         if spec[2] in flat.columns or spec[3] in flat.columns
@@ -1227,6 +1278,8 @@ def plan_proteome_run(
     always_include_peptides: Iterable[str] | None = None,
     accept_noncommercial: bool = False,
     netmhcpan_tarball: str | Path | None = None,
+    dtu_tarballs: Sequence[str | Path] | None = None,
+    tools_dir: str | Path | None = None,
     dtu_cache: str | Path | None = None,
     float_precision: str = "float32",
     compact_ids: bool = False,
@@ -1289,6 +1342,8 @@ def plan_proteome_run(
         species=norm_species,
         accept_noncommercial=accept_noncommercial,
         netmhcpan_tarball=netmhcpan_tarball,
+        dtu_tarballs=dtu_tarballs,
+        tools_dir=tools_dir,
         dtu_cache=dtu_cache,
         require_dtu_staging=require_dtu,
         add_predictors=add_predictors,
@@ -1619,6 +1674,8 @@ def load_proteome_run_spec(path: str | Path) -> dict[str, Any]:
         "rank_expr",
         "accept_noncommercial",
         "netmhcpan_tarball",
+        "dtu_tarballs",
+        "tools_dir",
         "dtu_cache",
         "float_precision",
         "compact_ids",
@@ -1994,6 +2051,8 @@ def predict_proteome(
     rank_expr: str | Any | None = None,
     accept_noncommercial: bool = False,
     netmhcpan_tarball: str | Path | None = None,
+    dtu_tarballs: Sequence[str | Path] | None = None,
+    tools_dir: str | Path | None = None,
     dtu_cache: str | Path | None = None,
     float_precision: str = "float32",
     compact_ids: bool = False,
@@ -2128,6 +2187,8 @@ def predict_proteome(
         species=norm_species,
         accept_noncommercial=accept_noncommercial,
         netmhcpan_tarball=netmhcpan_tarball,
+        dtu_tarballs=dtu_tarballs,
+        tools_dir=tools_dir,
         dtu_cache=dtu_cache,
         require_dtu_staging=(backend_preview["execution_mode"] == "runplz"),
         add_predictors=add_predictors,
@@ -2190,6 +2251,8 @@ def predict_proteome(
         "always_include_peptides": always_include_peptides,
         "accept_noncommercial": accept_noncommercial,
         "netmhcpan_tarball": netmhcpan_tarball,
+        "dtu_tarballs": dtu_tarballs,
+        "tools_dir": tools_dir,
         "dtu_cache": dtu_cache,
         "float_precision": float_precision,
         "compact_ids": compact_ids,
@@ -2652,6 +2715,8 @@ def predict_proteome(
                 species=norm_species,
                 accept_noncommercial=accept_noncommercial,
                 netmhcpan_tarball=netmhcpan_tarball,
+                dtu_tarballs=dtu_tarballs,
+                tools_dir=tools_dir,
                 dtu_cache=dtu_cache,
             )
             pf_pred_names = tuple(c.name for c, _ in pf_res)
@@ -2666,12 +2731,15 @@ def predict_proteome(
             stage2_caps,
             colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
         )
+        runplz_backend_name = str(plan.backend_resolution["runplz_backend"])
         wave_specs = build_runplz_wave_specs(
             rem_waves,
             n_inputs=len(enriched_contexts),
             n_alleles=max(1, len(plan.alleles)),
             target_shard_seconds=float(target_shard_minutes) * 60.0,
             max_concurrency=max_concurrency,
+            runplz_backend=runplz_backend_name,
+            accept_noncommercial=accept_noncommercial,
         )
         allowed_lens_map = {
             cap.name: allowed_lengths_for_capability(
@@ -2684,7 +2752,7 @@ def predict_proteome(
         }
         dag_receipt = dispatch_runplz_dag(
             wave_specs,
-            runplz_backend=str(plan.backend_resolution["runplz_backend"]),
+            runplz_backend=runplz_backend_name,
             archive_dir=out_root,
             contexts_df=enriched_contexts,
             alleles=plan.alleles,
@@ -2698,6 +2766,9 @@ def predict_proteome(
             keep_prefilter_scores=keep_prefilter_scores,
             storage_target=storage_target,
             dtu_tarball=netmhcpan_tarball,
+            dtu_tarballs=dtu_tarballs,
+            tools_dir=tools_dir,
+            accept_noncommercial=accept_noncommercial,
             species=norm_species,
             float_precision=float_precision,
             compact_ids=compact_ids,
