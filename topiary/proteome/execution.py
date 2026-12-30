@@ -48,6 +48,7 @@ from pyensembl import normalize_species_name
 from ..ranking import format_allele_set
 from .archive import (
     ProteomeArchive,
+    _archive_flank_length,
     calibration_parquet_path,
     compute_missing_keys,
     existing_key_frame,
@@ -320,14 +321,7 @@ def _resolve_archive_flank_length(archive_dir: str | Path | None, flank_length: 
     if flank_length is not None:
         return int(flank_length)
     if archive_dir is not None:
-        manifest_p = Path(archive_dir).expanduser().resolve() / "manifest.json"
-        if manifest_p.is_file():
-            try:
-                data = read_manifest(archive_dir)
-                if data.get("flank_length") is not None:
-                    return int(data["flank_length"])
-            except Exception:
-                pass
+        return _archive_flank_length(Path(archive_dir).expanduser().resolve())
     return 15
 
 
@@ -2615,6 +2609,26 @@ def _compact_work_shards_into_archive(
                         float_precision=float_precision,
                     )
                     merged_files += 1
+        # Per-sample joint haplotype outputs
+        hap_dir = sdir / "haplotype"
+        if hap_dir.is_dir():
+            for pred_dir in sorted(p for p in hap_dir.iterdir() if p.is_dir()):
+                for pq_file in sorted(pred_dir.glob("*.parquet")):
+                    df = pd.read_parquet(pq_file)
+                    if df.empty:
+                        continue
+                    dst_path = haplotype_predictor_dir(archive_root, pred_dir.name) / pq_file.name
+                    if {"peptide", "n_flank", "c_flank"}.issubset(df.columns):
+                        key_cols = ["peptide", "n_flank", "c_flank", "allele_set"] if "allele_set" in df.columns else ["peptide", "n_flank", "c_flank"]
+                    else:
+                        key_cols = ["peptide", "allele_set"] if "allele_set" in df.columns else ["peptide"]
+                    merge_parquet_incremental(
+                        df,
+                        dst_path,
+                        key_cols,
+                        float_precision=float_precision,
+                    )
+                    merged_files += 1
         # Calibration outputs
         cal_dir = sdir / "calibration"
         if cal_dir.is_dir():
@@ -2637,7 +2651,7 @@ def _collect_published_shard_dir(
     # If files were already collected locally alongside metadata, use them directly
     if any(
         (shard_dir / sub).is_dir() and any((shard_dir / sub).rglob("*.parquet"))
-        for sub in ("pmhc", "processing", "calibration")
+        for sub in ("pmhc", "processing", "haplotype", "calibration")
     ):
         return shard_dir
     try:
@@ -3011,6 +3025,8 @@ def dispatch_runplz_dag(
     prefilter_scope: str = "per-allele",
     always_include_peptides: Iterable[str] | None = None,
     keep_prefilter_scores: bool = False,
+    sample_allele_sets: Mapping[str, Sequence[str]] | None = None,
+    haplotype_predictors: Sequence[str] = (),
     storage_target: ProteomeStorageTarget | None = None,
     dtu_tarball: str | Path | None = None,
     dtu_tarballs: Sequence[str | Path] | None = None,
@@ -3196,12 +3212,47 @@ def dispatch_runplz_dag(
             stage_name=f"stage2_{spec.wave_name}",
         )
 
+    hap_fn: Any | None = None
+    active_hap_preds = tuple(dict.fromkeys(str(p) for p in haplotype_predictors if str(p).strip()))
+    if active_hap_preds and sample_allele_sets:
+        hap_cfg = build_wave_container_spec(
+            "mhcflurry_gpu",
+            active_hap_preds,
+            accept_noncommercial=accept_noncommercial,
+        )
+        hap_spec = WaveExecutionSpec(
+            wave_name="haplotype",
+            predictors=active_hap_preds,
+            base_image=str(hap_cfg["base_image"]),
+            gpu=hap_cfg.get("gpu"),
+            memory_gb=int(hap_cfg["memory_gb"]),
+            cpu=int(hap_cfg["cpu"]),
+            system_packages=tuple(hap_cfg.get("system_packages", ())),
+            pip_packages=tuple(hap_cfg.get("pip_packages", ())),
+            setup_commands=tuple(hap_cfg.get("setup_commands", ())),
+            manual_assets=tuple(hap_cfg.get("manual_assets", ())),
+            env=dict(hap_cfg.get("env", {})),
+            n_shards=max(1, len(context_shards)),
+            max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+        )
+        hap_fn = _register_runplz_function(
+            app,
+            runplz,
+            cloud_worker.run_haplotype_shard,
+            spec=hap_spec,
+            volumes=volumes,
+            outputs=outputs,
+            stage_name="stage3b_haplotype",
+        )
+
     app.bind(runplz_backend, **bind_kwargs)
 
     al_by_pred = alleles_by_predictor or {}
     all_failed_shards: list[dict[str, Any]] = []
     stage1_calibration_receipts: dict[str, Any] = {}
     stage1_prefilter_receipt: dict[str, Any] | None = None
+    stage3b_haplotype_receipts: dict[str, Any] = {}
+    duplicate_haplotype_clones: list[tuple[str, str]] = []
     shard_dirs_to_compact: list[Path] = []
     per_allele_passing_path: str | None = None
 
@@ -3487,6 +3538,86 @@ def dispatch_runplz_dag(
                     all_failed_shards.extend(fail)
                     shard_dirs_to_compact.extend(dirs)
 
+        # Stage 3b: Cloud joint allele-set (haplotype) wave deduplicated by canonical allele_set (#1002)
+        if hap_fn is not None and sample_allele_sets:
+            unique_sample_sets: dict[str, list[str]] = {}
+            seen_genotypes: dict[str, str] = {}
+            for sname, raw_als in sample_allele_sets.items():
+                als_list = [str(a) for a in raw_als if str(a).strip()]
+                if not als_list:
+                    continue
+                g_key = format_allele_set(als_list)
+                if g_key in seen_genotypes:
+                    duplicate_haplotype_clones.append((str(sname), seen_genotypes[g_key]))
+                else:
+                    seen_genotypes[g_key] = str(sname)
+                    unique_sample_sets[str(sname)] = als_list
+
+            if unique_sample_sets:
+                hap_out_root = work_root / "waves" / "haplotype"
+                hap_payloads: list[dict[str, Any]] = [
+                    {
+                        "wave_name": "haplotype",
+                        "shard_index": idx,
+                        "predictors": list(active_hap_preds),
+                        "archive_dir": str(archive_root),
+                        "shard_output_dir": str(hap_out_root / f"shard={idx:04d}"),
+                        "storage_uri": target.raw_uri,
+                        "shard_contexts_path": str(cshard["path"]),
+                        "sample_allele_sets": dict(unique_sample_sets),
+                        "allowed_lengths_by_predictor": {
+                            p: list(allowed_lengths_by_predictor[p])
+                            for p in active_hap_preds
+                            if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
+                        },
+                        "species": species,
+                        "resume": bool(resume),
+                        "float_precision": float_precision,
+                    }
+                    for idx, cshard in enumerate(context_shards)
+                ]
+                hap_conc = min(
+                    4 if runplz_backend in _VM_POOL_BACKENDS else 24,
+                    max(1, len(hap_payloads)),
+                )
+                hap_succ, hap_fail = _execute_decorated_wave(
+                    hap_fn,
+                    hap_payloads,
+                    max_concurrency=hap_conc,
+                    detach=detach,
+                )
+                all_failed_shards.extend(hap_fail)
+                for item in hap_succ:
+                    if item.get("runplz_outputs_dir"):
+                        shard_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
+                    if isinstance(item.get("predictors"), Mapping):
+                        for pname, hst in item["predictors"].items():
+                            prev = stage3b_haplotype_receipts.get(
+                                str(pname), {"samples_scored": 0, "n_scored": 0, "shards": 0}
+                            )
+                            stage3b_haplotype_receipts[str(pname)] = {
+                                **dict(hst),
+                                "samples_scored": max(
+                                    int(prev.get("samples_scored", 0)),
+                                    int(hst.get("samples_scored", 0)),
+                                ),
+                                "n_scored": int(prev.get("n_scored", 0)) + int(hst.get("n_scored", 0)),
+                                "shards": int(prev.get("shards", 0)) + 1,
+                                "unique_genotypes": len(unique_sample_sets),
+                                "deduplicated_samples": len(duplicate_haplotype_clones),
+                            }
+                shard_dirs_to_compact.extend(Path(str(p["shard_output_dir"])) for p in hap_payloads)
+                if detach:
+                    wave_receipts["haplotype"] = {
+                        "wave_name": "haplotype",
+                        "status": "detached",
+                        "n_shards": len(hap_payloads),
+                        "shards_succeeded": len(hap_succ),
+                        "shards_failed": len(hap_fail),
+                        "shard_receipts": hap_succ,
+                        "failed_shards": hap_fail,
+                    }
+
     # Stage 3: Detached handoff OR shard compaction & failure ledger persistence
     detached_meta: dict[str, Any] | None = None
     if detach:
@@ -3507,6 +3638,15 @@ def dispatch_runplz_dag(
             shard_dirs_to_compact,
             float_precision=float_precision,
         )
+        # Clone compacted haplotype files onto any sibling samples sharing the identical allele_set
+        for target_sname, src_sname in duplicate_haplotype_clones:
+            for pname in active_hap_preds:
+                src_p = haplotype_sample_parquet_path(archive_root, pname, src_sname)
+                dst_p = haplotype_sample_parquet_path(archive_root, pname, target_sname)
+                if src_p.is_file():
+                    cloned = pd.read_parquet(src_p)
+                    cloned["sample_name"] = target_sname
+                    write_parquet_atomic(cloned, dst_p, float_precision=float_precision)
         failed_path = work_root / "failed_shards.json"
         if all_failed_shards:
             write_json_atomic({"failed_shards": all_failed_shards}, failed_path)
@@ -3527,6 +3667,7 @@ def dispatch_runplz_dag(
         "detached": detached_meta,
         "stage1_calibration": stage1_calibration_receipts,
         "stage1_prefilter": stage1_prefilter_receipt,
+        "stage3b_haplotype": stage3b_haplotype_receipts,
         "waves": wave_receipts,
         "failed_shards": all_failed_shards,
     }
@@ -3794,6 +3935,52 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
 def _run_remote_prefilter_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 1b worker scoring one prefilter shard inside a ``runplz`` container."""
     return _run_remote_wave_worker(payload)
+
+
+def _run_remote_haplotype_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Module-level Stage 3b worker executing joint allele-set (haplotype) scoring inside ``runplz`` (#1002)."""
+    from .planning import resolve_predictor_capability
+
+    t0 = time.monotonic()
+    _prepare_worker_tools_env(payload)
+    out_dir = _resolve_worker_output_dir(payload)
+    contexts_df = _resolve_worker_contexts_df(payload)
+    proteins_df = (
+        _resolve_worker_proteins_df(payload)
+        if contexts_need_flank_reconstruction(contexts_df)
+        else None
+    )
+    sample_sets = {
+        str(k): tuple(str(a) for a in v)
+        for k, v in (payload.get("sample_allele_sets") or {}).items()
+    }
+    lens_by_pred = payload.get("allowed_lengths_by_predictor") or {}
+    species = str(payload.get("species", "human"))
+    resume = bool(payload.get("resume", True))
+    float_precision = str(payload.get("float_precision", "float32"))
+
+    stats: dict[str, Any] = {}
+    for pred_name in payload["predictors"]:
+        cap = resolve_predictor_capability(pred_name)
+        allowed_lens = lens_by_pred.get(pred_name)
+        hstats = run_haplotype_predictor_local(
+            cap,
+            contexts_df,
+            sample_sets,
+            archive_dir=out_dir,
+            species=species,
+            resume=resume,
+            allowed_lengths=allowed_lens,
+            float_precision=float_precision,
+            proteins_df=proteins_df,
+        )
+        stats[pred_name] = hstats
+    return {
+        "wave_name": "haplotype",
+        "shard_index": int(payload.get("shard_index", 0)),
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+        "predictors": stats,
+    }
 
 
 def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:

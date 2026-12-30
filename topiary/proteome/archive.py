@@ -28,19 +28,35 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..alleles import canonical_allele_name
+from ..protein_synthesis import (
+    LN_TRANSLATION_EFFICIENCY_COLUMN,
+    LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
+    LOG2_TRANSLATION_EFFICIENCY_COLUMN,
+    PEPTIDE_TPM_COLUMN,
+    PROTEIN_ABUNDANCE_COLUMN,
+    PROTEIN_SYNTHESIS_RATE_COLUMN,
+    RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN,
+    RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+    TRANSLATION_RATE_COLUMN,
+    normalize_transcript_id,
+)
 from ..serialization import normalize_python_types
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
+
+logger = logging.getLogger(__name__)
 
 VALID_FLOAT_PRECISIONS: tuple[str, ...] = ("float32", "float16", "float64", "preserve")
 
@@ -226,6 +242,11 @@ def samples_parquet_path(archive_dir: str | Path) -> Path:
     return Path(archive_dir) / "samples.parquet"
 
 
+def sample_expression_parquet_path(archive_dir: str | Path) -> Path:
+    """Canonical path for multi-sample ``sample_expression.parquet`` (gene TPM, transcript TPM, bulk proteomics)."""
+    return Path(archive_dir) / "sample_expression.parquet"
+
+
 def haplotype_predictor_dir(archive_dir: str | Path, predictor_name: str) -> Path:
     """Directory holding per-sample joint allele-set predictions under ``haplotype/<predictor>/``."""
     safe = predictor_name.replace("/", "_")
@@ -302,6 +323,7 @@ def clear_archive_artifacts(archive_dir: str | Path) -> None:
         "contexts.parquet",
         "alleles.parquet",
         "samples.parquet",
+        "sample_expression.parquet",
         "hitlist_ligands.parquet",
         "rankings.parquet",
         "manifest.json",
@@ -408,8 +430,8 @@ def _archive_flank_length(archive_root: Path) -> int:
             data = json.loads(manifest_p.read_text(encoding="utf-8"))
             if isinstance(data, Mapping) and data.get("flank_length") is not None:
                 return int(data["flank_length"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not read flank_length from %s: %s", manifest_p, exc)
     return 15
 
 
@@ -572,6 +594,16 @@ class ProteomeArchive:
     def samples(self) -> pd.DataFrame | None:
         p = samples_parquet_path(self.root)
         return pd.read_parquet(p) if p.is_file() else None
+
+    def sample_expression(self, sample_name: str | None = None) -> pd.DataFrame | None:
+        """Read normalized per-sample expression and bulk proteomics (``sample_expression.parquet``)."""
+        p = sample_expression_parquet_path(self.root)
+        if not p.is_file():
+            return None
+        if sample_name is not None:
+            df = pd.read_parquet(p, filters=[("sample_name", "==", str(sample_name))])
+            return df.reset_index(drop=True)
+        return pd.read_parquet(p)
 
     def hitlist_ligands(self) -> pd.DataFrame | None:
         """Read attached Hitlist observed MS MHC ligands (``hitlist_ligands.parquet``), if present."""
@@ -985,20 +1017,29 @@ def materialize_sample_table(
             prof = resolve_cell_line_profile(sample_name)
             alleles = list(prof.alleles)
 
-    # Optionally attach reference cell-line gene TPM on the fly for a specific sample/cell line
-    if attach_cell_line_expression and sample_name is not None and not base.empty:
-        from .alleles import load_cell_line_expression
+    # Attach per-sample gene TPM, transcript-rolled peptide_tpm / protein synthesis rate,
+    # and bulk proteomics protein_abundance from sample_expression.parquet (or live lookup fallback).
+    if sample_name is not None and not base.empty:
+        sample_expr_df = archive.sample_expression(sample_name=str(sample_name))
+        if sample_expr_df is not None and not sample_expr_df.empty:
+            base = _attach_archived_sample_expression(base, archive, sample_expr_df)
+        elif attach_cell_line_expression:
+            from .alleles import load_cell_line_multi_omic_expression
 
-        expr_map, expr_meta = load_cell_line_expression(sample_name)
-        g_col = "primary_gene_id" if "primary_gene_id" in base.columns else (
-            "gene_id" if "gene_id" in base.columns else None
-        )
-        if expr_map is not None and g_col is not None:
-            base["cell_line_gene_tpm"] = base[g_col].fillna("").astype(str).map(expr_map).astype("float64")
-            base["cell_line_expression_source"] = str(expr_meta.get("source") or "")
-            if "gene_tpm" not in base.columns:
-                base["gene_tpm"] = base["cell_line_gene_tpm"]
-                base["gene_expression_provenance"] = "cell_line_reference"
+            bundle = load_cell_line_multi_omic_expression(sample_name)
+            g_col = "primary_gene_id" if "primary_gene_id" in base.columns else (
+                "gene_id" if "gene_id" in base.columns else None
+            )
+            if bundle["gene_tpm"] is not None and g_col is not None:
+                base["cell_line_gene_tpm"] = base[g_col].fillna("").astype(str).map(bundle["gene_tpm"]).astype("float64")
+                base["cell_line_expression_source"] = str(bundle["gene_meta"].get("source") or "")
+                if "gene_tpm" not in base.columns:
+                    base["gene_tpm"] = base["cell_line_gene_tpm"]
+                    base["gene_expression_provenance"] = "cell_line_reference"
+            if bundle["transcript_tpm"] is not None:
+                base = _attach_sample_transcript_synthesis(base, archive, bundle["transcript_tpm"])
+            if bundle["bulk_proteomics"] is not None:
+                base = _attach_sample_bulk_proteomics(base, bundle["bulk_proteomics"])
 
     # Early predicate filtering on contexts before any allele expansion
     if only_mutants and "is_mutant" in base.columns:
@@ -1235,3 +1276,230 @@ def _left_join_context_table(
     join_keys = ["peptide", tmp_n, tmp_c] + (["allele"] if has_allele else [])
     merged = work.merge(renamed_right, on=join_keys, how="left")
     return merged.drop(columns=[tmp_n, tmp_c])
+
+
+def _attach_sample_transcript_synthesis(
+    base: pd.DataFrame,
+    archive: ProteomeArchive,
+    transcript_tpm_map: Mapping[str, float],
+) -> pd.DataFrame:
+    """Roll up per-sample transcript TPM + archived translation weights to per-peptide abundance."""
+    if base.empty or not transcript_tpm_map:
+        return base
+    norm_tx_tpm = {
+        normalize_transcript_id(str(tid)): float(val)
+        for tid, val in transcript_tpm_map.items()
+        if pd.notna(val) and str(tid).strip()
+    }
+    if not norm_tx_tpm:
+        return base
+
+    proteins_path = archive.root / "proteins.parquet"
+    occ_path = archive.root / "peptide_occurrences.parquet"
+    if not proteins_path.is_file():
+        return base
+
+    prots = pd.read_parquet(proteins_path)
+    if prots.empty or "transcript_id" not in prots.columns:
+        return base
+    tx_norm = prots["transcript_id"].fillna("").astype(str).map(normalize_transcript_id)
+    prots = prots.assign(_tx_norm=tx_norm)
+    prots["_tx_tpm"] = prots["_tx_norm"].map(norm_tx_tpm).astype("float64")
+
+    # Join archived per-transcript translation weights if transcripts.parquet is present
+    tx_weight_col: str | None = None
+    synth_out_col: str | None = None
+    tx_df = archive.transcripts()
+    if tx_df is not None and not tx_df.empty and "transcript_id" in tx_df.columns:
+        tx_clean = tx_df.assign(
+            _tx_norm=tx_df["transcript_id"].fillna("").astype(str).map(normalize_transcript_id)
+        ).drop_duplicates(subset=["_tx_norm"], keep="last")
+        if RELATIVE_TRANSLATION_WEIGHT_COLUMN in tx_clean.columns:
+            tx_weight_col = RELATIVE_TRANSLATION_WEIGHT_COLUMN
+            synth_out_col = RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN
+            w_series = pd.to_numeric(tx_clean[tx_weight_col], errors="coerce")
+        elif TRANSLATION_RATE_COLUMN in tx_clean.columns:
+            tx_weight_col = TRANSLATION_RATE_COLUMN
+            synth_out_col = PROTEIN_SYNTHESIS_RATE_COLUMN
+            w_series = pd.to_numeric(tx_clean[tx_weight_col], errors="coerce")
+        elif LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN in tx_clean.columns:
+            tx_weight_col = LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN
+            synth_out_col = RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN
+            w_series = np.exp(pd.to_numeric(tx_clean[tx_weight_col], errors="coerce"))
+        elif LN_TRANSLATION_EFFICIENCY_COLUMN in tx_clean.columns:
+            tx_weight_col = LN_TRANSLATION_EFFICIENCY_COLUMN
+            synth_out_col = PROTEIN_SYNTHESIS_RATE_COLUMN
+            w_series = np.exp(pd.to_numeric(tx_clean[tx_weight_col], errors="coerce"))
+        elif LOG2_TRANSLATION_EFFICIENCY_COLUMN in tx_clean.columns:
+            tx_weight_col = LOG2_TRANSLATION_EFFICIENCY_COLUMN
+            synth_out_col = PROTEIN_SYNTHESIS_RATE_COLUMN
+            w_series = np.power(2.0, pd.to_numeric(tx_clean[tx_weight_col], errors="coerce"))
+        else:
+            w_series = None
+        if tx_weight_col is not None and w_series is not None:
+            w_map = dict(
+                zip(
+                    tx_clean["_tx_norm"].tolist(),
+                    w_series.tolist(),
+                    strict=True,
+                )
+            )
+            prots["_tx_weight"] = prots["_tx_norm"].map(w_map).astype("float64")
+        if LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN in tx_clean.columns:
+            r_map = dict(
+                zip(
+                    tx_clean["_tx_norm"].tolist(),
+                    pd.to_numeric(
+                        tx_clean[LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN], errors="coerce"
+                    ).tolist(),
+                    strict=True,
+                )
+            )
+            prots["_tx_resid"] = prots["_tx_norm"].map(r_map).astype("float64")
+
+    # Map peptides -> encoding transcripts via peptide_occurrences.parquet (or primary_seq_id fallback)
+    if occ_path.is_file() and "context_id" in base.columns:
+        occ_schema = set(pq.read_schema(occ_path).names)
+        if {"context_id", "seq_id"}.issubset(occ_schema):
+            occ_df = pd.read_parquet(occ_path, columns=["context_id", "seq_id"]).drop_duplicates()
+            ctx_pep = base[["context_id", "peptide"]].drop_duplicates(subset=["context_id"])
+            pep_seq = occ_df.merge(ctx_pep, on="context_id", how="inner")[["peptide", "seq_id"]].drop_duplicates()
+        elif {"peptide", "seq_id"}.issubset(occ_schema):
+            pep_seq = pd.read_parquet(occ_path, columns=["peptide", "seq_id"]).drop_duplicates()
+        else:
+            pep_seq = pd.DataFrame(columns=["peptide", "seq_id"])
+    elif "primary_seq_id" in base.columns:
+        pep_seq = (
+            base[["peptide", "primary_seq_id"]]
+            .rename(columns={"primary_seq_id": "seq_id"})
+            .drop_duplicates()
+        )
+    else:
+        return base
+
+    if pep_seq.empty or "seq_id" not in prots.columns:
+        return base
+
+    # Deduplicate on (peptide, _tx_norm) so identical transcripts are summed strictly once
+    prot_cols = ["seq_id", "_tx_norm", "_tx_tpm"]
+    if "_tx_weight" in prots.columns:
+        prot_cols.append("_tx_weight")
+    edges = pep_seq.merge(prots[prot_cols], on="seq_id", how="inner")
+    edges = edges.loc[edges["_tx_norm"] != ""].drop_duplicates(subset=["peptide", "_tx_norm"])
+    if edges.empty:
+        return base
+
+    valid_tpm = edges.dropna(subset=["_tx_tpm"])
+    if valid_tpm.empty:
+        return base
+
+    pep_tpm = valid_tpm.groupby("peptide", sort=False)["_tx_tpm"].sum()
+    out = base.copy()
+    out[PEPTIDE_TPM_COLUMN] = out["peptide"].map(pep_tpm).astype("float64")
+    if tx_weight_col is not None and synth_out_col is not None and "_tx_weight" in valid_tpm.columns:
+        # Missing translation weights stay NaN unless finite; neutral 1.0 fallback mirrors protein_synthesis
+        w_vals = valid_tpm["_tx_weight"].to_numpy(dtype="float64")
+        t_vals = valid_tpm["_tx_tpm"].to_numpy(dtype="float64")
+        has_any_w = valid_tpm.assign(_has_w=np.isfinite(w_vals)).groupby("peptide", sort=False)["_has_w"].any()
+        eff_w = np.where(np.isfinite(w_vals), w_vals, 1.0)
+        synth_series = (
+            valid_tpm.assign(_prod=t_vals * eff_w)
+            .groupby("peptide", sort=False)["_prod"]
+            .sum()
+        )
+        synth_series = synth_series.where(has_any_w, np.nan)
+        out[synth_out_col] = out["peptide"].map(synth_series).astype("float64")
+    return out
+
+
+def _attach_sample_bulk_proteomics(
+    base: pd.DataFrame,
+    prot_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach steady-state bulk proteomics ``protein_abundance`` onto *base* (keeping missing as NaN)."""
+    if base.empty or prot_df is None or prot_df.empty:
+        return base
+    out = base.copy()
+    g_id_col = "primary_gene_id" if "primary_gene_id" in out.columns else (
+        "gene_id" if "gene_id" in out.columns else None
+    )
+    g_sym_col = "primary_gene_symbol" if "primary_gene_symbol" in out.columns else (
+        "gene_symbol" if "gene_symbol" in out.columns else None
+    )
+    abundance = pd.Series(np.nan, index=out.index, dtype="float64")
+    pct = pd.Series(np.nan, index=out.index, dtype="float64")
+
+    if g_id_col is not None and "gene_id" in prot_df.columns:
+        by_id = prot_df.loc[prot_df["gene_id"].fillna("").astype(str).str.strip() != ""]
+        if not by_id.empty:
+            id_ab = dict(zip(by_id["gene_id"].astype(str), pd.to_numeric(by_id["protein_abundance"], errors="coerce"), strict=True))
+            abundance = out[g_id_col].fillna("").astype(str).map(id_ab).astype("float64")
+            if "protein_abundance_percentile" in by_id.columns:
+                id_pct = dict(zip(by_id["gene_id"].astype(str), pd.to_numeric(by_id["protein_abundance_percentile"], errors="coerce"), strict=True))
+                pct = out[g_id_col].fillna("").astype(str).map(id_pct).astype("float64")
+
+    if g_sym_col is not None and "gene_symbol" in prot_df.columns:
+        by_sym = prot_df.loc[prot_df["gene_symbol"].fillna("").astype(str).str.strip() != ""]
+        if not by_sym.empty:
+            sym_ab = dict(zip(by_sym["gene_symbol"].astype(str), pd.to_numeric(by_sym["protein_abundance"], errors="coerce"), strict=True))
+            abundance = abundance.combine_first(out[g_sym_col].fillna("").astype(str).map(sym_ab).astype("float64"))
+            if "protein_abundance_percentile" in by_sym.columns:
+                sym_pct = dict(zip(by_sym["gene_symbol"].astype(str), pd.to_numeric(by_sym["protein_abundance_percentile"], errors="coerce"), strict=True))
+                pct = pct.combine_first(out[g_sym_col].fillna("").astype(str).map(sym_pct).astype("float64"))
+
+    out[PROTEIN_ABUNDANCE_COLUMN] = abundance
+    out["protein_abundance_percentile"] = pct
+    return out
+
+
+def _attach_archived_sample_expression(
+    base: pd.DataFrame,
+    archive: ProteomeArchive,
+    sample_expr_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach one sample's gene TPM, transcript-rolled synthesis, and bulk proteomics from ``sample_expression.parquet``."""
+    out = base.copy()
+    gran_series = sample_expr_df["granularity"].fillna("").astype(str)
+
+    # 1. Gene-level TPM
+    gene_rows = sample_expr_df.loc[gran_series == "gene"]
+    if not gene_rows.empty and "gene_id" in gene_rows.columns and "tpm" in gene_rows.columns:
+        g_col = "primary_gene_id" if "primary_gene_id" in out.columns else (
+            "gene_id" if "gene_id" in out.columns else None
+        )
+        if g_col is not None:
+            g_map = dict(
+                zip(
+                    gene_rows["gene_id"].astype(str).tolist(),
+                    pd.to_numeric(gene_rows["tpm"], errors="coerce").tolist(),
+                    strict=True,
+                )
+            )
+            out["cell_line_gene_tpm"] = out[g_col].fillna("").astype(str).map(g_map).astype("float64")
+            out["gene_tpm"] = out["cell_line_gene_tpm"]
+            if "source" in gene_rows.columns and not gene_rows["source"].dropna().empty:
+                out["cell_line_expression_source"] = str(gene_rows["source"].dropna().iloc[0])
+            if "provenance" in gene_rows.columns and not gene_rows["provenance"].dropna().empty:
+                out["gene_expression_provenance"] = str(gene_rows["provenance"].dropna().iloc[0])
+
+    # 2. Transcript-level TPM -> per-sample peptide_tpm & translation-weighted synthesis
+    tx_rows = sample_expr_df.loc[gran_series == "transcript"]
+    if not tx_rows.empty and "transcript_id" in tx_rows.columns and "tpm" in tx_rows.columns:
+        tx_map = {
+            str(tid): float(val)
+            for tid, val in zip(
+                tx_rows["transcript_id"].astype(str).tolist(),
+                pd.to_numeric(tx_rows["tpm"], errors="coerce").tolist(),
+                strict=True,
+            )
+            if tid.strip() and pd.notna(val)
+        }
+        if tx_map:
+            out = _attach_sample_transcript_synthesis(out, archive, tx_map)
+
+    # 3. Steady-state bulk proteomics -> protein_abundance (NaN when unmeasured)
+    prot_rows = sample_expr_df.loc[gran_series == "protein"]
+    if not prot_rows.empty:
+        out = _attach_sample_bulk_proteomics(out, prot_rows)
+
+    return out

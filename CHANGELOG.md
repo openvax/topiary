@@ -1,18 +1,22 @@
 # Changelog
 
+## 6.67.0
+
+- Ship generic `<model>-flank<N>` / `<model>-no-flank` proteome predictor variants, runnable cloud `runplz` execution for GCP/AWS/Modal/Brev (#1001, #1003, #1007, #1008), and multi-cell-line expression, cloud haplotype waves, and engineered cell-line support (#1002):
+  - **Multi-cell-line expression, strict granularity filtering, and bulk proteomics (`topiary/proteome/alleles.py`, `archive.py`, `pipeline.py`)**:
+    - Fixed `load_cell_line_expression()` to filter `hitlist.line_expression` strictly by `granularity="gene"` or `"transcript"` so gene-level and isoform-level TPM are never averaged together, and added public `load_cell_line_bulk_proteomics()` and `load_cell_line_multi_omic_expression()` (using cross-source comparable `abundance_percentile` with missing genes preserved as `NaN`).
+    - Populated `sample_expression.parquet` (`sample_expression_parquet_path()`, `ProteomeArchive.sample_expression()`) for all targeted cell lines in both single-line and multi-cell-line runs, rolling up per-sample `gene_tpm`, transcript-level `peptide_tpm` + `relative_protein_synthesis_rate` / `protein_synthesis_rate`, and `protein_abundance` in `materialize_sample_table(..., sample_name=...)` without recomputing pMHC scores.
+  - **Cloud Stage 3b haplotype waves (`topiary/proteome/cloud_worker.py`, `execution.py`, `pipeline.py`)**:
+    - Added `run_haplotype_shard` and `_run_remote_haplotype_worker()` so haplotype-aware predictors run on cloud `runplz` backends, deduplicated by canonical `allele_set` and cloned onto sibling samples sharing the same genotype during compaction.
+  - **Engineered & low-endogenous cell-line resolution (`topiary/proteome/alleles.py`)**:
+    - Updated `resolve_cell_line_profile()` to handle low-endogenous and MHC-null hosts (`C1R`, `K562`, `721.221`, `Expi293F`) with explicit `low_endogenous_class_i` / `endogenous_mhc_ko` / `mhc_null_class_i` provenance and parse mono-allelic `<host>.<allele>` constructs (`C1R.A*02:01`, `K562.B*07:02`, `721.221.A*02:01`) via `mhcgnomes` while inheriting host RNA/proteomics expression.
+  - **Generic flank-radius variants, runnable cloud `runplz` DAG, and proteome/docs hygiene (merged in #1010 + cleanup)**:
+    - Added public `parse_flank_variant_spec()`, `build_wave_container_spec()`, `parse_backend_options()`, standalone `topiary/proteome/cloud_worker.py` entrypoints, `$RUNPLZ_OUT` worker publication, `retention="retain"` + `kind="prefix"` cloud volumes, Stage 1b `per_allele_passing` forwarding, `--tools-dir` / `--dtu-tarballs` staging, GCP VM packing + `--gcp-*` CLI options, and `mhctools.metadata.filter_supported_alleles()` compatibility checks.
+    - Removed dead `if ...: pass` branches in `storage.py` and `planning.py`, deduplicated `_archive_flank_length`, replaced silent `except Exception: pass` handlers with debug logging, and tightened `docs/proteome.md` and `docs/technical-report.md` to match `docs/dev/documentation-style.md`.
+
 ## 6.66.0
 
-- Add generic `<model>-flank<N>` / `<model>-no-flank` proteome predictor variants and wire runnable cloud `runplz` execution for GCP/AWS/Modal/Brev (#1001, #1003, #1007):
-  - **Generic flank-radius variants & live-instance auto-suffixing (`topiary/proteome/planning.py`, `execution.py`, `pipeline.py`, `report.py`, `scheduling.py`)**:
-    - Added public `parse_flank_variant_spec()` (exported from `topiary` and `topiary.proteome`) supporting `<model>-flank<N>` and `<model>-no-flank` on any flank-aware predictor (for example `mhcflurry` 15 aa, `mhcflurry-flank5` 5 aa, `mhcflurry-no-flank` 0 aa, `hlapollo-no-flank`, `hlapollo-flank5`, `pepsickle-flank4`, `deeptap-flank2`), rejecting negative/out-of-range radii or flank overrides on flank-blind models.
-    - Auto-suffixed live predictor instances whose flanking configuration (`use_flanks=False`, `use_context=False`, or narrower `flank_length`) differs from the model default so distinct flank conditions write to isolated `pmhc/<name>/` or `processing/<name>.parquet` paths with non-colliding columns (`mhcflurry_flank5_pres`, `mhcflurry_no_flank_pres`, `hlapollo_no_flank_logit`, etc.) recognized by rankings and `topiary proteome-report`.
-  - **Cloud `runplz` worker I/O, storage contracts, and Stage 1b prefilter forwarding (`topiary/proteome/cloud_worker.py`, `storage.py`, `execution.py`)**:
-    - Added standalone, zero-relative-import `topiary/proteome/cloud_worker.py` with dedicated per-wave module-level `@app.function` entrypoints matching `runplz.bootstrap`'s `spec_from_file_location` contract without `App.functions` collisions or full-repo upload bloat.
-    - Fixed remote worker outputs to write into `$RUNPLZ_OUT`, collect `ShardResult.outputs_dir` / `.runplz/publication.json` receipts via `runplz.storage.publication.collect_from_receipt()`, pass `retention="retain"` (replacing invalid `"permanent"`) and `kind="prefix"` on cloud directory volumes, pass explicit `lifetime_seconds`/`idle_seconds`/`max_concurrency` to `app.reuse_workers()`, and persist/forward Stage 1b `per_allele_passing.json` into Stage 2 workers under `prefilter_scope="per-allele"`.
-  - **Runnable container specs, DTU/tool archive staging, GCP VM packing, and per-model allele compatibility (`topiary/proteome/planning.py`, `execution.py`, `pipeline.py`, `topiary/cli/proteome.py`)**:
-    - Added public `build_wave_container_spec()` (exported from `topiary` and `topiary.proteome`) deriving `system_packages`, `pip_packages`, `model_download_commands` (gating `--accept-license` on `accept_noncommercial=True`), `manual_assets`, and isolated worker venvs (`PEPSICKLE_PYTHON`, `NETCLEAVE_PYTHON`, `MIXMHCPRED_PYTHON`) from `mhctools.metadata.runtime_requirements()`, and upgraded `CONTAINER_WAVES` (Python 3.12+ for `hlapollo_cpu`, `tcsh`/`gawk` for `dtu_cpu`, `.apt_install()`/`.run_commands()`/`env=` wiring).
-    - Added `--tools-dir` / `--dtu-tarballs` (local or cloud URIs) staging into `/inputs/dtu` with automatic worker extraction and `PATH` / `NETMHC_BUNDLE_HOME` / `MHCTOOLS_DTU_CACHE` / `HLAPOLLO_HOME` wiring.
-    - Packed CPU waves onto fat multi-core VMs (16 vCPU / 32 GB RAM, capped default concurrency) on VM backends (`gcp`, `aws`, `brev`), added public `parse_backend_options()` plus `--backend-option KEY=VAL` and `--gcp-*` CLI flags constructing typed `runplz.GcpConfig`/`AwsConfig` (auto-defaulting `scopes="cloud-platform"` for GCS), and integrated `mhctools.metadata.filter_supported_alleles()` into planning and worker execution (preserving `"unverified:"` alleles when remote catalogs are absent on the planning host).
+- Fix Robinson Asn deamidation matrix and add `pepsynth v0.4.0` calibrated models and descriptors in `topiary.properties` (#1006, #1009).
 
 ## 6.65.0
 

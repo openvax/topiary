@@ -1659,7 +1659,6 @@ def test_haplotype_allele_set_mode_vs_per_allele_and_for_genotype_views(tmp_path
 def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, tmp_path, capsys):
     """Public cell-line HLA genotypes delegate strictly to hitlist and attach reference RNA TPM with provenance."""
     from topiary import list_cell_lines, resolve_cell_line_profile
-    import topiary.proteome.pipeline as pipeline_mod
 
     _ensure_public_hitlist_genotypes(monkeypatch)
 
@@ -1680,13 +1679,24 @@ def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, 
     assert "HeLa" in capsys.readouterr().out
 
     # Single public cell-line run automatically attaches cell-line reference gene TPM + runs joint haplotype scoring
+    import topiary.proteome.alleles as alleles_mod
+
     monkeypatch.setattr(
-        pipeline_mod,
+        alleles_mod,
         "load_cell_line_expression",
-        lambda name: (
-            {"ENSG00000001": 88.5},
-            {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "HeLa", "n_genes": 1},
+        lambda name, *, granularity="gene": (
+            (
+                {"ENSG00000001": 88.5},
+                {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "HeLa", "n_genes": 1},
+            )
+            if granularity == "gene"
+            else (None, {"source": None})
         ),
+    )
+    monkeypatch.setattr(
+        alleles_mod,
+        "load_cell_line_bulk_proteomics",
+        lambda name, *, source=None: (None, {"source": None}),
     )
     stub = _StubGenotypeAwareMHCflurry(alleles=hela.class1_alleles)
     arch = predict_proteome(
@@ -1722,16 +1732,26 @@ def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, 
 def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypatch, tmp_path):
     """predict_cell_line() + reuse_archives reuses per-allele, processing, and matching-genotype haplotypes (#962)."""
     from topiary import predict_cell_line, resolve_cell_line_profile
-    import topiary.proteome.pipeline as pipeline_mod
 
     _ensure_public_hitlist_genotypes(monkeypatch)
+    import topiary.proteome.alleles as alleles_mod
+
     monkeypatch.setattr(
-        pipeline_mod,
+        alleles_mod,
         "load_cell_line_expression",
-        lambda name: (
-            {"ENSG00000001": 42.0},
-            {"source": "hitlist.line_expression", "expression_backend": "packaged_csv", "n_genes": 1},
+        lambda name, *, granularity="gene": (
+            (
+                {"ENSG00000001": 42.0},
+                {"source": "hitlist.line_expression", "expression_backend": "packaged_csv", "n_genes": 1},
+            )
+            if granularity == "gene"
+            else (None, {"source": None})
         ),
+    )
+    monkeypatch.setattr(
+        alleles_mod,
+        "load_cell_line_bulk_proteomics",
+        lambda name, *, source=None: (None, {"source": None}),
     )
 
     seqs = {"P1": "AAAAMMMSIINFEKLAVVVVVV"}

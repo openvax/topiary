@@ -89,6 +89,18 @@ def run_dtu_cpu_shard(payload: dict[str, Any]) -> dict[str, Any]:
     return _wave_impl(payload)
 
 
+def _haplotype_impl(payload: dict[str, Any]) -> dict[str, Any]:
+    from topiary.proteome.execution import _run_remote_haplotype_worker
+
+    return _run_remote_haplotype_worker(payload)
+
+
+@_runplz_entrypoint
+def run_haplotype_shard(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute one Stage 3b joint allele-set (haplotype) shard inside a ``runplz`` worker."""
+    return _haplotype_impl(payload)
+
+
 @_runplz_entrypoint
 def run_wave_shard(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one Stage 2 predictor shard for any custom wave profile."""

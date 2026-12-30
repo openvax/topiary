@@ -20,6 +20,7 @@ Parquet files with one immutable file per allele (`pmhc/<model>/<ALLELE>.parquet
   contexts.parquet                         # distinct (peptide, [n_flank, c_flank], primary_seq_id, primary_start_pos) + context_id + abundance + context_source / is_mutant
   alleles.parquet                          # canonical alleles, species, MHC class, gene, global frequency, panel source
   samples.parquet                          # optional sample / cell-line genotypes & expression provenance
+  sample_expression.parquet                # optional multi-cell-line gene TPM, transcript TPM, and bulk proteomics abundance
   processing/<predictor>.parquet           # HLA-independent processing: scored ONCE regardless of allele count
   pmhc/<predictor>/<SAFE_ALLELE>.parquet   # ONE immutable ZSTD + BYTE_STREAM_SPLIT float32 (or float16) file per allele
   haplotype/<predictor>/<SAFE_SAMPLE>.parquet  # joint allele-set (haplotype) predictions per cell line / sample
@@ -79,52 +80,55 @@ to list all presets):
 
 ## Cell lines, reference expression, and joint haplotype mode
 
-Some MHC presentation models (notably `MHCflurry` and `Class1Presentation`)
-distinguish **independent single-allele scoring** (`presentation_allele_mode="per_allele"`)
-from **joint allele-set / haplotype scoring** (`presentation_allele_mode="haplotype"`,
-up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
+Some MHC presentation models (notably [MHCflurry](https://github.com/openvax/mhcflurry)
+and Class1Presentation) distinguish independent single-allele scoring
+(`presentation_allele_mode="per_allele"`) from joint allele-set (haplotype)
+scoring (`presentation_allele_mode="haplotype"`, up to 6 Class I alleles per
+sample). Topiary keeps the two strictly separate:
 
 - Reusable per-allele archives (`pmhc/<predictor>/<SAFE_ALLELE>.parquet`) are
   always scored in `per_allele` mode (sharing loaded weights via
   `for_genotype([allele])`) so an allele's scores never depend on what other
-  alleles happen to sit in the same archive.
-- When you target one or more public cell lines (`--cell-lines HeLa A549 JY`),
-  pass a custom config file (`--samples-file samples.yaml` / `samples_file=`),
-  pass `allele_sets={...}`, or set `--haplotype-mode`, haplotype-aware models
-  also run on each sample's exact joint Class I genotype and write
+  alleles sit in the same archive.
+- When targeting one or more public cell lines (`--cell-lines HeLa A549 JY`),
+  a custom genotype file (`--samples-file samples.yaml` / `samples_file=`),
+  explicit `allele_sets={...}`, or `--haplotype-mode`, haplotype-aware models
+  run both locally and on cloud `runplz` backends (Stage 3b, deduplicated by
+  canonical `allele_set`). Outputs write to
   `haplotype/<predictor>/<SAFE_SAMPLE>.parquet` carrying `sample_name`,
-  canonical `allele_set`, winning `best_allele`, and joint haplotype
-  presentation scores (`samples.parquet` records the genotype table).
-- **Public cell lines with public HLA types + public RNA expression:** `--cell-lines`
-  and `cell:<NAME>` panels delegate to
-  [Hitlist](https://github.com/pirl-unc/hitlist)'s public `hitlist.mhc_genotypes`
-  registry (curated human/mouse cell lines including `HeLa`, `A549`, `A-375`,
-  `JY`, `MCF-7`, `THP-1`, `HAP1`, `HCT 116`, `Jurkat`, `HEK293T`, `B16-F10`,
-  `EL-4`, plus public inbred/transgenic strains). Run
-  `topiary predict-proteome --list-cell-lines` to list all available public
-  lines, or supply custom experiment-specific genotypes cleanly via
-  `--samples-file <YAML|JSON|TSV|CSV>` (`load_sample_genotypes_file()`).
-  For single-cell-line runs without explicit `--transcript-tpm` / `--gene-tpm`,
-  Topiary automatically attaches linear gene TPM from `hitlist.line_expression`
-  (tiers 1–3) or cached [OncoRef](https://github.com/pirl-unc/oncoref) HPA v23
-  + CCLE RNA-seq (`hpa_cell_line_rna`, 1,206 human cell lines), stamping
-  explicit `gene_expression_provenance = "cell_line_reference"` (pass
-  `--no-cell-line-expression` to disable).
-- **Simple API, cross-archive reuse, and Hitlist DIA MHC ligands:** Use
+  `allele_set`, `best_allele`, and joint haplotype presentation scores.
+- Public cell lines, engineered constructs, and multi-omic expression:
+  `--cell-lines` and `cell:<NAME>` resolve genotypes through
+  [Hitlist](https://github.com/pirl-unc/hitlist) (`hitlist.mhc_genotypes`),
+  covering curated human and murine lines (`HeLa`, `A549`, `A-375`, `JY`,
+  `MCF-7`, `THP-1`, `HAP1`, `HCT 116`, `Expi293F`, `B16-F10`, `EL-4`),
+  low-endogenous or MHC-null hosts (`C1R`, `K562`, `721.221`), and mono-allelic
+  engineered constructs in `<host>.<allele>` form (such as `C1R.A*02:01`,
+  `K562.B*07:02`, and `721.221.A*02:01`, which inherit host expression). Run
+  `topiary predict-proteome --list-cell-lines` to inspect available lines, or
+  pass custom cohorts via `--samples-file <YAML|JSON|TSV|CSV>`.
+  For single-line and multi-cell-line runs without explicit `--transcript-tpm`
+  or `--gene-tpm`, Topiary queries `hitlist.line_expression` strictly separated
+  by `granularity="gene"` and `granularity="transcript"`, cached
+  [OncoRef](https://github.com/pirl-unc/oncoref) HPA v23 + CCLE RNA-seq, and
+  optional `hitlist.bulk_proteomics` (`abundance_percentile`), writing
+  `sample_expression.parquet`. Slicing any sample via `archive.cell_line(name)`
+  or `materialize_sample_table(..., sample_name=name)` attaches that sample's
+  `gene_tpm`, transcript-summed `peptide_tpm` and synthesis rate, and
+  `protein_abundance` (`NaN` when unmeasured, never zero) without recomputing
+  pMHC scores. Pass `--no-cell-line-expression` to disable automatic lookup.
+- Cross-archive reuse and Hitlist DIA MHC ligands: Use
   `predict_cell_line("JY", output_dir=..., reuse_archives=[...], attach_hitlist_ligands=True)`
-  and `archive.cell_line("JY")` as one-liners. Passing `reuse_archives=[...]`
-  (or `--reuse-archives`) copies matching per-allele `pmhc/`, allele-independent
-  `processing/`, and **matching-genotype `haplotype/`** rows from existing
-  archives and computes only missing alleles, genotypes, or new overlay peptides.
-  Every archive records complete allele, expression, reuse, and Hitlist DIA/DDA
-  MS immunopeptidomics provenance in `samples.parquet` and `archive.provenance`
-  (run `topiary predict-proteome --describe-cell-line JY` to inspect a line
-  before launching). With `--attach-hitlist-ligands` and a local Hitlist dataset
-  bundle (`--hitlist-bundle`, optionally filtered with `--hitlist-acquisition-modes DIA`),
-  observed MS ligands are joined onto `contexts.parquet` (`hitlist_ms_observed`,
-  `hitlist_dia_observed`, `hitlist_pmids`) and saved to `hitlist_ligands.parquet`;
-  if no local bundle is built, Topiary records honest `status="bundle_not_built"`
-  provenance plus curated DIA PMIDs without fabricating negative labels.
+  and `archive.cell_line("JY")`. Passing `reuse_archives=[...]` (or
+  `--reuse-archives`) copies matching per-allele `pmhc/`, allele-independent
+  `processing/`, and matching-genotype `haplotype/` rows from existing archives
+  before computing only missing alleles, genotypes, or overlay peptides. With
+  `--attach-hitlist-ligands` and a local Hitlist dataset bundle
+  (`--hitlist-bundle`, optionally filtered with `--hitlist-acquisition-modes DIA`),
+  observed MS ligands join onto `contexts.parquet` (`hitlist_ms_observed`,
+  `hitlist_dia_observed`, `hitlist_pmids`) and write to `hitlist_ligands.parquet`;
+  when no local bundle is built, Topiary records `status="bundle_not_built"`
+  provenance and curated DIA PMIDs without fabricating negative labels.
 
 ## Multi-species compatibility, lengths, flanks, and overlays
 
@@ -364,11 +368,11 @@ Every run writes biologist-readable top-level tracking files alongside the
 Parquet archive (and syncs them to cloud storage when `--output-dir` is a cloud
 URI):
 
-- `plan.json` — frozen pre-run plan and estimates (directly replayable via `--spec`)
-- `progress.json` — live machine-readable progress, throughput, ETA, and spend snapshot
-- `progress.jsonl` — append-only shard receipt and stage ledger (`wave`, `predictor`, `shard`, `n_rows`, `wall_seconds`, `est_usd`, `hw`, `bytes_written`, `sha256`)
-- `dashboard.html` — self-contained zero-CDN HTML progress report (plus `runplz_timeline.html` via `runplz.dashboard.render()` when `runplz.monitor` tracks cloud jobs)
-- `pilot_report.json` — measured pilot throughput, peak RSS/VRAM, bytes/row, and calibrated full-run projection (when `--pilot` is used)
+- `plan.json`: frozen pre-run plan and estimates (directly replayable via `--spec`)
+- `progress.json`: live machine-readable progress, throughput, ETA, and spend snapshot
+- `progress.jsonl`: append-only shard receipt and stage ledger (`wave`, `predictor`, `shard`, `n_rows`, `wall_seconds`, `est_usd`, `hw`, `bytes_written`, `sha256`)
+- `dashboard.html`: self-contained zero-CDN HTML progress report (plus `runplz_timeline.html` via `runplz.dashboard.render()` when `runplz.monitor` tracks cloud jobs)
+- `pilot_report.json`: measured pilot throughput, peak RSS/VRAM, bytes/row, and calibrated full-run projection (when `--pilot` is used)
 
 ## Model presets
 
@@ -399,17 +403,17 @@ datasets can contain full-tryptic serum or housekeeping background. Topiary
 provides `mhcgnomes`-backed QC audits, allele masking/weighting, and LOH-aware
 ranking presets across both Python and CLI workflows:
 
-- **`audit_allele_depletion()`**: Compares Top-0.1% strong-binder MS recovery at
+- `audit_allele_depletion()`: compares Top-0.1% strong-binder MS recovery at
   expressed loci (`TPM >= 10`) for every allele against both the sample's best
   classical HLA-A/B allele (or best active allele on non-human species) and its
   same-locus sister allele, flagging alleles below `8%` of best HLA-A/B and
   `<= 32%` of the sister allele alongside 9-mer P2/P9 anchor motif summaries.
-- **`audit_tryptic_contamination()`**: Quantifies MS non-binders
+- `audit_tryptic_contamination()`: quantifies MS non-binders
   (`%Rank > 5%`) and full-tryptic signatures (preceding `K`/`R` and C-terminal
   `K`/`R`), flagging carryover when non-binders reach `>= 5%` and full-tryptic
   peptides reach `>= 35%` (or `>= 50%` C-terminal `K`/`R` without flanks).
-- **`--exclude-alleles` / `--allele-weights`** (and `mask_loh_alleles()`):
-  Exclude functionally lost alleles or assign per-allele presentation weights
+- `--exclude-alleles` / `--allele-weights` (and `mask_loh_alleles()`):
+  exclude functionally lost alleles or assign per-allele presentation weights
   (`ALLELE=WEIGHT`, attached as `allele_weight` and applied to ranking scores)
   in `predict_proteome()`, `materialize_sample_table()`, and
   `topiary predict-proteome`. When Hitlist MS ligands are attached on a run,
@@ -453,13 +457,13 @@ topiary predict-proteome \
 In Python, call `generate_proteome_report(input_path, output_dir, ...)` (or pass
 `report=True` to `predict_proteome()` / `predict_cell_line()`). Every run writes:
 
-- `proteome_report.pdf` — multi-page summary PDF with executive metrics, allele
+- `proteome_report.pdf`: multi-page summary PDF with executive metrics, allele
   LOH audit table, predictor scoreboard, embedded figures, and top-20 ranked
   candidates.
-- `figures/*.png` — up to six independent 300-DPI single-panel PNGs (allele
+- `figures/*.png`: up to six independent 300-DPI single-panel PNGs (allele
   recovery / LOH audit or strong-binder load, non-binder and tryptic carryover
   QC or length distribution, raw vs. prevalence-matched AUPRC benchmark with
   pre-LOH markers, pairwise predictor Top-1% Jaccard concordance heatmap,
   Cysteine representation audit, and expression stratification).
-- `proteome_report_summary.json` — machine-readable JSON summary of all audits,
+- `proteome_report_summary.json`: machine-readable JSON summary of all audits,
   metrics, and figure paths.

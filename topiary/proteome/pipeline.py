@@ -54,11 +54,14 @@ from .. import __version__ as TOPIARY_VERSION
 from ..protein_synthesis import (
     ALT_PROTEIN_SYNTHESIS_RATE_COLUMN,
     LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS,
+    LN_TRANSLATION_EFFICIENCY_COLUMN,
     LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN,
+    LOG2_TRANSLATION_EFFICIENCY_COLUMN,
     PEPTIDE_TPM_COLUMN,
     PROTEIN_SYNTHESIS_RATE_COLUMN,
     RELATIVE_PROTEIN_SYNTHESIS_RATE_COLUMN,
     RELATIVE_TRANSLATION_WEIGHT_COLUMN,
+    TRANSLATION_RATE_COLUMN,
     load_orfdata_translation_table,
     normalize_transcript_id,
     predict_orfdata_translation_weights,
@@ -73,7 +76,7 @@ from .alleles import (
     CellLineProfile,
     build_allele_catalog_frame,
     build_sample_catalog_frame,
-    load_cell_line_expression,
+    load_cell_line_multi_omic_expression,
     load_hitlist_cell_line_ligands,
     load_sample_genotypes_file,
     lookup_hitlist_cell_line_ms_studies,
@@ -83,6 +86,7 @@ from .alleles import (
 from .archive import (
     VALID_FLOAT_PRECISIONS,
     ProteomeArchive,
+    _attach_sample_bulk_proteomics,
     alleles_parquet_path,
     clear_archive_artifacts,
     clear_calibration_artifacts,
@@ -91,6 +95,7 @@ from .archive import (
     pmhc_predictor_dir,
     processing_parquet_path,
     read_manifest,
+    sample_expression_parquet_path,
     samples_parquet_path,
     work_dir_path,
     write_json_atomic,
@@ -441,6 +446,31 @@ def _prepare_abundance_enricher(
                     )
                     .drop(columns=["_norm_tid"])
                 )
+        if (
+            LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN in tx_summary_df.columns
+            and RELATIVE_TRANSLATION_WEIGHT_COLUMN not in tx_summary_df.columns
+        ):
+            tx_summary_df[RELATIVE_TRANSLATION_WEIGHT_COLUMN] = np.exp(
+                float(translation_weight_alpha)
+                * pd.to_numeric(tx_summary_df[LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN], errors="coerce")
+            )
+        elif (
+            LN_TRANSLATION_EFFICIENCY_COLUMN in tx_summary_df.columns
+            and TRANSLATION_RATE_COLUMN not in tx_summary_df.columns
+        ):
+            tx_summary_df[TRANSLATION_RATE_COLUMN] = np.exp(
+                float(translation_weight_alpha)
+                * pd.to_numeric(tx_summary_df[LN_TRANSLATION_EFFICIENCY_COLUMN], errors="coerce")
+            )
+        elif (
+            LOG2_TRANSLATION_EFFICIENCY_COLUMN in tx_summary_df.columns
+            and TRANSLATION_RATE_COLUMN not in tx_summary_df.columns
+        ):
+            tx_summary_df[TRANSLATION_RATE_COLUMN] = np.power(
+                2.0,
+                float(translation_weight_alpha)
+                * pd.to_numeric(tx_summary_df[LOG2_TRANSLATION_EFFICIENCY_COLUMN], errors="coerce"),
+            )
 
     has_any_enrichment = any(
         x is not None
@@ -2344,12 +2374,16 @@ def predict_proteome(
     alleles_df = build_allele_catalog_frame(allele_resolution)
     write_parquet_atomic(alleles_df, alleles_parquet_path(out_root))
 
-    # Optional automatic reference RNA expression when a single cell line is targeted
-    # and the caller did not supply explicit transcript_tpm / gene_tpm / cancer_type.
+    # Optional automatic reference expression (gene TPM, transcript TPM, and bulk proteomics)
+    # for EVERY targeted cell line (single-line AND multi-cell-line sweeps, #1002).
     resolved_gene_tpm = gene_tpm
+    resolved_transcript_tpm: Mapping[str, Any] | pd.DataFrame | str | Path | None = transcript_tpm
     cell_line_expr_meta: dict[str, Any] = {}
+    cell_line_expr_by_sample: dict[str, dict[str, Any]] = {}
     sample_expr_sources: dict[str, str] = {}
     sample_expr_details: dict[str, str] = {}
+    sample_expr_frames: list[pd.DataFrame] = []
+    single_line_bulk_prot: pd.DataFrame | None = None
     hitlist_ms_summaries: dict[str, dict[str, Any]] = {}
 
     for line_name in resolved_cell_lines:
@@ -2357,23 +2391,101 @@ def predict_proteome(
 
     if (
         use_cell_line_expression
-        and len(resolved_cell_lines) == 1
-        and transcript_tpm is None
+        and resolved_cell_lines
+        and resolved_transcript_tpm is None
         and resolved_gene_tpm is None
         and cancer_type is None
     ):
-        target_line = resolved_cell_lines[0]
-        expr_map, expr_meta = load_cell_line_expression(target_line)
-        cell_line_expr_meta = expr_meta
-        if expr_map is not None:
-            resolved_gene_tpm = expr_map
-            sample_expr_sources[target_line] = str(expr_meta.get("source") or "")
-            sample_expr_details[target_line] = str(
-                expr_meta.get("expression_backend")
-                or expr_meta.get("cell_line_matched")
-                or expr_meta.get("source")
-                or ""
+        for target_line in resolved_cell_lines:
+            bundle = load_cell_line_multi_omic_expression(target_line)
+            g_map = bundle["gene_tpm"]
+            g_meta = bundle["gene_meta"]
+            tx_map = bundle["transcript_tpm"]
+            tx_meta = bundle["transcript_meta"]
+            bp_df = bundle["bulk_proteomics"]
+            bp_meta = bundle["bulk_proteomics_meta"]
+            cell_line_expr_by_sample[target_line] = {
+                "gene": g_meta,
+                "transcript": tx_meta,
+                "bulk_proteomics": bp_meta,
+            }
+
+            if g_map is not None:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(g_map),
+                        "gene_id": list(g_map.keys()),
+                        "gene_symbol": [""] * len(g_map),
+                        "transcript_id": [""] * len(g_map),
+                        "granularity": ["gene"] * len(g_map),
+                        "tpm": np.array(list(g_map.values()), dtype="float32"),
+                        "protein_abundance": np.full(len(g_map), np.nan, dtype="float32"),
+                        "protein_abundance_percentile": np.full(len(g_map), np.nan, dtype="float32"),
+                        "source": [str(g_meta.get("source") or "")] * len(g_map),
+                        "provenance": [str(g_meta.get("provenance") or "cell_line_reference")] * len(g_map),
+                    })
+                )
+            if tx_map is not None:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(tx_map),
+                        "gene_id": [""] * len(tx_map),
+                        "gene_symbol": [""] * len(tx_map),
+                        "transcript_id": list(tx_map.keys()),
+                        "granularity": ["transcript"] * len(tx_map),
+                        "tpm": np.array(list(tx_map.values()), dtype="float32"),
+                        "protein_abundance": np.full(len(tx_map), np.nan, dtype="float32"),
+                        "protein_abundance_percentile": np.full(len(tx_map), np.nan, dtype="float32"),
+                        "source": [str(tx_meta.get("source") or "")] * len(tx_map),
+                        "provenance": [str(tx_meta.get("provenance") or "cell_line_reference")] * len(tx_map),
+                    })
+                )
+            if bp_df is not None and not bp_df.empty:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(bp_df),
+                        "gene_id": bp_df["gene_id"].astype(str).tolist(),
+                        "gene_symbol": bp_df["gene_symbol"].astype(str).tolist(),
+                        "transcript_id": [""] * len(bp_df),
+                        "granularity": ["protein"] * len(bp_df),
+                        "tpm": np.full(len(bp_df), np.nan, dtype="float32"),
+                        "protein_abundance": pd.to_numeric(bp_df["protein_abundance"], errors="coerce").to_numpy(dtype="float32"),
+                        "protein_abundance_percentile": pd.to_numeric(bp_df["protein_abundance_percentile"], errors="coerce").to_numpy(dtype="float32"),
+                        "source": bp_df["source"].astype(str).tolist(),
+                        "provenance": ["cell_line_bulk_proteomics"] * len(bp_df),
+                    })
+                )
+
+            src_parts = [
+                s for s in (g_meta.get("source"), tx_meta.get("source"), bp_meta.get("source")) if s
+            ]
+            if src_parts:
+                sample_expr_sources[target_line] = ",".join(dict.fromkeys(str(s) for s in src_parts))
+                detail_bits = []
+                if g_map is not None:
+                    detail_bits.append(f"gene:{len(g_map)}")
+                if tx_map is not None:
+                    detail_bits.append(f"transcript:{len(tx_map)}")
+                if bp_df is not None and not bp_df.empty:
+                    detail_bits.append(f"protein:{len(bp_df)}")
+                sample_expr_details[target_line] = "; ".join(detail_bits)
+
+            if len(resolved_cell_lines) == 1:
+                cell_line_expr_meta = g_meta
+                if g_map is not None:
+                    resolved_gene_tpm = g_map
+                if tx_map is not None:
+                    resolved_transcript_tpm = tx_map
+                if bp_df is not None and not bp_df.empty:
+                    single_line_bulk_prot = bp_df
+
+        if sample_expr_frames:
+            sample_expr_table = (
+                sample_expr_frames[0]
+                if len(sample_expr_frames) == 1
+                else pd.concat(sample_expr_frames, ignore_index=True)
             )
+            write_parquet_atomic(sample_expr_table, sample_expression_parquet_path(out_root))
 
     if sample_sets:
         samples_df = build_sample_catalog_frame(
@@ -2387,7 +2499,7 @@ def predict_proteome(
 
     # Stage 2: Resolve transcript translation efficiency & RNA expression ONCE, then stream
     # extracted contexts + optional occurrences + per-bucket abundance rollup directly to Parquet.
-    tpm_obj, tpm_digests = _load_transcript_tpm_input(transcript_tpm)
+    tpm_obj, tpm_digests = _load_transcript_tpm_input(resolved_transcript_tpm)
     translation_obj, resolved_tr_units, translation_meta = _resolve_stage2_translation(
         corpus=corpus,
         resolved_model=resolved_tmodel,
@@ -2427,6 +2539,9 @@ def predict_proteome(
     )
     write_parquet_atomic(transcripts_summary, out_root / "transcripts.parquet")
     enriched_contexts = pd.read_parquet(ctx_parquet_path)
+    if single_line_bulk_prot is not None and not enriched_contexts.empty:
+        enriched_contexts = _attach_sample_bulk_proteomics(enriched_contexts, single_line_bulk_prot)
+        write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
 
     # Optional Hitlist observed MS MHC ligands (including DIA immunopeptidomics)
     hitlist_ligands_provenance: dict[str, Any] = {}
@@ -2551,8 +2666,8 @@ def predict_proteome(
     if storage_target.is_cloud:
         try:
             sync_file_to_cloud(plan_json_path, storage_target)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not pre-sync plan.json to cloud storage: %s", exc)
 
     tracker = ProteomeProgressTracker(
         out_root,
@@ -2764,6 +2879,8 @@ def predict_proteome(
             prefilter_scope=pf_scope_val,
             always_include_peptides=always_include_peptides,
             keep_prefilter_scores=keep_prefilter_scores,
+            sample_allele_sets=sample_sets or None,
+            haplotype_predictors=plan.haplotype_predictors,
             storage_target=storage_target,
             dtu_tarball=netmhcpan_tarball,
             dtu_tarballs=dtu_tarballs,
@@ -2964,7 +3081,12 @@ def predict_proteome(
     # Stage 3b: Joint allele-set (haplotype) execution for sample / cell-line genotypes
     # on predictors that distinguish haplotype presentation from per-allele scoring (e.g. MHCflurry).
     haplotype_audit: dict[str, dict[str, Any]] = {}
-    if sample_sets and plan.backend_resolution["execution_mode"] != "runplz":
+    if plan.backend_resolution["execution_mode"] == "runplz":
+        if dag_receipt is not None and isinstance(dag_receipt.get("stage3b_haplotype"), Mapping):
+            haplotype_audit = {
+                str(k): dict(v) for k, v in dag_receipt["stage3b_haplotype"].items()
+            }
+    elif sample_sets:
         for cap, _ in resolved_preds:
             if not cap.supports_haplotype_mode:
                 continue
@@ -3062,6 +3184,9 @@ def predict_proteome(
                         "genotype_source": prof.genotype_source,
                         "evidence_reference": prof.evidence_reference,
                         "mhc_null_class_i": prof.mhc_null_class_i,
+                        "low_endogenous_class_i": prof.low_endogenous_class_i,
+                        "engineered_host": prof.engineered_host or None,
+                        "transfected_alleles": list(prof.transfected_alleles),
                         "n_class1_alleles": len(prof.class1_alleles),
                         "n_class2_alleles": len(prof.class2_alleles),
                     }
@@ -3073,6 +3198,12 @@ def predict_proteome(
                 "gene_tpm_provided": gene_tpm is not None,
                 "cancer_type_proxy": cancer_type,
                 "cell_line_reference": cell_line_expr_meta or None,
+                "cell_lines": cell_line_expr_by_sample or None,
+                "sample_expression_path": (
+                    str(sample_expression_parquet_path(out_root))
+                    if sample_expression_parquet_path(out_root).is_file()
+                    else None
+                ),
             },
             "hitlist_ms_studies": hitlist_ms_summaries,
             "hitlist_ligands": hitlist_ligands_provenance or None,

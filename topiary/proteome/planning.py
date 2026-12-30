@@ -2461,9 +2461,6 @@ def build_allele_compatibility_matrix(
                     })
                 matched = [a for a in matched if a not in rej_set]
                 hla_c_warned = [a for a in hla_c_warned if a not in rej_set]
-            elif mhctools_supported:
-                # Preserve exact order including any unverified alleles for remote hosts
-                pass
             if unverified_rej:
                 sample_reason = unverified_rej[0][1]
                 warnings_list.append(
