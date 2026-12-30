@@ -55,6 +55,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sys
 from collections import defaultdict
 from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
@@ -944,21 +945,36 @@ class SelfProteome:
         release: Optional[str] = None,
         include: Union[str, Callable] = "all",
     ) -> "SelfProteome":
-        """Build from a FASTA file.  Each record's ID is used as both
-        gene_id and transcript_id in provenance (FASTA doesn't carry
-        the distinction).
+        """Build from one or more FASTA files.
+
+        ``path`` accepts a single path (``str`` or ``os.PathLike``) or an
+        iterable of paths, read in order. Each record's ID is used as both
+        gene_id and transcript_id in provenance (FASTA doesn't carry the
+        distinction).
 
         ``include`` accepts ``"all"`` or a callable ``(source_id) -> bool``;
         ``"non_cta"`` and ``"protected_tissues"`` require gene-metadata
         that FASTA doesn't provide, so use :meth:`from_ensembl` for
         those.
 
-        All records are retained, including repeated identifiers. Parsing and
-        malformed-input errors follow :func:`topiary.iter_fasta_records`.
-        Empty files produce an empty reference.
+        All records are retained, including repeated identifiers within or
+        across files. Parsing and malformed-input errors follow
+        :func:`topiary.iter_fasta_records`. Empty files produce an empty
+        reference; an empty path iterable raises ``ValueError``.
         """
-        records = [(name, name, name, sequence)
-                   for name, sequence in iter_fasta_records(path)]
+        if isinstance(path, (str, bytes, os.PathLike)):
+            paths = [path]
+        elif isinstance(path, Iterable):
+            paths = list(path)
+            if not paths:
+                raise ValueError("from_fasta requires at least one FASTA path.")
+        else:
+            paths = [path]
+        records = [
+            (name, name, name, sequence)
+            for p in paths
+            for name, sequence in iter_fasta_records(p)
+        ]
         include_label, records = _apply_fasta_scope(include, records)
         buckets, digest = _build_index(records, peptide_lengths)
         return cls(

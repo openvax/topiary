@@ -105,6 +105,43 @@ def test_cli_nearest_self_fasta_and_predict_self_nearest(tmp_path):
     assert pd.notna(cand1["self_nearest_score"])
 
 
+def test_cli_nearest_self_fasta_accepts_multiple_files_and_duplicate_ids(tmp_path):
+    """Regression test for #997: multi-FASTA --nearest-self-fasta combines records cleanly."""
+    from topiary import SelfProteome
+
+    peptides = tmp_path / "peptides.fa"
+    peptides.write_text(">cand1\nSIINFEKLG\n>cand2\nGILGFVFTA\n")
+    ref_fa_1 = tmp_path / "self1.fa"
+    ref_fa_1.write_text(">SHARED_ID\nSIINFEKLA\n")
+    ref_fa_2 = tmp_path / "self2.fa"
+    ref_fa_2.write_text(">SHARED_ID\nGILGFVFTL\n")
+    out_csv = tmp_path / "out_multi.csv"
+
+    rc = main(
+        [
+            "--mhc-predictor", "random",
+            "--mhc-alleles", "HLA-A*02:01",
+            "--mhc-epitope-lengths", "9",
+            "--peptide-fasta", str(peptides),
+            "--nearest-self-fasta", str(ref_fa_1), str(ref_fa_2),
+            "--output-csv", str(out_csv),
+        ]
+    )
+    assert rc == 0
+    df = pd.read_csv(out_csv, comment="#")
+    by_pep = df.set_index("peptide")
+    assert by_pep.loc["SIINFEKLG", "self_nearest_peptide"] == "SIINFEKLA"
+    assert by_pep.loc["SIINFEKLG", "self_nearest_edit_distance"] == 1
+    assert by_pep.loc["GILGFVFTA", "self_nearest_peptide"] == "GILGFVFTL"
+    assert by_pep.loc["GILGFVFTA", "self_nearest_edit_distance"] == 1
+
+    # Direct Python API also retains repeated IDs across multiple FASTAs and rejects empty lists.
+    ref = SelfProteome.from_fasta([ref_fa_1, ref_fa_2], peptide_lengths=[9])
+    assert "SIINFEKLA" in ref and "GILGFVFTL" in ref
+    with pytest.raises(ValueError, match="at least one FASTA path"):
+        SelfProteome.from_fasta([], peptide_lengths=[9])
+
+
 def test_cli_nearest_self_oncoref_bundle(tmp_path, monkeypatch):
     import oncoref.sequence_bundle as sb
     from .test_self_proteome import _write_verified_oncoref_bundle

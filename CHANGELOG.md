@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.63.1
+
+- Fix multi-FASTA `--nearest-self-fasta` CLI crash (#997): extend `SelfProteome.from_fasta()` to accept an iterable of FASTA paths in order (retaining repeated record identifiers across files via `iter_fasta_records()` and rejecting an empty path list), and route `_build_self_proteome()` in `topiary/cli/args.py` through `SelfProteome.from_fasta()` instead of the nonexistent `SelfProteome.from_sequences()`.
+
 ## 6.63.0
 
 - Simplify and accelerate `SelfProteome` index construction, `nearest()`, and `self_evidence` bounded searches with [Parakeet](https://github.com/iskandr/parakeet) (`parakeet>=2.1.0`):
