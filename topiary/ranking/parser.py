@@ -61,7 +61,7 @@ from .nodes import (
     odds,
     where,
 )
-from ..properties import _PROPERTIES
+from ..properties import resolve_property
 from .population import ordinal_rank
 
 _AGGREGATION_FUNCS = {
@@ -568,10 +568,11 @@ class _Parser:
                     return Column(tok[1])
             if self._is_kind_name(name):
                 return self._kind_accessor()
-            if name in _PROPERTIES:
+            resolved_prop = resolve_property(name)
+            if resolved_prop is not None:
                 self.tokenizer.advance()
-                compute_fn, _ = _PROPERTIES[name]
-                return PeptideProperty(name, compute_fn)
+                prop_name, compute_fn = resolved_prop
+                return PeptideProperty(prop_name, compute_fn)
             if self.tokenizer.peek_at(1)[0] == "LBRACKET":
                 # A bracket after a bare identifier is either a kind
                 # qualifier (Kind[method] / Kind[method, version]) or a
@@ -642,10 +643,11 @@ class _Parser:
             chars_tok = self.tokenizer.expect("STRING")
             self.tokenizer.expect("RPAREN")
             return Count(chars_tok[1], scope=scope)
-        if name in _PROPERTIES:
+        resolved_prop = resolve_property(name)
+        if resolved_prop is not None:
             self.tokenizer.advance()
-            compute_fn, _ = _PROPERTIES[name]
-            return PeptideProperty(name, compute_fn, scope=scope)
+            prop_name, compute_fn = resolved_prop
+            return PeptideProperty(prop_name, compute_fn, scope=scope)
         return self._kind_accessor(scope=scope)
 
     def _kind_accessor(self, scope=""):

@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.63.1"
+__version__ = "6.64.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -411,7 +411,10 @@ if TYPE_CHECKING:
         MolecularWeight as MolecularWeight,
         add_peptide_properties as add_peptide_properties,
         available_properties as available_properties,
+        isoelectric_point as isoelectric_point,
+        net_charge_at_ph as net_charge_at_ph,
         peptide_properties as peptide_properties,
+        property_model_metadata as property_model_metadata,
     )
     from .sources import (
         ONCOREF_CTA_SPECIES as ONCOREF_CTA_SPECIES,
@@ -1004,7 +1007,10 @@ LAZY_EXPORTS = {
     'MolecularWeight': ('.properties', 'MolecularWeight'),
     'add_peptide_properties': ('.properties', 'add_peptide_properties'),
     'available_properties': ('.properties', 'available_properties'),
+    'isoelectric_point': ('.properties', 'isoelectric_point'),
+    'net_charge_at_ph': ('.properties', 'net_charge_at_ph'),
     'peptide_properties': ('.properties', 'peptide_properties'),
+    'property_model_metadata': ('.properties', 'property_model_metadata'),
     'Presentation': ('.ranking', 'Presentation'),
     'Processing': ('.ranking', 'Processing'),
     'Foreignness': ('.ranking', 'Foreignness'),

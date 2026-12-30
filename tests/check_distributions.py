@@ -65,6 +65,7 @@ def check_distributions(dist_dir, source_root):
         "topiary/py.typed",
         "topiary/class1_processing_calibration.json",
         "topiary/mouse_class1_processing_calibration.json",
+        "topiary/peptide_property_models.json",
     }
     license_text = (source_root / "LICENSE").read_bytes()
 
