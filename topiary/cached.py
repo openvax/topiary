@@ -49,7 +49,7 @@ from .serialization import normalize_python_types
 from .wide import group_token
 from .ranking import (
     KIND_MHC_DEPENDENCE, is_stated, stated_values, mhc_dependence,
-    prediction_mhc_scope, split_allele_set,
+    prediction_mhc_scope, row_mhc_dependence, split_allele_set,
 )
 from ._cached_identity import (
     PREDICTION_CONTEXT_COLUMNS,
@@ -180,7 +180,7 @@ class CachedPredictor:
             self.predictor_version = None
             self._index: dict[tuple, int] = {}
             self._prefix_index: dict[tuple, list[int]] = {}
-            self._records: list[dict[Any, Any]] | None = None
+            self._col_arrays: tuple[tuple[str, Any], ...] | None = None
             self._alleles_cache: list[str] | None = None
             return
 
@@ -201,8 +201,34 @@ class CachedPredictor:
         self.prediction_method_name, self.predictor_version = \
             self._unique_version_pair(self._df)
         self._index, self._prefix_index = self._build_index(self._df)
-        self._records = None
+        self._col_arrays = None
         self._alleles_cache = None
+
+    @classmethod
+    def _from_validated_frame(
+        cls,
+        df: pd.DataFrame,
+        *,
+        prediction_method_name: str | None,
+        predictor_version: str | None,
+        fallback: Any = None,
+        also_accept_versions: Optional[Iterable[str]] = None,
+    ) -> "CachedPredictor":
+        """Construct from an already normalized, conflict-free DataFrame (#984)."""
+        obj = cls.__new__(cls)
+        obj.fallback = fallback
+        obj._requested_peptide_lengths = None
+        obj._requested_alleles = None
+        obj.also_accept_versions = (
+            frozenset(also_accept_versions) if also_accept_versions else frozenset()
+        )
+        obj._df = df
+        obj.prediction_method_name = prediction_method_name
+        obj.predictor_version = predictor_version
+        obj._index, obj._prefix_index = cls._build_index(df)
+        obj._col_arrays = None
+        obj._alleles_cache = None
+        return obj
 
     # --- normalization + invariants ---------------------------------
 
@@ -679,9 +705,13 @@ class CachedPredictor:
 
     @staticmethod
     def _row_mhc_scope(row):
-        dependence = mhc_dependence(
-            row["kind"], rows=pd.DataFrame([row]).rename(columns={
-                "prediction_mhc_dependence": "source_prediction_mhc_dependence"}))
+        dependence = row_mhc_dependence(
+            row["kind"],
+            allele=row.get("allele"),
+            allele_set=row.get("allele_set"),
+            source_dependence=row.get("prediction_mhc_dependence"),
+            has_allele_field="allele" in row,
+        )
         return dependence, prediction_mhc_scope(
             row["allele"], dependence=dependence, allele_set=row.get("allele_set"))
 
@@ -805,11 +835,17 @@ class CachedPredictor:
         row_positions = self._prefix_index.get(prefix, [])
         if not row_positions:
             return []
-        records = self._records
-        if records is None:
-            records = self._df.to_dict("records")
-            self._records = records
-        return [dict(records[pos]) for pos in row_positions]
+        col_arrays = self._col_arrays
+        if col_arrays is None:
+            col_arrays = tuple(
+                (col, self._df[col].to_numpy(copy=False))
+                for col in self._df.columns
+            )
+            self._col_arrays = col_arrays
+        return [
+            {col: arr[pos] for col, arr in col_arrays}
+            for pos in row_positions
+        ]
 
     def _cache_kinds(self):
         """Distinct kinds present in the cache, sorted.
@@ -1066,7 +1102,7 @@ class CachedPredictor:
                     )
                 trial._df = combined
                 trial._index, trial._prefix_index = self._build_index(trial._df)
-                trial._records = None
+                trial._col_arrays = None
                 trial._alleles_cache = None
             output, missing = lookup(trial)
             if missing:
@@ -1076,7 +1112,7 @@ class CachedPredictor:
             self._df = trial._df
             self._index = trial._index
             self._prefix_index = trial._prefix_index
-            self._records = trial._records
+            self._col_arrays = trial._col_arrays
             self._alleles_cache = trial._alleles_cache
             self.prediction_method_name = trial.prediction_method_name
             self.predictor_version = trial.predictor_version
@@ -1173,12 +1209,36 @@ class CachedPredictor:
         scanner = getattr(self.fallback, "predict_proteins_dataframe", None)
         if not callable(scanner):
             # Keep the legacy peptide-only fallback contract, including strict
-            # errors for stored context mismatches it cannot resolve.
+            # errors for stored context mismatches it cannot resolve, without
+            # scanning the full cache 3x when fallback is absent or all covered (#984).
             expanded, unmatched, counts = self._scan_cached_occurrences(positions, name_to_sequence)
             _raise_on_uncovered_occurrences(expanded, unmatched, counts)
-            self.predict_peptides_dataframe(sorted(positions))
-            expanded, unmatched, counts = self._scan_cached_occurrences(positions, name_to_sequence)
-            _raise_on_uncovered_occurrences(expanded, unmatched, counts)
+            query_alleles = self._cache_alleles()
+            if self.fallback is not None:
+                query_alleles = sorted(
+                    set(query_alleles)
+                    | set(getattr(self.fallback, "alleles", []))
+                )
+            missed_peptides: list[str] = []
+            for peptide in sorted(positions):
+                length = len(peptide)
+                if not query_alleles:
+                    if self.fallback is not None:
+                        missed_peptides.append(peptide)
+                    continue
+                for allele in query_alleles:
+                    if not any(
+                        prediction_peptide_input_matches(row, peptide)
+                        for row in self._lookup_by_prefix(peptide, allele, length)
+                    ):
+                        missed_peptides.append(peptide)
+                        break
+            if missed_peptides:
+                self._fallback_resolve(missed_peptides)
+                expanded, unmatched, counts = self._scan_cached_occurrences(
+                    positions, name_to_sequence
+                )
+                _raise_on_uncovered_occurrences(expanded, unmatched, counts)
             return pd.DataFrame(expanded, columns=list(PROTEIN_SCAN_COLUMNS))
 
         if not callable(getattr(self.fallback, "kind_support", None)):
@@ -1249,7 +1309,7 @@ class CachedPredictor:
             for row, key in zip(normalized.to_dict("records"), self._row_keys_from_frame(normalized))]]
         trial._df = novel.copy() if self._df.empty else pd.concat([self._df, novel], ignore_index=True)
         trial._index, trial._prefix_index = self._build_index(trial._df)
-        trial._records = None
+        trial._col_arrays = None
         trial._alleles_cache = None
         result, remaining, remaining_counts = trial._scan_cached_occurrences(positions, name_to_sequence)
         actual = {_coverage_key(row, row["source_sequence_name"], row["offset"]) for row in result}
@@ -1269,15 +1329,12 @@ class CachedPredictor:
                                for column in measurements) for old in original[key]):
                     raise ValueError("Protein fallback conflicts with an existing occurrence prediction")
         self._df, self._index, self._prefix_index = trial._df, trial._index, trial._prefix_index
-        self._records, self._alleles_cache = trial._records, trial._alleles_cache
+        self._col_arrays, self._alleles_cache = trial._col_arrays, trial._alleles_cache
         self.prediction_method_name, self.predictor_version = trial.prediction_method_name, trial.predictor_version
         return pd.DataFrame(result, columns=list(PROTEIN_SCAN_COLUMNS))
 
     def _scan_cached_occurrences(self, per_peptide_positions, name_to_sequence):
         """Read-only expansion and coverage bookkeeping for a protein query."""
-        df = pd.DataFrame([row for peptide in sorted(per_peptide_positions)
-                           for row in self._selected_cache_rows(peptide, len(peptide))],
-                          columns=self._df.columns)
         # Expand: one row per (peptide, allele) × (name, offset) matching
         # length.  Each output row describes the *requested* occurrence,
         # so every column saying where the peptide was found is rewritten
@@ -1296,46 +1353,47 @@ class CachedPredictor:
         # error can say "(and N more)" truthfully even once the cap
         # drops the rows themselves.
         unmatched_counts: Counter[tuple] = Counter()
-        for row in df.to_dict("records"):
-            positions = per_peptide_positions.get(row["peptide"], [])
-            for (name, offset, length) in positions:
-                if int(row["peptide_length"]) != length:
-                    continue
-                sequence = name_to_sequence[name]
-                if not prediction_matches_protein_context(row, sequence, offset):
-                    # The cached score was computed with flanking
-                    # residues this occurrence does not have, so it is a
-                    # prediction about a different context.  Record it
-                    # under its own kind and genotype: a cache mixing a
-                    # flank-reading predictor with one that ignores
-                    # flanks, or holding two genotypes' presentation
-                    # calls, would otherwise count the occurrence as
-                    # covered by whichever kind/genotype survived, and
-                    # drop the other silently (#302).
-                    key = _coverage_key(row, name, offset)
-                    unmatched_counts[key] += 1
-                    bucket = unmatched_context.setdefault(key, [])
-                    # Capped rather than unbounded: every row here is
-                    # read back only if the key stays uncovered, and
-                    # only to list its flanking context in the raised
-                    # error, so a handful is enough to report from
-                    # without growing this dict without limit on a
-                    # cache holding many mismatched flank contexts for
-                    # one (peptide, allele, kind, allele_set).
-                    if len(bucket) < _MAX_STORED_MISMATCHES_PER_KEY:
-                        bucket.append(row)
-                    continue
-                r = dict(row)
-                r.pop("peptide_offset", None)
-                r["source_sequence_name"] = name
-                r["offset"] = offset
-                if _flank_flag(row.get("prediction_flanks_supplied")) is False:
-                    # These are annotations, not model inputs. Rebind them to
-                    # the queried occurrence without changing the stored row.
-                    n, c = len(_flank_key(row.get("n_flank"))), len(_flank_key(row.get("c_flank")))
-                    r["n_flank"] = sequence[max(0, offset - n):offset]
-                    r["c_flank"] = sequence[offset + length:offset + length + c]
-                expanded.append(r)
+        for peptide in sorted(per_peptide_positions):
+            positions = per_peptide_positions[peptide]
+            for row in self._selected_cache_rows(peptide, len(peptide)):
+                for (name, offset, length) in positions:
+                    if int(row["peptide_length"]) != length:
+                        continue
+                    sequence = name_to_sequence[name]
+                    if not prediction_matches_protein_context(row, sequence, offset):
+                        # The cached score was computed with flanking
+                        # residues this occurrence does not have, so it is a
+                        # prediction about a different context.  Record it
+                        # under its own kind and genotype: a cache mixing a
+                        # flank-reading predictor with one that ignores
+                        # flanks, or holding two genotypes' presentation
+                        # calls, would otherwise count the occurrence as
+                        # covered by whichever kind/genotype survived, and
+                        # drop the other silently (#302).
+                        key = _coverage_key(row, name, offset)
+                        unmatched_counts[key] += 1
+                        bucket = unmatched_context.setdefault(key, [])
+                        # Capped rather than unbounded: every row here is
+                        # read back only if the key stays uncovered, and
+                        # only to list its flanking context in the raised
+                        # error, so a handful is enough to report from
+                        # without growing this dict without limit on a
+                        # cache holding many mismatched flank contexts for
+                        # one (peptide, allele, kind, allele_set).
+                        if len(bucket) < _MAX_STORED_MISMATCHES_PER_KEY:
+                            bucket.append(row)
+                        continue
+                    r = dict(row)
+                    r.pop("peptide_offset", None)
+                    r["source_sequence_name"] = name
+                    r["offset"] = offset
+                    if _flank_flag(row.get("prediction_flanks_supplied")) is False:
+                        # These are annotations, not model inputs. Rebind them to
+                        # the queried occurrence without changing the stored row.
+                        n, c = len(_flank_key(row.get("n_flank"))), len(_flank_key(row.get("c_flank")))
+                        r["n_flank"] = sequence[max(0, offset - n):offset]
+                        r["c_flank"] = sequence[offset + length:offset + length + c]
+                    expanded.append(r)
 
         return expanded, unmatched_context, unmatched_counts
 
@@ -1387,11 +1445,13 @@ class CachedPredictor:
         # (P, A) row silently overwritten by the fallback's output
         # when (P, B) triggers a fallback call.  Preserve user intent.
         seen_new: set[tuple] = set()
+        novel_keys: list[tuple] = []
         novel_mask: list[bool] = []
         for key in self._row_keys_from_frame(new_rows):
             is_novel = key not in self._index and key not in seen_new
             if is_novel:
                 seen_new.add(key)
+                novel_keys.append(key)
             novel_mask.append(is_novel)
         novel_rows = new_rows[novel_mask].copy()
 
@@ -1400,18 +1460,21 @@ class CachedPredictor:
         # Empty-cache mode: self._df is an empty all-NA frame from
         # __init__; concatenating through it trips a pandas FutureWarning.
         # Assign directly instead when there's nothing to preserve.
-        if len(self._df) == 0:
-            combined = novel_rows.copy()
+        # Because self._df is conflict-free, new_rows passed conflicting_predictions,
+        # and every novel key is disjoint from self._index, appending novel_rows
+        # preserves the conflict-free invariant in O(M) without rebuilding _index (#984).
+        base_pos = len(self._df)
+        if base_pos == 0:
+            self._df = novel_rows.reset_index(drop=True)
         else:
-            combined = pd.concat(
+            self._df = pd.concat(
                 [self._df, novel_rows], ignore_index=True,
             )
-        combined_conflicts = conflicting_predictions(combined)
-        if not combined_conflicts.empty:
-            raise ValueError(_conflict_message("Fallback", combined_conflicts))
-        self._df = combined
-        self._index, self._prefix_index = self._build_index(self._df)
-        self._records = None
+        for offset, key in enumerate(novel_keys):
+            pos = base_pos + offset
+            self._index[key] = pos
+            self._prefix_index.setdefault(key[:3], []).append(pos)
+        self._col_arrays = None
         self._alleles_cache = None
 
     @staticmethod
@@ -1502,6 +1565,55 @@ class CachedPredictor:
     # --- loaders ----------------------------------------------------
 
     @classmethod
+    def _prepare_dataframe_for_cache(
+        cls,
+        df: pd.DataFrame,
+        *,
+        prediction_method_name: Optional[str] = None,
+        predictor_version: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Apply provenance fill-ins and column renames prior to cache normalization."""
+        df = df.copy()
+        for column, supplied in (
+            ("prediction_method_name", prediction_method_name),
+            ("predictor_version", predictor_version),
+        ):
+            if supplied is None:
+                continue
+            if not is_stated(supplied):
+                raise ValueError(f"{column} must be a non-empty provenance value.")
+            supplied = str(supplied)
+            if column not in df.columns:
+                df[column] = supplied
+                continue
+            stated = stated_values(df[column])
+            recorded = set(df.loc[stated, column].astype(str))
+            if recorded - {supplied}:
+                raise ValueError(
+                    f"Supplied {column} {supplied!r} conflicts with recorded "
+                    f"values {sorted(recorded)!r}. Provenance arguments fill "
+                    "missing cells; they do not relabel recorded predictions."
+                )
+            df[column] = df[column].where(stated, supplied)
+        if "peptide_length" not in df.columns and "length" in df.columns:
+            df = df.rename(columns={"length": "peptide_length"})
+        if "peptide_length" not in df.columns and "peptide" in df.columns:
+            df["peptide_length"] = df["peptide"].str.len()
+        return df
+
+    @staticmethod
+    def _read_topiary_output_frame(path: str | PathLike[str]) -> pd.DataFrame:
+        path_str = str(path)
+        if path_str.endswith((".parquet", ".pq")):
+            from .io import read_parquet
+
+            return read_parquet(path).df
+        from .io import read_tsv, read_csv
+
+        reader = read_tsv if path_str.endswith((".tsv", ".tsv.gz")) else read_csv
+        return reader(path).df
+
+    @classmethod
     def from_dataframe(
         cls,
         df: pd.DataFrame,
@@ -1533,34 +1645,13 @@ class CachedPredictor:
         CachedPredictor
             Cache retaining the stored measurements and their provenance.
         """
-        df = df.copy()
-        for column, supplied in (
-            ("prediction_method_name", prediction_method_name),
-            ("predictor_version", predictor_version),
-        ):
-            if supplied is None:
-                continue
-            if not is_stated(supplied):
-                raise ValueError(f"{column} must be a non-empty provenance value.")
-            supplied = str(supplied)
-            if column not in df.columns:
-                df[column] = supplied
-                continue
-            stated = stated_values(df[column])
-            recorded = set(df.loc[stated, column].astype(str))
-            if recorded - {supplied}:
-                raise ValueError(
-                    f"Supplied {column} {supplied!r} conflicts with recorded "
-                    f"values {sorted(recorded)!r}. Provenance arguments fill "
-                    "missing cells; they do not relabel recorded predictions."
-                )
-            df[column] = df[column].where(stated, supplied)
-        if "peptide_length" not in df.columns and "length" in df.columns:
-            df = df.rename(columns={"length": "peptide_length"})
-        if "peptide_length" not in df.columns and "peptide" in df.columns:
-            df["peptide_length"] = df["peptide"].str.len()
+        prepared = cls._prepare_dataframe_for_cache(
+            df,
+            prediction_method_name=prediction_method_name,
+            predictor_version=predictor_version,
+        )
         return cls(
-            df, fallback=fallback, also_accept_versions=also_accept_versions,
+            prepared, fallback=fallback, also_accept_versions=also_accept_versions,
         )
 
     @classmethod
@@ -1595,14 +1686,7 @@ class CachedPredictor:
         """
         path_str = str(path)
         try:
-            if path_str.endswith((".parquet", ".pq")):
-                from .io import read_parquet
-
-                df = read_parquet(path).df
-            else:
-                from .io import read_tsv, read_csv
-                reader = read_tsv if path_str.endswith((".tsv", ".tsv.gz")) else read_csv
-                df = reader(path).df
+            df = cls._read_topiary_output_frame(path)
             return cls.from_dataframe(
                 df, fallback=fallback,
                 prediction_method_name=prediction_method_name,
@@ -1950,16 +2034,38 @@ class CachedPredictor:
         # has no rows to contribute either way. Dtypes of what remains
         # are settled by _normalize in the constructor below.
         frames = [c._df for c in caches if not c._df.empty]
-        combined = (
-            pd.concat(frames, ignore_index=True) if frames
-            else caches[0]._df.iloc[:0].copy()
+        template = caches[0]._df.iloc[:0].copy()
+        return cls._concat_normalized_frames(
+            frames,
+            template=template,
+            on_overlap=on_overlap,
+            fallback=fallback,
+            also_accept_versions=also_accept_versions,
         )
-        key_cols = list(PREDICTION_KEY_COLUMNS)
+
+    @classmethod
+    def _concat_normalized_frames(
+        cls,
+        frames: list[pd.DataFrame],
+        *,
+        template: pd.DataFrame,
+        on_overlap: Union[str, Callable] = "raise",
+        fallback: Any = None,
+        also_accept_versions: Optional[Iterable[str]] = None,
+    ) -> "CachedPredictor":
+        """Combine already-normalized shard frames with single-pass validation (#984)."""
+        combined = pd.concat(frames, ignore_index=True) if frames else template
+        key_cols = [c for c in PREDICTION_KEY_COLUMNS if c in combined.columns]
         # Check single-predictor identity and (method, version) invariants
         # before any overlap policy can discard the conflicting source.
         prediction_model_identity(combined)
-        if not combined.empty:
-            cls._unique_version_pair(combined)
+        if combined.empty:
+            return cls(
+                combined,
+                fallback=fallback,
+                also_accept_versions=also_accept_versions,
+            )
+        method_name, predictor_version = cls._unique_version_pair(combined)
 
         # A repeated key is only a problem when the rows disagree, which
         # is the constructor's rule too, from the same function. concat
@@ -1977,15 +2083,32 @@ class CachedPredictor:
             # Identical rows carry no information twice over; rows that
             # differ only in context do, so only exact duplicates go.
             combined = _distinct_cache_rows(combined).reset_index(drop=True)
-        else:
-            dup_mask = combined.duplicated(subset=key_cols, keep=False)
-            if dup_mask.any():
-                combined = cls._resolve_overlaps(
-                    combined, key_cols, dup_mask, on_overlap,
-                )
+            return cls._from_validated_frame(
+                combined,
+                prediction_method_name=method_name,
+                predictor_version=predictor_version,
+                fallback=fallback,
+                also_accept_versions=also_accept_versions,
+            )
 
-        return cls(
+        dup_mask = combined.duplicated(subset=key_cols, keep=False)
+        if dup_mask.any():
+            combined = cls._resolve_overlaps(
+                combined, key_cols, dup_mask, on_overlap,
+            )
+        if callable(on_overlap):
+            # A caller-supplied overlap resolver can return arbitrary dicts;
+            # run full normalization and invariant validation on its output.
+            return cls(
+                combined,
+                fallback=fallback,
+                also_accept_versions=also_accept_versions,
+            )
+        combined = combined.reset_index(drop=True)
+        return cls._from_validated_frame(
             combined,
+            prediction_method_name=method_name,
+            predictor_version=predictor_version,
             fallback=fallback,
             also_accept_versions=also_accept_versions,
         )
@@ -2075,12 +2198,39 @@ class CachedPredictor:
                 f"CachedPredictor.from_directory: no files matching "
                 f"{pattern!r} in {path!r}."
             )
-        shards = [cls.from_topiary_output(
-            f, prediction_method_name=prediction_method_name,
-            predictor_version=predictor_version,
-        ) for f in files]
-        return cls.concat(
-            shards,
+        # Normalize and validate each shard's provenance without building a
+        # throwaway index per shard, then validate and index once across the
+        # concatenated table (#984).
+        normalized_frames: list[pd.DataFrame] = []
+        for f in files:
+            path_str = str(f)
+            try:
+                raw_df = cls._read_topiary_output_frame(f)
+                prepared = cls._prepare_dataframe_for_cache(
+                    raw_df,
+                    prediction_method_name=prediction_method_name,
+                    predictor_version=predictor_version,
+                )
+                if len(prepared) == 0:
+                    raise ValueError(
+                        "CachedPredictor: pass either `df` (pre-loaded rows) "
+                        "or `fallback` (a live predictor).  An empty cache "
+                        "with no fallback has no way to answer queries."
+                    )
+                norm = cls._normalize(prepared)
+                prediction_model_identity(norm)
+                cls._unique_version_pair(norm)
+                conflicts = conflicting_predictions(norm)
+                if not conflicts.empty:
+                    raise ValueError(_conflict_message("CachedPredictor", conflicts))
+                normalized_frames.append(norm)
+            except ValueError as error:
+                raise ValueError(
+                    f"Could not load cache file {path_str!r} as topiary_output: {error}"
+                ) from error
+        return cls._concat_normalized_frames(
+            normalized_frames,
+            template=normalized_frames[0].iloc[:0].copy(),
             on_overlap=on_overlap,
             fallback=fallback,
             also_accept_versions=also_accept_versions,

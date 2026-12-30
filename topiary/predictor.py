@@ -41,8 +41,8 @@ from .ranking import (
     as_dsl_node,
     as_dsl_nodes,
     is_stated,
-    mhc_dependence,
     prediction_mhc_scope,
+    row_mhc_dependence,
     stated_values,
 )
 from .io import model_version_str
@@ -1163,9 +1163,20 @@ class TopiaryPredictor:
             else [None] * len(frame)
         )
         scopes = []
+        scope_cache: dict[tuple[Any, ...], Any] = {}
         for model_key, kind, allele, allele_set, row_dep in zip(
             model_keys, kinds, alleles, allele_sets, deps_col, strict=True
         ):
+            cache_key = (
+                model_key,
+                kind,
+                None if pd.isna(allele) else allele,
+                None if pd.isna(allele_set) else allele_set,
+                None if pd.isna(row_dep) else row_dep,
+            )
+            if cache_key in scope_cache:
+                scopes.append(scope_cache[cache_key])
+                continue
             # Prefer row-level prediction_mhc_dependence so mixed-dependence
             # Panels (e.g., haplotype + single_allele for pMHC_presentation)
             # keep each leaf step's true scope (#980).
@@ -1175,15 +1186,16 @@ class TopiaryPredictor:
                 declared = support.get(model_key, {}).get(kind, {})
                 dependence = declared.get("mhc_dependence")
                 if not dependence:
-                    dependence = mhc_dependence(
+                    dependence = row_mhc_dependence(
                         kind,
-                        rows=pd.DataFrame(
-                            [{"kind": kind, "allele": allele, ALLELE_SET_COLUMN: allele_set}]
-                        ),
+                        allele=allele,
+                        allele_set=allele_set,
                     )
-            scopes.append(
-                prediction_mhc_scope(allele, dependence=dependence, allele_set=allele_set)
+            resolved = prediction_mhc_scope(
+                allele, dependence=dependence, allele_set=allele_set
             )
+            scope_cache[cache_key] = resolved
+            scopes.append(resolved)
         return pd.Series(scopes, index=frame.index, dtype=object)
 
     def _maybe_predict_self_nearest(self, df):

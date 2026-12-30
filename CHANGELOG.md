@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.56.0
+
+- Optimize allele canonicalization, MHC scope resolution, `CachedPredictor`, and table serialization (#984):
+  - **Memoized allele parsing & MHC scope (`topiary/alleles.py`, `topiary/ranking/context.py`)**: add bounded `@lru_cache` fast paths for `parse_allele`, `canonical_allele_name`, species validation, and `prediction_mhc_scope` while preserving exact error messages and once-per-process expression-caveat logging (`log_allele_caveat_once`).
+  - **Public scalar `row_mhc_dependence()` (`topiary/ranking/kinds.py`, `topiary/__init__.py`)**: resolve per-row MHC dependence without allocating a 1-row `pd.DataFrame([row])`, replacing all four hot-loop DataFrame allocations across `CachedPredictor._row_mhc_scope`, `_cached_coverage._prediction_dependence`, `TopiaryPredictor._mhc_scope_series` (with per-call scope deduplication), and `self_evidence._evidence_records`.
+  - **Columnar `CachedPredictor` lookups, single-pass protein scans, incremental fallback indexing, and vectorized MHCflurry explosion (`topiary/cached.py`, `_cached_parsers.py`)**: replace full-cache `self._df.to_dict("records")` materialization in `_lookup_by_prefix` with zero-copy column-array indexing; remove redundant full scans in `predict_proteins_dataframe` when `fallback=None` or all peptides are already covered; eliminate the DataFrame round-trip in `_scan_cached_occurrences`; incrementally insert novel keys into `_index`/`_prefix_index` in `_fallback_resolve`; avoid redundant re-normalization and throwaway per-shard indices in `concat` and `from_directory`; and vectorize `_explode_mhcflurry_kinds`.
+  - **Zero-copy model metadata scanning & flat-list JSON memoization (`topiary/io.py`)**: project only `prediction_method_name`/`predictor_version` in `_models_from_long_rows` (eliminating double full-DataFrame `dropna()` deep copies in `_prepare_write_frame_and_metadata`) and memoize small flat/1-level nested lists (such as `target_intervals`) in `_encode_json_column`.
+
 ## 6.55.3
 
 - Fix correctness bugs across predictors, `SelfProteome`, alleles, peptide properties, `CachedPredictor`, Isovar/fragments, evidence, `protein_synthesis`, and I/O (#980):

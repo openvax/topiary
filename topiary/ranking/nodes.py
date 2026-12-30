@@ -79,6 +79,7 @@ from .kinds import (
     mhc_dependence as mhc_dependence,
     resolve_kind as resolve_kind,
     resolve_qualified_kind as resolve_qualified_kind,
+    row_mhc_dependence as row_mhc_dependence,
     split_allele_set as split_allele_set,
     stated_values as stated_values,
 )

@@ -285,19 +285,30 @@ def _format_extra_value(value, *, key=None):
 
 
 def _models_from_long_rows(df):
-    """Extract observed model versions from long-form rows, if possible."""
-    if "prediction_method_name" not in df.columns:
+    """Extract observed model versions from long-form rows without copying *df*."""
+    if "prediction_method_name" not in df.columns or df.empty:
         return None
 
-    models = OrderedDict()
-    for method, rows in (
-        df.dropna(subset=["prediction_method_name"])
-        .groupby("prediction_method_name", sort=False)
-    ):
+    has_ver = "predictor_version" in df.columns
+    cols = ["prediction_method_name", "predictor_version"] if has_ver else ["prediction_method_name"]
+    dedup = df[cols].drop_duplicates()
+    methods_arr = dedup["prediction_method_name"].to_numpy(copy=False)
+    versions_arr = dedup["predictor_version"].to_numpy(copy=False) if has_ver else None
+
+    models: OrderedDict[str, str] = OrderedDict()
+    for idx, method in enumerate(methods_arr):
+        if pd.isna(method):
+            continue
         method_str = str(method).strip()
         if not method_str:
             continue
-        models[method_str] = _version_from_rows(rows)
+        if method_str not in models:
+            models[method_str] = ""
+        if has_ver and not models[method_str]:
+            assert versions_arr is not None
+            version_str = model_version_str(versions_arr[idx])
+            if version_str:
+                models[method_str] = version_str
     return models or None
 
 
@@ -382,9 +393,10 @@ def _models_from_attrs(df):
     )
 
 
-def _models_from_dataframe(df):
+def _models_from_dataframe(df, *, row_models=None):
     """Extract model metadata from the DataFrame contents before attrs."""
-    row_models = _models_from_long_rows(df)
+    if row_models is None:
+        row_models = _models_from_long_rows(df)
     if row_models is not None:
         return _fill_missing_model_versions(row_models, _models_from_attrs(df))
     return _models_from_attrs(df)
@@ -904,6 +916,28 @@ def _flat_dict_cache_key(value: dict[Any, Any]) -> tuple[Any, ...] | None:
     return tuple(parts)
 
 
+def _flat_list_cache_key(value: list[Any], *, _depth: int = 0) -> tuple[Any, ...] | None:
+    """Return a type-preserving hashable key for small flat or 1-level nested lists."""
+    if len(value) > 32:
+        return None
+    exact_types = _FLAT_DICT_EXACT_TYPES
+    parts: list[Any] = []
+    for item in value:
+        ti = type(item)
+        if ti in exact_types:
+            parts.append((ti, item))
+        elif ti is float and math.isfinite(item):
+            parts.append((float, item, math.copysign(1.0, item)))
+        elif ti is list and _depth == 0:
+            nested = _flat_list_cache_key(item, _depth=1)
+            if nested is None:
+                return None
+            parts.append((list, nested))
+        else:
+            return None
+    return tuple(parts)
+
+
 def _encode_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -> pd.Series:
     """Memoized encoder for declared JSON columns."""
     if series.empty:
@@ -917,6 +951,7 @@ def _encode_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -
     arr = series.to_numpy(copy=False)
     by_id: dict[int, str] = {}
     by_flat_dict: dict[tuple[Any, ...], str] = {}
+    by_flat_list: dict[tuple[Any, ...], str] = {}
     by_scalar: dict[tuple[Any, ...], str] = {}
     out: list[str] = []
     append = out.append
@@ -947,6 +982,15 @@ def _encode_json_column(series: pd.Series, *, column: str, allow_scalar: bool) -
             append(encoded)
             continue
         if t is list:
+            list_key = _flat_list_cache_key(value)
+            if list_key is not None:
+                cached = by_flat_list.get(list_key)
+                if cached is None:
+                    cached = _encode_json(value, column=column, allow_scalar=allow_scalar)
+                    by_flat_list[list_key] = cached
+                by_id[obj_id] = cached
+                append(cached)
+                continue
             encoded = _encode_json(value, column=column, allow_scalar=allow_scalar)
             by_id[obj_id] = encoded
             append(encoded)
@@ -1046,7 +1090,7 @@ def _prepare_write_frame_and_metadata(
         metadata.form = detect_form(frame)
 
     row_models = _models_from_long_rows(frame)
-    df_models = _models_from_dataframe(frame)
+    df_models = _models_from_dataframe(frame, row_models=row_models)
     if metadata_from_result and row_models is not None:
         metadata.models = _fill_missing_model_versions(
             df_models, metadata.models,

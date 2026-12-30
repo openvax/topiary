@@ -398,6 +398,36 @@ def _invalid_allele_pair_parts(normalized, species=None):
     return tuple(parsed_parts)
 
 
+@functools.lru_cache(maxsize=256)
+def _is_known_species(species: str) -> bool:
+    """Return True when mhcgnomes recognizes *species* (memoized for hot loops)."""
+    return mhcgnomes.Species.get(species) is not None
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_allele_cached(
+    normalized: str, species: str | None,
+) -> tuple | None:
+    """Memoized happy-path allele parse returning ``(parsed, canonical, caveats)``.
+
+    Returns ``None`` on any parse or rejection error so callers fall through
+    to the detailed error-reporting path with the original raw input spelling.
+    """
+    parsed = mhcgnomes.parse(
+        normalized,
+        species=species,
+        use_allele_aliases=False,
+        infer_class2_pairing=False,
+        collapse_singleton_haplotypes=True,
+        collapse_singleton_serotypes=False,
+        max_allele_fields=None,
+        raise_on_error=False,
+    )
+    if parsed is None or allele_rejection_reason(parsed) is not None:
+        return None
+    return parsed, parsed.to_string(), allele_expression_caveats(parsed)
+
+
 def parse_allele(value, species=None):
     """Parse one MHC allele with mhcgnomes, refusing anything else.
 
@@ -436,18 +466,36 @@ def parse_allele(value, species=None):
         the lenient :func:`canonical_allele_names_or_raw` does not absorb it.
     """
     # Imported here because topiary.ranking.nodes imports this module.
-    from .ranking.nodes import is_stated
+    from .ranking.nodes import NOT_STATED, is_stated
 
-    if species is not None and mhcgnomes.Species.get(species) is None:
-        raise ValueError(
-            f"species {species!r} is not one species mhcgnomes knows; "
-            f"give a latin name, common name or MHC prefix such as 'Mus musculus', 'mouse' or 'H2'"
+    if species is not None:
+        known = (
+            _is_known_species(species)
+            if isinstance(species, str)
+            else mhcgnomes.Species.get(species) is not None
         )
-    if pd.api.types.is_scalar(value) and not is_stated(value):
-        raise AlleleError(f"missing allele: got {value!r}", value)
-    if not isinstance(value, str):
+        if not known:
+            raise ValueError(
+                f"species {species!r} is not one species mhcgnomes knows; "
+                f"give a latin name, common name or MHC prefix such as 'Mus musculus', 'mouse' or 'H2'"
+            )
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in NOT_STATED:
+            raise AlleleError(f"missing allele: got {value!r}", value)
+        normalized = stripped.replace(";", "/") if ";" in stripped else stripped
+        if species is None or isinstance(species, str):
+            cached = _parse_allele_cached(normalized, species)
+            if cached is not None:
+                parsed, _, caveats = cached
+                if caveats:
+                    for caveat in caveats:
+                        log_allele_caveat_once(caveat)
+                return parsed
+    else:
+        if pd.api.types.is_scalar(value) and not is_stated(value):
+            raise AlleleError(f"missing allele: got {value!r}", value)
         raise AlleleError(f"an allele must be a string, not {type(value).__name__}: {value!r}", value)
-    normalized = value.strip().replace(";", "/")
     try:
         parsed = mhcgnomes.parse(
             normalized, species=species,
@@ -514,6 +562,18 @@ def canonical_allele_name(value, species=None):
     ValueError
         If *species* is not one species mhcgnomes knows.
     """
+    if isinstance(value, str) and (species is None or isinstance(species, str)):
+        if species is None or _is_known_species(species):
+            stripped = value.strip()
+            if stripped:
+                normalized = stripped.replace(";", "/") if ";" in stripped else stripped
+                cached = _parse_allele_cached(normalized, species)
+                if cached is not None:
+                    _, canonical, caveats = cached
+                    if caveats:
+                        for caveat in caveats:
+                            log_allele_caveat_once(caveat)
+                    return canonical
     return parse_allele(value, species=species).to_string()
 
 
