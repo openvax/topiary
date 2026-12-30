@@ -130,9 +130,26 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
    (the CLI default), extraction automatically promotes flanks to the largest
    radius needed by the selected models (e.g., 15 aa for MHCflurry, 10 aa for
    HLApollo, 8 aa for Pepsickle, 4 aa N-flank capped at `<= 17 aa` precursors
-   for DeepTAP, 3 aa for DeepMHCIIpro). Allele-independent processing models
-   run strictly once regardless of allele count.
-3. **Exhaustive scoring by default + optional multi-model adaptive screen:**
+   for DeepTAP, and 3 aa N/C context for NetMHCpan 4.2c+, NetMHCIIpan 4.3a+,
+   and DeepMHCIIpro). Allele-independent processing models run strictly once
+   regardless of allele count.
+3. **Versioned NetMHCpan / NetMHCIIpan releases & flanked vs. plain runs (`mhctools>=4.52.36`):**
+   Pin exact DTU patch or static builds directly in `--predictors` / `predictors=`
+   using either launcher spellings (`netMHCpan-4.2c`, `netmhcpan-4.2f-el`,
+   `netmhcpan-4.2f-ba`, `netMHCpan-4.1b-el`, `netMHCIIpan-4.3h`,
+   `netmhciipan-4.3k-static-el`, `netmhciipan-3.2`) or compact shorthands
+   (`netmhcpan42f`, `netmhcpan_4_2f`, `NetMHCIIpan43h`,
+   `netmhciipan43k-static-el`). NetMHCpan `4.2c+` and NetMHCIIpan `4.3a+` pass
+   3-aa N/C protein flanks automatically (`-context`), while `4.2a`/`4.2b`,
+   older releases (`4.1*`, `4.0*`, `3.x`), and explicit `-no-flank` variants
+   (e.g., `netmhcpan42-el-no-flank`, `netmhcpan-4.2f-el-no-flank`,
+   `netmhciipan43-el-no-flank`) run peptide-only. Pinned releases write to
+   distinct `pmhc/<release>/` directories with release-prefixed columns
+   (`netmhcpan_4_2c_el`, `netmhcpan_4_2f_el`, `netmhcpan_4_2f_el_no_flank`,
+   `netmhciipan_4_3k_static_el`) so multiple builds and flanked vs. unflanked
+   conditions can be compared side-by-side in one archive and in
+   `topiary proteome-report`.
+4. **Exhaustive scoring by default + optional multi-model adaptive screen:**
    By default every eligible peptide is scored exhaustively across all
    predictors. For large multi-allele sweeps with slow CPU/ONNX models, supply
    `--prefilter-predictors mhcflurry bigmhc-el --prefilter-max-rank 5.0
@@ -140,7 +157,7 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
    per-allele rank union (keeping ~5–9% of peptides per allele even at 100+
    alleles, leaving unscreened Class II alleles exhaustive, and protecting all
    mutants and `--always-include-peptides` unconditionally).
-4. **Additive somatic overlays alongside the reference proteome:** Compose a
+5. **Additive somatic overlays alongside the reference proteome:** Compose a
    reference Ensembl proteome with `--extra-variants` (VCF/MAF via
    [Varcode](https://github.com/openvax/varcode)), `--extra-proteins` (custom
    FASTA proteoforms/fusions), and `--extra-peptides` (mutant peptide table) in

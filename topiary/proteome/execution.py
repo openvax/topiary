@@ -30,6 +30,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any
@@ -408,17 +409,40 @@ def instantiate_mhctools_predictor(
 
         return MeropsCtslPWM()
 
+    resolve_predictor_fn = getattr(mhctools_cli_args, "resolve_predictor", None)
+    ctor = None
+    if capability.program_name is not None and callable(resolve_predictor_fn):
+        # Construct via mhctools.cli.args.resolve_predictor or bind program_name
+        # onto the registered wrapper class (works for both flanked and -no-flank).
+        try:
+            base_ctor = resolve_predictor_fn(name)
+        except KeyError:
+            base_ctor = None
+        if base_ctor is not None:
+            if capability.is_allele_dependent:
+                return base_ctor(alleles=list(alleles), program_name=capability.program_name)
+            return base_ctor(program_name=capability.program_name)
+
     predictor_registry = getattr(mhctools_cli_args, "_PREDICTORS", None) or getattr(
         mhctools_cli_args, "mhc_predictors", {}
     )
-    ctor = predictor_registry.get(name)
+    if callable(resolve_predictor_fn):
+        try:
+            ctor = resolve_predictor_fn(name)
+        except KeyError:
+            ctor = None
+    if ctor is None:
+        ctor = predictor_registry.get(name)
     if ctor is None:
         raise ValueError(
             f"Cannot instantiate mhctools predictor {name!r} (not registered in installed mhctools)."
         )
+    extra_kwargs: dict[str, Any] = {}
+    if capability.program_name is not None:
+        extra_kwargs["program_name"] = capability.program_name
     if capability.is_allele_dependent:
-        return ctor(alleles=list(alleles))
-    return ctor()
+        return ctor(alleles=list(alleles), **extra_kwargs)
+    return ctor(**extra_kwargs)
 
 
 def _column_prefix_for(capability: PredictorCapability) -> str:
@@ -427,10 +451,10 @@ def _column_prefix_for(capability: PredictorCapability) -> str:
         return "mhcflurry"
     if name == "mhcflurry-no-flank":
         return "mhcflurry_no_flank"
-    if name.startswith("netmhcpan"):
-        return "netmhcpan"
-    if name.startswith("netmhciipan"):
-        return "netmhciipan"
+    if name.startswith("netmhcpan") or name.startswith("netmhciipan"):
+        if capability.program_name:
+            return re.sub(r"[^a-z0-9]+", "_", capability.program_name.lower()).strip("_")
+        return "netmhciipan" if name.startswith("netmhciipan") else "netmhcpan"
     return name.replace("-", "_")
 
 
@@ -724,20 +748,20 @@ def _assign_canonical_prediction_fields(
         else:
             row["mhcflurry_pres_no_flank"] = _f(score if score is not None else value)
             row["mhcflurry_pres_no_flank_pr"] = _f(percentile_rank)
-    elif name.startswith("netmhcpan"):
-        if "affinity" in kind_lower or name.endswith("-ba"):
-            row["netmhcpan_ba"] = _f(value if value is not None else score)
-            row["netmhcpan_ba_pr"] = _f(percentile_rank)
+    elif name.startswith("netmhcpan") or name.startswith("netmhciipan"):
+        prefix = _column_prefix_for(capability)
+        nf_suffix = "_no_flank" if name.endswith("-no-flank") else ""
+        base_mode_name = name[: -len("-no-flank")] if nf_suffix else name
+        requested_ba_only = base_mode_name.endswith("-ba")
+        requested_el_only = base_mode_name.endswith("-el")
+        if "affinity" in kind_lower or (not kind_lower and requested_ba_only):
+            if not requested_el_only:
+                row[f"{prefix}_ba{nf_suffix}"] = _f(value if value is not None else score)
+                row[f"{prefix}_ba{nf_suffix}_pr"] = _f(percentile_rank)
         else:
-            row["netmhcpan_el"] = _f(score if score is not None else value)
-            row["netmhcpan_el_pr"] = _f(percentile_rank)
-    elif name.startswith("netmhciipan"):
-        if "affinity" in kind_lower or name.endswith("-ba"):
-            row["netmhciipan_ba"] = _f(value if value is not None else score)
-            row["netmhciipan_ba_pr"] = _f(percentile_rank)
-        else:
-            row["netmhciipan_el"] = _f(score if score is not None else value)
-            row["netmhciipan_el_pr"] = _f(percentile_rank)
+            if not requested_ba_only:
+                row[f"{prefix}_el{nf_suffix}"] = _f(score if score is not None else value)
+                row[f"{prefix}_el{nf_suffix}_pr"] = _f(percentile_rank)
     elif name == "deepmhciipro-el":
         row["deepmhciipro_el"] = _f(score if score is not None else value)
         if percentile_rank is not None:
@@ -792,11 +816,23 @@ def _primary_score_and_rank_columns(capability: PredictorCapability, df: pd.Data
     if name == "hlapollo":
         return ("hlapollo_logit" if "hlapollo_logit" in df.columns else None), "hlapollo_per_allele_pr"
     prefix = _column_prefix_for(capability)
+    nf_suffix = "_no_flank" if name.endswith("-no-flank") else ""
     score_col = next(
-        (c for c in (f"{prefix}_score", f"{prefix}_el", f"{prefix}_pres") if c in df.columns),
+        (
+            c
+            for c in (
+                f"{prefix}_score{nf_suffix}",
+                f"{prefix}_el{nf_suffix}",
+                f"{prefix}_pres{nf_suffix}",
+                f"{prefix}_score",
+                f"{prefix}_el",
+                f"{prefix}_pres",
+            )
+            if c in df.columns
+        ),
         None,
     )
-    pr_col = f"{prefix}_pr" if score_col else None
+    pr_col = f"{score_col}_pr" if score_col else None
     return score_col, pr_col
 
 

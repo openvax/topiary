@@ -51,6 +51,7 @@ _FLOAT16_SAFE_SUFFIXES: tuple[str, ...] = (
     "_pres",
     "_pres_no_flank",
     "_el",
+    "_el_no_flank",
     "_im",
     "_score",
     "_proc",
@@ -121,8 +122,8 @@ def _downcast_floats_for_parquet(df: pd.DataFrame, float_precision: str) -> pd.D
         if float_precision == "float32":
             out[col] = out[col].astype("float32")
         elif float_precision == "float16":
-            # Keep unbounded nM affinity (_ba) and logits (_logit) at float32 to prevent overflow
-            if col.endswith(_FLOAT16_SAFE_SUFFIXES) and not col.endswith(("_ba", "_logit")):
+            # Keep unbounded nM affinity (_ba, _ba_no_flank) and logits (_logit) at float32 to prevent overflow
+            if col.endswith(_FLOAT16_SAFE_SUFFIXES) and not col.endswith(("_ba", "_ba_no_flank", "_logit")):
                 out[col] = out[col].astype("float16")
             else:
                 out[col] = out[col].astype("float32")
@@ -867,6 +868,21 @@ def materialize_sample_table(
     validate_allele_exclusion_and_weights(excluded_canon, parsed_weights)
 
     archive = ProteomeArchive(archive_dir)
+    manifest_data = archive._manifest_or_none()
+    manifest_predictors = (
+        manifest_data.get("predictors", {})
+        if isinstance(manifest_data, Mapping) and isinstance(manifest_data.get("predictors"), Mapping)
+        else {}
+    )
+
+    def _predictor_flank_radii(pred_name: str) -> tuple[int | None, int | None]:
+        meta = manifest_predictors.get(pred_name)
+        if not isinstance(meta, Mapping):
+            return None, None
+        rn = meta.get("flank_radius_n")
+        rc = meta.get("flank_radius_c")
+        return (int(rn) if rn is not None else None), (int(rc) if rc is not None else None)
+
     base = archive.contexts().copy()
 
     # If sample_name is given, resolve its exact allele set from samples.parquet (or cell line registry)
@@ -930,7 +946,8 @@ def materialize_sample_table(
             proc_df = archive.processing(pred_name)
             if proc_df.empty:
                 continue
-            base = _left_join_context_table(base, proc_df)
+            rn, rc = _predictor_flank_radii(pred_name)
+            base = _left_join_context_table(base, proc_df, flank_radius_n=rn, flank_radius_c=rc)
 
     # Join sample-level joint haplotype tables onto base contexts when sample_name is specified
     if include_haplotype and sample_name is not None:
@@ -939,7 +956,8 @@ def materialize_sample_table(
             if hap_df.empty:
                 continue
             hap_join = hap_df.drop(columns=["allele"], errors="ignore")
-            base = _left_join_context_table(base, hap_join)
+            rn, rc = _predictor_flank_radii(pred_name)
+            base = _left_join_context_table(base, hap_join, flank_radius_n=rn, flank_radius_c=rc)
 
     # Resolve target allele grid without loading unrelated alleles
     pmhc_names = archive.pmhc_predictors() if include_pmhc else []
@@ -1007,7 +1025,10 @@ def materialize_sample_table(
                         if "allele" in p_al.columns:
                             p_al = p_al.loc[p_al["allele"] == al].reset_index(drop=True)
                     if not p_al.empty or len(p_al.columns) > 0:
-                        al_frame = _left_join_context_table(al_frame, p_al)
+                        rn, rc = _predictor_flank_radii(pred_name)
+                        al_frame = _left_join_context_table(
+                            al_frame, p_al, flank_radius_n=rn, flank_radius_c=rc
+                        )
                 if rank_df is not None:
                     r_al = (
                         rank_df.loc[rank_df["allele"] == al].reset_index(drop=True)
@@ -1028,7 +1049,8 @@ def materialize_sample_table(
                 if excluded_set and "allele" in p_df.columns:
                     p_df = p_df.loc[~p_df["allele"].isin(excluded_set)].reset_index(drop=True)
                 if not p_df.empty:
-                    flat = _left_join_context_table(flat, p_df)
+                    rn, rc = _predictor_flank_radii(pred_name)
+                    flat = _left_join_context_table(flat, p_df, flank_radius_n=rn, flank_radius_c=rc)
             if rank_df is not None and not rank_df.empty:
                 flat = _left_join_context_table(flat, rank_df)
     else:
@@ -1072,7 +1094,13 @@ def _canonicalize_allele_column(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _left_join_context_table(base: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
+def _left_join_context_table(
+    base: pd.DataFrame,
+    right: pd.DataFrame,
+    *,
+    flank_radius_n: int | None = None,
+    flank_radius_c: int | None = None,
+) -> pd.DataFrame:
     """Join a flank-blind or flank-trimmed predictor table onto *base* safely."""
     if base.empty:
         return base
@@ -1107,10 +1135,13 @@ def _left_join_context_table(base: pd.DataFrame, right: pd.DataFrame) -> pd.Data
     if not has_flanks:
         return base.merge(right_clean, on=key_cols, how="left")
 
-    # Trim base flanks to the exact radius stored in right_clean so e.g. 10-aa
-    # HLApollo or 8-aa Pepsickle tables join cleanly onto 15-aa contexts.
-    rn = int(right_clean["n_flank"].fillna("").astype(str).str.len().max() or 0)
-    rc = int(right_clean["c_flank"].fillna("").astype(str).str.len().max() or 0)
+    # Trim base flanks to the predictor's exact radius (from manifest when known,
+    # else observed max flank length in right_clean) so e.g. 3-aa NetMHCpan 4.2,
+    # 10-aa HLApollo, or 8-aa Pepsickle tables join cleanly onto 15-aa contexts.
+    obs_rn = int(right_clean["n_flank"].fillna("").astype(str).str.len().max() or 0)
+    obs_rc = int(right_clean["c_flank"].fillna("").astype(str).str.len().max() or 0)
+    rn = max(int(flank_radius_n), obs_rn) if flank_radius_n is not None else obs_rn
+    rc = max(int(flank_radius_c), obs_rc) if flank_radius_c is not None else obs_rc
     tmp_n = "__join_n_flank__"
     tmp_c = "__join_c_flank__"
     work = base.copy()

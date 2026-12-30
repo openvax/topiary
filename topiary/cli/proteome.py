@@ -310,7 +310,12 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         "--predictors",
         nargs="+",
         default=None,
-        help="Explicit predictor names (overrides --model-preset).",
+        help=(
+            "Explicit predictor names (overrides --model-preset). Supports versioned "
+            "NetMHCpan/NetMHCIIpan launchers (e.g. netMHCpan-4.2c, netmhcpan42f-el, "
+            "netmhcpan-4.2f-ba, NetMHCIIpan43h, netmhciipan43k-static-el) and "
+            "flank-blind variants (e.g. netmhcpan42-el-no-flank, netmhcpan-4.2f-no-flank)."
+        ),
     )
     models.add_argument(
         "--model-preset",
@@ -348,7 +353,11 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
     models.add_argument(
         "--flank-length",
         default="auto",
-        help="N- and C-terminal flanking residues extracted (integer >= 0 or 'auto' to match max required model radius; default: auto).",
+        help=(
+            "N- and C-terminal flanking residues extracted (integer >= 0 or 'auto' to "
+            "match max required model radius, including 3-aa flanks for NetMHCpan 4.2c+ "
+            "and NetMHCIIpan 4.3a+; default: auto)."
+        ),
     )
     models.add_argument(
         "--prefilter-predictor",

@@ -39,6 +39,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import resource
 import shutil
 import sys
@@ -847,16 +848,59 @@ def _evaluate_archive_rankings(
         )
     ]
 
-    method_specs = (
+    method_specs: list[tuple[str, str, str, str]] = [
         ("mhcflurry", "pMHC_presentation", "mhcflurry_pres", "mhcflurry_pres_pr"),
         ("mhcflurry", "pMHC_affinity", "mhcflurry_ba", "mhcflurry_ba_pr"),
         ("mhcprime", "pMHC_presentation", "mhcprime_score", "mhcprime_pr"),
         ("netmhcpan", "pMHC_presentation", "netmhcpan_el", "netmhcpan_el_pr"),
         ("netmhcpan", "pMHC_affinity", "netmhcpan_ba", "netmhcpan_ba_pr"),
+        ("netmhciipan", "pMHC_presentation", "netmhciipan_el", "netmhciipan_el_pr"),
+        ("netmhciipan", "pMHC_affinity", "netmhciipan_ba", "netmhciipan_ba_pr"),
         ("bigmhc_el", "pMHC_presentation", "bigmhc_el", "bigmhc_el_pr"),
         ("caphla_el", "pMHC_presentation", "caphla_el", "caphla_el_pr"),
         ("hlapollo", "pMHC_presentation", "hlapollo_logit", "hlapollo_per_allele_pr"),
-    )
+    ]
+    # Also surface pinned NetMHCpan / NetMHCIIpan release columns (e.g.
+    # netmhcpan_4_2f_el / netmhcpan_4_2f_el_pr, netmhciipan_4_3k_static_el_pr,
+    # and *_no_flank variants) under their release-specific method names, and
+    # alias a single unambiguous pinned release to "netmhcpan" / "netmhciipan"
+    # when generic columns are absent so RANKING_PRESETS work seamlessly.
+    _pan_col_re = re.compile(r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank)?(_pr)?$")
+    discovered_pan: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+    for col in flat.columns:
+        m = _pan_col_re.match(col)
+        if not m:
+            continue
+        fam, ver_tag, mode_tag, nf_tag, _ = m.groups("")
+        if not ver_tag and not nf_tag:
+            continue  # already handled by canonical generic entries above
+        base_prefix = f"{fam}{ver_tag}"
+        method_label = f"{base_prefix}{nf_tag}"
+        kind_name = "pMHC_affinity" if mode_tag == "ba" else "pMHC_presentation"
+        sc_col = f"{base_prefix}_{mode_tag}{nf_tag}"
+        pr_col = f"{sc_col}_pr"
+        discovered_pan.setdefault((method_label, kind_name), (method_label, kind_name, sc_col, pr_col))
+
+    for spec in discovered_pan.values():
+        method_specs.append(spec)
+
+    for fam, mode_tag, kind_name in (
+        ("netmhcpan", "el", "pMHC_presentation"),
+        ("netmhcpan", "ba", "pMHC_affinity"),
+        ("netmhciipan", "el", "pMHC_presentation"),
+        ("netmhciipan", "ba", "pMHC_affinity"),
+    ):
+        if f"{fam}_{mode_tag}" in flat.columns or f"{fam}_{mode_tag}_pr" in flat.columns:
+            continue
+        flanked_matches = [
+            spec
+            for (mlabel, kname), spec in discovered_pan.items()
+            if kname == kind_name and mlabel.startswith(f"{fam}_") and not mlabel.endswith("_no_flank")
+        ]
+        if len(flanked_matches) == 1:
+            _, kname, sc_col, pr_col = flanked_matches[0]
+            method_specs.append((fam, kname, sc_col, pr_col))
+
     active_specs = [
         spec for spec in method_specs
         if spec[2] in flat.columns or spec[3] in flat.columns

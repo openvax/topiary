@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import importlib
 import logging
 from pathlib import Path
+import re
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -443,7 +444,12 @@ def detect_proteome_columns(
         Resolved column mapping including a ``predictors`` dictionary keyed by
         canonical predictor ID.
     """
-    cols = set(df_or_columns.columns) if isinstance(df_or_columns, pd.DataFrame) else set(df_or_columns)
+    cols_list = (
+        list(df_or_columns.columns)
+        if isinstance(df_or_columns, pd.DataFrame)
+        else list(df_or_columns)
+    )
+    cols = set(cols_list)
 
     def _first(candidates: Sequence[str]) -> str | None:
         for c in candidates:
@@ -483,6 +489,62 @@ def detect_proteome_columns(
             "score_col": _first(score_cands),
             "is_ba": is_ba,
         }
+
+    # Dynamically detect versioned and -no-flank NetMHCpan / NetMHCIIpan columns
+    # (e.g. netmhcpan_4_2f_el_pr, netmhcpan_el_no_flank_pr, netmhciipan_4_3k_static_el_pr).
+    _pan_pr_re = re.compile(
+        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank)?_pr$"
+    )
+    used_rank_cols = {p["rank_col"] for p in predictors.values()}
+    for col in cols_list:
+        if col in used_rank_cols:
+            continue
+        m = _pan_pr_re.match(col)
+        if not m:
+            continue
+        fam, ver_tag, mode_tag, nf_tag = m.groups("")
+        base_id = col[: -len("_pr")]
+        if base_id in predictors:
+            continue
+        fam_label = "NetMHCIIpan" if fam == "netmhciipan" else "NetMHCpan"
+        ver_label = ""
+        if ver_tag:
+            ver_parts = ver_tag.lstrip("_").split("_")
+            if len(ver_parts) >= 2:
+                ver_label = f" {ver_parts[0]}.{ver_parts[1]}"
+                if len(ver_parts) > 2:
+                    ver_label += "-" + "-".join(ver_parts[2:])
+            else:
+                ver_label = " " + ver_tag.lstrip("_")
+        mode_label = "BA" if mode_tag == "ba" else "EL"
+        nf_label = " (no-flank)" if nf_tag else ""
+        label = f"{fam_label}{ver_label} {mode_label}{nf_label}"
+        acol = _first((f"{base_id}_best_allele", f"{fam}{ver_tag}_best_allele"))
+        if acol is None and "allele" in cols:
+            acol = "allele"
+        predictors[base_id] = {
+            "id": base_id,
+            "label": label,
+            "rank_col": col,
+            "allele_col": acol,
+            "score_col": base_id if base_id in cols else None,
+            "is_ba": mode_tag == "ba",
+        }
+        used_rank_cols.add(col)
+
+    # Alias an unambiguous single pinned NetMHCpan release to canonical netmhcpan_el /
+    # netmhcpan_ba when generic columns are absent so built-in ensemble diagnostics work.
+    for mode_tag, canonical_pid in (("el", "netmhcpan_el"), ("ba", "netmhcpan_ba")):
+        if canonical_pid not in predictors:
+            pinned = [
+                pinfo
+                for pid, pinfo in predictors.items()
+                if pid.startswith("netmhcpan_")
+                and pid.endswith(f"_{mode_tag}")
+                and not pid.endswith("_no_flank")
+            ]
+            if len(pinned) == 1:
+                predictors[canonical_pid] = dict(pinned[0], id=canonical_pid)
 
     return {
         "peptide_col": _first(("peptide", "bare_peptide", "sequence")) or "peptide",
@@ -732,24 +794,59 @@ def _load_archive_as_best_allele_wide(
         for pos_i, pep_val in enumerate(base["peptide"].tolist()):
             pep_to_positions.setdefault(str(pep_val), []).append(pos_i)
 
+    manifest_for_radii = archive._manifest_or_none()
+    manifest_preds_map = (
+        manifest_for_radii.get("predictors", {})
+        if isinstance(manifest_for_radii, Mapping)
+        and isinstance(manifest_for_radii.get("predictors"), Mapping)
+        else {}
+    )
+    _pan_archive_pr_re = re.compile(
+        r"^(netmhcpan|netmhciipan)(_[0-9]+_[0-9]+[a-z0-9_]*)?_(el|ba)(_no_flank)?_pr$"
+    )
+    has_base_flanks = "n_flank" in base.columns and "c_flank" in base.columns
+
     for pred_name in archive.pmhc_predictors():
         norm_pred = str(pred_name).strip().lower()
+        alleles = archive.pmhc_alleles(pred_name)
+        if excluded_set:
+            alleles = [a for a in alleles if canonical_allele_name(a) not in excluded_set]
+        if not alleles:
+            continue
+
         # Match every archive predictor mapping whose prefix fits (e.g. netmhcpan42-el -> netmhcpan)
-        matched_specs = [
-            spec
+        matched_specs: list[tuple[str, tuple[str, str], str, str, str, str]] = [
+            (spec[0], (spec[1][0], spec[1][1]), spec[2], spec[3], spec[4], spec[5])
             for spec in _ARCHIVE_PREDICTOR_MAPPINGS
             if norm_pred == spec[0]
             or (spec[0] == "netmhcpan" and norm_pred.startswith("netmhcpan"))
             or (spec[0] == "bigmhc-el" and norm_pred in ("bigmhc", "bigmhc-el", "bigmhc_el"))
             or (spec[0] == "caphla-el" and norm_pred in ("caphla", "caphla-el", "caphla_el"))
         ]
-        if not matched_specs:
-            continue
+        # Also inspect schema of the first allele file to pick up versioned or
+        # -no-flank NetMHCpan / NetMHCIIpan columns dynamically (e.g. netmhcpan_4_2f_el_pr).
+        if norm_pred.startswith(("netmhcpan", "netmhciipan")):
+            sample_part = archive.pmhc(pred_name, alleles=[alleles[0]], restore_peptides=False)
+            seen_in_rcols = {spec[1][0] for spec in matched_specs}
+            for col in sample_part.columns:
+                if col in seen_in_rcols:
+                    continue
+                m = _pan_archive_pr_re.match(col)
+                if not m:
+                    continue
+                _, _, mode_tag, _ = m.groups("")
+                base_col = col[: -len("_pr")]
+                matched_specs.append((
+                    norm_pred,
+                    (col, base_col),
+                    col,
+                    base_col,
+                    f"{base_col}_best_allele",
+                    mode_tag,
+                ))
+                seen_in_rcols.add(col)
 
-        alleles = archive.pmhc_alleles(pred_name)
-        if excluded_set:
-            alleles = [a for a in alleles if canonical_allele_name(a) not in excluded_set]
-        if not alleles:
+        if not matched_specs:
             continue
 
         # Stream one allele at a time, updating running min-rank arrays in O(N_contexts) RAM
@@ -768,6 +865,18 @@ def _load_archive_as_best_allele_wide(
                 "seen_any": False,
             }
 
+        pred_meta_entry = manifest_preds_map.get(pred_name)
+        meta_rn = (
+            int(pred_meta_entry["flank_radius_n"])
+            if isinstance(pred_meta_entry, Mapping) and pred_meta_entry.get("flank_radius_n") is not None
+            else None
+        )
+        meta_rc = (
+            int(pred_meta_entry["flank_radius_c"])
+            if isinstance(pred_meta_entry, Mapping) and pred_meta_entry.get("flank_radius_c") is not None
+            else None
+        )
+
         for al in alleles:
             part = archive.pmhc(pred_name, alleles=[al], restore_peptides=not has_ctx_id)
             if part.empty:
@@ -780,6 +889,38 @@ def _load_archive_as_best_allele_wide(
                 valid = pos >= 0
                 row_idx = np.flatnonzero(valid)
                 target_pos = pos[valid]
+            elif (
+                not pep_is_unique
+                and has_base_flanks
+                and "n_flank" in part.columns
+                and "c_flank" in part.columns
+            ):
+                obs_rn = int(part["n_flank"].fillna("").astype(str).str.len().max() or 0)
+                obs_rc = int(part["c_flank"].fillna("").astype(str).str.len().max() or 0)
+                rn = max(meta_rn, obs_rn) if meta_rn is not None else obs_rn
+                rc = max(meta_rc, obs_rc) if meta_rc is not None else obs_rc
+                base_n = base["n_flank"].fillna("").astype(str).str[-rn:] if rn > 0 else pd.Series("", index=base.index)
+                base_c = base["c_flank"].fillna("").astype(str).str[:rc] if rc > 0 else pd.Series("", index=base.index)
+                ctx_to_positions: dict[tuple[str, str, str], list[int]] = {}
+                for pos_i, key_t in enumerate(zip(base["peptide"].tolist(), base_n.tolist(), base_c.tolist(), strict=True)):
+                    ctx_to_positions.setdefault((str(key_t[0]), str(key_t[1]), str(key_t[2])), []).append(pos_i)
+                src_list = []
+                dst_list = []
+                for ri, (p_val, nf_val, cf_val) in enumerate(
+                    zip(
+                        part["peptide"].tolist(),
+                        part["n_flank"].fillna("").astype(str).tolist(),
+                        part["c_flank"].fillna("").astype(str).tolist(),
+                        strict=True,
+                    )
+                ):
+                    hits = ctx_to_positions.get((str(p_val), nf_val, cf_val))
+                    if hits:
+                        for dst_i in hits:
+                            src_list.append(ri)
+                            dst_list.append(dst_i)
+                row_idx = np.asarray(src_list, dtype=np.int64)
+                target_pos = np.asarray(dst_list, dtype=np.int64)
             elif pep_is_unique:
                 pos = pep_index.get_indexer(pd.Index(part["peptide"]))
                 valid = pos >= 0
@@ -787,8 +928,8 @@ def _load_archive_as_best_allele_wide(
                 target_pos = pos[valid]
             else:
                 assert pep_to_positions is not None
-                src_list: list[int] = []
-                dst_list: list[int] = []
+                src_list = []
+                dst_list = []
                 for ri, pep_val in enumerate(part["peptide"].tolist()):
                     hits = pep_to_positions.get(str(pep_val))
                     if hits:
