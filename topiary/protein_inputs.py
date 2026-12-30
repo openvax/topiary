@@ -423,6 +423,31 @@ def predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_leng
                 keys = pd.MultiIndex.from_frame(frame[["source_sequence_name", "peptide_offset", "peptide_length"]])
                 frame = frame.loc[keys.isin(windows)].reset_index(drop=True)
         if not frame.empty:
+            support_fn = getattr(step, "kind_support", None)
+            if callable(support_fn) and "kind" in frame.columns:
+                step_support = support_fn()
+                if step_support:
+                    frame = frame.copy()
+                    if "prediction_mhc_dependence" not in frame.columns:
+                        frame["prediction_mhc_dependence"] = pd.Series(
+                            pd.NA, index=frame.index, dtype="string"
+                        )
+                    else:
+                        frame["prediction_mhc_dependence"] = frame[
+                            "prediction_mhc_dependence"
+                        ].astype("string")
+                    from .ranking import kind_value
+                    from .ranking.context import stated_values
+
+                    for k, meta in step_support.items():
+                        dep = meta.get("mhc_dependence")
+                        if not dep:
+                            continue
+                        mask = frame["kind"].eq(kind_value(k)) & ~stated_values(
+                            frame["prediction_mhc_dependence"]
+                        )
+                        if mask.any():
+                            frame.loc[mask, "prediction_mhc_dependence"] = str(dep)
             frames.append(TopiaryPredictor._attach_allele_set(frame, step))
     if not frames:
         return from_predictions([])

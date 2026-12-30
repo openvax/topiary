@@ -333,9 +333,10 @@ def format_allele_set(alleles):
     """Render alleles as a canonical ``allele_set`` cell.
 
     Sorted so two predictions over the same set compare and hash equal
-    regardless of the order the caller listed them in.
+    regardless of the order the caller listed them in. Unstated entries
+    (``None``, ``NaN``, blank strings) are excluded (#980).
     """
-    names = sorted({str(a).strip() for a in alleles if str(a).strip()})
+    names = sorted({str(a).strip() for a in alleles if is_stated(a)})
     return _ALLELE_SET_SEPARATOR.join(names)
 
 #: The allele modes mhctools reports, taken from mhctools rather than

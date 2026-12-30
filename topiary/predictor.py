@@ -43,6 +43,7 @@ from .ranking import (
     is_stated,
     mhc_dependence,
     prediction_mhc_scope,
+    stated_values,
 )
 from .io import model_version_str
 from .wide import concat_frames
@@ -895,6 +896,77 @@ class TopiaryPredictor:
         """
         if df.empty or "kind" not in df.columns:
             return df
+        from ._predictor_specs import iter_panel_leaf_steps, model_alleles_for_kind
+        from mhctools import Panel
+
+        def _stamp_step_dependence(frame, step_model, row_mask):
+            support_fn = getattr(step_model, "kind_support", None)
+            if not callable(support_fn):
+                return frame
+            step_support = support_fn()
+            if not step_support:
+                return frame
+            if "prediction_mhc_dependence" not in frame.columns:
+                frame["prediction_mhc_dependence"] = pd.Series(
+                    pd.NA, index=frame.index, dtype="string"
+                )
+            else:
+                frame["prediction_mhc_dependence"] = frame[
+                    "prediction_mhc_dependence"
+                ].astype("string")
+            for k, meta in step_support.items():
+                dep = meta.get("mhc_dependence")
+                if not dep:
+                    continue
+                target_mask = (
+                    row_mask
+                    & frame["kind"].eq(kind_value(k))
+                    & ~stated_values(frame["prediction_mhc_dependence"])
+                )
+                if target_mask.any():
+                    frame.loc[target_mask, "prediction_mhc_dependence"] = str(dep)
+            return frame
+
+        if isinstance(model, Panel):
+            has_haplotype = False
+            step_infos = []
+            for step in iter_panel_leaf_steps(model):
+                s_fn = getattr(step, "kind_support", None)
+                if not callable(s_fn):
+                    continue
+                s_map = s_fn()
+                step_name = getattr(step, "name", None)
+                step_infos.append((step, step_name, s_map))
+                if any(m.get("mhc_dependence") == "haplotype" for m in s_map.values()):
+                    has_haplotype = True
+            if not step_infos:
+                return df
+            df = df.copy()
+            has_method_col = "prediction_method_name" in df.columns
+            if has_haplotype and ALLELE_SET_COLUMN not in df.columns:
+                df[ALLELE_SET_COLUMN] = ""
+            for step, step_name, s_map in step_infos:
+                if has_method_col and step_name:
+                    step_mask = df["prediction_method_name"].astype(str).eq(str(step_name))
+                else:
+                    step_mask = pd.Series(True, index=df.index)
+                df = _stamp_step_dependence(df, step, step_mask)
+                for k, meta in s_map.items():
+                    if meta.get("mhc_dependence") != "haplotype":
+                        continue
+                    kv = kind_value(k)
+                    aset = format_allele_set(
+                        model_alleles_for_kind(step, kv, mhc_dependence="haplotype")
+                    )
+                    if not aset:
+                        continue
+                    hap_mask = step_mask & df["kind"].eq(kv)
+                    if "prediction_mhc_dependence" in df.columns:
+                        hap_mask &= df["prediction_mhc_dependence"].astype(str).eq("haplotype")
+                    if hap_mask.any():
+                        df.loc[hap_mask, ALLELE_SET_COLUMN] = aset
+            return df
+
         support = getattr(model, "kind_support", None)
         if not callable(support):
             return df
@@ -905,16 +977,18 @@ class TopiaryPredictor:
         }
         if not genotype_kinds:
             return df
-        from ._predictor_specs import model_alleles_for_kind
 
         allele_set_by_kind = {
-            kind: format_allele_set(model_alleles_for_kind(model, kind))
+            kind: format_allele_set(
+                model_alleles_for_kind(model, kind, mhc_dependence="haplotype")
+            )
             for kind in genotype_kinds
         }
         allele_set_by_kind = {k: v for k, v in allele_set_by_kind.items() if v}
         if not allele_set_by_kind:
             return df
         df = df.copy()
+        df = _stamp_step_dependence(df, model, pd.Series(True, index=df.index))
         if ALLELE_SET_COLUMN not in df.columns:
             df[ALLELE_SET_COLUMN] = ""
         for kind, allele_set in allele_set_by_kind.items():
@@ -1092,12 +1166,15 @@ class TopiaryPredictor:
         for model_key, kind, allele, allele_set, row_dep in zip(
             model_keys, kinds, alleles, allele_sets, deps_col, strict=True
         ):
-            declared = support.get(model_key, {}).get(kind, {})
-            dependence = declared.get("mhc_dependence")
-            if not dependence:
-                if is_stated(row_dep):
-                    dependence = str(row_dep)
-                else:
+            # Prefer row-level prediction_mhc_dependence so mixed-dependence
+            # Panels (e.g., haplotype + single_allele for pMHC_presentation)
+            # keep each leaf step's true scope (#980).
+            if is_stated(row_dep):
+                dependence = str(row_dep)
+            else:
+                declared = support.get(model_key, {}).get(kind, {})
+                dependence = declared.get("mhc_dependence")
+                if not dependence:
                     dependence = mhc_dependence(
                         kind,
                         rows=pd.DataFrame(
@@ -1400,15 +1477,34 @@ class TopiaryPredictor:
             except (TypeError, ValueError):
                 return False
             end = start + length
+            baseline_upper = str(baseline).upper()
+            raw_supplied = row.get("prediction_flanks_supplied")
+            flanks_supplied = (
+                bool(raw_supplied)
+                if isinstance(raw_supplied, (bool, np.bool_))
+                else False
+            )
 
             if "n_flank" in row.index and pd.notna(row["n_flank"]):
-                n_flank = str(row["n_flank"])
-                if n_flank and not baseline[:start].endswith(n_flank):
-                    return False
+                n_flank = str(row["n_flank"]).upper()
+                if n_flank:
+                    if not baseline_upper[:start].endswith(n_flank):
+                        return False
+                elif flanks_supplied and start > 0:
+                    # Explicitly supplied empty n_flank asserts an N-terminus;
+                    # do not match an internal WT site when a flank limit > 0 (#980).
+                    n_limit = row.get("prediction_n_flank_limit")
+                    if pd.isna(n_limit) or int(n_limit) > 0:
+                        return False
             if "c_flank" in row.index and pd.notna(row["c_flank"]):
-                c_flank = str(row["c_flank"])
-                if c_flank and not baseline[end:].startswith(c_flank):
-                    return False
+                c_flank = str(row["c_flank"]).upper()
+                if c_flank:
+                    if not baseline_upper[end:].startswith(c_flank):
+                        return False
+                elif flanks_supplied and end < len(baseline_upper):
+                    c_limit = row.get("prediction_c_flank_limit")
+                    if pd.isna(c_limit) or int(c_limit) > 0:
+                        return False
             return True
 
         return wt_join[wt_join.apply(_matches, axis=1)]

@@ -94,11 +94,13 @@ def _clip_aligned_window(
     """Slice a 1:1 aligned comparator window, clipping at its own stop codon."""
     if not protein or len(protein) != expected_length:
         return None
+    ref_stop = protein.find("*")
+    if 0 <= ref_stop <= seq_start:
+        return None
+    if ref_stop >= 0:
+        seq_end = min(seq_end, ref_stop)
     subseq = protein[seq_start:seq_end]
-    stop = subseq.find("*")
-    if stop >= 0:
-        return subseq[:stop] or None
-    return subseq
+    return subseq or None
 
 
 #: mhctools' own row vocabulary, so an empty result still has the
@@ -244,6 +246,13 @@ def _attach_expression_data(df, expression_data):
                     target_origins[new_name] = col
                     rename_map[col] = new_name
                 merge_df = merge_df.rename(columns=rename_map)
+            collisions = sorted((set(merge_df.columns) - {join_col}) & set(df.columns))
+            if collisions:
+                raise ValueError(
+                    f"Expression column name collision for {level}-level "
+                    f"table ({name_prefix!r}): column(s) {collisions} already "
+                    f"exist in predictions DataFrame."
+                )
             # Left join — keep all prediction rows, fill missing with NaN
             n_before = len(df)
             df = df.merge(merge_df, on=join_col, how="left")

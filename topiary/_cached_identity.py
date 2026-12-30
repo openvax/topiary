@@ -24,7 +24,7 @@ from mhctools import PeptideInput
 from mhctools.unsupported_residue import UnsupportedResidueError
 
 from .prediction_columns import MODEL_IDENTITY_COLUMNS
-from .ranking import is_stated
+from .ranking import format_allele_set, is_stated, split_allele_set
 from .serialization import normalize_python_types
 from .wide import group_token
 
@@ -428,14 +428,11 @@ def _allele_set_key(value):
 
     Every not-stated spelling — ``None``, ``NaN``, whitespace-only —
     collapses to ``""``, the way :func:`_flank_key` collapses flank
-    spellings, so two rows differing only in how they wrote "no
-    genotype" are one key rather than two.  Unlike a flank, an
-    ``allele_set`` string is not upper-cased: HLA allele names carry
-    their own canonical case (``"HLA-A*02:01"``), and forcing it would
-    not collapse any real spelling variance here the way it does for a
-    flank read off a raw sequence.
+    spellings, and stated comma-separated allele lists are sorted and
+    deduplicated via :func:`format_allele_set` so permuted spellings
+    normalize to one canonical cache key (#980).
     """
-    return str(value).strip() if is_stated(value) else ""
+    return format_allele_set(split_allele_set(value)) if is_stated(value) else ""
 
 
 def _flank_flag(value):

@@ -40,6 +40,7 @@ class _OccurrenceModelSpec:
     alleles: list[str]
     flank_model: bool
     contextual_predict: Callable[..., Any] | None
+    flank_limits: tuple[int | None, int | None] | None = None
 
     @property
     def flank_dependent(self) -> bool:
@@ -65,8 +66,13 @@ def _validate_occurrence_model(model: Any) -> _OccurrenceModelSpec:
     from .protein_inputs import protein_scan_flank_lengths
 
     flank_model = bool(getattr(model, "uses_flanking_sequences", False))
-    if callable(getattr(model, "protein_input_flank_lengths", None)):
-        flank_model = any(protein_scan_flank_lengths(model) or ())
+    flank_limits = None
+    if callable(getattr(model, "protein_input_flank_lengths", None)) or callable(
+        getattr(model, "protein_flank_lengths", None)
+    ):
+        flank_limits = protein_scan_flank_lengths(model)
+        if flank_limits is not None:
+            flank_model = any(flank_limits)
     contextual_predict = getattr(model, "predict_contextual_peptides_dataframe", None)
     if not callable(contextual_predict):
         contextual_predict = None
@@ -76,6 +82,7 @@ def _validate_occurrence_model(model: Any) -> _OccurrenceModelSpec:
         alleles=alleles,
         flank_model=flank_model,
         contextual_predict=contextual_predict,
+        flank_limits=flank_limits,
     )
 
 
@@ -276,8 +283,23 @@ def _validate_partition_predictions(
             if any(val != "" for val in vals_nonnull):
                 raise ValueError("Returned flank context does not match the requested occurrence")
         elif model_spec.flank_model:
-            for pep, val in zip(peps_nonnull, vals_nonnull, strict=True):
+            side_limit = (
+                model_spec.flank_limits[side_idx]
+                if model_spec.flank_limits is not None
+                else None
+            )
+            supplied_col = (
+                predicted.loc[not_null, "prediction_flanks_supplied"].tolist()
+                if "prediction_flanks_supplied" in predicted.columns
+                else [False] * len(peps_nonnull)
+            )
+            for pep, val, row_supplied in zip(
+                peps_nonnull, vals_nonnull, supplied_col, strict=True
+            ):
                 expected = flank_contexts[pep][side_idx]
+                flanks_claimed = isinstance(row_supplied, (bool, np.bool_)) and bool(row_supplied)
+                if expected and val == "" and flanks_claimed and (side_limit is None or side_limit > 0):
+                    raise ValueError("Returned flank context does not match the requested occurrence")
                 ok = isinstance(val, str) and (
                     expected.endswith(val) if side_idx == 0 else expected.startswith(val)
                 )

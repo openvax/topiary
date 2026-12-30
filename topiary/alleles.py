@@ -669,7 +669,7 @@ def allele_species(value):
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        parsed = mhcgnomes.parse(value.strip(), raise_on_error=False)
+        parsed = mhcgnomes.parse(value.strip().replace(";", "/"), raise_on_error=False)
     except Exception:  # noqa: BLE001 — mhcgnomes raises many types
         return None
     if parsed is None:
@@ -717,7 +717,7 @@ def alleles_incompatible_with_species(alleles, expected_species):
     for raw in alleles or ():
         if not isinstance(raw, str):
             continue
-        text = raw.strip()
+        text = raw.strip().replace(";", "/")
         if not text or text in seen:
             continue
         seen.add(text)
@@ -767,7 +767,7 @@ def _parse_allele_metadata(text: str) -> tuple[str | None, str | None, str | Non
     """
     try:
         parsed = mhcgnomes.parse(
-            text,
+            text.replace(";", "/"),
             infer_class2_pairing=False,
             raise_on_error=False,
         )

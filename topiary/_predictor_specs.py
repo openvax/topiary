@@ -50,7 +50,12 @@ def iter_panel_leaf_steps(model):
         yield model
 
 
-def model_alleles_for_kind(model, kind: str) -> list[str]:
+def model_alleles_for_kind(
+    model,
+    kind: str,
+    *,
+    mhc_dependence: str | None = None,
+) -> list[str]:
     """Return sorted canonical configured alleles for *kind* across a predictor or Panel."""
     from .alleles import canonical_allele_name
     from .ranking import kind_value
@@ -60,8 +65,13 @@ def model_alleles_for_kind(model, kind: str) -> list[str]:
     for step in iter_panel_leaf_steps(model):
         support_fn = getattr(step, "kind_support", None)
         if callable(support_fn):
-            step_kinds = {kind_value(k) for k in support_fn()}
-            if target not in step_kinds:
+            step_support = {kind_value(k): meta for k, meta in support_fn().items()}
+            if target not in step_support:
+                continue
+            if (
+                mhc_dependence is not None
+                and step_support[target].get("mhc_dependence") != mhc_dependence
+            ):
                 continue
         for allele in getattr(step, "alleles", ()) or ():
             alleles.add(canonical_allele_name(allele))
@@ -420,6 +430,16 @@ def model_peptide_length_bounds(model) -> tuple[int | None, int | None]:
 
 def model_accepts_peptide_length(model, length: int) -> bool:
     """Return True if *length* falls within *model*'s supported peptide lengths."""
+    if isinstance(model, Panel):
+        resolved = model.resolve_peptide_lengths()
+        if resolved is not None:
+            allowed = {int(x) for x in resolved}
+            if allowed:
+                return length in allowed
+        steps = list(iter_panel_leaf_steps(model))
+        if steps:
+            return all(model_accepts_peptide_length(step, length) for step in steps)
+        return True
     min_len, max_len = model_peptide_length_bounds(model)
     if min_len is not None and length < min_len:
         return False

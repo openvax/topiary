@@ -11,7 +11,7 @@ engine loads when a run needs it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace as _replace_dataclass
 import math
 from numbers import Integral
@@ -964,6 +964,7 @@ def nc_orf_fragments_from_isovar_result(
                 target_intervals=target_intervals,
                 variant=variant_label,
                 gene=cand.get("gene_name"),
+                gene_id=cand_gene_id,
                 transcript_id=cand_tx_id,
                 gene_expression=_resolve_expression_value(gene_expression, cand_gene_id),
                 transcript_expression=_resolve_expression_value(
@@ -2299,12 +2300,12 @@ def fragments_from_orf_annotations(
 
             tx_expr = (
                 transcript_expression.get(transcript_id)
-                if isinstance(transcript_expression, dict) and transcript_id
+                if isinstance(transcript_expression, Mapping) and transcript_id
                 else None
             )
             gene_expr_scalar = (
                 gene_expression.get(gene_id)
-                if isinstance(gene_expression, dict) and gene_id
+                if isinstance(gene_expression, Mapping) and gene_id
                 else None
             )
 
@@ -2338,7 +2339,7 @@ def fragments_from_orf_annotations(
         if variant_report is not None:
             variant_report.record_orf_annotation(ann, records, fragments[before:], assessments=assessments)
 
-    if gene_expression is not None and not isinstance(gene_expression, dict):
+    if gene_expression is not None and not isinstance(gene_expression, Mapping):
         from .rna.proxy_expression import attach_expression_to_fragments
 
         fragments = attach_expression_to_fragments(fragments, gene_expression)
@@ -2877,6 +2878,8 @@ def fragments_from_variants(
                 f"without one there is no isovar run to configure. Drop "
                 f"them, or pass the alignment file.{extra_hint}"
             )
+        if nc_orf_catalog is not None and isinstance(variants, Iterator):
+            variants = list(variants)
         effects = _resolve_effects(
             variants,
             output_effects_json=output_effects_json,

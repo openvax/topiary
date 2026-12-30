@@ -779,9 +779,17 @@ n_rna_alt_fragments_supporting_protein_sequence : int, optional
         annotations.setdefault("source_sequence_length", length)
         offset = annotations.get("source_sequence_offset", 0) + start
         annotations["source_sequence_offset"] = offset
-        if "fusion_junction_position" in annotations:
+        if annotations.get("fusion_junction_position") is not None:
             annotations["fusion_junction_position"] -= start
-        if "_subsequence_offset" in annotations:
+        if annotations.get("rna_assembled_interval") is not None:
+            assembled_start, assembled_end = annotations["rna_assembled_interval"]
+            shifted_start = max(0, assembled_start - start)
+            shifted_end = min(end - start, assembled_end - start)
+            if shifted_start < shifted_end:
+                annotations["rna_assembled_interval"] = (shifted_start, shifted_end)
+            else:
+                annotations.pop("rna_assembled_interval", None)
+        if annotations.get("_subsequence_offset") is not None:
             annotations["_subsequence_offset"] += start
         sequence = self.sequence[start:end]
         return dataclasses.replace(
@@ -1560,7 +1568,24 @@ def fragments_from_dataframe(df, *, sequence_column=None):
         frame["mutation_intervals_in_peptide"] = frame["mutation_intervals_in_peptide"].map(
             lambda value: json.dumps(normalize_python_types(value))
             if isinstance(value, (list, tuple)) else value)
-    frame = frame.astype(object).where(frame.apply(stated_values), None)
+    # Sequence columns can hold legitimate amino-acid strings such as "NAN"
+    # or "NAT" (Asn-Ala-Asn / Asn-Ala-Thr), so exempt them from NULL_TEXT
+    # stripping and only drop true missing or whitespace-only entries (#980).
+    sequence_columns = {
+        sequence_column,
+        "peptide",
+        "wt_peptide",
+        "reference_sequence",
+        "germline_sequence",
+    }
+    stated_mask = pd.DataFrame(index=frame.index)
+    for col in frame.columns:
+        if col in sequence_columns:
+            col_series = frame[col]
+            stated_mask[col] = col_series.notna() & col_series.astype(str).str.strip().ne("")
+        else:
+            stated_mask[col] = stated_values(frame[col])
+    frame = frame.astype(object).where(stated_mask, None)
     frame = frame[frame[sequence_column].notna()]
     for column in _FRAME_NUMBER_FIELDS:
         if column in frame.columns:
@@ -1592,7 +1617,16 @@ def fragments_from_dataframe(df, *, sequence_column=None):
         sequence = str(record[sequence_column])
         variant = _text(record.get("variant"))
         subject = _text(record.get("rna_evidence_subject"))
-        in_fragments = subject is not None and subject.strip() == "fragments"
+        if subject is not None:
+            subject_clean = subject.strip()
+            if subject_clean not in ("reads", "fragments"):
+                raise ValueError(
+                    "fragments_from_dataframe: rna_evidence_subject must be "
+                    f"'reads' or 'fragments', got {subject!r}."
+                )
+            in_fragments = subject_clean == "fragments"
+        else:
+            in_fragments = False
         counts = {
             fragment_field if in_fragments else read_field: record[column]
             for column, (read_field, fragment_field) in _FRAME_COUNTS.items()

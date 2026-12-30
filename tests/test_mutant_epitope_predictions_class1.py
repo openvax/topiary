@@ -14,6 +14,7 @@ import pytest
 from mhctools import NetMHCpan
 from pyensembl import ensembl_grch37
 from topiary import TopiaryPredictor
+from topiary.protein_inputs import protein_scan_flank_lengths
 from varcode import Variant, VariantCollection
 
 from .common import eq_
@@ -41,8 +42,11 @@ def test_epitope_prediction_without_padding(mhc_model):
         mhc_model=mhc_model, only_novel_epitopes=True
     ).predict_from_variants(variants=variants)
     # one prediction for each variant * number of alleles
+    # mhctools >= 4.52.34 enables NetMHCpan 4.2 protein-flank context (-context),
+    # shifting one borderline binder across the 500 nM cutoff (4 vs 5 without context).
     strong_binders = output_without_padding[output_without_padding.affinity <= 500]
-    eq_(len(strong_binders), 5)
+    expected_strong = 4 if getattr(mhc_model, "uses_flanking_sequences", False) else 5
+    eq_(len(strong_binders), expected_strong)
     # new API: verify kind column exists and has expected values
     assert "kind" in output_without_padding.columns
     assert "pMHC_affinity" in output_without_padding["kind"].values
@@ -63,7 +67,9 @@ def test_epitope_prediction_with_zero_padding_uses_the_minimum(mhc_model):
     8 for 9-mers, so the mutation keeps a full window either side.
     """
     predictor = TopiaryPredictor(mhc_model=mhc_model, padding_around_mutation=0)
-    assert predictor.padding_around_mutation == 8
+    flank_pad = max(protein_scan_flank_lengths(mhc_model) or (0, 0))
+    assert predictor.candidate_padding == 8
+    assert predictor.padding_around_mutation == 8 + flank_pad
     assert not predictor.predict_from_variants(variants=variants).empty
 
 

@@ -57,6 +57,9 @@ _MASS = {
     "L": 131.17, "K": 146.19, "M": 149.21, "F": 165.19, "P": 115.13,
     "S": 105.09, "T": 119.12, "W": 204.23, "Y": 181.19, "V": 117.15,
 }
+# Extended residue weights including selenocysteine (U = 168.05 Da) for AA21
+# proteomes while keeping _MASS strictly aligned with the 20 IUPAC residues (#980).
+_RESIDUE_MASS = {**_MASS, "U": 168.05}
 
 # Complete 400-entry Dipeptide Instability Weight Values (DIWV) from
 # Guruprasad, Reddy & Pandit (1990), Protein Engineering 4(2):155-161,
@@ -162,6 +165,7 @@ _DIFFICULT_NTERM = {"Q", "E", "C"}
 
 
 def _sum_lookup(peptide, table):
+    peptide = peptide.upper()
     return sum((table.get(c, 0.0) for c in peptide), 0.0)
 
 
@@ -173,6 +177,7 @@ def _mean_lookup(peptide, table):
 
 def _max_window_mean(peptide, table, window=7):
     """Max mean of a sliding window across the peptide."""
+    peptide = peptide.upper()
     if len(peptide) <= window:
         return _mean_lookup(peptide, table)
     values = [table.get(c, 0.0) for c in peptide]
@@ -186,6 +191,7 @@ def _max_window_mean(peptide, table, window=7):
 
 def _instability_index(peptide):
     """Guruprasad instability index (>40 = unstable)."""
+    peptide = peptide.upper()
     if len(peptide) < 2:
         return 0.0
     total = sum(_DIWV.get(peptide[i:i+2], 1.0) for i in range(len(peptide) - 1))
@@ -194,6 +200,7 @@ def _instability_index(peptide):
 
 def _tcr_residues(peptide):
     """Extract TCR-facing residues for MHC-I peptides."""
+    peptide = peptide.upper()
     positions = _TCR_POSITIONS.get(len(peptide))
     if positions is None:
         return None
@@ -209,16 +216,26 @@ def _scalar_hydrophobicity(peptide):
 
 
 def _scalar_aromaticity(peptide):
-    return peptide.count("F") + peptide.count("W") + peptide.count("Y")
+    up = peptide.upper()
+    return up.count("F") + up.count("W") + up.count("Y")
 
 
 def _scalar_molecular_weight(peptide):
+    if not peptide:
+        return 0.0
+    up = peptide.upper()
+    total = 0.0
+    for aa in up:
+        mass = _RESIDUE_MASS.get(aa)
+        if mass is None:
+            return float("nan")
+        total += mass
     # Sum of residue masses minus (n-1) water molecules lost in peptide bonds
-    return _sum_lookup(peptide, _MASS) - 18.015 * (len(peptide) - 1) if peptide else 0.0
+    return total - 18.015 * (len(up) - 1)
 
 
 def _scalar_cysteine_count(peptide):
-    return peptide.count("C")
+    return peptide.upper().count("C")
 
 
 def _scalar_max_7mer_hydrophobicity(peptide):
@@ -230,15 +247,15 @@ def _scalar_cterm_7mer_hydrophobicity(peptide):
 
 
 def _scalar_difficult_nterm(peptide):
-    return bool(peptide) and peptide[0] in _DIFFICULT_NTERM
+    return bool(peptide) and peptide[0].upper() in _DIFFICULT_NTERM
 
 
 def _scalar_c_terminal_cysteine(peptide):
-    return peptide.endswith("C")
+    return peptide.upper().endswith("C")
 
 
 def _scalar_c_terminal_proline(peptide):
-    return peptide.endswith("P")
+    return peptide.upper().endswith("P")
 
 
 def _scalar_difficult_cterm(peptide):
@@ -246,15 +263,15 @@ def _scalar_difficult_cterm(peptide):
 
 
 def _scalar_n_terminal_asparagine(peptide):
-    return peptide.startswith("N")
+    return peptide.upper().startswith("N")
 
 
 def _scalar_n_terminal_methionine(peptide):
-    return peptide.startswith("M")
+    return peptide.upper().startswith("M")
 
 
 def _scalar_asp_pro_bonds(peptide):
-    return peptide.count("DP")
+    return peptide.upper().count("DP")
 
 
 def _scalar_tcr_charge(peptide):
@@ -319,7 +336,7 @@ def _series_property(
     if not has_nulls:
         _validate_non_null_strings(peptides)
         if vectorized_fn is not None:
-            result = vectorized_fn(peptides.astype(str))
+            result = vectorized_fn(peptides.astype(str).str.upper())
             target_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
             return result.astype(target_dtype)
         values = [scalar_fn(p) for p in peptides]
@@ -336,7 +353,7 @@ def _series_property(
     valid_peptides = peptides.loc[valid]
     _validate_non_null_strings(valid_peptides)
     if vectorized_fn is not None:
-        computed = vectorized_fn(valid_peptides.astype(str)).to_numpy()
+        computed = vectorized_fn(valid_peptides.astype(str).str.upper()).to_numpy()
     else:
         computed = [scalar_fn(p) for p in valid_peptides]
 

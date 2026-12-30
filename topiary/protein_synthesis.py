@@ -1348,26 +1348,20 @@ def predict_protein_synthesis_rate(
             }
         else:
             # DNA-only mode: peptide_tpm and synthesis rate stay NaN (no RNA measured).
-            if log2_mode and score_map is not None:
-                if finite_scores:
-                    mean_score = sum(finite_scores) / len(finite_scores)
-                    dna_rate = 2.0 ** (alpha_val * mean_score)
-                else:
-                    mean_score = float("nan")
-                    dna_rate = float("nan")
-            else:
-                mean_score = (
-                    sum(finite_scores) / len(finite_scores)
-                    if score_map is not None and finite_scores
-                    else float("nan")
-                )
-                # Transform (exp(score) / exp(alpha * score)) already applied per transcript.
-                dna_rate = (
-                    sum(finite_rates) / len(finite_rates)
-                    if finite_rates
-                    else float("nan")
-                )
-            row_dict = {
+            # Aggregate per-transcript linear rates arithmetically across all
+            # scales (log2, ln, ln_residual, linear) so DNA-only matches
+            # equal-TPM and 0-TPM RNA-mode averaging (#980).
+            mean_score = (
+                sum(finite_scores) / len(finite_scores)
+                if score_map is not None and finite_scores
+                else float("nan")
+            )
+            dna_rate = (
+                sum(finite_rates) / len(finite_rates)
+                if finite_rates
+                else float("nan")
+            )
+            row_dict: dict[str, Any] = {
                 peptide_column: pep,
                 PEPTIDE_TPM_COLUMN: float("nan"),
                 rate_out_col: dna_rate,
@@ -2078,7 +2072,24 @@ def _normalize_orfdata_translation_frame(
         if meta_val is not None:
             out.attrs[meta_col] = meta_val
     if "transfer" in out.columns and not out["transfer"].dropna().empty:
-        transfers = set(bool(v) for v in out["transfer"].dropna().tolist())
+        transfers: set[bool] = set()
+        for raw_val in out["transfer"].dropna().tolist():
+            if isinstance(raw_val, (bool, np.bool_)):
+                transfers.add(bool(raw_val))
+            elif isinstance(raw_val, str):
+                token = raw_val.strip().lower()
+                if token in {"true", "1", "yes"}:
+                    transfers.add(True)
+                elif token in {"false", "0", "no"}:
+                    transfers.add(False)
+                else:
+                    raise ValueError(f"Invalid boolean value in 'transfer' column: {raw_val!r}")
+            elif isinstance(raw_val, (int, np.integer)) and raw_val in (0, 1):
+                transfers.add(bool(raw_val))
+            elif isinstance(raw_val, (float, np.floating)) and raw_val in (0.0, 1.0):
+                transfers.add(bool(raw_val))
+            else:
+                raise ValueError(f"Invalid boolean value in 'transfer' column: {raw_val!r}")
         if len(transfers) == 1:
             out.attrs["transfer"] = next(iter(transfers))
     return out
@@ -2241,8 +2252,22 @@ def predict_orfdata_translation_weights(
         ):
             reasons.append("incomplete_cds")
             continue
-        utr5_int = int(utr5_raw)
-        cds_int = int(cds_raw)
+        try:
+            utr5_f = float(utr5_raw)
+            cds_f = float(cds_raw)
+        except (TypeError, ValueError):
+            reasons.append("incomplete_cds")
+            continue
+        if (
+            not math.isfinite(utr5_f)
+            or not math.isfinite(cds_f)
+            or not utr5_f.is_integer()
+            or not cds_f.is_integer()
+        ):
+            reasons.append("incomplete_cds")
+            continue
+        utr5_int = int(utr5_f)
+        cds_int = int(cds_f)
         if utr5_int < 0 or cds_int <= 0 or utr5_int + cds_int > len(seq):
             reasons.append("incomplete_cds")
             continue

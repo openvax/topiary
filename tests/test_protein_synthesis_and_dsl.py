@@ -625,7 +625,11 @@ def test_predict_protein_synthesis_rate_dna_only_keeps_synthesis_and_tpm_nan():
     assert math.isnan(by_pep.loc["HIGH_TE", PEPTIDE_TPM_COLUMN])
     assert math.isnan(by_pep.loc["HIGH_TE", PROTEIN_SYNTHESIS_RATE_COLUMN])
     assert by_pep.loc["HIGH_TE", LOG2_TRANSLATION_EFFICIENCY_COLUMN] == pytest.approx(2.0)
-    assert by_pep.loc["HIGH_TE", TRANSLATION_RATE_COLUMN] == pytest.approx(2.0)
+    # Arithmetic mean of per-transcript linear rates 2^(0.5*1.0) and 2^(0.5*3.0),
+    # matching equal-TPM and 0-TPM RNA-mode averaging (#980).
+    assert by_pep.loc["HIGH_TE", TRANSLATION_RATE_COLUMN] == pytest.approx(
+        0.5 * (2.0 ** 0.5 + 2.0 ** 1.5)
+    )
 
     assert math.isnan(by_pep.loc["CANINE_NO_UTR", PEPTIDE_TPM_COLUMN])
     assert math.isnan(by_pep.loc["CANINE_NO_UTR", PROTEIN_SYNTHESIS_RATE_COLUMN])
