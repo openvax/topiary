@@ -16,7 +16,7 @@ from .context import (
     EvalContext,
     _ALLELE_DIMENSION_KEYS,
     _peptide_keys,
-    prediction_field_values,
+    _prediction_field_values_by_codes,
 )
 from .defaults import _method_not_found_error
 from .kinds import (
@@ -30,23 +30,18 @@ from .kinds import (
 )
 
 
-def _filter_kind_method_version(ctx, kind, method, version):
-    """Filter ``ctx.df`` to rows of a given kind/method/version.
-
-    Returns the filtered sub-DataFrame, or ``None`` if no rows survived
-    (callers should fall back to an empty Series). Raises on
-    method-not-found, version-not-found, or unresolvable method
-    ambiguity. Centralizes the filter logic shared between
-    :class:`Field` and :class:`BestAlleleField`.
-    """
+def _filter_kind_method_version_with_codes(
+    ctx: EvalContext,
+    kind,
+    method,
+    version,
+) -> tuple[pd.DataFrame, np.ndarray] | None:
+    """Cached, integer-code implementation backing :func:`_filter_kind_method_version` (#985)."""
     df = ctx.df
     if df.empty or "kind" not in df.columns:
         return None
 
     kind_val = kind_value(kind)
-    sub = df[df["kind"] == kind_val]
-    if sub.empty:
-        return None
 
     # Method binding: explicit method wins; else Comparison auto-agg
     # may have set ctx._method_override for our kind.
@@ -55,6 +50,18 @@ def _filter_kind_method_version(ctx, kind, method, version):
         override = ctx._method_override
         if override is not None and override[0] == kind_val:
             effective_method = override[1]
+
+    cache_key = (kind_val, effective_method, version)
+    if cache_key in ctx._kind_subset_cache:
+        return ctx._kind_subset_cache[cache_key]
+
+    kind_pos = np.flatnonzero(df["kind"].to_numpy() == kind_val)
+    if len(kind_pos) == 0:
+        ctx._kind_subset_cache[cache_key] = None
+        return None
+
+    sub = df.iloc[kind_pos]
+    sub_codes = ctx.row_group_codes()[kind_pos]
 
     # Prefer an exact model name, then a case-insensitive substring.
     if effective_method is not None:
@@ -65,13 +72,14 @@ def _filter_kind_method_version(ctx, kind, method, version):
             method_mask = names.eq(method_lower)
             if not method_mask.any():
                 method_mask = names.str.contains(method_lower, na=False, regex=False)
-            matched = sub[method_mask]
-            if matched.empty:
+            mask_arr = method_mask.to_numpy(dtype=bool)
+            if not mask_arr.any():
                 available = sorted(sub[col].dropna().unique())
                 raise _method_not_found_error(
                     kind_name(kind), effective_method, available
                 )
-            sub = matched
+            sub = sub.iloc[mask_arr]
+            sub_codes = sub_codes[mask_arr]
 
     # Filter by exact version string
     if version is not None:
@@ -86,8 +94,8 @@ def _filter_kind_method_version(ctx, kind, method, version):
             version_mask = named & (
                 sub[col].astype(str).str.strip() == str(version).strip()
             )
-            matched = sub[version_mask]
-            if matched.empty:
+            mask_arr = version_mask.to_numpy(dtype=bool)
+            if not mask_arr.any():
                 available = sorted(
                     sub[col][named].astype(str).str.strip().unique()
                 )
@@ -96,44 +104,54 @@ def _filter_kind_method_version(ctx, kind, method, version):
                     f"predictor_version {version!r}. "
                     f"Available: {available}"
                 )
-            sub = matched
+            sub = sub.iloc[mask_arr]
+            sub_codes = sub_codes[mask_arr]
 
     # A partial qualifier must not silently choose its first matching model.
+    # Short-circuit when <=1 non-null method exists across the subset (#985).
     if "prediction_method_name" in sub.columns:
-        methods_per_group = sub.groupby(
-            ctx.group_keys, sort=False, dropna=False
-        )["prediction_method_name"].nunique()
-        if (methods_per_group > 1).any():
-            default = (ctx.default_methods.get(kind_value(kind))
-                       if effective_method is None else None)
-            if default is not None:
-                col = "prediction_method_name"
-                default_lower = default.lower()
-                names = sub[col].str.lower()
-                method_mask = names.eq(default_lower)
-                if not method_mask.any():
-                    method_mask = names.str.contains(default_lower, na=False, regex=False)
-                matched = sub[method_mask]
-                if matched.empty:
-                    available = sorted(sub[col].dropna().unique())
-                    raise _method_not_found_error(
-                        kind_name(kind), default, available
+        unique_methods = sub["prediction_method_name"].dropna().unique()
+        if len(unique_methods) > 1:
+            methods_per_group = sub["prediction_method_name"].groupby(
+                sub_codes, sort=False
+            ).nunique()
+            if (methods_per_group > 1).any():
+                default = (
+                    ctx.default_methods.get(kind_val)
+                    if effective_method is None else None
+                )
+                if default is not None:
+                    col = "prediction_method_name"
+                    default_lower = default.lower()
+                    names = sub[col].str.lower()
+                    method_mask = names.eq(default_lower)
+                    if not method_mask.any():
+                        method_mask = names.str.contains(default_lower, na=False, regex=False)
+                    mask_arr = method_mask.to_numpy(dtype=bool)
+                    if not mask_arr.any():
+                        available = sorted(sub[col].dropna().unique())
+                        raise _method_not_found_error(
+                            kind_name(kind), default, available
+                        )
+                    sub = sub.iloc[mask_arr]
+                    sub_codes = sub_codes[mask_arr]
+                    if (
+                        sub[col].dropna().nunique() > 1
+                        and sub[col].groupby(sub_codes, sort=False).nunique().gt(1).any()
+                    ):
+                        raise ValueError(
+                            f"Ambiguous default method {default!r}: use an exact model name"
+                        )
+                else:
+                    method_list = ", ".join(sorted(unique_methods))
+                    raise ValueError(
+                        f"Ambiguous: multiple models produce "
+                        f"{kind_name(kind)} ({method_list}). "
+                        f"Use {kind_short_name(kind)}['modelname'] "
+                        f"to disambiguate, or pass "
+                        f"default_methods={{{kind_val!r}: "
+                        f"'modelname'}} to EvalContext."
                     )
-                sub = matched
-                if sub.groupby(ctx.group_keys, sort=False, dropna=False)[col].nunique().gt(1).any():
-                    raise ValueError(f"Ambiguous default method {default!r}: use an exact model name")
-            else:
-                method_list = ", ".join(
-                    sorted(sub["prediction_method_name"].dropna().unique())
-                )
-                raise ValueError(
-                    f"Ambiguous: multiple models produce "
-                    f"{kind_name(kind)} ({method_list}). "
-                    f"Use {kind_short_name(kind)}['modelname'] "
-                    f"to disambiguate, or pass "
-                    f"default_methods={{{kind_value(kind)!r}: "
-                    f"'modelname'}} to EvalContext."
-                )
 
     # Same ambiguity one level down: a single method present at two
     # versions. Without this the groupby below would silently take
@@ -148,75 +166,106 @@ def _filter_kind_method_version(ctx, kind, method, version):
         and "prediction_method_name" in sub.columns
         and "predictor_version" in sub.columns
     ):
-        methods_series = sub["prediction_method_name"].astype(str)
-        versions = sub["predictor_version"]
-        has_version = known_versions(versions)
-        stripped_versions = versions.astype(str).str.strip()
-        keep_mask = pd.Series(True, index=sub.index)
-        applied_any = False
-        for method_name in {
+        present_methods = {
             str(m) for m in sub["prediction_method_name"].dropna().unique()
-        }:
-            wanted_ver = ctx.default_versions.get((kind_val, method_name))
-            if wanted_ver is None:
-                continue
-            is_method = sub["prediction_method_name"].notna() & (
-                methods_series == method_name
-            )
-            matched_method = (
-                is_method & has_version & (stripped_versions == wanted_ver)
-            )
-            if matched_method.any():
-                # Filter per method so other methods in *sub* are preserved and
-                # multi-method resolve_default_versions(df) maps apply cleanly (#981).
-                keep_mask &= (~is_method) | matched_method
-                applied_any = True
-        if applied_any:
-            sub = sub[keep_mask]
+        }
+        applicable_defaults = {
+            m: ctx.default_versions[(kind_val, m)]
+            for m in present_methods
+            if (kind_val, m) in ctx.default_versions
+        }
+        if applicable_defaults:
+            methods_series = sub["prediction_method_name"].astype(str)
+            versions = sub["predictor_version"]
+            has_version = known_versions(versions)
+            stripped_versions = versions.astype(str).str.strip()
+            keep_mask = np.ones(len(sub), dtype=bool)
+            applied_any = False
+            for method_name, wanted_ver in applicable_defaults.items():
+                is_method = (
+                    sub["prediction_method_name"].notna().to_numpy(dtype=bool)
+                    & (methods_series == method_name).to_numpy(dtype=bool)
+                )
+                matched_method = (
+                    is_method
+                    & has_version.to_numpy(dtype=bool)
+                    & (stripped_versions == wanted_ver).to_numpy(dtype=bool)
+                )
+                if matched_method.any():
+                    # Filter per method so other methods in *sub* are preserved and
+                    # multi-method resolve_default_versions(df) maps apply cleanly (#981).
+                    keep_mask &= (~is_method) | matched_method
+                    applied_any = True
+            if applied_any:
+                sub = sub.iloc[keep_mask]
+                sub_codes = sub_codes[keep_mask]
 
     if (
         effective_version is None
         and "predictor_version" in sub.columns
         and "prediction_method_name" in sub.columns
     ):
-        # Only rows that name a version can disagree about one. A frame
-        # that simply does not record versions is not ambiguous, and
-        # neither is one version plus rows that record none — otherwise
-        # every reader that leaves predictor_version empty would start
-        # raising, with nothing the caller could pass to resolve it.
-        named = sub[known_versions(sub["predictor_version"])]
-        pairs = named[
-            ["prediction_method_name", "predictor_version"]
-        ].astype(str)
-        counted = named[list(ctx.group_keys)].copy()
-        counted["_pair"] = (
-            pairs["prediction_method_name"] + "\x00"
-            + pairs["predictor_version"].str.strip()
-        )
-        pairs_per_group = counted.groupby(
-            ctx.group_keys, sort=False, dropna=False,
-        )["_pair"].nunique() if not counted.empty else pd.Series(dtype=int)
-        if len(pairs_per_group) and (pairs_per_group > 1).any():
-            listed = ", ".join(
-                f"{m} {v}" for m, v in sorted(
-                    {
-                        (m, v) for m, v in zip(
-                            named["prediction_method_name"],
-                            named["predictor_version"].astype(str),
-                        ) if pd.notna(m)
-                    }
+        # Only rows that name a version can disagree about one. Short-circuit
+        # when <=1 distinct (method, stripped_version) pair exists (#985).
+        named_mask = known_versions(sub["predictor_version"]).to_numpy(dtype=bool)
+        if named_mask.any():
+            named = sub.iloc[named_mask]
+            dedup_pairs = named[
+                ["prediction_method_name", "predictor_version"]
+            ].drop_duplicates()
+            distinct_pair_keys = {
+                (str(m), str(v).strip())
+                for m, v in zip(
+                    dedup_pairs["prediction_method_name"].tolist(),
+                    dedup_pairs["predictor_version"].tolist(),
                 )
-            )
-            raise ValueError(
-                f"Ambiguous: {kind_name(kind)} is present at more than "
-                f"one predictor version ({listed}). Use "
-                f"{kind_short_name(kind)}['modelname', 'version'] "
-                f"to pick one, or pass default_versions="
-                f"{{{(kind_val, 'modelname')!r}: 'version'}} to "
-                f"EvalContext (resolve_default_versions(df) builds one)."
-            )
+            }
+            if len(distinct_pair_keys) > 1:
+                pair_series = (
+                    named["prediction_method_name"].astype(str)
+                    + "\x00"
+                    + named["predictor_version"].astype(str).str.strip()
+                )
+                named_codes = sub_codes[named_mask]
+                pairs_per_group = pair_series.groupby(named_codes, sort=False).nunique()
+                if (pairs_per_group > 1).any():
+                    listed = ", ".join(
+                        f"{m} {v}" for m, v in sorted(
+                            {
+                                (m, str(v))
+                                for m, v in zip(
+                                    dedup_pairs["prediction_method_name"].tolist(),
+                                    dedup_pairs["predictor_version"].tolist(),
+                                )
+                                if pd.notna(m)
+                            }
+                        )
+                    )
+                    raise ValueError(
+                        f"Ambiguous: {kind_name(kind)} is present at more than "
+                        f"one predictor version ({listed}). Use "
+                        f"{kind_short_name(kind)}['modelname', 'version'] "
+                        f"to pick one, or pass default_versions="
+                        f"{{{(kind_val, 'modelname')!r}: 'version'}} to "
+                        f"EvalContext (resolve_default_versions(df) builds one)."
+                    )
 
-    return sub
+    entry = (sub, sub_codes)
+    ctx._kind_subset_cache[cache_key] = entry
+    return entry
+
+
+def _filter_kind_method_version(ctx, kind, method, version):
+    """Filter ``ctx.df`` to rows of a given kind/method/version.
+
+    Returns the filtered sub-DataFrame, or ``None`` if no rows survived
+    (callers should fall back to an empty Series). Raises on
+    method-not-found, version-not-found, or unresolvable method
+    ambiguity. Centralizes the filter logic shared between
+    :class:`Field` and :class:`BestAlleleField`.
+    """
+    entry = _filter_kind_method_version_with_codes(ctx, kind, method, version)
+    return entry[0] if entry is not None else None
 
 
 class Field(DSLNode):
@@ -251,24 +300,24 @@ class Field(DSLNode):
         self.scope = scope
 
     def eval(self, ctx: EvalContext) -> pd.Series:
-        sub = _filter_kind_method_version(
+        entry = _filter_kind_method_version_with_codes(
             ctx, self.kind, self.method, self.version,
         )
-        if sub is None:
+        if entry is None:
             return ctx.empty_series()
+        sub, sub_codes = entry
 
         col_name = self.scope + self.field
         if col_name not in sub.columns:
             self._warn_missing_scope_column(ctx, col_name)
             return ctx.empty_series()
 
-        vals = prediction_field_values(sub, col_name, group_keys=ctx.group_keys)
+        vals = _prediction_field_values_by_codes(ctx, sub, sub_codes, col_name)
         projected = self._maybe_project_peptide_level(ctx, sub)
         if projected is not None:
             return projected
 
-        vals = vals.reindex(ctx.group_index)
-        return pd.to_numeric(vals, errors="coerce")
+        return vals
 
     def _warn_missing_scope_column(self, ctx, col_name):
         """Say so when a filter reads a comparator column that isn't there.
@@ -510,17 +559,18 @@ class BestAlleleField(DSLNode):
         direction = _best_direction(self.kind, self.field)
         self._maybe_warn_dependence(ctx, warn_label, stacklevel)
 
-        sub = _filter_kind_method_version(
+        entry = _filter_kind_method_version_with_codes(
             ctx, self.kind, self.method, self.version,
         )
-        if sub is None:
+        if entry is None:
             return self._empty_result(ctx)
+        sub, sub_codes = entry
 
         col_name = self.scope + self.field
         if col_name not in sub.columns or "allele" not in sub.columns:
             return self._empty_result(ctx)
 
-        measurements = prediction_field_values(sub, col_name, group_keys=ctx.group_keys)
+        measurements = _prediction_field_values_by_codes(ctx, sub, sub_codes, col_name)
         peptide_keys = _peptide_keys(ctx.group_keys)
         if "allele" not in ctx.group_keys or not peptide_keys:
             # No allele dimension to aggregate over. For the value form,
@@ -534,17 +584,12 @@ class BestAlleleField(DSLNode):
                 method=self.method, version=self.version, scope=self.scope,
             ).eval(ctx)
 
-        sub = measurements.rename(col_name).reset_index()
-        # Coerce values to numeric and drop unrankable rows. Avoid
-        # ``sub.copy()`` — work with index masks against the filter's
-        # output (which is already a fresh slice).
-        numeric = pd.to_numeric(sub[col_name], errors="coerce")
-        valid_mask = numeric.notna()
+        valid_mask = measurements.notna()
         if not valid_mask.any():
             return self._empty_result(ctx)
-        valid = sub.loc[valid_mask, [*peptide_keys, "allele"]].assign(
-            __best_value=numeric[valid_mask],
-        )
+        valid = measurements.loc[valid_mask].rename("__best_value").reset_index()[
+            [*peptide_keys, "allele", "__best_value"]
+        ]
 
         groups = valid.groupby(
             peptide_keys, sort=False, dropna=False
@@ -689,9 +734,11 @@ class PeptideView(DSLNode):
         # Select once: the rows read here are also the rows the mode is
         # resolved from, so metadata and data can't disagree about which
         # model this expression is about.
-        sub = _filter_kind_method_version(
+        entry = _filter_kind_method_version_with_codes(
             ctx, inner.kind, inner.method, inner.version,
         )
+        sub = entry[0] if entry is not None else None
+        sub_codes = entry[1] if entry is not None else None
         dependence = _resolve_mhc_dependence(ctx, inner.kind, sub)
         aggregable = _has_best_direction(inner.kind, inner.field)
 
@@ -705,8 +752,9 @@ class PeptideView(DSLNode):
 
         if isinstance(inner, BestAlleleField):
             raise self._nothing_to_aggregate_error(dependence, aggregable)
-        return self._eval_peptide_level(ctx, sub, peptide_keys, dependence,
-                                        aggregable)
+        return self._eval_peptide_level(
+            ctx, sub, sub_codes, peptide_keys, dependence, aggregable,
+        )
 
     def _nothing_to_aggregate_error(self, dependence, aggregable):
         """Explain a best_* field that cannot be aggregated here."""
@@ -728,7 +776,7 @@ class PeptideView(DSLNode):
             f"Use {plain} instead."
         )
 
-    def _eval_peptide_level(self, ctx, sub, peptide_keys, dependence,
+    def _eval_peptide_level(self, ctx, sub, sub_codes, peptide_keys, dependence,
                             aggregable):
         """Read the one row per peptide and broadcast it to its groups.
 
@@ -749,19 +797,19 @@ class PeptideView(DSLNode):
         exists to prevent.
         """
         inner = self.inner
-        if sub is None:
+        if sub is None or sub_codes is None:
             return ctx.empty_series()
         col_name = inner.scope + inner.field
         if col_name not in sub.columns:
             return ctx.empty_series()
 
-        sub = prediction_field_values(
-            sub, col_name, group_keys=ctx.group_keys,
-        ).rename(col_name).reset_index()
-        values = pd.to_numeric(sub[col_name], errors="coerce")
-        keep = values.notna()
-        if not keep.any():
+        measurements = _prediction_field_values_by_codes(ctx, sub, sub_codes, col_name)
+        valid_mask = measurements.notna()
+        if not valid_mask.any():
             return ctx.empty_series()
+        sub_groups = measurements.loc[valid_mask].rename("__peptide_val").reset_index()
+        values = sub_groups["__peptide_val"]
+        keep = pd.Series(True, index=sub_groups.index)
 
         restricts = (
             dependence == "none"
@@ -769,17 +817,17 @@ class PeptideView(DSLNode):
             and "allele" in sub.columns
         )
         named = (
-            keep & stated_values(sub["allele"]) if restricts
-            else pd.Series(False, index=sub.index)
+            stated_values(sub_groups["allele"]) if restricts
+            else pd.Series(False, index=sub_groups.index)
         )
 
         broadcast = self._broadcast_unnamed(
-            ctx, sub, peptide_keys, values, keep & ~named,
+            ctx, sub_groups, peptide_keys, values, keep & ~named,
             dependence, aggregable,
         )
         if not named.any():
             return broadcast
-        return self._overlay_named(ctx, sub, values, named, broadcast)
+        return self._overlay_named(ctx, sub_groups, values, named, broadcast)
 
     def _broadcast_unnamed(self, ctx, sub, peptide_keys, values, keep,
                            dependence, aggregable):

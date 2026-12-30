@@ -43,31 +43,33 @@ _SOURCE_CONTEXT_IDENTITY_COLUMNS = (
 )
 
 
-def _hash_frame_rows(df: pd.DataFrame) -> bytes:
-    """Return an order-sensitive digest of row values and index labels."""
-    row_hashes = pd.util.hash_pandas_object(df, index=True).to_numpy(
-        dtype="uint64", copy=False
-    )
-    return hashlib.blake2b(
-        np.ascontiguousarray(row_hashes).tobytes(), digest_size=16
-    ).digest()
+def _hash_series_into(hasher, series_or_index: pd.Series | pd.Index) -> None:
+    """Update *hasher* with an order-sensitive uint64 hash for one column or index."""
+    try:
+        hashes = pd.util.hash_pandas_object(series_or_index, index=False).to_numpy(
+            dtype="uint64", copy=False
+        )
+    except (TypeError, ValueError):
+        # Only this column carries unhashable container cells (e.g. list/dict);
+        # stringify just this one column rather than the entire DataFrame (#985).
+        hashes = pd.util.hash_pandas_object(
+            series_or_index.astype(str), index=False
+        ).to_numpy(dtype="uint64", copy=False)
+    hasher.update(np.ascontiguousarray(hashes).tobytes())
 
 
 def _dataframe_fingerprint(df):
-    """Return a cheap, order-sensitive fingerprint for detecting active-frame mutation (#966)."""
+    """Return a cheap, order-sensitive fingerprint for detecting active-frame mutation (#966, #985)."""
     columns = tuple(str(column) for column in df.columns)
     dtypes = tuple(str(dtype) for dtype in df.dtypes)
     try:
-        value_hash: bytes | object = _hash_frame_rows(df)
+        hasher = hashlib.blake2b(digest_size=16)
+        _hash_series_into(hasher, df.index)
+        for col_idx in range(len(df.columns)):
+            _hash_series_into(hasher, df.iloc[:, col_idx])
+        value_hash: bytes | object = hasher.digest()
     except (TypeError, ValueError):
-        # Some object columns may carry unhashable values. Fall back to a
-        # stringified order-sensitive hash so converted views are still
-        # invalidated for common in-place edits and reorders without making
-        # all DataFrame access defensive copies.
-        try:
-            value_hash = _hash_frame_rows(df.astype(str))
-        except (TypeError, ValueError):
-            value_hash = object()
+        value_hash = object()
     return (id(df), df.shape, columns, dtypes, value_hash)
 
 
@@ -833,7 +835,10 @@ def combine_predictions(
     normalized_results = [r for r in normalized_results if not r.df.empty]
     if not normalized_results:
         return TopiaryResult(pd.DataFrame())
-    normalized_results = [r.to_long() for r in normalized_results]
+    # Skip redundant deep copies for results already in long form (#985).
+    normalized_results = [
+        r if r.form == "long" else r.to_long() for r in normalized_results
+    ]
 
     if isinstance(on, str):
         on = (on,)
@@ -984,10 +989,17 @@ def _prediction_key_frame(df, identity_columns):
 
 def _validate_no_duplicate_predictions(df, identity_columns):
     key_df = _prediction_key_frame(df, identity_columns)
+    try:
+        dup_mask = key_df.duplicated(keep=False)
+        if not dup_mask.any():
+            return
+        check_df = key_df.loc[dup_mask]
+    except TypeError:
+        check_df = key_df
     seen = {}
     duplicates = []
     for row_index, key in zip(
-        key_df.index, key_df.itertuples(index=False, name=None)
+        check_df.index, check_df.itertuples(index=False, name=None)
     ):
         normalized = tuple(_normalize_identity_value(value) for value in key)
         if normalized in seen:
@@ -1021,6 +1033,26 @@ def _prediction_group_key_sets(df, identity_columns):
 
 
 def _validate_complete_prediction_coverage(df, identity_columns):
+    if df.empty:
+        return
+    # Fast C-speed completeness check: because duplicates within each
+    # (method, kind) group were already rejected above, every group covers the
+    # exact same identity set iff every group's size equals the total number of
+    # distinct identity tuples across the frame (#985).
+    try:
+        key_df = _prediction_key_frame(df, identity_columns)
+        id_cols = list(identity_columns)
+        n_unique_ids = int(
+            key_df[id_cols].groupby(id_cols, dropna=False, sort=False).ngroups
+        )
+        group_sizes = key_df.groupby(
+            ["prediction_method_name", "kind"], dropna=False, sort=False
+        ).size()
+        if len(group_sizes) <= 1 or (group_sizes == n_unique_ids).all():
+            return
+    except TypeError:
+        pass
+
     groups = _prediction_group_key_sets(df, identity_columns)
     if not groups:
         return

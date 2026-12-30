@@ -5,15 +5,23 @@ import math
 import numpy as np
 import pandas as pd
 
-from .context import _missing_column_error
-from .nodes import AlleleMetadata, Column, DSLNode, _as_node, is_stated, prediction_field_values
+from .context import _missing_column_error, _prediction_field_values_by_codes
+from .nodes import (
+    AlleleMetadata, Column, DSLNode, _as_node, is_stated, stated_values,
+)
 
 
 def _one_sample(ctx):
+    if ctx._one_sample_verified:
+        return
+    df = ctx.df
     for name in ('sample_name', 'candidate_sample', 'patient_id'):
-        if name in ctx.df and ctx.df[name].map(is_stated).any():
-            if ctx.df.loc[ctx.df[name].map(is_stated), name].nunique() > 1:
+        if name in df.columns:
+            uniques = pd.unique(df[name].to_numpy(copy=False))
+            stated = [v for v in uniques if is_stated(v)]
+            if len(stated) > 1 and pd.Series(stated, dtype=object).nunique() > 1:
                 raise ValueError('Population transforms require one sample per evaluation partition')
+    ctx._one_sample_verified = True
 
 
 class ZScore(DSLNode):
@@ -62,10 +70,10 @@ class ZScore(DSLNode):
                     else ctx.group_index.get_level_values(self.by.col_name)
                 )
                 key_series = pd.Series(raw_keys, index=values.index)
-                keys = key_series.where(key_series.map(is_stated))
+                keys = key_series.where(stated_values(key_series))
             else:
                 labels = ctx.df[self.by.col_name]
-                groups = labels.where(labels.map(is_stated)).groupby(ctx.row_group_codes())
+                groups = labels.where(stated_values(labels)).groupby(ctx.row_group_codes())
                 if (groups.nunique() > 1).any():
                     raise ValueError(f"Conflicting zscore group labels for {self.by.col_name}")
                 keys = groups.first().reindex(range(len(values))).set_axis(values.index)
@@ -245,35 +253,67 @@ class OrdinalRank(DSLNode):
 
     def eval(self, ctx):
         _one_sample(ctx)
+        n_groups = len(ctx.group_index)
+        codes = ctx.row_group_codes()
         columns = []
         for node in self.keys:
             if isinstance(node, Column):
                 if node.col_name not in ctx.df:
                     raise ValueError(f'Missing ordinal rank column {node.col_name!r}')
-                stated = ctx.df.loc[ctx.df[node.col_name].map(is_stated), node.col_name]
-                if len(stated) and not all(isinstance(value, str) for value in stated):
-                    series = prediction_field_values(ctx.df, node.col_name,
-                        group_keys=ctx.group_keys, errors='raise').reindex(ctx.group_index)
-                    numeric = series.astype(float)
-                    columns.append(numeric.map(lambda value: (0, value) if np.isfinite(value) else (1, 0.)))
+                raw_col = ctx.df[node.col_name]
+                uniques = pd.unique(raw_col.to_numpy(copy=False))
+                stated_uniques = [v for v in uniques if is_stated(v)]
+                if stated_uniques and not all(isinstance(value, str) for value in stated_uniques):
+                    series = _prediction_field_values_by_codes(
+                        ctx, ctx.df, codes, node.col_name, errors='raise',
+                    )
+                    numeric = series.to_numpy(dtype=float, copy=False)
+                    columns.append([
+                        (0, float(value)) if np.isfinite(value) else (1, 0.)
+                        for value in numeric.tolist()
+                    ])
                     continue
-                def consistent(values):
-                    known = [value for value in values if is_stated(value)]
-                    unique = pd.unique(pd.Series(known, dtype=object))
-                    if len(unique) > 1:
+                stated_mask = stated_values(raw_col).to_numpy(dtype=bool)
+                if not stated_mask.any():
+                    columns.append([(1, '')] * n_groups)
+                    continue
+                s_codes = codes[stated_mask]
+                s_vals = raw_col.to_numpy(copy=False)[stated_mask]
+                v_codes, v_uniques = pd.factorize(s_vals, sort=False)
+                v_counts = np.bincount(s_codes, minlength=n_groups)
+                if int(np.max(v_counts)) <= 1:
+                    group_v = np.full(n_groups, -1, dtype=np.intp)
+                    group_v[s_codes] = v_codes
+                else:
+                    v_min = np.full(n_groups, len(v_uniques), dtype=np.intp)
+                    v_max = np.full(n_groups, -1, dtype=np.intp)
+                    np.minimum.at(v_min, s_codes, v_codes)
+                    np.maximum.at(v_max, s_codes, v_codes)
+                    seen = v_counts > 0
+                    if (v_min[seen] != v_max[seen]).any():
                         raise ValueError(f'Conflicting ordinal rank evidence in {node.col_name!r}')
-                    return unique[0] if len(unique) else None
-                series = ctx.df.groupby(ctx.group_keys, sort=False, dropna=False)[node.col_name].agg(consistent)
-                series = series.reindex(ctx.group_index)
+                    group_v = np.where(seen, v_min, -1)
+                uniq_list = v_uniques.tolist()
+                columns.append([
+                    (0, uniq_list[idx]) if idx >= 0 else (1, '')
+                    for idx in group_v.tolist()
+                ])
+                continue
+            series = node.eval(ctx).reindex(ctx.group_index)
+            uniques = pd.unique(series.to_numpy(copy=False))
+            known_uniques = [v for v in uniques if is_stated(v)]
+            if known_uniques and all(isinstance(value, str) for value in known_uniques):
+                columns.append([
+                    (0, value) if is_stated(value) else (1, '')
+                    for value in series.tolist()
+                ])
             else:
-                series = node.eval(ctx).reindex(ctx.group_index)
-            known = series[series.map(is_stated)]
-            if len(known) and all(isinstance(value, str) for value in known):
-                columns.append(series.map(lambda value: (0, value) if is_stated(value) else (1, '')))
-            else:
-                numeric = pd.to_numeric(series, errors='raise').astype(float)
-                columns.append(numeric.map(lambda value: (0, value) if np.isfinite(value) else (1, 0.)))
-        tuples = list(zip(*(column.tolist() for column in columns)))
+                numeric = pd.to_numeric(series, errors='raise').to_numpy(dtype=float, copy=False)
+                columns.append([
+                    (0, float(value)) if np.isfinite(value) else (1, 0.)
+                    for value in numeric.tolist()
+                ])
+        tuples = list(zip(*columns))
         ranks = {key: i + 1. for i, key in enumerate(sorted(set(tuples)))}
         return pd.Series([ranks[key] for key in tuples], index=ctx.group_index, dtype=float)
 

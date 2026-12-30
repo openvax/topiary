@@ -167,8 +167,8 @@ replayed = replay_selection_policy(read_tsv("complete-evaluation.tsv"))
   long-form table when saving.
 - **Per-source defaults**: pass `source_contexts={label: {...}}` (naming every
   source label) to override `default_methods`, `default_versions`,
-  `kind_support`, or `alleles` per source. Runtime contexts are stored alongside
-  decisions in `extra["policy_evaluation"]` and reused by
+  `kind_support`, or `alleles` per source. Policy definitions, digests, and
+  runtime contexts are stored in `extra["policy_evaluation"]` and reused by
   `replay_selection_policy` without invoking predictors.
 - **Representatives**: `select_policy_representatives` picks one actual eligible
   occurrence (never summing support), records all alternative occurrence IDs

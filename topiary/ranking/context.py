@@ -330,6 +330,92 @@ def _normalize_group_keys(df, group_keys):
     return keys
 
 
+def _series_to_float64(series: pd.Series, column: str, *, errors: str) -> np.ndarray:
+    """Convert a DataFrame column to a float64 NumPy array following DSL coercion rules."""
+    dtype = series.dtype
+    if errors == "raise":
+        if (
+            pd.api.types.is_float_dtype(dtype)
+            or pd.api.types.is_integer_dtype(dtype)
+            or pd.api.types.is_bool_dtype(dtype)
+        ):
+            return series.to_numpy(dtype=np.float64, na_value=np.nan)
+        try:
+            # Keep Column's float conversion, including booleans and textual
+            # NaN, while accepting pandas' nullable dtypes as missing values.
+            return (
+                series.astype(object)
+                .where(series.notna(), np.nan)
+                .astype(float)
+                .to_numpy(dtype=np.float64, copy=False)
+            )
+        except (ValueError, TypeError) as exc:
+            raise TypeError(
+                f"Column {column!r} contains non-numeric values ({exc}). "
+                "Only numeric columns can be used in DSL expressions."
+            ) from exc
+    if pd.api.types.is_float_dtype(dtype) or pd.api.types.is_integer_dtype(dtype):
+        return series.to_numpy(dtype=np.float64, na_value=np.nan)
+    return pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+
+
+def _prediction_field_values_by_codes(
+    ctx: "EvalContext",
+    df_sub: pd.DataFrame,
+    row_codes: np.ndarray,
+    column: str,
+    *,
+    errors: str = "coerce",
+) -> pd.Series:
+    """Integer-code fast path for :func:`prediction_field_values` aligned to ``ctx.group_index`` (#985)."""
+    if column not in df_sub.columns:
+        raise _missing_column_error(column, df_sub.columns)
+    if errors not in {"coerce", "raise"}:
+        raise ValueError("errors must be 'coerce' or 'raise'")
+    vals = _series_to_float64(df_sub[column], column, errors=errors)
+    n_groups = len(ctx.group_index)
+    if n_groups == 0 or len(vals) == 0:
+        return pd.Series(np.nan, index=ctx.group_index, dtype=float, name=column)
+    valid = ~np.isnan(vals)
+    if not valid.any():
+        return pd.Series(np.nan, index=ctx.group_index, dtype=float, name=column)
+    valid_codes = row_codes[valid]
+    valid_vals = vals[valid]
+    counts = np.bincount(valid_codes, minlength=n_groups)
+    if int(np.max(counts)) <= 1:
+        out = np.full(n_groups, np.nan, dtype=np.float64)
+        out[valid_codes] = valid_vals
+        return pd.Series(out, index=ctx.group_index, dtype=float, name=column)
+
+    low = np.full(n_groups, np.inf, dtype=np.float64)
+    high = np.full(n_groups, -np.inf, dtype=np.float64)
+    seen = counts > 0
+    np.minimum.at(low, valid_codes, valid_vals)
+    np.maximum.at(high, valid_codes, valid_vals)
+    low[~seen] = np.nan
+    high[~seen] = np.nan
+
+    multi = counts > 1
+    low_m = low[multi]
+    high_m = high[multi]
+    equal = low_m == high_m
+    scale = np.maximum(np.maximum(np.abs(low_m), np.abs(high_m)), 1.0)
+    with np.errstate(invalid="ignore"):
+        conflicting_m = ~equal & (
+            ~np.isfinite(low_m) | ~np.isfinite(high_m) | ((high_m - low_m) > (1e-9 * scale))
+        )
+    if conflicting_m.any():
+        conflict_positions = np.flatnonzero(multi)[conflicting_m]
+        examples = ctx.group_index[conflict_positions[:3]].tolist()
+        raise ValueError(
+            f"Conflicting prediction measurements in {column!r} for "
+            f"group_keys={list(ctx.group_keys)!r}: {examples!r}. Select a model/version or "
+            "keep independent sources/runs in group_keys (for example, "
+            "prediction_run_name); duplicate measurements must agree."
+        )
+    return pd.Series(low, index=ctx.group_index, dtype=float, name=column)
+
+
 def prediction_field_values(df, column, *, group_keys, errors="coerce"):
     """Read one consistent numeric measurement or annotation per group.
 
@@ -643,7 +729,9 @@ class EvalContext:
         "_source_df", "group_keys", "default_methods", "default_versions",
         "filter_context", "kind_support", "alleles",
         "_group_index", "_key_frame", "_group_tuples_cache",
-        "_group_codes_cache", "_df", "_method_override", "preserve_unknown",
+        "_group_codes_cache", "_first_row_positions_cache",
+        "_kind_subset_cache", "_one_sample_verified",
+        "_df", "_method_override", "preserve_unknown",
     )
 
     def __init__(
@@ -675,6 +763,9 @@ class EvalContext:
         self._key_frame = None
         self._group_tuples_cache = None
         self._group_codes_cache = None
+        self._first_row_positions_cache = None
+        self._kind_subset_cache = {}
+        self._one_sample_verified = False
         self._df = None
         # Internal: when Comparison auto-aggregates across methods, it
         # binds Field(method=None, kind=K) references to a specific
@@ -734,7 +825,14 @@ class EvalContext:
             derived._group_index = self._group_index
             derived._group_tuples_cache = self._group_tuples_cache
             derived._group_codes_cache = self._group_codes_cache
+            derived._first_row_positions_cache = self._first_row_positions_cache
             derived._df = self._df
+            derived._one_sample_verified = self._one_sample_verified
+            if (
+                derived.default_methods == self.default_methods
+                and derived.default_versions == self.default_versions
+            ):
+                derived._kind_subset_cache = self._kind_subset_cache
         return derived
 
     @property
@@ -757,23 +855,32 @@ class EvalContext:
         """
         if self._key_frame is None:
             frame = self._source_df[self.group_keys]
-            text_keys = [
-                k for k in self.group_keys
-                if frame[k].dtype == object
-                or isinstance(frame[k].dtype, pd.CategoricalDtype)
-                or pd.api.types.is_string_dtype(frame[k].dtype)
-            ]
             replacements = {}
-            for key in text_keys:
-                # Object form lets every pandas string/categorical backend
-                # carry the same np.nan sentinel used by ordinary columns.
-                column = frame[key].astype(object)
-                # Null, or the *text* of a null. Not blank: a blank cell
-                # is a stated-but-empty value and stays its own group.
-                missing = column.isna() | column.astype(str).str.strip(
-                ).str.lower().isin(NULL_TEXT)
-                if missing.any():
-                    replacements[key] = column.where(~missing, np.nan)
+            for key in self.group_keys:
+                raw_col = frame[key]
+                dtype = raw_col.dtype
+                if isinstance(dtype, pd.CategoricalDtype):
+                    bad_cats = [
+                        c for c in raw_col.cat.categories
+                        if str(c).strip().lower() in NULL_TEXT
+                    ]
+                    if raw_col.isna().any() or bad_cats:
+                        column = raw_col.astype(object)
+                        missing = column.isna() | (
+                            raw_col.isin(bad_cats) if bad_cats else False
+                        )
+                        replacements[key] = column.where(~missing, np.nan)
+                elif dtype == object:
+                    column = raw_col.astype(object)
+                    missing = column.isna() | column.astype(str).str.strip().str.lower().isin(NULL_TEXT)
+                    if missing.any():
+                        replacements[key] = column.where(~missing, np.nan)
+                elif pd.api.types.is_string_dtype(dtype):
+                    # Avoid boxing clean StringDtype columns into object unless
+                    # a null or NULL_TEXT spelling is actually present (#985).
+                    missing = raw_col.isna() | raw_col.str.strip().str.lower().isin(NULL_TEXT).fillna(False)
+                    if missing.any():
+                        replacements[key] = raw_col.astype(object).where(~missing, np.nan)
             if replacements:
                 frame = frame.assign(**replacements)
             self._key_frame = frame
@@ -959,6 +1066,18 @@ class EvalContext:
                 )
                 self._group_codes_cache = codes
         return self._group_codes_cache
+
+    def first_row_positions(self) -> np.ndarray:
+        """First positional row index in ``self.df`` for each group (``-1`` if projected)."""
+        if self._first_row_positions_cache is None:
+            n_groups = len(self.group_index)
+            first_pos = np.full(n_groups, -1, dtype=np.intp)
+            codes = self.row_group_codes()
+            if len(codes):
+                first_mask = ~pd.Index(codes).duplicated(keep="first")
+                first_pos[codes[first_mask]] = np.flatnonzero(first_mask)
+            self._first_row_positions_cache = first_pos
+        return self._first_row_positions_cache
 
     def row_group_tuples(self) -> pd.Series:
         """Per-row group key, aligned to ``self.df.index``.

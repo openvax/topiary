@@ -174,9 +174,11 @@ def _context_options(record):
 class PolicyEvaluation:
     """Full source evidence and occurrence decisions from a selection policy.
 
-    ``evidence`` is a TopiaryResult containing every original row, with policy,
-    runtime context and decisions in ``extra['policy_evaluation']``. Save this
-    object through Topiary's CSV/TSV writers to retain rejected alternatives.
+    ``evidence`` is a TopiaryResult containing every original row, with policy
+    definition, digest, runtime contexts, and any representative selection in
+    ``extra['policy_evaluation']``. Save this object through Topiary's CSV/TSV
+    or Parquet writers to retain rejected alternatives and replay decisions via
+    :func:`replay_selection_policy`.
     ``occurrences`` has one row per evaluation group, including projected allele
     groups with no direct measurement. Row links are positional in
     ``evidence.long_df``; supporting rows are references, never additional
@@ -291,13 +293,30 @@ def _partition_decisions(frame, positions, context, policy, partition):
     criterion_records: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
     group_keys = list(ctx.group_keys)
     for measurements in (filter_criteria, score_criteria):
-        if measurements is None:
+        if measurements is None or measurements.decisions.empty:
             continue
-        for record in measurements.decisions.to_dict("records"):
-            identity_key = tuple(_tuple_part(record.pop(key)) for key in group_keys)
+        dec = measurements.decisions
+        gkey_cols = [dec[key].tolist() for key in group_keys]
+        crit_col = dec["criterion"].tolist()
+        role_col = dec["role"].tolist()
+        val_col = dec["value"].tolist()
+        status_col = dec["status"].tolist()
+        reason_col = dec["reason"].tolist()
+        detail_col = dec["detail"].tolist()
+        for gvals, crit, role, val, status, reason, detail in zip(
+            zip(*gkey_cols), crit_col, role_col, val_col, status_col, reason_col, detail_col
+        ):
+            identity_key = tuple(_tuple_part(v) for v in gvals)
             slot = criterion_records.setdefault(identity_key, {})
-            if record["status"] != "not_evaluated" or record["criterion"] not in slot:
-                slot[record["criterion"]] = record
+            if status != "not_evaluated" or crit not in slot:
+                slot[crit] = {
+                    "criterion": crit,
+                    "role": role,
+                    "value": val,
+                    "status": status,
+                    "reason": reason,
+                    "detail": detail,
+                }
     peptide_keys = _peptide_keys(group_keys)
     by_peptide_pos: dict[tuple[Any, ...], list[int]] = {}
     by_peptide_local: dict[tuple[Any, ...], list[int]] = {}
@@ -516,7 +535,6 @@ def evaluate_selection_policy(result, policy, *, group_keys=None, alleles=None,
         schema_version=1, definition=policy.to_dict(), sha256=policy.sha256,
         provenance=derivation, topiary_version=__version__,
         input_topiary_version=result.topiary_version, partitions=executions,
-        occurrences=_json_value(occurrences.to_dict("records")),
     )
     evidence = TopiaryResult(frame, metadata=result.metadata, form="long", extra=extra)
     return PolicyEvaluation(evidence, occurrences)
@@ -608,11 +626,13 @@ def select_policy_representatives(evaluation, *, candidate_keys=("candidate_id",
     keys = list(dict.fromkeys([*strata, *candidate_keys]))
     if set(keys) - set(frame):
         raise ValueError(f"Unknown representative keys: {sorted(set(keys) - set(frame))}")
-    frame = frame.loc[frame[list(candidate_keys)].map(is_stated).all(axis=1)]
-    all_alternatives = {
-        _key(list(identity) if isinstance(identity, tuple) else [identity]): group.occurrence_id.tolist()
-        for identity, group in evaluation.occurrences.groupby(keys, sort=False, dropna=False)
-    }
+    from .ranking.kinds import stated_values
+
+    stated_mask = np.ones(len(frame), dtype=bool)
+    for col in candidate_keys:
+        stated_mask &= stated_values(frame[col]).to_numpy(dtype=bool)
+    frame = frame.iloc[np.flatnonzero(stated_mask)]
+
     sort_columns = ["score", *(f"ranking_{i}" for i in range(len(policy.ranking_by)))]
     sort_directions = [policy.ascending, *(term.ascending for term in policy.ranking_by)]
     dedup_directions = (
@@ -620,17 +640,85 @@ def select_policy_representatives(evaluation, *, candidate_keys=("candidate_id",
         if policy.duplicates != "worst"
         else [not d for d in sort_directions]
     )
-    rows = []
-    for _, group in frame.groupby(keys, sort=False, dropna=False):
-        if policy.duplicates == "error" and group.score.nunique(dropna=False) > 1:
+    reason_text = (
+        f"{policy.duplicates}; ordered keys {sort_columns}; "
+        "missing last; stable input order breaks ties"
+    )
+
+    if frame.empty:
+        selected = pd.DataFrame(
+            columns=[*frame.columns, "alternative_occurrences", "representative_reason"]
+        )
+        evaluation.evidence.extra["policy_evaluation"]["representative_selection"] = dict(
+            candidate_keys=list(candidate_keys),
+            strata=list(strata),
+            records=[],
+        )
+        return selected
+
+    occurrences = evaluation.occurrences
+    occ_gids = occurrences.groupby(keys, sort=False, dropna=False).ngroup().to_numpy()
+    n_occ_groups = int(occ_gids.max()) + 1
+    alt_by_gid: list[list[Any]] = [[] for _ in range(n_occ_groups)]
+    for gid, oid in zip(occ_gids.tolist(), occurrences["occurrence_id"].tolist()):
+        alt_by_gid[gid].append(oid)
+
+    if occurrences.index.is_unique and frame.index.isin(occurrences.index).all():
+        occ_pos = occurrences.index.get_indexer(frame.index)
+        frame_gids = occ_gids[occ_pos]
+    else:
+        # Fallback when a caller manually modified evaluation.occurrences.index.
+        key_to_gid = {
+            tuple(_tuple_part(v) for v in row): gid
+            for row, gid in zip(
+                zip(*(occurrences[k].tolist() for k in keys)), occ_gids.tolist()
+            )
+        }
+        frame_gids = np.fromiter(
+            (
+                key_to_gid[tuple(_tuple_part(v) for v in row)]
+                for row in zip(*(frame[k].tolist() for k in keys))
+            ),
+            dtype=np.intp,
+            count=len(frame),
+        )
+
+    gid_counts = np.bincount(frame_gids, minlength=n_occ_groups)
+    is_dup = gid_counts[frame_gids] > 1
+    if policy.duplicates == "error" and is_dup.any():
+        dup_scores = frame["score"].iloc[is_dup]
+        if dup_scores.groupby(frame_gids[is_dup], sort=False).nunique(dropna=False).gt(1).any():
             raise ValueError("Candidate occurrences have conflicting scores; choose duplicates='best' or 'worst'")
-        row = group.sort_values(sort_columns, ascending=dedup_directions, na_position="last", kind="stable").iloc[0].copy()
-        row["alternative_occurrences"] = all_alternatives[_key([row[key] for key in keys])]
-        row["representative_reason"] = (f"{policy.duplicates}; ordered keys {sort_columns}; "
-                                         "missing last; stable input order breaks ties")
-        rows.append(row)
-    selected = pd.DataFrame(rows, columns=[*frame.columns, "alternative_occurrences", "representative_reason"]).sort_values(
-        sort_columns, ascending=sort_directions, na_position="last", kind="stable").reset_index(drop=True)
+
+    if not is_dup.any():
+        selected = frame.copy()
+        selected["alternative_occurrences"] = [alt_by_gid[gid] for gid in frame_gids.tolist()]
+        selected["representative_reason"] = reason_text
+    else:
+        work_order = (
+            frame[sort_columns]
+            .reset_index(drop=True)
+            .sort_values(sort_columns, ascending=dedup_directions, na_position="last", kind="stable")
+            .index.to_numpy()
+        )
+        ordered_gids = frame_gids[work_order]
+        first_winner_mask = ~pd.Index(ordered_gids).duplicated(keep="first")
+        winner_by_gid = np.full(n_occ_groups, -1, dtype=np.intp)
+        winner_by_gid[ordered_gids[first_winner_mask]] = work_order[first_winner_mask]
+        # Preserve first-seen group order in frame before final stable sort so
+        # tie-breaking matches per-group groupby(..., sort=False) identically (#985).
+        present_gids = frame_gids[~pd.Index(frame_gids).duplicated(keep="first")]
+        winner_positions = winner_by_gid[present_gids]
+        selected = frame.iloc[winner_positions].copy()
+        selected["alternative_occurrences"] = [alt_by_gid[gid] for gid in present_gids.tolist()]
+        selected["representative_reason"] = reason_text
+
+    selected = selected.sort_values(
+        sort_columns, ascending=sort_directions, na_position="last", kind="stable"
+    ).reset_index(drop=True)
     evaluation.evidence.extra["policy_evaluation"]["representative_selection"] = dict(
-        candidate_keys=list(candidate_keys), strata=list(strata), records=_json_value(selected.to_dict("records")))
+        candidate_keys=list(candidate_keys),
+        strata=list(strata),
+        records=_json_value(selected.to_dict("records")),
+    )
     return selected

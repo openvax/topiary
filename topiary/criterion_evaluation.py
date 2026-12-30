@@ -1,7 +1,6 @@
 """Named-criterion measurements and reasons, evaluated by the Topiary DSL."""
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -73,8 +72,10 @@ def evaluate_selection_criteria(policy, context, *, references):
     expanded = policy.expanded
     nodes = {name: parse(record["expression"]["expression"]) for name, record in expanded["criteria"].items()}
     values: dict[str, pd.Series] = {}
-    records: list[dict[str, Any]] = []
+    chunks: list[pd.DataFrame] = []
     index = ctx.group_index
+    id_frame = index.to_frame(index=False)
+    n_groups = len(index)
 
     def measured(text):
         node = parse(text, criteria=_References(lambda name: _MeasuredCriterion(measure(name), nodes[name])))
@@ -119,7 +120,7 @@ def evaluate_selection_criteria(policy, context, *, references):
         numeric = pd.to_numeric(result, errors="raise").to_numpy(dtype=float, na_value=np.nan)
         nonfinite = ~np.isfinite(numeric) & ~np.isnan(numeric)
         # Missing leaf inputs distinguish absent evidence from undefined math.
-        leaf_missing = pd.Series(False, index=index)
+        leaf_missing = np.zeros(n_groups, dtype=bool)
         if failure is None and result.isna().any():
             node = nodes[name]
             stack = [node]
@@ -130,38 +131,75 @@ def evaluate_selection_criteria(policy, context, *, references):
                     stack.extend(children)
                 else:
                     try:
-                        leaf_missing |= child.eval(ctx).reindex(index).isna()
+                        leaf_missing |= child.eval(ctx).reindex(index).isna().to_numpy(dtype=bool)
                     except ValueError:
                         leaf_missing[:] = True
         result = result.mask(nonfinite).where(applicable.fillna(False))
         values[name] = result
-        identities = index.to_frame(index=False).to_dict("records")
-        for i, identity in enumerate(identities):
-            value = result.iloc[i]
-            applies = applicable.iloc[i]
-            if pd.isna(applies):
-                status, reason = "unknown", "unknown_applicability"
-            elif not applies:
-                status, reason = "not_applicable", "applicability_false"
-            elif failure:
-                status, reason = "unknown", failure
-            elif pd.isna(value):
-                status = "unknown"
-                reason = "out_of_domain" if nonfinite[i] or not leaf_missing.iloc[i] else "missing_evidence"
+        if n_groups:
+            applies_na = applicable.isna().to_numpy(dtype=bool)
+            applies_false = (~applies_na) & (~applicable.fillna(False).to_numpy(dtype=bool))
+            val_na = result.isna().to_numpy(dtype=bool)
+            if failure:
+                status_arr = np.select(
+                    [applies_na, applies_false],
+                    ["unknown", "not_applicable"],
+                    default="unknown",
+                )
+                reason_arr = np.select(
+                    [applies_na, applies_false],
+                    ["unknown_applicability", "applicability_false"],
+                    default=failure,
+                )
             elif criterion.role == "eligibility":
-                status, reason = ("pass", "predicate_true") if value else ("fail", "predicate_false")
+                out_of_domain = val_na & (nonfinite | ~leaf_missing)
+                val_true = (~val_na) & result.fillna(False).to_numpy(dtype=bool)
+                status_arr = np.select(
+                    [applies_na, applies_false, val_na, val_true],
+                    ["unknown", "not_applicable", "unknown", "pass"],
+                    default="fail",
+                )
+                reason_arr = np.select(
+                    [applies_na, applies_false, out_of_domain, val_na, val_true],
+                    ["unknown_applicability", "applicability_false", "out_of_domain", "missing_evidence", "predicate_true"],
+                    default="predicate_false",
+                )
             else:
-                status, reason = "value", "observed_zero" if value == 0 else "observed_value"
-            records.append(dict(identity, criterion=name, role=criterion.role, value=value,
-                                status=status, reason=reason, detail=detail))
+                out_of_domain = val_na & (nonfinite | ~leaf_missing)
+                val_num = result.to_numpy(dtype=float, na_value=np.nan)
+                val_zero = (~val_na) & (val_num == 0.0)
+                status_arr = np.select(
+                    [applies_na, applies_false, val_na],
+                    ["unknown", "not_applicable", "unknown"],
+                    default="value",
+                )
+                reason_arr = np.select(
+                    [applies_na, applies_false, out_of_domain, val_na, val_zero],
+                    ["unknown_applicability", "applicability_false", "out_of_domain", "missing_evidence", "observed_zero"],
+                    default="observed_value",
+                )
+            chunk = id_frame.copy()
+            chunk["criterion"] = name
+            chunk["role"] = criterion.role
+            chunk["value"] = result.to_numpy(dtype=object)
+            chunk["status"] = status_arr
+            chunk["reason"] = reason_arr
+            chunk["detail"] = detail
+            chunks.append(chunk)
         return result
 
     for name in references:
         measure(name)
     for name, criterion in definitions.items():
-        if name not in values:
-            for identity in index.to_frame(index=False).to_dict("records"):
-                records.append(dict(identity, criterion=name, role=criterion.role, value=None,
-                                    status="not_evaluated", reason="not_referenced", detail=None))
+        if name not in values and n_groups:
+            chunk = id_frame.copy()
+            chunk["criterion"] = name
+            chunk["role"] = criterion.role
+            chunk["value"] = None
+            chunk["status"] = "not_evaluated"
+            chunk["reason"] = "not_referenced"
+            chunk["detail"] = None
+            chunks.append(chunk)
     columns = [*ctx.group_keys, "criterion", "role", "value", "status", "reason", "detail"]
-    return CriterionEvaluation(values, pd.DataFrame(records, columns=columns), nodes)
+    decisions = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame(columns=columns)
+    return CriterionEvaluation(values, decisions, nodes)
