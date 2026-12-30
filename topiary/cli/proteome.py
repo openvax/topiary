@@ -962,7 +962,19 @@ def main(args_list: list[str] | None = None) -> int:
         raw_flank = str(args.flank_length).strip().lower()
         flank_length: int | None = None if raw_flank == "auto" else int(raw_flank)
 
-        predictors_arg = args.predictors if args.predictors else args.model_preset
+        def _split_csv_tokens(items: list[str] | None) -> list[str] | None:
+            if not items:
+                return None
+            out_tokens: list[str] = []
+            for item in items:
+                for tok in str(item).split(","):
+                    if tok.strip():
+                        out_tokens.append(tok.strip())
+            return out_tokens or None
+
+        predictors_arg = _split_csv_tokens(args.predictors) or args.model_preset
+        add_predictors_arg = _split_csv_tokens(args.add_predictors)
+        exclude_predictors_arg = _split_csv_tokens(args.exclude_predictors)
         nc_arg: str | list[str] = args.orfdata_nc_orfs
         if "," in str(nc_arg):
             nc_arg = [part.strip() for part in str(nc_arg).split(",") if part.strip()]
@@ -1038,8 +1050,8 @@ def main(args_list: list[str] | None = None) -> int:
             "haplotype_mode": args.haplotype_mode,
             "use_cell_line_expression": not args.no_cell_line_expression,
             "predictors": predictors_arg,
-            "add_predictors": args.add_predictors,
-            "exclude_predictors": args.exclude_predictors,
+            "add_predictors": add_predictors_arg,
+            "exclude_predictors": exclude_predictors_arg,
             "strict_alleles": args.strict_alleles,
             "lengths": lengths,
             "class1_lengths": class1_lengths,

@@ -41,9 +41,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import importlib
 import json
+import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 import mhcgnomes
 import pandas as pd
@@ -53,7 +54,11 @@ from ..alleles import (
     allele_species,
     canonical_allele_name,
     derive_mhc_class,
+    parse_allele,
 )
+from ..ranking.kinds import stated_values
+
+logger = logging.getLogger(__name__)
 
 #: Global HLA Class I alleles ordered by published global frequency (CIWD 3.0 /
 #: Sarkizova HLA-C / Tsarina regional bone-marrow donor registries).
@@ -344,6 +349,10 @@ class CellLineProfile:
     species: str
     kind: str = "cell_line"
     mhc_null_class_i: bool = False
+    low_endogenous_class_i: bool = False
+    endogenous_mhc_ko: bool = False
+    engineered_host: str = ""
+    transfected_alleles: tuple[str, ...] = ()
     genotype_source: str = "topiary"
     evidence_reference: str = ""
     expression_source: str | None = None
@@ -367,6 +376,13 @@ def _try_import_hitlist_genotypes() -> Any | None:
 def _try_import_hitlist_line_expression() -> Any | None:
     try:
         return importlib.import_module("hitlist.line_expression")
+    except ImportError:
+        return None
+
+
+def _try_import_hitlist_bulk_proteomics() -> Any | None:
+    try:
+        return importlib.import_module("hitlist.bulk_proteomics")
     except ImportError:
         return None
 
@@ -409,21 +425,141 @@ def _profile_from_hitlist_match(hit: Any, fallback_name: str) -> CellLineProfile
         species=sp,
         kind=str(getattr(hit, "kind", "cell_line") or "cell_line"),
         mhc_null_class_i=bool(getattr(hit, "mhc_null_class_i", False)),
+        low_endogenous_class_i=bool(getattr(hit, "low_endogenous_class_i", False)),
+        endogenous_mhc_ko=bool(getattr(hit, "endogenous_mhc_ko", False)),
         genotype_source="hitlist.mhc_genotypes",
         evidence_reference=str(getattr(hit, "evidence_reference", "") or ""),
     )
 
 
-def resolve_cell_line_profile(name: str) -> CellLineProfile:
-    """Resolve a public cell line or inbred strain's canonical MHC genotype via ``hitlist.mhc_genotypes`` (#969).
+def _lookup_registry_null_host(mg: Any, raw: str) -> CellLineProfile | None:
+    """Resolve MHC-null host lines (such as K562) present in hitlist's registry with empty allele lists."""
+    try:
+        reg = mg.load_reference_mhc_genotypes()
+    except Exception as exc:
+        logger.debug("Could not load hitlist reference MHC genotypes registry: %s", exc)
+        return None
+    cl_map = reg.get("cell_lines")
+    if not isinstance(cl_map, Mapping):
+        return None
+    target_norm = _normalize_cell_line_lookup_key(raw)
+    for entry_name, entry in cl_map.items():
+        if not isinstance(entry, Mapping):
+            continue
+        names = [str(entry_name), *(str(s) for s in (entry.get("synonyms") or ()))]
+        if any(_normalize_cell_line_lookup_key(n) == target_norm for n in names):
+            c1 = _canonicalize_allele_tuple(entry.get("class_i_alleles") or ())
+            c2 = _canonicalize_allele_tuple(entry.get("class_ii_alleles") or ())
+            all_als = tuple(dict.fromkeys([*c1, *c2]))
+            sp = str(entry.get("species") or "Homo sapiens")
+            return CellLineProfile(
+                name=str(entry_name),
+                alleles=all_als,
+                class1_alleles=c1,
+                class2_alleles=c2,
+                other_alleles=(),
+                species=sp,
+                kind="cell_line",
+                mhc_null_class_i=bool(entry.get("mhc_null_class_i", False)),
+                low_endogenous_class_i=bool(entry.get("low_endogenous_class_i", False)),
+                endogenous_mhc_ko=bool(entry.get("endogenous_mhc_ko", False)),
+                genotype_source="hitlist.mhc_genotypes",
+                evidence_reference=str(entry.get("evidence_reference") or ""),
+            )
+    return None
 
-    Consults ``hitlist.mhc_genotypes`` (publicly curated human and murine cell
-    lines such as ``HeLa``, ``A549``, ``A-375``, ``JY``, ``MCF-7``, ``THP-1``,
-    ``HAP1``, ``HCT 116``, ``B16-F10``, ``EL-4``, plus inbred and HLA-transgenic
-    strains such as ``C57BL/6`` and ``BALB/c``). For custom or experiment-specific
-    cell lines not in the public registry, pass explicit ``alleles=`` /
-    ``allele_sets=`` or a config file via :func:`load_sample_genotypes_file`
-    (``--samples-file``).
+
+def _parse_engineered_construct(
+    raw: str,
+    mg: Any,
+) -> CellLineProfile | None:
+    """Resolve mono-allelic ``<host>.<allele>`` constructs such as ``C1R.A*02:01`` or ``721.221.A*02:01``."""
+    if "." not in raw:
+        return None
+    dot_positions = [idx for idx, ch in enumerate(raw) if ch == "."]
+    # Try rightmost split first so dotted host names like "721.221.A*02:01" split at "721.221" / "A*02:01".
+    for pos in reversed(dot_positions):
+        host_part = raw[:pos].strip()
+        allele_part = raw[pos + 1 :].strip()
+        if not host_part or not allele_part:
+            continue
+        parsed_al = None
+        for cand_al in (allele_part, f"HLA-{allele_part}"):
+            try:
+                parsed = parse_allele(cand_al)
+                if parsed is not None:
+                    parsed_al = canonical_allele_name(cand_al)
+                    break
+            except Exception:
+                continue
+        if parsed_al is None:
+            continue
+        try:
+            host_prof = _resolve_host_profile(host_part, mg, allow_low_endogenous=True)
+        except ValueError:
+            continue
+        if host_prof is None:
+            continue
+        c1, c2, other = split_alleles_by_mhc_class((parsed_al,))
+        return CellLineProfile(
+            name=f"{host_prof.name}.{allele_part}",
+            alleles=(parsed_al,),
+            class1_alleles=c1,
+            class2_alleles=c2,
+            other_alleles=other,
+            species=host_prof.species,
+            kind="engineered_cell_line",
+            mhc_null_class_i=host_prof.mhc_null_class_i,
+            low_endogenous_class_i=host_prof.low_endogenous_class_i,
+            endogenous_mhc_ko=host_prof.endogenous_mhc_ko,
+            engineered_host=host_prof.name,
+            transfected_alleles=(parsed_al,),
+            genotype_source=f"engineered:{host_prof.genotype_source}",
+            evidence_reference=(
+                f"Engineered {host_prof.name} transfectant expressing {parsed_al}. "
+                f"{host_prof.evidence_reference}".strip()
+            ),
+        )
+    return None
+
+
+def _resolve_host_profile(
+    raw: str,
+    mg: Any,
+    *,
+    allow_low_endogenous: bool,
+) -> CellLineProfile | None:
+    hit = mg.lookup_cell_line_genotype(raw)
+    if hit is None and allow_low_endogenous:
+        try:
+            hit = mg.lookup_cell_line_genotype(raw, allow_low_endogenous=True)
+        except TypeError:
+            hit = None
+    if hit is None:
+        hit = mg.lookup_strain_genotype(raw)
+    if hit is not None:
+        return _profile_from_hitlist_match(hit, raw)
+    if allow_low_endogenous:
+        return _lookup_registry_null_host(mg, raw)
+    return None
+
+
+def resolve_cell_line_profile(
+    name: str,
+    *,
+    allow_low_endogenous: bool = True,
+) -> CellLineProfile:
+    """Resolve a public cell line, engineered construct, or inbred strain via ``hitlist.mhc_genotypes``.
+
+    Consults ``hitlist.mhc_genotypes`` for curated human and murine cell lines
+    (including ``HeLa``, ``A549``, ``A-375``, ``JY``, ``MCF-7``, ``THP-1``,
+    ``HAP1``, ``HCT 116``, ``Expi293F``, ``B16-F10``, ``EL-4``), inbred and
+    transgenic strains (``C57BL/6``, ``BALB/c``), low-endogenous or MHC-null
+    hosts (``C1R``, ``K562``, ``721.221`` when *allow_low_endogenous* is
+    ``True``), and mono-allelic engineered constructs in ``<host>.<allele>``
+    form (for example ``C1R.A*02:01``, ``K562.B*07:02``, ``721.221.A*02:01``).
+    For unlisted lines, supply explicit ``alleles=`` / ``allele_sets=`` or
+    ``--samples-file`` (:func:`load_sample_genotypes_file`).
     """
     raw = str(name).strip()
     if not raw:
@@ -437,23 +573,28 @@ def resolve_cell_line_profile(name: str) -> CellLineProfile:
             "genotypes, or pass explicit --alleles / --samples-file / allele_sets={...}."
         )
 
-    hit = mg.lookup_cell_line_genotype(raw)
-    if hit is None:
-        hit = mg.lookup_strain_genotype(raw)
-    if hit is not None:
-        return _profile_from_hitlist_match(hit, raw)
+    prof = _resolve_host_profile(raw, mg, allow_low_endogenous=allow_low_endogenous)
+    if prof is not None:
+        return prof
+
+    engineered = _parse_engineered_construct(raw, mg)
+    if engineered is not None:
+        return engineered
 
     known_names: set[str] = set()
     try:
         reg = mg.load_reference_mhc_genotypes()
         for section in ("cell_lines", "strains"):
             entries = reg.get(section, ())
-            for entry in entries:
-                entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
-                if entry_name:
-                    known_names.add(str(entry_name))
-    except Exception:
-        pass
+            if isinstance(entries, Mapping):
+                known_names.update(str(k) for k in entries)
+            else:
+                for entry in entries:
+                    entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
+                    if entry_name:
+                        known_names.add(str(entry_name))
+    except Exception as exc:
+        logger.debug("Could not enumerate hitlist reference cell lines: %s", exc)
     known_preview = sorted(known_names, key=str.lower)
     raise ValueError(
         f"Unknown public cell line or strain {name!r}; known lines ({len(known_preview)}): "
@@ -470,19 +611,22 @@ def list_cell_lines(*, include_strains: bool = False) -> dict[str, CellLineProfi
         return profiles
     try:
         reg = mg.load_reference_mhc_genotypes()
-        for entry in reg.get("cell_lines", ()):
-            entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
+        cl_entries = reg.get("cell_lines", ())
+        cl_names = list(cl_entries.keys()) if isinstance(cl_entries, Mapping) else [
+            entry.get("name") if isinstance(entry, dict) else str(entry) for entry in cl_entries
+        ]
+        for entry_name in cl_names:
             if not entry_name:
                 continue
-            hit = mg.lookup_cell_line_genotype(str(entry_name))
-            if hit is None:
-                continue
-            prof = _profile_from_hitlist_match(hit, str(entry_name))
-            if prof.alleles or prof.mhc_null_class_i:
+            prof = _resolve_host_profile(str(entry_name), mg, allow_low_endogenous=True)
+            if prof is not None and (prof.alleles or prof.mhc_null_class_i or prof.low_endogenous_class_i):
                 profiles[prof.name] = prof
         if include_strains:
-            for entry in reg.get("strains", ()):
-                entry_name = entry.get("name") if isinstance(entry, dict) else str(entry)
+            st_entries = reg.get("strains", ())
+            st_names = list(st_entries.keys()) if isinstance(st_entries, Mapping) else [
+                entry.get("name") if isinstance(entry, dict) else str(entry) for entry in st_entries
+            ]
+            for entry_name in st_names:
                 if not entry_name:
                     continue
                 hit = mg.lookup_strain_genotype(str(entry_name))
@@ -491,8 +635,8 @@ def list_cell_lines(*, include_strains: bool = False) -> dict[str, CellLineProfi
                 prof = _profile_from_hitlist_match(hit, str(entry_name))
                 if prof.alleles and prof.name not in profiles:
                     profiles[prof.name] = prof
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not list cell lines from hitlist: %s", exc)
     return dict(sorted(profiles.items(), key=lambda kv: kv[0].lower()))
 
 
@@ -599,60 +743,114 @@ def load_sample_genotypes_file(path: str | Path) -> dict[str, tuple[str, ...]]:
     return result
 
 
+def _expression_lookup_host(cell_line: str) -> tuple[str, str | None]:
+    """Return ``(lookup_name, engineered_host_or_none)`` so engineered lines inherit host expression."""
+    raw = str(cell_line).strip()
+    if "." not in raw:
+        return raw, None
+    mg = _try_import_hitlist_genotypes()
+    if mg is None:
+        return raw, None
+    eng = _parse_engineered_construct(raw, mg)
+    if eng is not None and eng.engineered_host:
+        return eng.engineered_host, eng.engineered_host
+    return raw, None
+
+
 def load_cell_line_expression(
     cell_line: str,
+    *,
+    granularity: Literal["gene", "transcript"] = "gene",
 ) -> tuple[dict[str, float] | None, dict[str, Any]]:
-    """Load reference gene-level linear TPM for *cell_line* from ``hitlist`` or ``oncoref``.
+    """Load reference gene-level or transcript-level linear TPM for *cell_line*.
 
-    Checks sources in provenance order and never fabricates expression when a
-    line is absent:
+    Filters ``hitlist.line_expression`` strictly by *granularity* so gene-level
+    and isoform-level transcript TPM are never mixed in a median aggregation.
+    Engineered constructs (for example ``C1R.A*02:01``) inherit their host line's
+    reference expression with explicit ``expression_host`` provenance.
 
-    1. ``hitlist.line_expression`` (exact line, parent line, or line-family
-       RNA-seq anchor, tiers 1–3, when gene/transcript rows are available).
-    2. ``oncoref`` cached ``hpa_cell_line_rna`` (HPA v23 + CCLE harmonized
-       linear ``TPM`` across ~1,206 human cell lines keyed by Ensembl gene ID).
-    3. Otherwise returns ``(None, meta)`` with an explicit unavailable reason.
+    Parameters
+    ----------
+    cell_line : str
+        Public cell-line name or engineered ``<host>.<allele>`` construct.
+    granularity : {"gene", "transcript"}, default "gene"
+        ``"gene"`` loads Ensembl gene-level linear TPM (checking
+        ``hitlist.line_expression`` tiers 1–3, then cached ``oncoref`` HPA/CCLE).
+        ``"transcript"`` loads isoform-level transcript linear TPM strictly from
+        ``hitlist.line_expression`` (for ``peptide_tpm`` and translation-weighted
+        protein synthesis rates).
+
+    Returns
+    -------
+    tuple of (dict[str, float] | None, dict[str, Any])
+        Mapping from Ensembl ``gene_id`` (or ``transcript_id``) to linear TPM,
+        plus provenance metadata. Returns ``(None, meta)`` when unavailable.
     """
+    if granularity not in ("gene", "transcript"):
+        raise ValueError(f"granularity must be 'gene' or 'transcript', got {granularity!r}.")
     raw = str(cell_line).strip()
     if not raw:
-        return None, {"source": None, "reason": "empty cell_line name"}
+        return None, {"source": None, "granularity": granularity, "reason": "empty cell_line name"}
 
-    # 1. hitlist.line_expression (exact / parent / line-family tiers 1-3)
+    lookup_name, host_name = _expression_lookup_host(raw)
+
+    # 1. hitlist.line_expression (exact / parent / line-family tiers 1-3, strict granularity)
     le = _try_import_hitlist_line_expression()
     if le is not None:
         try:
-            anchor = le.resolve_sample_expression_anchor(raw)
+            anchor = le.resolve_sample_expression_anchor(lookup_name)
             tier = int(getattr(anchor, "expression_match_tier", 6) or 6)
             line_key = str(getattr(anchor, "expression_key", "") or "")
             if tier <= 3 and line_key:
-                le_df = le.load_line_expression(line_key=line_key)
-                if le_df is not None and not le_df.empty and "gene_id" in le_df.columns and "tpm" in le_df.columns:
-                    gene_tpm_series = (
-                        le_df.assign(_tpm=pd.to_numeric(le_df["tpm"], errors="coerce"))
-                        .dropna(subset=["gene_id", "_tpm"])
-                        .groupby("gene_id", sort=False)["_tpm"]
-                        .median()
-                    )
-                    if not gene_tpm_series.empty:
-                        return {str(k): float(v) for k, v in gene_tpm_series.items()}, {
-                            "source": "hitlist.line_expression",
-                            "cell_line_requested": raw,
-                            "expression_key": line_key,
-                            "expression_backend": str(getattr(anchor, "expression_backend", "")),
-                            "expression_match_tier": tier,
-                            "n_genes": int(len(gene_tpm_series)),
-                            "provenance": "cell_line_reference",
-                        }
-        except Exception:
-            pass
+                try:
+                    le_df = le.load_line_expression(line_key=line_key, granularity=granularity)
+                except TypeError:
+                    le_df = le.load_line_expression(line_key=line_key)
+                if le_df is not None and not le_df.empty and "tpm" in le_df.columns:
+                    if "granularity" in le_df.columns:
+                        le_df = le_df.loc[le_df["granularity"].astype(str) == granularity]
+                    id_col = "transcript_id" if granularity == "transcript" else "gene_id"
+                    if not le_df.empty and id_col in le_df.columns:
+                        tpm_series = (
+                            le_df.assign(_tpm=pd.to_numeric(le_df["tpm"], errors="coerce"))
+                            .dropna(subset=[id_col, "_tpm"])
+                        )
+                        tpm_series = tpm_series.loc[stated_values(tpm_series[id_col])]
+                        grouped = tpm_series.groupby(id_col, sort=False)["_tpm"].median()
+                        if not grouped.empty:
+                            count_key = "n_transcripts" if granularity == "transcript" else "n_genes"
+                            meta: dict[str, Any] = {
+                                "source": "hitlist.line_expression",
+                                "granularity": granularity,
+                                "cell_line_requested": raw,
+                                "expression_key": line_key,
+                                "expression_backend": str(getattr(anchor, "expression_backend", "")),
+                                "expression_match_tier": tier,
+                                count_key: int(len(grouped)),
+                                "provenance": "cell_line_reference",
+                            }
+                            if host_name is not None:
+                                meta["expression_host"] = host_name
+                            return {str(k): float(v) for k, v in grouped.items()}, meta
+        except Exception as exc:
+            logger.debug("hitlist.line_expression lookup failed for %r (%s): %s", raw, granularity, exc)
+
+    if granularity == "transcript":
+        return None, {
+            "source": None,
+            "granularity": "transcript",
+            "cell_line_requested": raw,
+            "reason": (
+                f"No transcript-level RNA expression found in hitlist.line_expression for {raw!r}."
+            ),
+        }
 
     # 2. oncoref cached HPA v23 + CCLE human cell-line RNA (1,206 lines, Ensembl ENSG -> linear TPM)
     try:
         rd = importlib.import_module("oncoref.reference_data")
         if rd.is_cached("hpa_cell_line_rna"):
             hpa_path = rd.local_path("hpa_cell_line_rna")
-            norm_target = _normalize_cell_line_lookup_key(raw)
-            # Scan cell-line names first to find exact normalized match without reading full 24M-row table
+            norm_target = _normalize_cell_line_lookup_key(lookup_name)
             all_lines = pd.read_csv(hpa_path, sep="\t", usecols=["Cell line"])["Cell line"].dropna().unique()
             matched_line = next(
                 (str(line) for line in all_lines if _normalize_cell_line_lookup_key(str(line)) == norm_target),
@@ -675,23 +873,155 @@ def load_cell_line_expression(
                         if pd.notna(val):
                             gene_map[gid] = float(val)
                 if gene_map:
-                    return gene_map, {
+                    meta = {
                         "source": "oncoref:hpa_cell_line_rna",
+                        "granularity": "gene",
                         "cell_line_requested": raw,
                         "cell_line_matched": matched_line,
                         "n_genes": len(gene_map),
                         "provenance": "cell_line_reference",
                     }
-    except Exception:
-        pass
+                    if host_name is not None:
+                        meta["expression_host"] = host_name
+                    return gene_map, meta
+    except Exception as exc:
+        logger.debug("oncoref HPA/CCLE expression lookup failed for %r: %s", raw, exc)
 
     return None, {
         "source": None,
+        "granularity": "gene",
         "cell_line_requested": raw,
         "reason": (
             f"No reference cell-line RNA expression found in hitlist or cached oncoref HPA/CCLE "
             f"for {raw!r}; pass --transcript-tpm or --gene-tpm to attach measured RNA expression."
         ),
+    }
+
+
+def load_cell_line_bulk_proteomics(
+    cell_line: str,
+    *,
+    source: str | None = None,
+) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """Load reference steady-state bulk proteomics abundance for *cell_line* from ``hitlist.bulk_proteomics``.
+
+    Aggregates CCLE and Bekker-Jensen protein-level bulk MS measurements using
+    within-cell-line ``abundance_percentile`` (0 to 1, comparable across sources
+    where raw TMT vs. label-free intensities are not directly comparable).
+    Missing proteins remain absent (``NaN`` when joined, never zero).
+
+    Returns
+    -------
+    tuple of (pandas.DataFrame | None, dict[str, Any])
+        DataFrame with columns ``gene_id``, ``gene_symbol``, ``protein_abundance``,
+        ``protein_abundance_percentile``, and ``source`` (or ``None`` when
+        unavailable), plus provenance metadata.
+    """
+    raw = str(cell_line).strip()
+    if not raw:
+        return None, {"source": None, "reason": "empty cell_line name"}
+    lookup_name, host_name = _expression_lookup_host(raw)
+
+    bp = _try_import_hitlist_bulk_proteomics()
+    if bp is None:
+        return None, {
+            "source": None,
+            "cell_line_requested": raw,
+            "reason": "hitlist.bulk_proteomics is not installed.",
+        }
+    try:
+        is_built = getattr(bp, "is_bulk_proteomics_built", None)
+        if callable(is_built) and not is_built():
+            return None, {
+                "source": None,
+                "cell_line_requested": raw,
+                "reason": "hitlist bulk proteomics index is not built locally.",
+            }
+        kwargs: dict[str, Any] = {"cell_line": lookup_name}
+        if source is not None:
+            kwargs["source"] = source
+        df = bp.load_bulk_proteomics(**kwargs)
+    except Exception as exc:
+        logger.debug("hitlist.bulk_proteomics lookup failed for %r: %s", raw, exc)
+        return None, {
+            "source": None,
+            "cell_line_requested": raw,
+            "reason": f"hitlist.bulk_proteomics lookup failed: {exc}",
+        }
+
+    if df is None or df.empty:
+        return None, {
+            "source": None,
+            "cell_line_requested": raw,
+            "reason": f"No bulk proteomics rows found in hitlist for {raw!r}.",
+        }
+
+    sym_col = "gene_symbol" if "gene_symbol" in df.columns else ("gene_name" if "gene_name" in df.columns else None)
+    gid_col = "gene_id" if "gene_id" in df.columns else None
+    pct_col = "abundance_percentile" if "abundance_percentile" in df.columns else None
+    if pct_col is None or (sym_col is None and gid_col is None):
+        return None, {
+            "source": None,
+            "cell_line_requested": raw,
+            "reason": "Bulk proteomics table lacks expected gene_symbol/gene_id or abundance_percentile columns.",
+        }
+
+    work = pd.DataFrame({
+        "gene_id": df[gid_col].fillna("").astype(str) if gid_col is not None else "",
+        "gene_symbol": df[sym_col].fillna("").astype(str) if sym_col is not None else "",
+        "protein_abundance_percentile": pd.to_numeric(df[pct_col], errors="coerce"),
+    })
+    work = work.dropna(subset=["protein_abundance_percentile"])
+    work = work.loc[stated_values(work["gene_id"]) | stated_values(work["gene_symbol"])]
+    if work.empty:
+        return None, {
+            "source": None,
+            "cell_line_requested": raw,
+            "reason": f"No finite bulk proteomics abundance rows for {raw!r}.",
+        }
+
+    agg: pd.DataFrame = (
+        work.groupby(["gene_id", "gene_symbol"], as_index=False, sort=False)
+        .agg(protein_abundance_percentile=("protein_abundance_percentile", "median"))
+    )
+    agg["protein_abundance"] = agg["protein_abundance_percentile"].astype("float32")
+    agg["protein_abundance_percentile"] = agg["protein_abundance_percentile"].astype("float32")
+    sources = (
+        sorted({str(s) for s in df["source"].dropna().unique().tolist() if str(s).strip()})
+        if "source" in df.columns
+        else ["hitlist.bulk_proteomics"]
+    )
+    agg["source"] = ",".join(sources)
+    meta: dict[str, Any] = {
+        "source": "hitlist.bulk_proteomics",
+        "bulk_proteomics_sources": sources,
+        "cell_line_requested": raw,
+        "n_proteins": int(len(agg)),
+        "provenance": "cell_line_bulk_proteomics",
+    }
+    if host_name is not None:
+        meta["expression_host"] = host_name
+    return agg, meta
+
+
+def load_cell_line_multi_omic_expression(cell_line: str) -> dict[str, Any]:
+    """Load gene TPM, transcript TPM, and bulk proteomics for *cell_line* with full provenance.
+
+    Combines :func:`load_cell_line_expression` (both ``granularity="gene"`` and
+    ``granularity="transcript"``) and :func:`load_cell_line_bulk_proteomics`
+    into a single normalized dictionary for multi-cell-line proteome archives.
+    """
+    gene_map, gene_meta = load_cell_line_expression(cell_line, granularity="gene")
+    tx_map, tx_meta = load_cell_line_expression(cell_line, granularity="transcript")
+    prot_df, prot_meta = load_cell_line_bulk_proteomics(cell_line)
+    return {
+        "cell_line": str(cell_line).strip(),
+        "gene_tpm": gene_map,
+        "gene_meta": gene_meta,
+        "transcript_tpm": tx_map,
+        "transcript_meta": tx_meta,
+        "bulk_proteomics": prot_df,
+        "bulk_proteomics_meta": prot_meta,
     }
 
 
@@ -1018,10 +1348,11 @@ def describe_cell_line(name: str) -> CellLineProfile:
 
     expr_source: str | None = None
     expr_detail = ""
+    expr_lookup = base.engineered_host or base.name
     le = _try_import_hitlist_line_expression()
     if le is not None:
         try:
-            anchor = le.resolve_sample_expression_anchor(base.name)
+            anchor = le.resolve_sample_expression_anchor(expr_lookup)
             tier = int(getattr(anchor, "expression_match_tier", 6) or 6)
             line_key = str(getattr(anchor, "expression_key", "") or "")
             if tier <= 3 and line_key:
@@ -1029,14 +1360,14 @@ def describe_cell_line(name: str) -> CellLineProfile:
                 expr_detail = (
                     f"tier {tier} ({getattr(anchor, 'expression_backend', '')}: {line_key})"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("hitlist expression anchor lookup failed for %r: %s", expr_lookup, exc)
     if expr_source is None:
         try:
             rd = importlib.import_module("oncoref.reference_data")
             if rd.is_cached("hpa_cell_line_rna"):
                 hpa_path = rd.local_path("hpa_cell_line_rna")
-                norm_target = _normalize_cell_line_lookup_key(base.name)
+                norm_target = _normalize_cell_line_lookup_key(expr_lookup)
                 all_lines = pd.read_csv(hpa_path, sep="\t", usecols=["Cell line"])["Cell line"].dropna().unique()
                 hit_line = next(
                     (str(line) for line in all_lines if _normalize_cell_line_lookup_key(str(line)) == norm_target),
@@ -1045,10 +1376,10 @@ def describe_cell_line(name: str) -> CellLineProfile:
                 if hit_line is not None:
                     expr_source = "oncoref:hpa_cell_line_rna"
                     expr_detail = f"HPA v23 + CCLE ({hit_line})"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("oncoref HPA lookup failed for %r: %s", expr_lookup, exc)
 
-    ms_info = lookup_hitlist_cell_line_ms_studies(base.name)
+    ms_info = lookup_hitlist_cell_line_ms_studies(expr_lookup)
     return CellLineProfile(
         name=base.name,
         alleles=base.alleles,
@@ -1058,6 +1389,10 @@ def describe_cell_line(name: str) -> CellLineProfile:
         species=base.species,
         kind=base.kind,
         mhc_null_class_i=base.mhc_null_class_i,
+        low_endogenous_class_i=base.low_endogenous_class_i,
+        endogenous_mhc_ko=base.endogenous_mhc_ko,
+        engineered_host=base.engineered_host,
+        transfected_alleles=base.transfected_alleles,
         genotype_source=base.genotype_source,
         evidence_reference=base.evidence_reference,
         expression_source=expr_source,

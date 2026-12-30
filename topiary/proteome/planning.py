@@ -326,6 +326,11 @@ def build_wave_container_spec(
         _add_unique(pip_pkgs, base_cfg.get("pip_packages", ()))
         _add_unique(setup_cmds, base_cfg.get("setup_commands", ()))
 
+    # On Debian/Ubuntu slim images, apt-get --no-install-recommends git does not
+    # always install root CAs needed by HTTPS git clones (mhctools fetch ...).
+    if "git" in sys_pkgs:
+        _add_unique(sys_pkgs, ["ca-certificates"])
+
     # Materialize isolated worker virtualenvs inside the container image so
     # pandas<3 / TensorFlow / legacy Pepsickle packages never conflict with
     # Topiary's numpy>=2 / pandas>=3 host environment.
@@ -2461,9 +2466,6 @@ def build_allele_compatibility_matrix(
                     })
                 matched = [a for a in matched if a not in rej_set]
                 hla_c_warned = [a for a in hla_c_warned if a not in rej_set]
-            elif mhctools_supported:
-                # Preserve exact order including any unverified alleles for remote hosts
-                pass
             if unverified_rej:
                 sample_reason = unverified_rej[0][1]
                 warnings_list.append(

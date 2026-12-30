@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.66.0"
+__version__ = "6.67.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -214,7 +214,9 @@ if TYPE_CHECKING:
         iter_peptide_context_batches as iter_peptide_context_batches,
         list_allele_panels as list_allele_panels,
         list_cell_lines as list_cell_lines,
+        load_cell_line_bulk_proteomics as load_cell_line_bulk_proteomics,
         load_cell_line_expression as load_cell_line_expression,
+        load_cell_line_multi_omic_expression as load_cell_line_multi_omic_expression,
         load_hitlist_cell_line_ligands as load_hitlist_cell_line_ligands,
         load_proteome_corpus as load_proteome_corpus,
         load_proteome_ledger as load_proteome_ledger,
@@ -241,6 +243,7 @@ if TYPE_CHECKING:
         resolve_execution_backend as resolve_execution_backend,
         resolve_predictor_capability as resolve_predictor_capability,
         safe_allele_filename as safe_allele_filename,
+        sample_expression_parquet_path as sample_expression_parquet_path,
         should_use_local_fast_path as should_use_local_fast_path,
         stream_peptide_contexts_to_parquet as stream_peptide_contexts_to_parquet,
     )
@@ -876,7 +879,9 @@ LAZY_EXPORTS = {
     'iter_peptide_context_batches': ('.proteome', 'iter_peptide_context_batches'),
     'list_allele_panels': ('.proteome', 'list_allele_panels'),
     'list_cell_lines': ('.proteome', 'list_cell_lines'),
+    'load_cell_line_bulk_proteomics': ('.proteome', 'load_cell_line_bulk_proteomics'),
     'load_cell_line_expression': ('.proteome', 'load_cell_line_expression'),
+    'load_cell_line_multi_omic_expression': ('.proteome', 'load_cell_line_multi_omic_expression'),
     'load_hitlist_cell_line_ligands': ('.proteome', 'load_hitlist_cell_line_ligands'),
     'load_proteome_corpus': ('.proteome', 'load_proteome_corpus'),
     'load_proteome_ledger': ('.proteome', 'load_proteome_ledger'),
@@ -903,6 +908,7 @@ LAZY_EXPORTS = {
     'resolve_execution_backend': ('.proteome', 'resolve_execution_backend'),
     'resolve_predictor_capability': ('.proteome', 'resolve_predictor_capability'),
     'safe_allele_filename': ('.proteome', 'safe_allele_filename'),
+    'sample_expression_parquet_path': ('.proteome', 'sample_expression_parquet_path'),
     'should_use_local_fast_path': ('.proteome', 'should_use_local_fast_path'),
     'stream_peptide_contexts_to_parquet': ('.proteome', 'stream_peptide_contexts_to_parquet'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),

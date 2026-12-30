@@ -251,13 +251,7 @@ def build_runplz_storage_spec(
                 is_prefix=is_dir,
                 extra_kwargs=(ref_kw if is_cloud_storage_uri(src) else None),
             )
-            mount_path = "/inputs/dtu" if is_dir else f"/inputs/dtu/{Path(str(src).rstrip('/')).name}"
-            # Keep backwards-compatible "/inputs/dtu" key for single tarball/dir while
-            # also preserving the archive filename when staging a single file.
             volumes["/inputs/dtu"] = vol_fn(src_ref, access="ro", mode="stage")
-            if not is_dir and mount_path != "/inputs/dtu":
-                # Store original filename hint for the worker unpacker
-                pass
         else:
             for idx, src in enumerate(tool_sources):
                 is_dir = _is_directory_or_prefix_ref(src)
@@ -473,7 +467,7 @@ def sync_file_to_cloud(
             fs.put_file(str(local_file), remote_key)
             return dest_uri
         except ImportError:
-            pass
+            logger.debug("fsspec unavailable for cloud upload; falling back to pyarrow.fs/gcloud.")
 
         # Fallback: pyarrow.fs native S3/GCS filesystem
         try:
@@ -577,8 +571,8 @@ def pull_file_from_cloud(
             local_dest.parent.mkdir(parents=True, exist_ok=True)
             fs.get_file(remote_key, str(local_dest))
             return local_dest
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("fsspec cloud pull failed for %s: %s", remote_key, exc)
         try:
             pafs = importlib.import_module("pyarrow.fs")
             if target.scheme in ("s3", "r2", "b2"):
