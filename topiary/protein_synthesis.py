@@ -48,6 +48,7 @@ PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``isovar``,
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import functools
 import math
 from numbers import Real
 from pathlib import Path
@@ -236,19 +237,16 @@ def _clean_transcript_version(value: Any) -> str | None:
     return text
 
 
-def _split_transcript_id_and_version(
-    transcript_id: Any,
-    explicit_version: Any = None,
+@functools.lru_cache(maxsize=262144)
+def _split_transcript_id_and_version_cached(
+    text: str,
+    explicit_clean: str | None,
 ) -> tuple[str, str | None]:
-    """Extract canonical stable transcript ID and optional stated version before stripping."""
-    from .ranking.kinds import is_stated
-
-    if not is_stated(transcript_id):
+    """Memoized fast path for :func:`_split_transcript_id_and_version` (#982)."""
+    stripped = text.strip()
+    if not stripped or stripped.lower() in ("na", "nan", "none", "<na>", "nat", "null"):
         return "", None
-    text = str(transcript_id).strip()
-    if text.lower() == "na":
-        return "", None
-    upper = text.upper()
+    upper = stripped.upper()
     embedded_version: str | None = None
     if upper.startswith("ENS"):
         match = _ENSEMBL_VERSION_RE.match(upper)
@@ -256,18 +254,37 @@ def _split_transcript_id_and_version(
             embedded_version = match.group(2)
         stable = normalize_ensembl_id(upper, preserve_par_y=True).upper()
     else:
-        stable = text
-    explicit_clean = _clean_transcript_version(explicit_version)
+        stable = stripped
     if (
         embedded_version is not None
         and explicit_clean is not None
         and embedded_version != explicit_clean
     ):
         raise ValueError(
-            f"Conflicting transcript version for {transcript_id!r}: "
+            f"Conflicting transcript version for {text!r}: "
             f"ID carries .{embedded_version} while transcript_version={explicit_clean!r}."
         )
     return stable, explicit_clean if explicit_clean is not None else embedded_version
+
+
+def _split_transcript_id_and_version(
+    transcript_id: Any,
+    explicit_version: Any = None,
+) -> tuple[str, str | None]:
+    """Extract canonical stable transcript ID and optional stated version before stripping."""
+    if type(transcript_id) is str:
+        explicit_clean = (
+            None
+            if explicit_version is None
+            else _clean_transcript_version(explicit_version)
+        )
+        return _split_transcript_id_and_version_cached(transcript_id, explicit_clean)
+    from .ranking.kinds import is_stated
+
+    if not is_stated(transcript_id):
+        return "", None
+    explicit_clean = _clean_transcript_version(explicit_version)
+    return _split_transcript_id_and_version_cached(str(transcript_id), explicit_clean)
 
 
 def _format_versioned_transcript_id(stable_id: str, version: str | None) -> str:
@@ -1499,10 +1516,34 @@ def attach_protein_synthesis_rate(
     ]
 
     indexed_synth = synth_df.set_index(peptide_column)
-    out = df.copy()
+    out = df.copy(deep=False)
     pep_series = out[peptide_column]
+    # Compute one peptide indexer across all attached synthesis columns (#982).
+    pos = indexed_synth.index.get_indexer(pd.Index(pep_series))
+    found = pos >= 0
+    found_idx = np.flatnonzero(found)
+    matched_pos = pos[found_idx]
+    n_out = len(out)
     for col in attach_cols:
-        out[col] = pep_series.map(indexed_synth[col])
+        src = indexed_synth[col]
+        if pd.api.types.is_float_dtype(src.dtype):
+            arr = np.full(n_out, np.nan, dtype=np.float64)
+            if len(found_idx):
+                arr[found_idx] = src.to_numpy(dtype=np.float64, copy=False)[matched_pos]
+            out[col] = arr
+        elif pd.api.types.is_integer_dtype(src.dtype) and not pd.api.types.is_bool_dtype(src.dtype):
+            if len(found_idx) == n_out:
+                out[col] = src.to_numpy(copy=False)[matched_pos]
+            else:
+                arr_f = np.full(n_out, np.nan, dtype=np.float64)
+                if len(found_idx):
+                    arr_f[found_idx] = src.to_numpy(dtype=np.float64, na_value=np.nan)[matched_pos]
+                out[col] = arr_f
+        else:
+            arr_obj = np.full(n_out, np.nan, dtype=object)
+            if len(found_idx):
+                arr_obj[found_idx] = src.to_numpy(dtype=object, copy=False)[matched_pos]
+            out[col] = pd.Series(arr_obj, index=out.index, dtype=object)
     out.attrs = dict(df.attrs)
     for attr_key in (
         "topiary_translation_efficiency_alpha",

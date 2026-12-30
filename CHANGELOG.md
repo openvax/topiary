@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.59.0
+
+- Optimize predictor pipeline, `peptide_occurrences`, `evidence`, fragments, and `protein_synthesis` (#982):
+  - **Deferred WT & self-nearest scoring + identical-WT score reuse (`topiary/predictor.py`)**: defer `_maybe_predict_wt_peptides`, `_maybe_attach_self_nearest`, and `_maybe_predict_self_nearest` past `filter_by` (and apply `only_novel_epitopes` up front when no population transform is present) whenever `filter_by` does not reference `wt_*` or `self_nearest_*`, while preserving empty-frame schemas; reuse primary scores directly when WT peptide and model-relevant flanking context match the mutant identically; pass exact `windows` to window-capable models during WT scoring; vectorize `_filter_wt_rows_to_baseline_context`; and skip redundant normalization in `_predict_raw_for_model` after `predict_protein_windows()`.
+  - **Eliminated `iterrows()` & vectorized protein validation (`topiary/_predictor_frames.py`, `topiary/protein_predictions.py`)**: remove unconditional `predictions.iterrows()` in `from_predictions()` when `allele_set` is not callable; replace double `to_dict("records")` loops in `validate_protein_predictions()` with deduplicated coordinate/flank checks and vectorized kind/allele/scope validation.
+  - **Optimized `predict_peptide_occurrences()` (`topiary/peptide_occurrences.py`)**: ignore flanks for flank-blind models, vectorize `_validate_partition_predictions()` per kind instead of O(N_peptides) groupby, replace `frame.iterrows()` in `_prepare_occurrence_context()`, and validate/prepare the occurrence frame once across `Panel` leaf steps.
+  - **Vectorized cross-sample evidence pooling, shallow copies, fragment pre-dedup, and cached synthesis lookup (`topiary/evidence.py`, `topiary/protein_fragment.py`, `topiary/protein_synthesis.py`)**: vectorize `_single_sample_evidence_rows()` and `aggregate_evidence_across_samples()` with integer group codes (`ngroup()`, `np.minimum.at`/`np.maximum.at`, `np.bincount`, `np.add.at`) and shallow Pandas 3 CoW copies; deduplicate repeated multi-allele/multi-kind raw rows before `stated_values()` in `fragments_from_dataframe()`; memoize `_split_transcript_id_and_version()`; and compute a single peptide indexer across all attached columns in `attach_protein_synthesis_rate()`.
+
 ## 6.58.0
 
 - Vectorize policy evaluation, wide conversion, DataFrame fingerprinting, and ranking DSL evaluation (#985):

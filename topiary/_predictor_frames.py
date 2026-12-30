@@ -701,7 +701,7 @@ def from_predictions(predictions, *, sample_name="", allele_set=None,
         is part of the contract, so positional data lines up.
     """
     if isinstance(predictions, pd.DataFrame):
-        sources = [row for _, row in predictions.iterrows()]
+        sources = None
         raw = predictions.copy().reset_index(drop=True)
     else:
         sources = list(predictions)
@@ -710,17 +710,21 @@ def from_predictions(predictions, *, sample_name="", allele_set=None,
             empty = _normalize_prediction_frame(
                 pd.DataFrame(columns=list(_MHCTOOLS_COLUMNS))
             )
-            return _attach_extra_columns(empty, extra_columns, sources)
+            return _attach_extra_columns(empty, extra_columns, 0)
         raw = pd.DataFrame(rows)
 
     df = _normalize_prediction_frame(raw)
-    df = _attach_extra_columns(df, extra_columns, sources)
+    df = _attach_extra_columns(df, extra_columns, len(raw))
     if df.empty or allele_set is None:
         return df
+    if callable(allele_set) and sources is None:
+        # Materialize row Series only when caller supplied a per-row callback (#982).
+        assert isinstance(predictions, pd.DataFrame)
+        sources = [row for _, row in predictions.iterrows()]
     return _attach_allele_sets(df, allele_set, sources)
 
 
-def _attach_extra_columns(df, extra_columns, sources):
+def _attach_extra_columns(df, extra_columns, n_rows):
     """Write caller-supplied columns, scalars or one value per prediction."""
     if not extra_columns:
         return df
@@ -730,10 +734,10 @@ def _attach_extra_columns(df, extra_columns, sources):
             df[name] = value
             continue
         values = list(value)
-        if len(values) != len(sources):
+        if len(values) != n_rows:
             raise ValueError(
                 f"extra_columns[{name!r}] has {len(values)} values for "
-                f"{len(sources)} prediction(s). A sequence is positional — "
+                f"{n_rows} prediction(s). A sequence is positional — "
                 f"one value per prediction, in input order — so the lengths "
                 f"have to match. Pass a scalar to fill the column instead."
             )

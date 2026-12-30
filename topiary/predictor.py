@@ -722,7 +722,10 @@ class TopiaryPredictor:
             getattr(model, "protein_input_flank_lengths", None)
         )
 
+        already_normalized = False
+
         def predict_batch(inputs):
+            nonlocal already_normalized
             batch = None
             if selected and windows is not None:
                 # Cache retries can cover a subset of the original inputs.
@@ -734,7 +737,10 @@ class TopiaryPredictor:
             if self.protein_x_policy == "windows":
                 return predict_x_free_proteins(model, inputs, windows=batch)
             if batch is not None:
-                return predict_protein_windows(model, inputs, batch)
+                out = predict_protein_windows(model, inputs, batch)
+                if not isinstance(model, CachedPredictor):
+                    already_normalized = True
+                return out
             return predict_protein_batch(model, inputs)
 
         model_df = predict_with_cache_miss_report(
@@ -746,9 +752,22 @@ class TopiaryPredictor:
             # The panel path already normalized each step with its own
             # inference context and genotype before combining the results.
             return self._attach_model_key(model_df, model_key)
-        from .protein_predictions import annotate_protein_prediction_context
-        model_df = annotate_protein_prediction_context(model_df, model)
-        formatted = self._format_prediction_df(model_df)
+        # predict_protein_windows() already called validate_protein_predictions()
+        # (annotate_protein_prediction_context + from_predictions); skip the
+        # redundant copy + normalization pass when no fallback merge happened (#982).
+        if (
+            already_normalized
+            and self.cache_miss_handler is None
+            and not model_df.empty
+            and "peptide_offset" in model_df.columns
+            and "offset" not in model_df.columns
+            and "predictor_name" not in model_df.columns
+        ):
+            formatted = model_df
+        else:
+            from .protein_predictions import annotate_protein_prediction_context
+            model_df = annotate_protein_prediction_context(model_df, model)
+            formatted = self._format_prediction_df(model_df)
         if windows is not None and not selected and not formatted.empty:
             keys = pd.MultiIndex.from_frame(
                 formatted[["source_sequence_name", "peptide_offset", "peptide_length"]])
@@ -1097,13 +1116,100 @@ class TopiaryPredictor:
         """Normalize mhctools prediction output to Topiary's schema."""
         return _normalize_prediction_frame(df)
 
-    def _apply_filter(self, df, *, group_keys=None):
-        """Apply filter and sort if configured."""
-        if df.empty:
-            return df
-        df = self._maybe_predict_self_nearest(
-            self._maybe_attach_self_nearest(df)
+    @staticmethod
+    def _node_references(node, *, scopes=(), columns=(), prefixes=()):
+        """Whether a DSL AST touches any given comparator scope or column."""
+        if node is None:
+            return False
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if n is None:
+                continue
+            scope = getattr(n, "scope", "")
+            if scope and scope in scopes:
+                return True
+            col_name = getattr(n, "col_name", None)
+            if isinstance(col_name, str):
+                if col_name in columns or any(col_name.startswith(p) for p in prefixes):
+                    return True
+            stack.extend(n.child_nodes())
+        return False
+
+    @staticmethod
+    def _has_population_node(node):
+        """Whether a DSL AST contains a report-wide population transform."""
+        if node is None:
+            return False
+        from .ranking.population import (
+            DenseRank,
+            OrdinalRank,
+            PopulationMaximum,
+            PopulationQuantile,
+            ZScore,
         )
+
+        pop_types = (ZScore, PopulationQuantile, PopulationMaximum, DenseRank, OrdinalRank)
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if n is None:
+                continue
+            if isinstance(n, pop_types):
+                return True
+            stack.extend(n.child_nodes())
+        return False
+
+    def _ensure_deferred_self_columns(self, df):
+        """Preserve self_nearest_* schema columns when filtering leaves 0 rows."""
+        if self.self_proteome is not None and "self_nearest_peptide" not in df.columns:
+            empty_nearest = self.self_proteome.nearest([])
+            df = df.copy()
+            for col in empty_nearest.columns:
+                if col != "peptide" and col not in df.columns:
+                    df[col] = pd.Series([], index=df.index, dtype=empty_nearest[col].dtype)
+        if self.predict_self_nearest:
+            missing = [
+                col for col in (
+                    "self_nearest_value",
+                    "self_nearest_score",
+                    "self_nearest_percentile_rank",
+                )
+                if col not in df.columns
+            ]
+            if missing:
+                df = df.copy()
+                for col in missing:
+                    df[col] = pd.Series([], index=df.index, dtype=float)
+        return df
+
+    def _apply_filter(self, df, *, group_keys=None, fragments=None, defer_wt=False):
+        """Apply filter and sort, deferring self-nearest / WT work past filter_by when unreferenced (#982)."""
+        if df.empty:
+            if defer_wt:
+                df = self._maybe_predict_wt_peptides(df, fragments=fragments, ensure_empty_schema=True)
+            return self._ensure_deferred_self_columns(df)
+
+        filter_needs_self_attach = self._node_references(
+            self.filter_by,
+            scopes=("self_nearest_",),
+            prefixes=("self_nearest_",),
+        )
+        filter_needs_self_predict = self._node_references(
+            self.filter_by,
+            scopes=("self_nearest_",),
+            columns=(
+                "self_nearest_value",
+                "self_nearest_score",
+                "self_nearest_percentile_rank",
+            ),
+        )
+
+        if filter_needs_self_attach:
+            df = self._maybe_attach_self_nearest(df)
+        if filter_needs_self_predict:
+            df = self._maybe_predict_self_nearest(df)
+
         # Forward the allele-mode metadata this predictor already owns:
         # without it, DSL nodes that dispatch on ``mhc_dependence``
         # (``peptide_view``, ``best_*``) fall back to guessing from the
@@ -1119,7 +1225,23 @@ class TopiaryPredictor:
                 df, self.filter_by, kind_support=kind_support,
                 default_methods=default_methods, group_keys=group_keys,
             )
-        if self.sort_by:
+
+        if defer_wt:
+            df = self._maybe_predict_wt_peptides(df, fragments=fragments, ensure_empty_schema=True)
+        if not filter_needs_self_attach:
+            df = (
+                self._maybe_attach_self_nearest(df)
+                if not df.empty
+                else self._ensure_deferred_self_columns(df)
+            )
+        if not filter_needs_self_predict:
+            df = (
+                self._maybe_predict_self_nearest(df)
+                if not df.empty
+                else self._ensure_deferred_self_columns(df)
+            )
+
+        if self.sort_by and not df.empty:
             df = apply_sort(
                 df, self.sort_by, sort_direction=self.sort_direction,
                 kind_support=kind_support, default_methods=default_methods, group_keys=group_keys,
@@ -1280,7 +1402,7 @@ class TopiaryPredictor:
         ).drop(columns=[scope_column], errors="ignore")
         return _ensure(merged)
 
-    def _maybe_predict_wt_peptides(self, df, fragments=None):
+    def _maybe_predict_wt_peptides(self, df, fragments=None, *, ensure_empty_schema=False):
         """Score populated ``wt_peptide`` values and attach ``wt_*``
         columns.
 
@@ -1289,8 +1411,10 @@ class TopiaryPredictor:
         joins each WT prediction back to the matching mutant row by
         declared MHC scope, peptide length, prediction kind and predictor
         identity. A haplotype's deconvolved presenter is not its scope.
+        When a WT peptide and its model-relevant flanking context match the
+        mutant sequence identically, primary scores are reused directly (#982).
         """
-        if not self.predict_wt or df.empty or "wt_peptide" not in df.columns:
+        if not self.predict_wt or "wt_peptide" not in df.columns:
             return df
 
         wt_columns = (
@@ -1305,6 +1429,9 @@ class TopiaryPredictor:
                     out[col] = np.nan
             return out
 
+        if df.empty:
+            return _ensure_wt_columns(df) if ensure_empty_schema else df
+
         if (
             fragments is None
             or _WT_OFFSET_COLUMN not in df.columns
@@ -1313,14 +1440,17 @@ class TopiaryPredictor:
             return _ensure_wt_columns(df)
 
         predicted_fragment_ids = set(df["fragment_id"])
-        baseline_by_fragment_id = {
-            f.fragment_id: f.effective_baseline
+        fragment_by_id = {
+            f.fragment_id: f
             for f in fragments
             if (
                 f.fragment_id in predicted_fragment_ids
                 and f.effective_baseline is not None
                 and len(f.effective_baseline) == len(f.sequence)
             )
+        }
+        baseline_by_fragment_id = {
+            fid: frag.effective_baseline for fid, frag in fragment_by_id.items()
         }
 
         baseline_by_fragment_id = filter_protein_sequences(
@@ -1336,190 +1466,308 @@ class TopiaryPredictor:
         if not valid.any():
             return _ensure_wt_columns(df)
 
-        candidate_cols = [
-            "fragment_id", _WT_OFFSET_COLUMN, "wt_peptide",
-            "wt_peptide_length",
-        ]
-        if _MODEL_KEY_COLUMN in df.columns:
-            candidate_cols.insert(0, _MODEL_KEY_COLUMN)
-        wt_candidates = df.loc[valid, candidate_cols].drop_duplicates()
+        from mhctools import Panel
+        from .cached import CachedPredictor
+
+        model_by_key = dict(zip(self._model_keys, self.models))
+        flank_limits_by_key: dict[Any, tuple[int, int] | None] = {}
+        for mkey, model in model_by_key.items():
+            try:
+                flank_limits_by_key[mkey] = protein_scan_flank_lengths(model)
+            except (TypeError, ValueError):
+                flank_limits_by_key[mkey] = None
+
+        # Identify rows whose WT peptide AND model-relevant flanking context are
+        # identical to the scored mutant occurrence so primary scores can be
+        # reused without running redundant WT inference (#982).
+        mut_upper_by_fid = {
+            fid: str(fragment_by_id[fid].sequence).upper()
+            for fid in baseline_by_fragment_id
+        }
+        base_upper_by_fid = {
+            fid: str(seq).upper() for fid, seq in baseline_by_fragment_id.items()
+        }
+
+        valid_idx = np.flatnonzero(valid.to_numpy(dtype=bool))
+        reuse_positions: list[int] = []
+        has_mkey_col = _MODEL_KEY_COLUMN in df.columns
+        fids_v = df["fragment_id"].iloc[valid_idx].tolist()
+        peps_v = df["peptide"].iloc[valid_idx].tolist()
+        wt_peps_v = df["wt_peptide"].iloc[valid_idx].tolist()
+        offs_v = df[_WT_OFFSET_COLUMN].iloc[valid_idx].tolist()
+        lens_v = df["wt_peptide_length"].iloc[valid_idx].tolist()
+        mkeys_v = (
+            df[_MODEL_KEY_COLUMN].iloc[valid_idx].tolist()
+            if has_mkey_col
+            else [self._model_keys[0] if self._model_keys else None] * len(valid_idx)
+        )
+        for pos, fid, pep, wt_pep, off, ln, mkey in zip(
+            valid_idx.tolist(), fids_v, peps_v, wt_peps_v, offs_v, lens_v, mkeys_v
+        ):
+            if str(pep).upper() != str(wt_pep).upper():
+                continue
+            limits = flank_limits_by_key.get(mkey)
+            if limits == (0, 0):
+                reuse_positions.append(pos)
+                continue
+            mut_seq = mut_upper_by_fid[fid]
+            base_seq = base_upper_by_fid[fid]
+            if limits is not None:
+                n_lim, c_lim = limits
+                off_i = int(off)
+                end_i = off_i + int(ln)
+                lo = max(0, off_i - n_lim)
+                hi = min(len(mut_seq), end_i + c_lim)
+                if mut_seq[lo:hi] == base_seq[lo:hi]:
+                    reuse_positions.append(pos)
+            elif mut_seq == base_seq:
+                reuse_positions.append(pos)
+
+        reuse_mask = np.zeros(len(df), dtype=bool)
+        if reuse_positions:
+            reuse_mask[reuse_positions] = True
+        need_infer_mask = valid.to_numpy(dtype=bool) & ~reuse_mask
+
         wt_raw_dfs = []
-        for model, model_key in zip(self.models, self._model_keys):
-            model_candidates = wt_candidates
-            if _MODEL_KEY_COLUMN in model_candidates.columns:
-                model_candidates = model_candidates[
-                    model_candidates[_MODEL_KEY_COLUMN].eq(model_key)
-                ]
-            accepted_wt = model_candidates["wt_peptide_length"].map(
-                lambda length: model_accepts_peptide_length(model, int(length))
-            )
-            eligible_wt = model_candidates.loc[accepted_wt]
-            if eligible_wt.empty:
-                continue
-            if is_whole_peptide_epitope_model(model):
-                wt_occurrences = (
-                    eligible_wt[
-                        ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide", "wt_peptide_length"]
+        if need_infer_mask.any():
+            candidate_cols = [
+                "fragment_id", _WT_OFFSET_COLUMN, "wt_peptide",
+                "wt_peptide_length",
+            ]
+            if has_mkey_col:
+                candidate_cols.insert(0, _MODEL_KEY_COLUMN)
+            wt_candidates = df.iloc[np.flatnonzero(need_infer_mask)][candidate_cols].drop_duplicates()
+            for model, model_key in zip(self.models, self._model_keys):
+                model_candidates = wt_candidates
+                if has_mkey_col:
+                    model_candidates = model_candidates[
+                        model_candidates[_MODEL_KEY_COLUMN].eq(model_key)
                     ]
-                    .drop_duplicates()
-                    .rename(
-                        columns={
-                            "fragment_id": "source_sequence_name",
-                            _WT_OFFSET_COLUMN: "peptide_offset",
-                            "wt_peptide": "peptide",
-                            "wt_peptide_length": "peptide_length",
-                        }
+                accepted_wt = model_candidates["wt_peptide_length"].map(
+                    lambda length: model_accepts_peptide_length(model, int(length))
+                )
+                eligible_wt = model_candidates.loc[accepted_wt]
+                if eligible_wt.empty:
+                    continue
+                if is_whole_peptide_epitope_model(model):
+                    wt_occurrences = (
+                        eligible_wt[
+                            ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide", "wt_peptide_length"]
+                        ]
+                        .drop_duplicates()
+                        .rename(
+                            columns={
+                                "fragment_id": "source_sequence_name",
+                                _WT_OFFSET_COLUMN: "peptide_offset",
+                                "wt_peptide": "peptide",
+                                "wt_peptide_length": "peptide_length",
+                            }
+                        )
+                        .reset_index(drop=True)
                     )
-                    .reset_index(drop=True)
-                )
-                if self.protein_x_policy == "windows":
-                    wt_occurrences = wt_occurrences[
-                        ~wt_occurrences["peptide"]
-                        .astype(str)
-                        .str.upper()
-                        .str.contains("X", regex=False)
-                    ].reset_index(drop=True)
-                if wt_occurrences.empty:
-                    continue
-                model_raw = self._predict_staged_epitopes_for_model(
-                    model, wt_occurrences, model_key=model_key, stage="wildtype"
-                )
-            else:
-                fragment_ids = eligible_wt["fragment_id"].drop_duplicates()
-                baseline_sequences = {
-                    fid: baseline_by_fragment_id[fid]
-                    for fid in fragment_ids
-                    if fid in baseline_by_fragment_id
-                }
-                if not baseline_sequences:
-                    continue
-                windows = None
-                if self.only_novel_epitopes or self.padding_around_mutation > self.candidate_padding:
-                    columns = ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide_length"]
-                    windows = [
-                        (name, int(offset), int(length))
-                        for name, offset, length in eligible_wt[columns].itertuples(index=False, name=None)
-                    ]
-                model_raw = self._predict_raw_for_model(
-                    model, baseline_sequences, model_key=model_key, stage="wildtype", windows=windows
-                )
-            if not model_raw.empty:
-                wt_raw_dfs.append(model_raw)
-        if not wt_raw_dfs:
-            return _ensure_wt_columns(df)
-        wt_raw = pd.concat(wt_raw_dfs, ignore_index=True)
+                    if self.protein_x_policy == "windows":
+                        wt_occurrences = wt_occurrences[
+                            ~wt_occurrences["peptide"]
+                            .astype(str)
+                            .str.upper()
+                            .str.contains("X", regex=False)
+                        ].reset_index(drop=True)
+                    if wt_occurrences.empty:
+                        continue
+                    model_raw = self._predict_staged_epitopes_for_model(
+                        model, wt_occurrences, model_key=model_key, stage="wildtype"
+                    )
+                else:
+                    fragment_ids = eligible_wt["fragment_id"].drop_duplicates()
+                    baseline_sequences = {
+                        fid: baseline_by_fragment_id[fid]
+                        for fid in fragment_ids
+                        if fid in baseline_by_fragment_id
+                    }
+                    if not baseline_sequences:
+                        continue
+                    windows = None
+                    can_select_windows = (
+                        self.only_novel_epitopes
+                        or self.padding_around_mutation > self.candidate_padding
+                        or flank_limits_by_key.get(model_key) is not None
+                        or isinstance(model, (CachedPredictor, Panel))
+                    )
+                    if can_select_windows:
+                        columns = ["fragment_id", _WT_OFFSET_COLUMN, "wt_peptide_length"]
+                        windows = [
+                            (name, int(offset), int(length))
+                            for name, offset, length in eligible_wt[columns].itertuples(index=False, name=None)
+                        ]
+                    model_raw = self._predict_raw_for_model(
+                        model, baseline_sequences, model_key=model_key, stage="wildtype", windows=windows
+                    )
+                if not model_raw.empty:
+                    wt_raw_dfs.append(model_raw)
 
-        wt_join = wt_raw.rename(
-            columns={
-                "source_sequence_name": "fragment_id",
-                "peptide": "wt_peptide",
-                "peptide_offset": _WT_OFFSET_COLUMN,
-                "peptide_length": "wt_peptide_length",
-            }
-        ).copy()
-        wt_join = self._filter_wt_rows_to_baseline_context(
-            wt_join, baseline_by_fragment_id
-        )
-        wt_join["wt_prediction_method_name"] = wt_join.get(
-            "prediction_method_name"
-        )
-        wt_join["wt_predictor_version"] = wt_join.get("predictor_version")
-
-        scope_column = "_topiary_wt_mhc_scope"
-        df = df.copy()
-        df[scope_column] = self._mhc_scope_series(df)
-        wt_join[scope_column] = self._mhc_scope_series(wt_join)
-        wt_join = wt_join[wt_join[scope_column].notna()]
-
-        join_cols = [
-            _MODEL_KEY_COLUMN, "fragment_id", _WT_OFFSET_COLUMN,
-            "wt_peptide", scope_column, "wt_peptide_length", "kind",
-            "prediction_method_name", "predictor_version",
-        ]
-        join_cols = [
-            col for col in join_cols if col in df.columns and col in wt_join.columns
-        ]
-
-        rename = {}
-        for col in wt_join.columns:
-            if col in join_cols or col.startswith("wt_"):
-                continue
-            rename[col] = f"wt_{col}"
-        wt_join = wt_join.rename(columns=rename)
-        payload_cols = [col for col in wt_columns if col in wt_join.columns]
         # predict_wt=True means computed WT predictions are authoritative
         # for the columns this helper writes.
         out = df.drop(
             columns=[col for col in wt_columns if col in df.columns],
             errors="ignore",
         )
-        wt_payload = wt_join[join_cols + payload_cols].drop_duplicates()
-        duplicates = wt_payload.duplicated(subset=join_cols, keep=False)
-        if duplicates.any():
-            examples = (
-                wt_payload.loc[duplicates, join_cols]
-                .drop_duplicates()
-                .head()
-                .to_dict("records")
+        if wt_raw_dfs:
+            wt_raw = pd.concat(wt_raw_dfs, ignore_index=True)
+
+            wt_join = wt_raw.rename(
+                columns={
+                    "source_sequence_name": "fragment_id",
+                    "peptide": "wt_peptide",
+                    "peptide_offset": _WT_OFFSET_COLUMN,
+                    "peptide_length": "wt_peptide_length",
+                }
+            ).copy()
+            wt_join = self._filter_wt_rows_to_baseline_context(
+                wt_join, baseline_by_fragment_id
             )
-            raise ValueError(
-                "WT predictions are not unique for the configured-model "
-                f"join key; examples: {examples}"
+            wt_join["wt_prediction_method_name"] = wt_join.get(
+                "prediction_method_name"
             )
-        out = out.merge(
-            wt_payload,
-            on=join_cols,
-            how="left",
-            validate="many_to_one",
-        )
-        return _ensure_wt_columns(out.drop(columns=[scope_column]))
+            wt_join["wt_predictor_version"] = wt_join.get("predictor_version")
+
+            scope_column = "_topiary_wt_mhc_scope"
+            out = out.copy()
+            out[scope_column] = self._mhc_scope_series(out)
+            wt_join[scope_column] = self._mhc_scope_series(wt_join)
+            wt_join = wt_join[wt_join[scope_column].notna()]
+
+            join_cols = [
+                _MODEL_KEY_COLUMN, "fragment_id", _WT_OFFSET_COLUMN,
+                "wt_peptide", scope_column, "wt_peptide_length", "kind",
+                "prediction_method_name", "predictor_version",
+            ]
+            join_cols = [
+                col for col in join_cols if col in out.columns and col in wt_join.columns
+            ]
+
+            rename = {}
+            for col in wt_join.columns:
+                if col in join_cols or col.startswith("wt_"):
+                    continue
+                rename[col] = f"wt_{col}"
+            wt_join = wt_join.rename(columns=rename)
+            payload_cols = [col for col in wt_columns if col in wt_join.columns]
+            wt_payload = wt_join[join_cols + payload_cols].drop_duplicates()
+            duplicates = wt_payload.duplicated(subset=join_cols, keep=False)
+            if duplicates.any():
+                examples = (
+                    wt_payload.loc[duplicates, join_cols]
+                    .drop_duplicates()
+                    .head()
+                    .to_dict("records")
+                )
+                raise ValueError(
+                    "WT predictions are not unique for the configured-model "
+                    f"join key; examples: {examples}"
+                )
+            out = out.merge(
+                wt_payload,
+                on=join_cols,
+                how="left",
+                validate="many_to_one",
+            ).drop(columns=[scope_column])
+
+        out = _ensure_wt_columns(out)
+        if reuse_positions:
+            # Copy primary scores directly onto identical-context WT rows (#982).
+            src_to_wt = (
+                ("value", "wt_value"),
+                ("score", "wt_score"),
+                ("affinity", "wt_affinity"),
+                ("percentile_rank", "wt_percentile_rank"),
+                ("prediction_method_name", "wt_prediction_method_name"),
+                ("predictor_version", "wt_predictor_version"),
+            )
+            reuse_idx = out.index[reuse_mask]
+            for src_col, dst_col in src_to_wt:
+                if src_col not in out.columns:
+                    continue
+                if out[dst_col].dtype != out[src_col].dtype and (
+                    pd.api.types.is_string_dtype(out[src_col].dtype)
+                    or out[src_col].dtype == object
+                ):
+                    out[dst_col] = out[dst_col].astype(object)
+                out.loc[reuse_idx, dst_col] = out.loc[reuse_idx, src_col].to_numpy()
+        return out
 
     def _filter_wt_rows_to_baseline_context(self, wt_join, baseline_by_fragment_id):
         """Keep cached/context rows compatible with the WT baseline flank."""
         if wt_join.empty or not {"n_flank", "c_flank"}.intersection(wt_join.columns):
             return wt_join
 
-        def _matches(row):
-            baseline = baseline_by_fragment_id.get(row.get("fragment_id"))
-            if baseline is None:
-                return False
+        base_upper_map = {
+            fid: str(seq).upper() for fid, seq in baseline_by_fragment_id.items()
+        }
+        n = len(wt_join)
+        fids = wt_join["fragment_id"].tolist() if "fragment_id" in wt_join.columns else [None] * n
+        starts = wt_join[_WT_OFFSET_COLUMN].tolist()
+        lengths = wt_join["wt_peptide_length"].tolist()
+        has_n = "n_flank" in wt_join.columns
+        has_c = "c_flank" in wt_join.columns
+        n_flanks = wt_join["n_flank"].tolist() if has_n else [None] * n
+        c_flanks = wt_join["c_flank"].tolist() if has_c else [None] * n
+        supplied_col = (
+            wt_join["prediction_flanks_supplied"].tolist()
+            if "prediction_flanks_supplied" in wt_join.columns
+            else [False] * n
+        )
+        n_lim_col = (
+            wt_join["prediction_n_flank_limit"].tolist()
+            if "prediction_n_flank_limit" in wt_join.columns
+            else [None] * n
+        )
+        c_lim_col = (
+            wt_join["prediction_c_flank_limit"].tolist()
+            if "prediction_c_flank_limit" in wt_join.columns
+            else [None] * n
+        )
+
+        keep = np.zeros(n, dtype=bool)
+        for i in range(n):
+            baseline_upper = base_upper_map.get(fids[i])
+            if baseline_upper is None:
+                continue
             try:
-                start = int(row[_WT_OFFSET_COLUMN])
-                length = int(row["wt_peptide_length"])
+                start = int(starts[i])
+                length = int(lengths[i])
             except (TypeError, ValueError):
-                return False
+                continue
             end = start + length
-            baseline_upper = str(baseline).upper()
-            raw_supplied = row.get("prediction_flanks_supplied")
+            raw_supplied = supplied_col[i]
             flanks_supplied = (
                 bool(raw_supplied)
                 if isinstance(raw_supplied, (bool, np.bool_))
                 else False
             )
-
-            if "n_flank" in row.index and pd.notna(row["n_flank"]):
-                n_flank = str(row["n_flank"]).upper()
-                if n_flank:
-                    if not baseline_upper[:start].endswith(n_flank):
-                        return False
-                elif flanks_supplied and start > 0:
-                    # Explicitly supplied empty n_flank asserts an N-terminus;
-                    # do not match an internal WT site when a flank limit > 0 (#980).
-                    n_limit = row.get("prediction_n_flank_limit")
-                    if pd.isna(n_limit) or int(n_limit) > 0:
-                        return False
-            if "c_flank" in row.index and pd.notna(row["c_flank"]):
-                c_flank = str(row["c_flank"]).upper()
-                if c_flank:
-                    if not baseline_upper[end:].startswith(c_flank):
-                        return False
-                elif flanks_supplied and end < len(baseline_upper):
-                    c_limit = row.get("prediction_c_flank_limit")
-                    if pd.isna(c_limit) or int(c_limit) > 0:
-                        return False
-            return True
-
-        return wt_join[wt_join.apply(_matches, axis=1)]
+            if has_n:
+                nf_val = n_flanks[i]
+                if nf_val is not None and not (pd.api.types.is_scalar(nf_val) and pd.isna(nf_val)):
+                    n_flank = str(nf_val).upper()
+                    if n_flank:
+                        if not baseline_upper[:start].endswith(n_flank):
+                            continue
+                    elif flanks_supplied and start > 0:
+                        n_lim = n_lim_col[i]
+                        if n_lim is None or pd.isna(n_lim) or int(n_lim) > 0:
+                            continue
+            if has_c:
+                cf_val = c_flanks[i]
+                if cf_val is not None and not (pd.api.types.is_scalar(cf_val) and pd.isna(cf_val)):
+                    c_flank = str(cf_val).upper()
+                    if c_flank:
+                        if not baseline_upper[end:].startswith(c_flank):
+                            continue
+                    elif flanks_supplied and end < len(baseline_upper):
+                        c_lim = c_lim_col[i]
+                        if c_lim is None or pd.isna(c_lim) or int(c_lim) > 0:
+                            continue
+            keep[i] = True
+        return wt_join.iloc[np.flatnonzero(keep)]
 
     def _finalize_rows(self, df, fragments=None):
         """Apply filter / sort, drop rows without known target overlap when
@@ -1527,9 +1775,29 @@ class TopiaryPredictor:
         tail for every ProteinFragment-producing entry point."""
         if df.empty:
             return self._attach_result_attrs(df)
-        df = self._maybe_predict_wt_peptides(df, fragments=fragments)
-        df = self._apply_filter(df)
-        if self.only_novel_epitopes:
+        has_pop = self._has_population_node(self.filter_by) or any(
+            self._has_population_node(node) for node in (self.sort_by or ())
+        )
+        if self.only_novel_epitopes and not has_pop:
+            df = df[df["overlaps_target"].eq(True)]
+        filter_needs_wt = self._node_references(
+            self.filter_by,
+            scopes=("wt_",),
+            columns=(
+                "wt_value",
+                "wt_score",
+                "wt_affinity",
+                "wt_percentile_rank",
+                "wt_prediction_method_name",
+                "wt_predictor_version",
+            ),
+        )
+        if filter_needs_wt or self.filter_by is None:
+            df = self._maybe_predict_wt_peptides(df, fragments=fragments, ensure_empty_schema=True)
+            df = self._apply_filter(df)
+        else:
+            df = self._apply_filter(df, fragments=fragments, defer_wt=True)
+        if self.only_novel_epitopes and has_pop:
             df = df[df["overlaps_target"].eq(True)]
         df = self._strip_internal_columns(df)
         return self._attach_result_attrs(df.reset_index(drop=True))

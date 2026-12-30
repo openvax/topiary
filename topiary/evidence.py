@@ -51,6 +51,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import math
 from numbers import Integral, Rational, Real
+from typing import Any, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -237,7 +238,7 @@ def attach_rna_evidence_columns(df: pd.DataFrame) -> pd.DataFrame:
     its canonical columns is rejected because one subject label could
     not describe it truthfully.
     """
-    out = df.copy()
+    out = df.copy(deep=False)
     existing_subject = (
         out["rna_evidence_subject"].copy()
         if "rna_evidence_subject" in out.columns
@@ -348,7 +349,7 @@ def attach_sequence_source(df: pd.DataFrame, source: str) -> pd.DataFrame:
             f"sequence_source must be one of {sorted(SEQUENCE_SOURCES)}, "
             f"got {source!r}. An unnamed provenance is the same as none."
         )
-    out = df.copy()
+    out = df.copy(deep=False)
     out["sequence_source"] = source
     return out
 
@@ -584,7 +585,7 @@ def attach_rna_evidence(
     reported_rna_alt_expression = _aligned(
         reported_rna_alt_expression, df.index, "reported_rna_alt_expression",
     )
-    out = df.copy()
+    out = df.copy(deep=False)
     n_rows = len(out)
     empty = pd.Series([pd.NA] * n_rows, index=out.index, dtype="Int64")
     has_count = pd.Series(False, index=out.index)
@@ -744,7 +745,7 @@ def attach_dna_evidence(
             f"{FRAGMENTS!r}, got {subject!r}."
         )
     given_subject = subject
-    out = df.copy()
+    out = df.copy(deep=False)
     empty = pd.Series([pd.NA] * len(out), index=out.index, dtype="Int64")
 
     if alt is not None or ref is not None:
@@ -1124,91 +1125,208 @@ def _validated_stated_counts(values, column, identity):
     return stated, numeric
 
 
+def _parse_single_evidence_count(value) -> int | None:
+    """Parse one stated scalar into a valid non-negative int64 count, or None if invalid."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, Integral):
+        count = int(value)
+        return count if 0 <= count <= _MAX_EVIDENCE_COUNT else None
+    if isinstance(value, Rational):
+        q, r = divmod(int(value.numerator), int(value.denominator))
+        return q if r == 0 and 0 <= q <= _MAX_EVIDENCE_COUNT else None
+    if isinstance(value, Real):
+        try:
+            numeric_val = float(value)
+        except OverflowError:
+            return None
+        if (
+            numeric_val < 0
+            or numeric_val > _MAX_EVIDENCE_COUNT
+            or not math.isfinite(numeric_val)
+            or not numeric_val.is_integer()
+        ):
+            return None
+        return int(numeric_val)
+    if isinstance(value, (str, Decimal)):
+        try:
+            exact = value if isinstance(value, Decimal) else Decimal(value.strip())
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if (
+            exact.is_finite()
+            and exact >= 0
+            and exact <= _MAX_EVIDENCE_COUNT
+            and exact == exact.to_integral_value()
+        ):
+            return int(exact)
+        return None
+    return None
+
+
+def _validate_count_column_vectorized(
+    df: pd.DataFrame,
+    column: str,
+    identity_columns: list[str],
+    pair_codes: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate an entire count column at once, delegating to ``_validated_stated_counts`` on error (#982)."""
+    series = df[column]
+    n = len(series)
+    dtype = series.dtype
+
+    def _raise_for_row(bad_pos: int) -> NoReturn:
+        bad_code = int(pair_codes[bad_pos])
+        group_rows = df.iloc[np.flatnonzero(pair_codes == bad_code)]
+        key_vals = tuple(group_rows[col].iloc[0] for col in identity_columns)
+        key = key_vals[0] if len(identity_columns) == 1 else key_vals
+        _validated_stated_counts(group_rows[column], column, _identity(identity_columns, key))
+        raise ValueError(f"Invalid evidence count in {column!r}")
+
+    if pd.api.types.is_integer_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype):
+        stated = series.notna().to_numpy(dtype=bool)
+        if not stated.any():
+            return stated, np.zeros(n, dtype=np.int64)
+        vals = series.fillna(0).to_numpy(dtype=np.int64, copy=False)
+        bad = stated & ((vals < 0) | (vals > _MAX_EVIDENCE_COUNT))
+        if bad.any():
+            _raise_for_row(int(np.flatnonzero(bad)[0]))
+        return stated, vals
+
+    if pd.api.types.is_bool_dtype(dtype):
+        stated = series.notna().to_numpy(dtype=bool)
+        if stated.any():
+            _raise_for_row(int(np.flatnonzero(stated)[0]))
+        return stated, np.zeros(n, dtype=np.int64)
+
+    if pd.api.types.is_float_dtype(dtype):
+        arr = series.to_numpy(dtype=np.float64, na_value=np.nan)
+        stated = ~np.isnan(arr)
+        if not stated.any():
+            return stated, np.zeros(n, dtype=np.int64)
+        s_arr = arr[stated]
+        ok = (
+            np.isfinite(s_arr)
+            & (s_arr >= 0.0)
+            & (s_arr <= float(_MAX_EVIDENCE_COUNT))
+            & (np.floor(s_arr) == s_arr)
+        )
+        if not ok.all():
+            bad_pos = int(np.flatnonzero(stated)[int(np.flatnonzero(~ok)[0])])
+            _raise_for_row(bad_pos)
+        vals = np.zeros(n, dtype=np.int64)
+        vals[stated] = s_arr.astype(np.int64)
+        return stated, vals
+
+    stated = stated_values(series).to_numpy(dtype=bool)
+    vals = np.zeros(n, dtype=np.int64)
+    if not stated.any():
+        return stated, vals
+
+    raw_list = series.tolist()
+    parsed_cache: dict[tuple[type, Any], int] = {}
+    for pos in np.flatnonzero(stated).tolist():
+        raw_val = raw_list[pos]
+        if isinstance(raw_val, (bool, np.bool_)):
+            _raise_for_row(pos)
+        ckey = (type(raw_val), raw_val)
+        try:
+            cached = parsed_cache.get(ckey)
+        except TypeError:
+            cached = None
+            ckey = None
+        if cached is None:
+            parsed = _parse_single_evidence_count(raw_val)
+            if parsed is None:
+                _raise_for_row(pos)
+            if ckey is not None:
+                parsed_cache[ckey] = parsed
+            vals[pos] = parsed
+        else:
+            vals[pos] = cached
+    return stated, vals
+
+
 def _single_sample_evidence_rows(
     df,
     group_keys,
     evidence_columns,
     count_columns,
 ):
-    """Collapse repeated prediction rows to one evidence row per sample."""
+    """Collapse repeated prediction rows to one evidence row per sample (vectorized, #982)."""
     identity_columns = [*group_keys, "sample_name"]
+    pair_codes = _groupby(df, identity_columns).ngroup().to_numpy(dtype=np.intp)
+    n_pairs = int(pair_codes.max()) + 1 if len(pair_codes) else 0
+    if n_pairs == 0:
+        return pd.DataFrame(columns=[*identity_columns, *evidence_columns])
+
+    first_mask = ~pd.Index(pair_codes).duplicated(keep="first")
+    id_pos = np.empty(n_pairs, dtype=np.intp)
+    id_pos[pair_codes[first_mask]] = np.flatnonzero(first_mask)
+    per_sample = df[identity_columns].iloc[id_pos].reset_index(drop=True)
+
     count_set = set(count_columns)
-    rows = []
-    for key, group in _groupby(df, identity_columns):
-        identity = _identity(identity_columns, key)
-        row = dict(identity)
-        validated_counts: dict[str, list[int]] = {}
-        for column in count_columns:
-            _, validated_counts[column] = _validated_stated_counts(
-                group[column], column, identity
+    for column in evidence_columns:
+        if column in count_set:
+            stated, vals = _validate_count_column_vectorized(
+                df, column, identity_columns, pair_codes
             )
-        for column in evidence_columns:
-            if column in count_set:
-                distinct_counts = sorted(set(validated_counts[column]))
-                if len(distinct_counts) > 1:
-                    raise ValueError(
-                        f"Contradictory {column!r} values within one sample for "
-                        f"{identity}: {distinct_counts!r}."
-                    )
-                row[column] = distinct_counts[0] if distinct_counts else pd.NA
-            else:
-                stated_mask = stated_values(group[column])
-                stated = group.loc[stated_mask, column]
-                distinct = stated.drop_duplicates()
-                if len(distinct) > 1:
-                    raise ValueError(
-                        f"Contradictory {column!r} values within one sample for "
-                        f"{identity}: {distinct.tolist()!r}."
-                    )
-                row[column] = distinct.iloc[0] if len(distinct) else pd.NA
-        rows.append(row)
-    return pd.DataFrame(rows, columns=[*identity_columns, *evidence_columns])
-
-
-def _sum_complete_counts(group, column, identity):
-    """Sum a count only when every represented sample states it."""
-    stated, numeric = _validated_stated_counts(
-        group[column],
-        column,
-        identity,
-    )
-    if not stated.all():
-        return pd.NA
-    total = sum(numeric)
-    if total > _MAX_EVIDENCE_COUNT:
-        raise ValueError(
-            f"Pooled evidence count {column!r} exceeds the supported maximum "
-            f"of {_MAX_EVIDENCE_COUNT} for {identity}."
-        )
-    return total
-
-
-def _common_assay_metadata(group, assay, identity, pooled_counts):
-    """Return metadata shared by every sample contributing assay counts."""
-    if not pooled_counts:
-        return {}
-    result = {}
-    suffixes = ["subject"]
-    if any(
-        column != f"n_{assay}_overlapping"
-        for column in pooled_counts
-    ):
-        suffixes.append("method")
-    for suffix in suffixes:
-        column = f"{assay}_evidence_{suffix}"
-        if column not in group.columns or not stated_values(group[column]).all():
-            raise ValueError(
-                f"Cannot pool {assay.upper()} evidence for {identity}: every "
-                f"represented sample must state {column!r}."
+            if not stated.any():
+                per_sample[column] = pd.array([pd.NA] * n_pairs, dtype="Int64")
+                continue
+            s_codes = pair_codes[stated]
+            s_vals = vals[stated]
+            seen = np.zeros(n_pairs, dtype=bool)
+            seen[s_codes] = True
+            v_min = np.full(n_pairs, _MAX_EVIDENCE_COUNT, dtype=np.int64)
+            v_max = np.full(n_pairs, -1, dtype=np.int64)
+            np.minimum.at(v_min, s_codes, s_vals)
+            np.maximum.at(v_max, s_codes, s_vals)
+            conflict = seen & (v_min != v_max)
+            if conflict.any():
+                bad_pid = int(np.flatnonzero(conflict)[0])
+                key_vals = tuple(per_sample[col].iloc[bad_pid] for col in identity_columns)
+                key = key_vals[0] if len(identity_columns) == 1 else key_vals
+                identity = _identity(identity_columns, key)
+                distinct_counts = sorted({int(v) for v in s_vals[s_codes == bad_pid].tolist()})
+                raise ValueError(
+                    f"Contradictory {column!r} values within one sample for "
+                    f"{identity}: {distinct_counts!r}."
+                )
+            per_sample[column] = pd.arrays.IntegerArray(
+                np.where(seen, v_min, 0).astype(np.int64), mask=~seen
             )
-        distinct = group[column].drop_duplicates()
-        if len(distinct) != 1:
-            raise ValueError(
-                f"Cannot pool {assay.upper()} evidence for {identity}: samples "
-                f"use different {column!r} values {distinct.tolist()!r}."
+        else:
+            stated = stated_values(df[column]).to_numpy(dtype=bool)
+            if not stated.any():
+                per_sample[column] = pd.Series([pd.NA] * n_pairs, dtype=object)
+                continue
+            s_codes = pair_codes[stated]
+            s_vals = df[column].to_numpy(copy=False)[stated]
+            v_codes, v_uniques = pd.factorize(s_vals, sort=False)
+            seen = np.zeros(n_pairs, dtype=bool)
+            seen[s_codes] = True
+            v_min = np.full(n_pairs, len(v_uniques), dtype=np.intp)
+            v_max = np.full(n_pairs, -1, dtype=np.intp)
+            np.minimum.at(v_min, s_codes, v_codes)
+            np.maximum.at(v_max, s_codes, v_codes)
+            conflict = seen & (v_min != v_max)
+            if conflict.any():
+                bad_pid = int(np.flatnonzero(conflict)[0])
+                key_vals = tuple(per_sample[col].iloc[bad_pid] for col in identity_columns)
+                key = key_vals[0] if len(identity_columns) == 1 else key_vals
+                identity = _identity(identity_columns, key)
+                bad_vals = pd.Series(s_vals[s_codes == bad_pid]).drop_duplicates().tolist()
+                raise ValueError(
+                    f"Contradictory {column!r} values within one sample for "
+                    f"{identity}: {bad_vals!r}."
+                )
+            uniq_list = v_uniques.tolist()
+            per_sample[column] = pd.Series(
+                [uniq_list[c] if is_seen else pd.NA for c, is_seen in zip(v_min.tolist(), seen.tolist())],
+                dtype=object,
             )
-        result[column] = distinct.iloc[0]
-    return result
+    return per_sample
 
 
 def aggregate_evidence_across_samples(
@@ -1335,45 +1453,130 @@ def aggregate_evidence_across_samples(
         count_columns,
     )
 
-    rows = []
-    for key, group in _groupby(per_sample, keys):
-        identity = _identity(keys, key)
-        row = {**identity, "n_samples": len(group)}
-        for column in count_columns:
-            row[column] = _sum_complete_counts(group, column, identity)
-        for assay in ("rna", "dna"):
-            assay_counts = [
-                column for column in count_columns
-                if column.startswith(f"n_{assay}_") and is_stated(row[column])
-            ]
-            row.update(
-                _common_assay_metadata(group, assay, identity, assay_counts)
-            )
-            alt = row.get(f"n_{assay}_alt", pd.NA)
-            overlapping = row.get(f"n_{assay}_overlapping", pd.NA)
-            vaf_column = f"{assay}_vaf"
-            required_count_columns = {
-                f"n_{assay}_alt",
-                f"n_{assay}_overlapping",
-            }
-            if (
-                required_count_columns.issubset(count_columns)
-                and is_stated(alt)
-                and is_stated(overlapping)
-                and overlapping > 0
-            ):
-                row[vaf_column] = alt / overlapping
-        rows.append(row)
+    cand_codes = _groupby(per_sample, keys).ngroup().to_numpy(dtype=np.intp)
+    n_cands = int(cand_codes.max()) + 1
+    first_cand_mask = ~pd.Index(cand_codes).duplicated(keep="first")
+    cand_pos = np.empty(n_cands, dtype=np.intp)
+    cand_pos[cand_codes[first_cand_mask]] = np.flatnonzero(first_cand_mask)
 
-    result = pd.DataFrame(rows)
+    result = per_sample[keys].iloc[cand_pos].reset_index(drop=True)
+    n_samples = np.bincount(cand_codes, minlength=n_cands)
+    max_samples = int(np.max(n_samples))
+    result["n_samples"] = n_samples
+
+    def _cand_identity(cid: int) -> dict[str, Any]:
+        vals = tuple(result[col].iloc[cid] for col in keys)
+        return _identity(keys, vals[0] if len(keys) == 1 else vals)
+
+    complete_masks: dict[str, np.ndarray] = {}
+    pooled_totals: dict[str, np.ndarray] = {}
     for column in count_columns:
-        if column in result and stated_values(result[column]).any():
-            result[column] = result[column].astype("Int64")
-        elif column in result:
-            result = result.drop(columns=column)
-    for column in ("rna_vaf", "dna_vaf"):
-        if column in result and not stated_values(result[column]).any():
-            result = result.drop(columns=column)
+        col_series = per_sample[column]
+        is_row_stated = col_series.notna().to_numpy(dtype=bool)
+        if not is_row_stated.any():
+            complete_masks[column] = np.zeros(n_cands, dtype=bool)
+            continue
+        stated_per_cand = np.bincount(cand_codes[is_row_stated], minlength=n_cands)
+        complete = stated_per_cand == n_samples
+        complete_masks[column] = complete
+        if not complete.any():
+            continue
+        row_vals = col_series.fillna(0).to_numpy(dtype=np.int64)
+        max_val = int(np.max(row_vals[is_row_stated]))
+        if max_val * max_samples <= _MAX_EVIDENCE_COUNT:
+            totals = np.zeros(n_cands, dtype=np.int64)
+            np.add.at(totals, cand_codes[is_row_stated], row_vals[is_row_stated])
+        else:
+            # Guard against int64 overflow when inputs approach int64.max.
+            py_totals = [0] * n_cands
+            for cid, val in zip(
+                cand_codes[is_row_stated].tolist(), row_vals[is_row_stated].tolist()
+            ):
+                py_totals[cid] += val
+            for cid in np.flatnonzero(complete).tolist():
+                if py_totals[cid] > _MAX_EVIDENCE_COUNT:
+                    raise ValueError(
+                        f"Pooled evidence count {column!r} exceeds the supported maximum "
+                        f"of {_MAX_EVIDENCE_COUNT} for {_cand_identity(cid)}."
+                    )
+            totals = np.array(
+                [py_totals[cid] if complete[cid] else 0 for cid in range(n_cands)],
+                dtype=np.int64,
+            )
+        pooled_totals[column] = totals
+        result[column] = pd.arrays.IntegerArray(
+            np.where(complete, totals, 0).astype(np.int64), mask=~complete
+        )
+
+    for assay in ("rna", "dna"):
+        assay_cols = [c for c in count_columns if c.startswith(f"n_{assay}_")]
+        if not assay_cols:
+            continue
+        any_complete = np.zeros(n_cands, dtype=bool)
+        non_overlap_complete = np.zeros(n_cands, dtype=bool)
+        for col in assay_cols:
+            cmask = complete_masks[col]
+            any_complete |= cmask
+            if col != f"n_{assay}_overlapping":
+                non_overlap_complete |= cmask
+
+        for suffix, req_mask in (
+            ("subject", any_complete),
+            ("method", non_overlap_complete),
+        ):
+            if not req_mask.any():
+                continue
+            meta_col = f"{assay}_evidence_{suffix}"
+            if meta_col not in per_sample.columns:
+                bad_cid = int(np.flatnonzero(req_mask)[0])
+                raise ValueError(
+                    f"Cannot pool {assay.upper()} evidence for {_cand_identity(bad_cid)}: every "
+                    f"represented sample must state {meta_col!r}."
+                )
+            row_required = req_mask[cand_codes]
+            row_stated = stated_values(per_sample[meta_col]).to_numpy(dtype=bool)
+            missing_req = row_required & ~row_stated
+            if missing_req.any():
+                bad_cid = int(cand_codes[int(np.flatnonzero(missing_req)[0])])
+                raise ValueError(
+                    f"Cannot pool {assay.upper()} evidence for {_cand_identity(bad_cid)}: every "
+                    f"represented sample must state {meta_col!r}."
+                )
+            req_idx = np.flatnonzero(row_required)
+            req_cands = cand_codes[req_idx]
+            req_vals = per_sample[meta_col].to_numpy(copy=False)[req_idx]
+            v_codes, v_uniques = pd.factorize(req_vals, sort=False)
+            v_min = np.full(n_cands, len(v_uniques), dtype=np.intp)
+            v_max = np.full(n_cands, -1, dtype=np.intp)
+            np.minimum.at(v_min, req_cands, v_codes)
+            np.maximum.at(v_max, req_cands, v_codes)
+            conflict = req_mask & (v_min != v_max)
+            if conflict.any():
+                bad_cid = int(np.flatnonzero(conflict)[0])
+                bad_group = per_sample.iloc[np.flatnonzero(cand_codes == bad_cid)]
+                distinct = bad_group[meta_col].drop_duplicates().tolist()
+                raise ValueError(
+                    f"Cannot pool {assay.upper()} evidence for {_cand_identity(bad_cid)}: samples "
+                    f"use different {meta_col!r} values {distinct!r}."
+                )
+            uniq_list = v_uniques.tolist()
+            result[meta_col] = pd.Series(
+                [
+                    uniq_list[c] if is_req else pd.NA
+                    for c, is_req in zip(v_min.tolist(), req_mask.tolist())
+                ],
+                dtype=object,
+            )
+
+        alt_col = f"n_{assay}_alt"
+        ov_col = f"n_{assay}_overlapping"
+        if alt_col in pooled_totals and ov_col in pooled_totals:
+            both = complete_masks[alt_col] & complete_masks[ov_col] & (pooled_totals[ov_col] > 0)
+            if both.any():
+                vaf = np.full(n_cands, np.nan, dtype=np.float64)
+                vaf[both] = pooled_totals[alt_col][both] / pooled_totals[ov_col][both]
+                result[f"{assay}_vaf"] = vaf
+
     ordered = [
         *keys,
         "n_samples",
