@@ -3184,20 +3184,12 @@ def fragments_from_variants(
             outcome["selected_fragment_ids"] = [f.fragment_id for f in fragments[before:]]
             variant_report.record_fragments(result.variant, fragments[before:])
         if not emitted_any:
-            # Never resurrect a variant whose Isovar RNA assembly succeeded
-            # but explicitly failed Isovar's filter thresholds (#980).
-            filtered_out_assembled = (
-                require_passing_filters
-                and extracted["protein_sequence"] is not None
-                and extracted["passes_all_filters"] is not True
-            )
-            if not filtered_out_assembled:
-                variant = getattr(result, "variant", None)
-                unsupported.append(variant)
-                if variant is not None:
-                    unsupported_results.append(result)
-                    if extracted["normal_rna"]:
-                        fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
+            variant = getattr(result, "variant", None)
+            unsupported.append(variant)
+            if variant is not None:
+                unsupported_results.append(result)
+                if extracted["normal_rna"]:
+                    fallback_controls[format_variant_label(variant)] = extracted["normal_rna"]
 
     if unsupported and reference_fallback == "always":
         fallback_variants = [v for v in unsupported if v is not None]

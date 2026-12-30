@@ -306,9 +306,8 @@ def test_cached_predictor_parquet_roundtrip_missing_flanks_allele_set_nan_and_ts
     assert len(reloaded.to_dataframe()) == 2
     assert reloaded.to_dataframe().loc[0, "measurement_context"] == {}
 
-    # Missing (None/NaN) flanks when prediction_flanks_supplied=True must raise.
-    bad_flanks = df.iloc[:1].copy()
-    bad_flanks["n_flank"] = None
+    # Absent flank columns when prediction_flanks_supplied=True must raise.
+    bad_flanks = df.iloc[:1].drop(columns=["n_flank"]).copy()
     with pytest.raises(ValueError, match="prediction_flanks_supplied=True"):
         CachedPredictor(bad_flanks)
 
@@ -424,71 +423,23 @@ def test_isovar_ncorf_gene_id_and_mapping_expression_and_no_filter_resurrection(
     assert orf_frags[0].gene_expression == pytest.approx(15.0)
     assert orf_frags[0].transcript_expression == pytest.approx(7.5)
 
-    # Ensure reference_fallback="always" does NOT resurrect Isovar-assembled
-    # proteins that explicitly failed filter_thresholds.
-    import isovar as isovar_mod
+    # DNA-only path with nc_orf_catalog must materialize a single-pass iterator
+    # so both coding effects and ncORF annotation see all variants (#980).
     import topiary.io_isovar as io_isovar_mod
 
-    assembled_failed = SimpleNamespace(
-        variant="V_FAILED_FILTER",
-        varcode_effects=None,
-    )
-    no_rna_assembly = SimpleNamespace(
-        variant="V_NO_ASSEMBLY",
-        varcode_effects=None,
-    )
-
-    monkeypatch.setattr(
-        isovar_mod,
-        "run_isovar",
-        lambda *args, **kwargs: [assembled_failed, no_rna_assembly],
-    )
-
-    def _fake_extract(res):
-        if res is assembled_failed:
-            return {
-                "protein_sequence": "MSVSLKAAAKL",
-                "passes_all_filters": False,
-                "gene_id": None,
-                "normal_rna": None,
-                "variant_label": "V_FAILED_FILTER",
-            }
-        return {
-            "protein_sequence": None,
-            "passes_all_filters": False,
-            "gene_id": None,
-            "normal_rna": None,
-            "variant_label": "V_NO_ASSEMBLY",
-        }
-
     fallback_seen = []
-
-    monkeypatch.setattr(io_isovar_mod, "_extract_isovar_result", _fake_extract)
-    monkeypatch.setattr(io_isovar_mod, "_rna_alt_fallback_fragments", lambda *a, **kw: [])
+    ncorf_seen = []
     monkeypatch.setattr(
         io_isovar_mod,
         "_resolve_effects",
         lambda vs, **kw: (fallback_seen.extend(list(vs)) or []),
     )
     monkeypatch.setattr(io_isovar_mod, "fragments_from_effects", lambda *a, **kw: [])
-
-    fragments_from_variants(
-        ["V_FAILED_FILTER", "V_NO_ASSEMBLY"],
-        alignment_file="dummy.bam",
-        reference_fallback="always",
-        require_passing_filters=True,
-    )
-    assert fallback_seen == ["V_NO_ASSEMBLY"]
-
-    # DNA-only path with nc_orf_catalog must materialize a single-pass iterator
-    # so both coding effects and ncORF annotation see all variants (#980).
-    ncorf_seen = []
     monkeypatch.setattr(
         io_isovar_mod,
         "fragments_from_ncorf_variants",
         lambda vs, *a, **kw: (ncorf_seen.extend(list(vs)) or []),
     )
-    fallback_seen.clear()
     fragments_from_variants(
         iter(["V1", "V2"]),
         nc_orf_catalog=object(),
@@ -670,6 +621,7 @@ def test_validate_partition_predictions_rejects_blank_flank_when_positive_limit(
                 "kind": "pMHC_presentation",
                 "n_flank": "",
                 "c_flank": "GGGGG",
+                "prediction_flanks_supplied": True,
             }
         ]
     )

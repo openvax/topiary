@@ -288,9 +288,17 @@ def _validate_partition_predictions(
                 if model_spec.flank_limits is not None
                 else None
             )
-            for pep, val in zip(peps_nonnull, vals_nonnull, strict=True):
+            supplied_col = (
+                predicted.loc[not_null, "prediction_flanks_supplied"].tolist()
+                if "prediction_flanks_supplied" in predicted.columns
+                else [False] * len(peps_nonnull)
+            )
+            for pep, val, row_supplied in zip(
+                peps_nonnull, vals_nonnull, supplied_col, strict=True
+            ):
                 expected = flank_contexts[pep][side_idx]
-                if expected and val == "" and (side_limit is None or side_limit > 0):
+                flanks_claimed = isinstance(row_supplied, (bool, np.bool_)) and bool(row_supplied)
+                if expected and val == "" and flanks_claimed and (side_limit is None or side_limit > 0):
                     raise ValueError("Returned flank context does not match the requested occurrence")
                 ok = isinstance(val, str) and (
                     expected.endswith(val) if side_idx == 0 else expected.startswith(val)

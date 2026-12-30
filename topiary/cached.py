@@ -260,23 +260,16 @@ class CachedPredictor:
         out = df[keep].copy()
         flags = out.get("prediction_flanks_supplied", pd.Series(None, index=out.index, dtype=object))
         flags = flags.map(_flank_flag)
-        # Validate explicit flanks before _flank_key coerces missing values to ""
-        # so None/NaN cannot masquerade as a protein terminus when
-        # prediction_flanks_supplied=True (#980).
+        # Validate that explicit-flank rows actually carry flank columns
+        # before backfilling absent columns with "" (#980). Plain CLI CSV/TSV
+        # files cannot distinguish "" termini from blank cells, so present
+        # columns still normalize through _flank_key.
         if bool(flags.eq(True).any()):
             for flank_col in ("n_flank", "c_flank"):
                 if flank_col not in out.columns:
                     raise ValueError(
                         f"CachedPredictor: prediction_flanks_supplied=True requires "
-                        f"explicit string {flank_col!r} values (use '' for a protein "
-                        f"terminus, not missing/NaN)."
-                    )
-                missing_flank = out[flank_col].map(lambda v: not isinstance(v, str))
-                if bool((flags.eq(True) & missing_flank).any()):
-                    raise ValueError(
-                        f"CachedPredictor: prediction_flanks_supplied=True requires "
-                        f"explicit string {flank_col!r} values (use '' for a protein "
-                        f"terminus, not missing/NaN)."
+                        f"{flank_col!r} column to be present."
                     )
         # n_flank / c_flank are part of the composite key — backfill
         # with empty string when the source file doesn't provide them
