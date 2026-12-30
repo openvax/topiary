@@ -596,7 +596,8 @@ def test_runplz_backend_resolution_wave_specs_and_dry_run_cli(monkeypatch, tmp_p
     assert by_wave["mhcflurry_gpu"].n_shards == 3
     assert by_wave["hlapollo_cpu"].env["OMP_NUM_THREADS"] == "1"
     assert by_wave["hlapollo_cpu"].env["ORT_NUM_THREADS"] == "1"
-    assert by_wave["hlapollo_cpu"].cwd == "/opt/HLApollo"
+    assert by_wave["hlapollo_cpu"].base_image == "python:3.12-slim"
+    assert "libatlas-base-dev" in by_wave["hlapollo_cpu"].system_packages
 
     # CLI dry-run JSON round-trip via `topiary predict-proteome`
     fasta_path = tmp_path / "mini.fa"
@@ -2067,8 +2068,8 @@ def test_storage_target_parsing_runplz_descriptors_and_transfer_warnings(monkeyp
     assert spec_eph["prefilter_outputs"][0]["retention"] == "ephemeral"
 
     spec_perm = build_runplz_storage_spec(r2_target, keep_prefilter_scores=True)
-    assert spec_perm["prefilter_retention"] == "permanent"
-    assert spec_perm["prefilter_outputs"][0]["retention"] == "permanent"
+    assert spec_perm["prefilter_retention"] == "retain"
+    assert spec_perm["prefilter_outputs"][0]["retention"] == "retain"
 
     warns = check_storage_transfer_warnings(r2_target, backend="gcp")
     assert any("us-west-2" in w for w in warns)

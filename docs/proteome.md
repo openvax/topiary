@@ -146,7 +146,7 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
    for DeepTAP, and 3 aa N/C context for NetMHCpan 4.2c+, NetMHCIIpan 4.3a+,
    and DeepMHCIIpro). Allele-independent processing models run strictly once
    regardless of allele count.
-3. **Versioned NetMHCpan / NetMHCIIpan releases & flanked vs. plain runs (`mhctools>=4.52.36`):**
+3. **Versioned NetMHCpan / NetMHCIIpan releases & generic `<model>-flank<N>` / `<model>-no-flank` variants (`mhctools>=4.52.36`):**
    Pin exact DTU patch or static builds directly in `--predictors` / `predictors=`
    using either launcher spellings (`netMHCpan-4.2c`, `netmhcpan-4.2f-el`,
    `netmhcpan-4.2f-ba`, `netMHCpan-4.1b-el`, `netMHCIIpan-4.3h`,
@@ -155,13 +155,17 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
    `netmhciipan43k-static-el`). NetMHCpan `4.2c+` and NetMHCIIpan `4.3a+` pass
    3-aa N/C protein flanks automatically (`-context`), while `4.2a`/`4.2b`,
    older releases (`4.1*`, `4.0*`, `3.x`), and explicit `-no-flank` variants
-   (e.g., `netmhcpan42-el-no-flank`, `netmhcpan-4.2f-el-no-flank`,
-   `netmhciipan43-el-no-flank`) run peptide-only. Pinned releases write to
-   distinct `pmhc/<release>/` directories with release-prefixed columns
-   (`netmhcpan_4_2c_el`, `netmhcpan_4_2f_el`, `netmhcpan_4_2f_el_no_flank`,
-   `netmhciipan_4_3k_static_el`) so multiple builds and flanked vs. unflanked
-   conditions can be compared side-by-side in one archive and in
-   `topiary proteome-report`.
+   run peptide-only. Any flank-aware model also supports generic
+   `<model>-flank<N>` and `<model>-no-flank` suffixes (e.g., `mhcflurry` 15 aa,
+   `mhcflurry-flank5` 5 aa, `mhcflurry-no-flank` 0 aa, `hlapollo-flank5`,
+   `hlapollo-no-flank`, `pepsickle-flank4`, `deeptap-flank2`), and live
+   predictor instances with overridden `use_flanks=False`, `use_context=False`,
+   or custom `flank_length` auto-suffix automatically. Every release and flank
+   variant writes to its own `pmhc/<variant>/` or `processing/<variant>.parquet`
+   path with non-colliding columns (`mhcflurry_flank5_pres`,
+   `mhcflurry_no_flank_pres`, `netmhcpan_4_2f_el_no_flank`,
+   `hlapollo_no_flank_logit`) so multiple builds and flanked vs. unflanked
+   conditions compare side-by-side in one archive and in `topiary proteome-report`.
 4. **Exhaustive scoring by default + optional multi-model adaptive screen:**
    By default every eligible peptide is scored exhaustively across all
    predictors. For large multi-allele sweeps with slow CPU/ONNX models, supply
@@ -185,12 +189,22 @@ up to 6 Class I alleles per sample). Topiary keeps the two strictly separate:
 scales across cloud backends (`modal`, `gcp`, `aws`, `brev`, `ssh`, `slurm`,
 `docker`) via [runplz](https://github.com/pirl-unc/runplz):
 
-- **Native cloud & shared storage URIs:** Pass an `s3://`, `r2://`, `gs://`,
+- **Native cloud & shared storage URIs, tool staging & typed backend config:** Pass an `s3://`, `r2://`, `gs://`,
   `b2://`, `shared://`, or `modal://` URI directly to `--output-dir` (with
-  optional `--storage-profile` and `--endpoint-url`). Workers mount staged
-  read-only input shards and DTU tarballs via `runplz.storage.volume(...,
-  access="ro", mode="stage")` and publish outputs directly to cloud storage
-  via `runplz.storage.output(...)`. Planning runs `runplz.storage.planning.plan_transfers()`
+  optional `--storage-profile` and `--endpoint-url`). Stage academic/DTU
+  archives or directories (local or cloud URIs) via `--tools-dir` or
+  `--dtu-tarballs`; workers mount staged read-only inputs (`kind="prefix"` for
+  cloud directories) via `runplz.storage.volume(..., access="ro", mode="stage")`,
+  unpack `/inputs/dtu` onto `PATH`, write shards into `$RUNPLZ_OUT`, and publish
+  outputs directly via `runplz.storage.output(..., retention="retain",
+  isolate_runs=True)`. Configure GCP/AWS/Brev/Modal options directly via
+  `--gcp-project`, `--gcp-zone`, `--gcp-machine-type`, `--gcp-spot`,
+  `--gcp-scopes` (auto-defaulting to `cloud-platform` when GCS is used), or
+  repeatable `--backend-option KEY=VAL`. Container image layers (`apt_install`,
+  `pip_install`, model download commands, and isolated worker virtualenvs) are
+  derived per wave from `mhctools.metadata.runtime_requirements()`, and CPU
+  waves pack onto fat multi-core VMs (16 vCPU / 32 GB RAM) on VM backends
+  (`gcp`, `aws`, `brev`). Planning runs `runplz.storage.planning.plan_transfers()`
   offline to flag potential cross-region egress charges before launch.
 - **Small-job local fast-path:** Under `--backend auto`, small jobs
   (`< 50,000` units and `< 90s` estimated local runtime) stay in-process via

@@ -1,0 +1,701 @@
+"""Tests for generic flank variants (#1007) and real runplz/GCP cloud wiring (#1001, #1003)."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import tarfile
+from types import SimpleNamespace
+import zipfile
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import topiary
+from topiary.cli.script import main as topiary_cli_main
+from topiary.proteome import (
+    build_allele_compatibility_matrix,
+    build_runplz_storage_spec,
+    build_runplz_wave_specs,
+    build_wave_container_spec,
+    detect_proteome_columns,
+    materialize_sample_table,
+    parse_backend_options,
+    parse_flank_variant_spec,
+    parse_storage_target,
+    predict_proteome,
+    resolve_predictor_capability,
+    resolve_predictor_list,
+)
+from topiary.proteome.execution import (
+    _build_runplz_app_and_bind_kwargs,
+    _collect_published_shard_dir,
+    _prepare_worker_tools_env,
+    _register_runplz_function,
+    _run_remote_wave_worker,
+)
+
+
+def _fake_mhc_pred(peptide: str, allele: str, kind: str, score: float, pr: float, value: float | None = None):
+    return SimpleNamespace(
+        peptide=peptide,
+        allele=allele,
+        kind=kind,
+        score=score,
+        value=value if value is not None else score,
+        percentile_rank=pr,
+    )
+
+
+class _RecordingFlankPredictor:
+    """Fake flank-aware MHCflurry-style predictor recording exact received flanks."""
+
+    name = "mhcflurry"
+    uses_flanking_sequences = True
+    is_allele_dependent = True
+
+    def __init__(self, *, use_flanks: bool = True, flank_length: int = 15):
+        self.use_flanks = use_flanks
+        self.flank_length = flank_length
+        self.calls: list[dict[str, object]] = []
+
+    def predict_peptides(
+        self,
+        peptides,
+        *,
+        alleles=None,
+        n_flanks=None,
+        c_flanks=None,
+        presentation_allele_mode=None,
+    ):
+        self.calls.append({
+            "peptides": list(peptides),
+            "alleles": list(alleles or ()),
+            "n_flanks": list(n_flanks) if n_flanks is not None else None,
+            "c_flanks": list(c_flanks) if c_flanks is not None else None,
+        })
+        out = []
+        for idx, pep in enumerate(peptides):
+            nf = (n_flanks[idx] if n_flanks is not None else "") or ""
+            cf = (c_flanks[idx] if c_flanks is not None else "") or ""
+            # Score depends deterministically on received flank length so flanked,
+            # flank5, and no-flank variants produce measurably distinct numbers.
+            flank_bonus = 0.01 * (len(nf) + len(cf))
+            for al in alleles or ("HLA-A*02:01",):
+                pres = min(0.99, 0.50 + flank_bonus)
+                pres_pr = max(0.05, 2.0 - 0.05 * (len(nf) + len(cf)))
+                ba = max(5.0, 200.0 - 5.0 * (len(nf) + len(cf)))
+                ba_pr = max(0.10, 3.0 - 0.05 * (len(nf) + len(cf)))
+                out.append(
+                    SimpleNamespace(
+                        peptide=pep,
+                        preds=[
+                            _fake_mhc_pred(pep, al, "pMHC_presentation", pres, pres_pr),
+                            _fake_mhc_pred(pep, al, "pMHC_affinity", ba, ba_pr, value=ba),
+                        ],
+                    )
+                )
+        return out
+
+
+class _RecordingProcessingPredictor:
+    """Fake flank-aware processing predictor (Pepsickle / DeepTAP style)."""
+
+    is_allele_dependent = False
+    uses_flanking_sequences = True
+
+    def __init__(self, *, name: str = "deeptap", flank_length: int = 4):
+        self.name = name
+        self.flank_length = flank_length
+        self.calls: list[dict[str, object]] = []
+
+    def predict_peptides(self, peptides, *, n_flanks=None, c_flanks=None):
+        self.calls.append({
+            "peptides": list(peptides),
+            "n_flanks": list(n_flanks) if n_flanks is not None else None,
+            "c_flanks": list(c_flanks) if c_flanks is not None else None,
+        })
+        return [
+            SimpleNamespace(peptide=pep, score=0.40 + 0.02 * len(pep))
+            for pep in peptides
+        ]
+
+
+def test_parse_flank_variant_spec_and_capability_validation():
+    """Generic <model>-flank<N> and <model>-no-flank parsing and strict validation (#1007)."""
+    assert parse_flank_variant_spec("mhcflurry") == ("mhcflurry", None)
+    assert parse_flank_variant_spec("mhcflurry-flank5") == ("mhcflurry", 5)
+    assert parse_flank_variant_spec("mhcflurry_flank_5") == ("mhcflurry", 5)
+    assert parse_flank_variant_spec("mhcflurry-no-flank") == ("mhcflurry", 0)
+    assert parse_flank_variant_spec("hlapollo-no-flank") == ("hlapollo", 0)
+    assert parse_flank_variant_spec("hlapollo-flank5") == ("hlapollo", 5)
+    assert parse_flank_variant_spec("pepsickle-flank4") == ("pepsickle", 4)
+    assert parse_flank_variant_spec("deeptap-flank2") == ("deeptap", 2)
+
+    cap_default = resolve_predictor_capability("mhcflurry")
+    cap_f5 = resolve_predictor_capability("mhcflurry-flank5")
+    cap_nf = resolve_predictor_capability("mhcflurry-no-flank")
+    assert (cap_default.name, cap_default.flank_radius_n, cap_default.flank_radius_c, cap_default.use_flanks) == (
+        "mhcflurry", 15, 15, True
+    )
+    assert (cap_f5.name, cap_f5.flank_radius_n, cap_f5.flank_radius_c, cap_f5.use_flanks) == (
+        "mhcflurry-flank5", 5, 5, True
+    )
+    assert (cap_nf.name, cap_nf.flank_radius_n, cap_nf.flank_radius_c, cap_nf.use_flanks) == (
+        "mhcflurry-no-flank", 0, 0, False
+    )
+    # Requesting the default radius explicitly canonicalizes cleanly onto the base name
+    assert resolve_predictor_capability("mhcflurry-flank15").name == "mhcflurry"
+
+    # Non-MHCflurry flank-aware models: HLApollo, Pepsickle, DeepTAP
+    cap_hl_nf = resolve_predictor_capability("hlapollo-no-flank")
+    assert cap_hl_nf.name == "hlapollo-no-flank"
+    assert cap_hl_nf.flank_radius_n == 0 and cap_hl_nf.flank_radius_c == 0 and not cap_hl_nf.use_flanks
+    cap_hl_5 = resolve_predictor_capability("hlapollo-flank5")
+    assert cap_hl_5.name == "hlapollo-flank5" and cap_hl_5.flank_radius_n == 5 and cap_hl_5.flank_radius_c == 5
+
+    cap_pep_4 = resolve_predictor_capability("pepsickle-flank4")
+    assert cap_pep_4.name == "pepsickle-flank4" and cap_pep_4.flank_radius_n == 4 and cap_pep_4.flank_radius_c == 4
+
+    cap_dt_2 = resolve_predictor_capability("deeptap-flank2")
+    assert cap_dt_2.name == "deeptap-flank2"
+    assert cap_dt_2.flank_radius_n == 2 and cap_dt_2.flank_radius_c == 0
+
+    # -flank0 canonicalizes onto -no-flank; invalid flank overrides fail loudly
+    assert parse_flank_variant_spec("mhcflurry-flank0") == ("mhcflurry", 0)
+    assert resolve_predictor_capability("mhcflurry-flank0").name == "mhcflurry-no-flank"
+    with pytest.raises(ValueError, match="flank-blind"):
+        resolve_predictor_capability("mhcprime-no-flank")
+    with pytest.raises(ValueError, match="flank-blind"):
+        resolve_predictor_capability("bigmhc-el-flank5")
+    with pytest.raises(ValueError, match="exceeds"):
+        resolve_predictor_capability("mhcflurry-flank20")
+    with pytest.raises(ValueError, match="exceeds"):
+        resolve_predictor_capability("hlapollo-flank15")
+    with pytest.raises(ValueError, match="exceeds"):
+        resolve_predictor_capability("deeptap-flank8")
+
+
+def test_live_instance_flank_auto_suffix_and_non_colliding_archive(tmp_path):
+    """mhcflurry, mhcflurry-flank5, and mhcflurry-no-flank coexist with distinct columns (#1007)."""
+    seq = "ABCDEFGHIJKLMNO" + "SIINFEKLA" + "PQRSTUVWYACDEFG"  # 15aa N + 9mer + 15aa C
+    p_full = _RecordingFlankPredictor(use_flanks=True, flank_length=15)
+    p_f5 = _RecordingFlankPredictor(use_flanks=True, flank_length=5)
+    p_nf = _RecordingFlankPredictor(use_flanks=False, flank_length=0)
+
+    # Set distinct capabilities cleanly via resolve_predictor_capability on live objects
+    # (simulating MHCflurry(flank_length=5) / MHCflurry(use_flanks=False) auto-suffixing)
+    p_full.proteome_capability = resolve_predictor_capability("mhcflurry")
+    p_f5.proteome_capability = resolve_predictor_capability("mhcflurry-flank5")
+    p_nf.proteome_capability = resolve_predictor_capability("mhcflurry-no-flank")
+
+    out_dir = tmp_path / "flank_variants_archive"
+    archive = predict_proteome(
+        output_dir=out_dir,
+        species="human",
+        sequences={"PRAME_MINI": seq},
+        alleles=["HLA-A*02:01"],
+        predictors=[p_full, p_f5, p_nf],
+        lengths=(9,),
+        flank_length=None,  # auto-promotes to 15 aa
+        translation_model="none",
+        rank_expr="0.5 * presentation['mhcflurry'].score + 0.5 * presentation['mhcflurry_flank5'].score",
+        backend="local",
+    )
+
+    assert sorted(archive.pmhc_predictors()) == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
+    assert (out_dir / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet").is_file()
+    assert (out_dir / "pmhc" / "mhcflurry-flank5" / "HLA-A_02_01.parquet").is_file()
+    assert (out_dir / "pmhc" / "mhcflurry-no-flank" / "HLA-A_02_01.parquet").is_file()
+
+    # Check exact flanks delivered to each model for SIINFEKLA
+    idx_full = p_full.calls[0]["peptides"].index("SIINFEKLA")
+    assert p_full.calls[0]["n_flanks"][idx_full] == "ABCDEFGHIJKLMNO"
+    assert p_full.calls[0]["c_flanks"][idx_full] == "PQRSTUVWYACDEFG"
+
+    idx_f5 = p_f5.calls[0]["peptides"].index("SIINFEKLA")
+    assert p_f5.calls[0]["n_flanks"][idx_f5] == "KLMNO"
+    assert p_f5.calls[0]["c_flanks"][idx_f5] == "PQRST"
+
+    assert p_nf.calls[0]["n_flanks"] is None
+    assert p_nf.calls[0]["c_flanks"] is None
+
+    # Materialized table has non-colliding columns and measurably different scores
+    flat = materialize_sample_table(out_dir, alleles=["HLA-A*02:01"])
+    row = flat.loc[flat["peptide"] == "SIINFEKLA"].iloc[0]
+    for col in (
+        "mhcflurry_pres",
+        "mhcflurry_pres_pr",
+        "mhcflurry_flank5_pres",
+        "mhcflurry_flank5_pres_pr",
+        "mhcflurry_pres_no_flank",
+        "mhcflurry_pres_no_flank_pr",
+    ):
+        assert col in flat.columns
+    assert float(row["mhcflurry_pres"]) > float(row["mhcflurry_flank5_pres"]) > float(row["mhcflurry_pres_no_flank"])
+
+    # Report column detector discovers all three flank variants dynamically
+    detected = detect_proteome_columns(flat)
+    assert "mhcflurry_pres" in detected["predictors"]
+    assert "mhcflurry_flank5_pres" in detected["predictors"]
+    assert "mhcflurry_pres_no_flank" in detected["predictors"]
+
+
+def test_real_runplz_storage_volumes_outputs_and_gcp_config(tmp_path, monkeypatch):
+    """Real runplz.storage, runplz.GcpConfig, WorkerReuse, and App.bind contracts (#1001, #1003)."""
+    runplz = pytest.importorskip("runplz")
+    from runplz.storage.runtime import validate_outputs
+    from runplz.storage.volumes import resolve_volumes
+    from runplz.workers import WorkerReuse
+
+    # 1. Cloud GCS target produces valid kind='prefix' volumes & retention='retain'/'ephemeral' outputs
+    gcs_target = parse_storage_target("gs://tsamerge-experiments-us-east1/trials/test-run")
+    ctx_dir = tmp_path / "contexts"
+    ctx_dir.mkdir()
+    spec_eph = build_runplz_storage_spec(
+        gcs_target,
+        contexts_dir=ctx_dir,
+        tools_dir="gs://tsamerge-experiments-us-east1/shared/dtu",
+        keep_prefilter_scores=False,
+    )
+    assert spec_eph["retention"] == "retain"
+    assert spec_eph["prefilter_retention"] == "ephemeral"
+    resolved_vols = resolve_volumes("gcp", spec_eph["volumes"], fn_name="run_mhcflurry_gpu_shard")
+    assert {v.target for v in resolved_vols} == {"/inputs/contexts", "/inputs/dtu"}
+    assert all(v.source.kind == "prefix" for v in resolved_vols)
+    assert validate_outputs(spec_eph["outputs"], fn_name="run_mhcflurry_gpu_shard") is None
+    assert validate_outputs(spec_eph["prefilter_outputs"], fn_name="run_prefilter_shard") is None
+
+    spec_retain = build_runplz_storage_spec(gcs_target, keep_prefilter_scores=True)
+    assert spec_retain["prefilter_retention"] == "retain"
+    assert validate_outputs(spec_retain["prefilter_outputs"], fn_name="run_prefilter_shard") is None
+
+    # 2. Local target leaves outputs=[] so rsync_down collects $RUNPLZ_OUT
+    local_target = parse_storage_target(tmp_path / "local_arch")
+    dtu_tar = tmp_path / "netmhcpan.tar.gz"
+    dtu_tar.write_bytes(b"tar")
+    spec_local = build_runplz_storage_spec(local_target, contexts_dir=ctx_dir, dtu_tarball=dtu_tar)
+    assert spec_local["outputs"] == []
+    assert len(resolve_volumes("gcp", spec_local["volumes"], fn_name="run_dtu_cpu_shard")) == 2
+
+    # 3. parse_backend_options + _build_runplz_app_and_bind_kwargs constructs real runplz.GcpConfig
+    parsed = parse_backend_options([
+        "project=my-gcp-proj",
+        "zone=us-east1-b",
+        "spot=true",
+        "no-address=false",
+        "boot_disk_gb=120",
+        "fallback_zones=us-east1-c,us-east1-d",
+    ])
+    assert parsed == {
+        "project": "my-gcp-proj",
+        "zone": "us-east1-b",
+        "spot": True,
+        "no_address": False,
+        "boot_disk_gb": 120,
+        "fallback_zones": ("us-east1-c", "us-east1-d"),
+    }
+
+    from topiary.proteome import cloud_worker
+
+    app, bind_kwargs, _, active_cfg = _build_runplz_app_and_bind_kwargs(
+        runplz,
+        "gcp",
+        backend_options=parsed,
+        archive_root=tmp_path / "arch",
+        effective_group_id="proteome-human-test1234",
+        repo_root=Path(cloud_worker.__file__).resolve().parent,
+        detach=False,
+        uses_gcs=True,
+    )
+    assert isinstance(active_cfg, runplz.GcpConfig)
+    assert active_cfg.project == "my-gcp-proj"
+    assert active_cfg.zone == "us-east1-b"
+    assert active_cfg.scopes == "cloud-platform"  # auto-set for GCS read/write
+    assert active_cfg.spot is True
+    assert active_cfg.boot_disk_gb == 120
+
+    # Register two distinct waves on the real runplz.App and call app.bind("gcp", ...)
+    wave_specs = build_runplz_wave_specs(
+        {"mhcflurry_gpu": ("mhcflurry",), "dtu_cpu": ("netmhcpan42-el",)},
+        n_inputs=500_000,
+        n_alleles=10,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    by_wave = {s.wave_name: s for s in wave_specs}
+    # GCP VM packing puts dtu_cpu on fat multi-core VMs (16 vCPU / 32 GB, <= 4 VMs)
+    assert by_wave["dtu_cpu"].cpu >= 16
+    assert by_wave["dtu_cpu"].memory_gb >= 32
+    assert by_wave["dtu_cpu"].max_concurrency <= 4
+    assert "tcsh" in by_wave["dtu_cpu"].system_packages
+    assert "gawk" in by_wave["dtu_cpu"].system_packages
+
+    # Compare against Modal high-fanout serverless sizing
+    modal_specs = {
+        s.wave_name: s
+        for s in build_runplz_wave_specs(
+            {"dtu_cpu": ("netmhcpan42-el",)},
+            n_inputs=500_000,
+            n_alleles=10,
+            runplz_backend="modal",
+            accept_noncommercial=True,
+        )
+    }
+    assert modal_specs["dtu_cpu"].cpu < by_wave["dtu_cpu"].cpu
+    assert modal_specs["dtu_cpu"].max_concurrency > by_wave["dtu_cpu"].max_concurrency
+
+    for spec in wave_specs:
+        raw_fn = getattr(cloud_worker, f"run_{spec.wave_name}_shard")
+        _register_runplz_function(
+            app,
+            runplz,
+            getattr(raw_fn, "fn", raw_fn),
+            spec=spec,
+            volumes=spec_eph["volumes"],
+            outputs=spec_eph["outputs"],
+            stage_name=f"stage2_{spec.wave_name}",
+        )
+    # Distinct module-level entrypoints prevent App.functions collisions
+    assert set(app.functions.keys()) == {"run_mhcflurry_gpu_shard", "run_dtu_cpu_shard"}
+    app.bind("gcp", **bind_kwargs)
+
+    # WorkerReuse accepts explicit lifetime_seconds + idle_seconds + max_concurrency
+    reuse = WorkerReuse(lifetime_seconds=7200, idle_seconds=600, max_concurrency=4)
+    assert reuse.lifetime_seconds == 7200 and reuse.idle_seconds == 600
+
+    # Missing GCP project/zone fails loudly
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("CLOUDSDK_CORE_PROJECT", raising=False)
+    monkeypatch.delenv("CLOUDSDK_COMPUTE_ZONE", raising=False)
+    monkeypatch.delenv("GCP_ZONE", raising=False)
+    with pytest.raises(ValueError, match="GCP backend requires project and zone"):
+        _build_runplz_app_and_bind_kwargs(
+            runplz,
+            "gcp",
+            backend_options={},
+            archive_root=tmp_path / "arch2",
+            effective_group_id="proteome-human-test5678",
+            repo_root=Path(cloud_worker.__file__).resolve().parent,
+            detach=False,
+            uses_gcs=False,
+        )
+
+
+def test_cloud_worker_standalone_bootstrap_and_runplz_out_with_per_allele_mask(tmp_path, monkeypatch):
+    """cloud_worker.py loads standalone via spec_from_file_location, writes to $RUNPLZ_OUT, and honors per_allele_passing (#1001)."""
+    from topiary.proteome import cloud_worker
+
+    worker_path = Path(cloud_worker.__file__).resolve()
+    spec = importlib.util.spec_from_file_location("_runplz_user_job", worker_path)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+
+    for fn_name in (
+        "run_calibration_shard",
+        "run_prefilter_shard",
+        "run_mhcflurry_gpu_shard",
+        "run_torch_pmhc_gpu_shard",
+        "run_proc_cpu_shard",
+        "run_hlapollo_cpu_shard",
+        "run_dtu_cpu_shard",
+        "run_wave_shard",
+    ):
+        obj = getattr(loaded, fn_name)
+        assert hasattr(obj, "local") or callable(obj)
+
+    # Execute _run_remote_wave_worker with RUNPLZ_OUT and per_allele_passing.json
+    ctx_dir = tmp_path / "contexts"
+    ctx_dir.mkdir()
+    ctx_path = ctx_dir / "shard=0000.parquet"
+    ctx_df = pd.DataFrame({
+        "context_id": np.array([0, 1], dtype="uint32"),
+        "peptide": ["SIINFEKLA", "GILGFVFTL"],
+        "peptide_length": np.array([9, 9], dtype="int16"),
+        "n_flank": ["AAAAA", "BBBBB"],
+        "c_flank": ["CCCCC", "DDDDD"],
+    })
+    ctx_df.to_parquet(ctx_path, index=False)
+
+    mask_path = ctx_dir / "per_allele_passing.json"
+    mask_path.write_text(json.dumps({"HLA-A*02:01": ["GILGFVFTL"]}), encoding="utf-8")
+
+    runplz_out = tmp_path / "worker_runplz_out"
+    shard_out = tmp_path / "unused_local_shard_out"
+    monkeypatch.setenv("RUNPLZ_OUT", str(runplz_out))
+
+    fake_pred = _RecordingFlankPredictor(use_flanks=True, flank_length=15)
+    monkeypatch.setattr(
+        "topiary.proteome.execution.instantiate_mhctools_predictor",
+        lambda cap, **kw: fake_pred,
+    )
+    monkeypatch.setattr(
+        "topiary.proteome.execution._mhctools_filter_supported_alleles",
+        lambda cap, als: (tuple(als), (), ()),
+    )
+
+    receipt = _run_remote_wave_worker({
+        "wave_name": "mhcflurry_gpu",
+        "shard_index": 0,
+        "predictors": ["mhcflurry"],
+        "archive_dir": str(tmp_path / "archive_never_written"),
+        "shard_output_dir": str(shard_out),
+        "shard_contexts_path": str(ctx_path),
+        "per_allele_passing_path": str(mask_path),
+        "alleles": ["HLA-A*02:01"],
+        "alleles_by_predictor": {"mhcflurry": ["HLA-A*02:01"]},
+        "species": "human",
+        "resume": False,
+        "calibrate_ranks": False,
+    })
+    assert receipt["wave_name"] == "mhcflurry_gpu"
+    # Output landed strictly in $RUNPLZ_OUT, NOT shard_output_dir or archive_dir
+    out_pq = runplz_out / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet"
+    assert out_pq.is_file()
+    assert not shard_out.exists()
+    scored = pd.read_parquet(out_pq)
+    # Stage 1b per_allele_passing filtered HLA-A*02:01 down to GILGFVFTL only
+    assert scored["peptide"].tolist() == ["GILGFVFTL"]
+
+
+def test_prepare_worker_tools_env_unpacks_tar_and_zip_and_wires_path(tmp_path, monkeypatch):
+    """_prepare_worker_tools_env unpacks staged DTU archives, chmods binaries, and wires PATH/env (#1003)."""
+    dtu_mount = tmp_path / "inputs_dtu"
+    dtu_mount.mkdir()
+
+    # Build a synthetic netMHCpan .tar.gz with non-executable binary inside bin/
+    tar_path = dtu_mount / "netMHCpan-4.2f.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        data = b"#!/bin/sh\necho ok\n"
+        info = tarfile.TarInfo(name="netMHCpan-4.2/bin/netMHCpan-4.2f")
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+
+    # Build a synthetic HLApollo .zip
+    zip_path = dtu_mount / "HLApollo.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("HLApollo/hlapollo", "#!/bin/sh\necho hlapollo\n")
+
+    saved_env = {k: os.environ.get(k) for k in ("NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE", "HLAPOLLO_HOME", "PATH")}
+    for k in ("NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE", "HLAPOLLO_HOME"):
+        os.environ.pop(k, None)
+    try:
+        info = _prepare_worker_tools_env({}, dtu_mount=dtu_mount)
+        assert len(info["extracted_dirs"]) == 2
+        assert len(info["path_entries"]) >= 2
+        assert any("netMHCpan-4.2" in p for p in info["path_entries"])
+        assert os.environ.get("NETMHC_BUNDLE_HOME")
+        assert os.environ.get("MHCTOOLS_DTU_CACHE")
+        assert os.environ.get("HLAPOLLO_HOME")
+        assert os.environ["PATH"].startswith(info["path_entries"][0])
+        # Verify chmod +x applied on extracted binary
+        bin_file = Path(os.environ["NETMHC_BUNDLE_HOME"]) / "bin" / "netMHCpan-4.2f"
+        assert bin_file.is_file()
+        assert bool(bin_file.stat().st_mode & stat.S_IXUSR)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_build_wave_container_spec_and_per_model_allele_compatibility():
+    """Wave container specs pull mhctools.metadata.runtime_requirements and allele compatibility checks per-model support (#1003)."""
+    dtu_spec = build_wave_container_spec(
+        "dtu_cpu",
+        ["netmhcpan42-el", "netmhciipan43-el"],
+        accept_noncommercial=True,
+    )
+    assert "tcsh" in dtu_spec["system_packages"]
+    assert "gawk" in dtu_spec["system_packages"]
+    assert "topiary" in dtu_spec["pip_packages"]
+
+    hla_spec = build_wave_container_spec("hlapollo_cpu", ["hlapollo"], accept_noncommercial=True)
+    assert hla_spec["base_image"] == "python:3.12-slim"
+    assert hla_spec["env"]["OMP_NUM_THREADS"] == "1"
+
+    # Noncommercial --accept-license downloads are gated on accept_noncommercial=True
+    big_closed = build_wave_container_spec("torch_pmhc_gpu", ["bigmhc-el"], accept_noncommercial=False)
+    assert not any("--accept-license" in cmd for cmd in big_closed["setup_commands"])
+
+    # Real mhctools.metadata.filter_supported_alleles integration
+    caps = [
+        resolve_predictor_capability("mhcflurry"),
+        resolve_predictor_capability("hlapollo"),
+    ]
+    report = build_allele_compatibility_matrix(
+        caps,
+        ["HLA-A*02:01", "HLA-E*01:03", "H2-Kb"],
+    )
+    assert "HLA-A*02:01" in report.compatible_alleles_by_predictor["mhcflurry"]
+    assert "HLA-A*02:01" in report.compatible_alleles_by_predictor["hlapollo"]
+    assert "H2-Kb" not in report.compatible_alleles_by_predictor["hlapollo"]
+
+
+def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys):
+    """--tools-dir gs://... satisfies DTU staging on cloud runs and GCP CLI flags parse cleanly (#1003)."""
+    resolved = resolve_predictor_list(
+        ["netmhcpan42-el"],
+        species="human",
+        accept_noncommercial=True,
+        tools_dir="gs://tsamerge-experiments-us-east1/shared/dtu",
+        require_dtu_staging=True,
+    )
+    assert [c.name for c, _ in resolved] == ["netmhcpan42-el"]
+
+    fasta = tmp_path / "prame.fa"
+    fasta.write_text(">PRAME\nMERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPRELFPPLFMAAFDGRHSQTLKAMVQAWPFTCLPLGVLMKGQHLHLETFKAVLDGLDVLLAQEVRPRRWKLQVLDLRKNSHQDFWTVWSGNRASLYSFPEPEAAQPMTKKRKVDGLSTEAEQPFIPVEVLVDLFLKEGACDELFSYLIEKVKRKKNVLRLCCKKLKIFAMPMQDIKMILKMVQLDSIEDLEVTCTWKLPTLAKFSPYLGQMINLRRLLLSHIHASSYISPEKEEQYIAQFTSQFLSLQCLQALYVDSLFFLRGRLDQLLRHVMNPLETLSITNCRLSEGDVMHLSQSPSVSQLSVLSLSGVMLTDVSPEPLQALLERASATLQDLVFDECGITDDQLLALLPSLSHCSQLTTLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTLHLERLAYLHARLRELLCELGRPSMVWLSANPCPHCGDRTFYDPEPILCPCFMPN\n", encoding="utf-8")
+
+    rc = topiary_cli_main([
+        "predict-proteome",
+        "--proteome-fasta", str(fasta),
+        "--alleles", "HLA-A*02:01",
+        "--predictors", "mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank",
+        "--lengths", "9",
+        "--flank-length", "auto",
+        "--translation-model", "none",
+        "--backend", "gcp",
+        "--gcp-project", "demo-proj",
+        "--gcp-zone", "us-east1-b",
+        "--gcp-spot",
+        "--gcp-machine-type", "g2-standard-4",
+        "--backend-option", "boot_disk_gb=100",
+        "--tools-dir", "gs://tsamerge-experiments-us-east1/shared/dtu",
+        "--dry-run-json",
+        "--output-dir", "gs://tsamerge-experiments-us-east1/trials/prame-dry",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    pred_names = [p["name"] for p in payload["predictors"]]
+    assert pred_names == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
+    assert payload["flank_length"] == 15
+    assert payload["storage"]["target"]["scheme"] == "gs"
+
+
+def test_collect_published_shard_dir_with_real_publication_receipt(tmp_path):
+    """_collect_published_shard_dir reads .runplz/publication.json via runplz.storage.publication (#1001)."""
+    pytest.importorskip("runplz")
+    from runplz.storage.publication import (
+        DestinationStatus,
+        PublicationReceipt,
+        PublishedFile,
+        compute_sha256_bytes,
+        write_publication_receipt,
+    )
+
+    # Create a local "remote" store directory with a published parquet file
+    remote_store = tmp_path / "remote_store"
+    src_pq = remote_store / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet"
+    src_pq.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"peptide": ["SIINFEKLA"], "allele": ["HLA-A*02:01"], "mhcflurry_pres": [0.9]}).to_parquet(
+        src_pq, index=False
+    )
+    pq_bytes = src_pq.read_bytes()
+    pq_sha = compute_sha256_bytes(pq_bytes)
+
+    shard_dir = tmp_path / "runplz_out" / "shard_0000"
+    shard_dir.mkdir(parents=True)
+    receipt = PublicationReceipt(
+        run_id="run-test-1",
+        attempt_id="attempt-1",
+        compute_status="succeeded",
+        compute_exit_code=0,
+        backend="gcp",
+        destinations=(
+            DestinationStatus(
+                name="proteome_archive",
+                status="published",
+                required=True,
+                retention="retain",
+                target_uri=remote_store.as_uri(),
+                target_profile=None,
+                files=(
+                    PublishedFile(
+                        path="pmhc/mhcflurry/HLA-A_02_01.parquet",
+                        size=len(pq_bytes),
+                        sha256=pq_sha,
+                        uri=src_pq.as_uri(),
+                    ),
+                ),
+            ),
+        ),
+    )
+    write_publication_receipt(shard_dir / ".runplz" / "publication.json", receipt)
+
+    collected = _collect_published_shard_dir(shard_dir, tmp_path / "work")
+    assert (collected / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet").is_file()
+
+
+def test_processing_flank_variants_and_live_instance_auto_suffix(tmp_path):
+    """Processing models get distinct flank-variant Parquet files and live instances auto-suffix cleanly (#1007)."""
+    # Live instance without proteome_capability auto-suffixes via use_flanks / flank_length
+    live_nf = SimpleNamespace(
+        name="mhcflurry",
+        use_flanks=False,
+        uses_flanking_sequences=False,
+        is_allele_dependent=True,
+    )
+    cap_live_nf = resolve_predictor_capability(live_nf)
+    assert cap_live_nf.name == "mhcflurry-no-flank"
+    assert not cap_live_nf.uses_flanking_sequences
+
+    # Also test a real mhctools class-backed live instance if mhctools is installed
+    from mhctools import MHCflurry
+
+    fake_f5 = object.__new__(MHCflurry)
+    fake_f5.use_flanks = True
+    fake_f5.flank_length = 5
+    cap_f5 = resolve_predictor_capability(fake_f5)
+    assert cap_f5.name == "mhcflurry-flank5"
+    assert cap_f5.flank_radius_n == 5 and cap_f5.flank_radius_c == 5
+
+    fake_no_flank = object.__new__(MHCflurry)
+    fake_no_flank.use_flanks = False
+    cap_nf = resolve_predictor_capability(fake_no_flank)
+    assert cap_nf.name == "mhcflurry-no-flank"
+    assert cap_nf.flank_radius_n == 0 and cap_nf.flank_radius_c == 0 and not cap_nf.uses_flanking_sequences
+
+    # Processing flank variants (deeptap vs deeptap-flank2) write separate Parquet files & columns
+    seq = "ABCDEFGHIJKLMNO" + "SIINFEKLA" + "PQRSTUVWYACDEFG"
+    dt_full = _RecordingProcessingPredictor(name="deeptap", flank_length=4)
+    dt_full.proteome_capability = resolve_predictor_capability("deeptap")
+    dt_2 = _RecordingProcessingPredictor(name="deeptap", flank_length=2)
+    dt_2.proteome_capability = resolve_predictor_capability("deeptap-flank2")
+
+    out_dir = tmp_path / "proc_flank_arch"
+    archive = predict_proteome(
+        output_dir=out_dir,
+        species="human",
+        sequences={"PRAME_MINI": seq},
+        alleles=[],
+        predictors=[dt_full, dt_2],
+        lengths=(9,),
+        flank_length=None,
+        translation_model="none",
+        backend="local",
+    )
+    assert sorted(archive.processing_predictors()) == ["deeptap", "deeptap-flank2"]
+    assert (out_dir / "processing" / "deeptap.parquet").is_file()
+    assert (out_dir / "processing" / "deeptap-flank2.parquet").is_file()
+    flat = materialize_sample_table(out_dir, include_pmhc=False, include_processing=True)
+    assert "deeptap_k0" in flat.columns
+    assert "deeptap_max_k0_4" in flat.columns
+    assert "deeptap_flank2_k0" in flat.columns
+    assert "deeptap_flank2_max_k0_2" in flat.columns
+
+
+def test_public_exports_for_666():
+    """New 6.66.0 public helpers are exported from topiary and topiary.proteome."""
+    assert callable(topiary.parse_flank_variant_spec)
+    assert callable(topiary.build_wave_container_spec)
+    assert callable(topiary.parse_backend_options)
+    assert topiary.parse_flank_variant_spec("mhcflurry-flank5") == ("mhcflurry", 5)

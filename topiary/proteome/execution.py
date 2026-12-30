@@ -29,11 +29,16 @@ import inspect
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import tarfile
+import tempfile
 import time
 from typing import Any
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -66,13 +71,16 @@ from .corpus import (
 from .dashboard import ProteomeProgressTracker, load_proteome_ledger, load_proteome_progress
 from .scheduling import build_runplz_workload
 from .planning import (
-    CONTAINER_WAVES,
     PredictorCapability,
+    _mhctools_filter_supported_alleles,
+    build_wave_container_spec,
     filter_contexts_for_capability,
+    parse_flank_variant_spec,
 )
 from .storage import (
     ProteomeStorageTarget,
     build_runplz_storage_spec,
+    is_cloud_storage_uri,
     parse_storage_target,
     pull_file_from_cloud,
     sync_file_to_cloud,
@@ -136,6 +144,9 @@ class WaveExecutionSpec:
     cpu: int
     pip_packages: tuple[str, ...]
     env: dict[str, str]
+    system_packages: tuple[str, ...] = ()
+    setup_commands: tuple[str, ...] = ()
+    manual_assets: tuple[str, ...] = ()
     cwd: str | None = None
     n_shards: int = 1
     max_concurrency: int = 32
@@ -155,7 +166,10 @@ class WaveExecutionSpec:
             "gpu": self.gpu,
             "memory_gb": self.memory_gb,
             "cpu": self.cpu,
+            "system_packages": list(self.system_packages),
             "pip_packages": list(self.pip_packages),
+            "setup_commands": list(self.setup_commands),
+            "manual_assets": list(self.manual_assets),
             "env": dict(self.env),
             "cwd": self.cwd,
             "n_shards": self.n_shards,
@@ -181,20 +195,21 @@ def build_runplz_wave_specs(
     retries_max: int = 3,
     retry_memory_multiplier: float = 2.0,
     retry_timeout_multiplier: float = 1.5,
+    runplz_backend: str | None = None,
+    accept_noncommercial: bool = False,
+    topiary_spec: str | None = None,
 ) -> list[WaveExecutionSpec]:
-    """Build conflict-free ``runplz`` wave specs with target-duration sharding (3–10 min/shard, #964).
+    """Build conflict-free ``runplz`` wave specs with target-duration sharding and VM packing (#964, #1003).
 
-    When *shard_size* is supplied explicitly, computes ``ceil(n_inputs / shard_size)``.
-    When *shard_size* is ``None``, auto-sizes shard counts from *target_shard_seconds*
-    (default 300 s = 5 min):
+    Derives ``system_packages``, ``pip_packages``, ``setup_commands``, and
+    isolated worker virtualenvs from :func:`build_wave_container_spec` (which
+    consults ``mhctools.metadata.runtime_requirements()``).
 
-    - GPU waves (``mhcflurry_gpu``, ``torch_pmhc_gpu``): large contiguous shards
-      (250k–1M pairs/shard, up to 24 concurrent GPUs) so CUDA/weight startup is amortized.
-    - High-fanout CPU waves (``hlapollo_cpu``, ``dtu_cpu``): 25k–50k pairs/shard
-      partitioned across ``(allele_group, length_bucket, chunk)`` with up to
-      200–400 concurrent workers.
-    - Processing CPU waves (``proc_cpu``): context-only shards (never multiplied
-      by allele count).
+    When *runplz_backend* is a VM backend (``"gcp"``, ``"aws"``, ``"brev"``),
+    packs CPU waves onto multi-core VMs (16 vCPU / 32 GB RAM, up to 4 VMs)
+    instead of spawning 200–400 tiny VMs that exceed cloud quotas and waste
+    VM boot time. Serverless backends (``"modal"``, ``"cloudflare"``) retain
+    high single-container fan-out.
     """
     if shard_size is not None and shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size!r}.")
@@ -205,28 +220,55 @@ def build_runplz_wave_specs(
 
     eff_inputs = max(1, int(n_inputs))
     eff_alleles = max(1, int(n_alleles))
+    is_vm_backend = str(runplz_backend or "").strip().lower() in _VM_POOL_BACKENDS
     specs: list[WaveExecutionSpec] = []
     for wave_name, pred_names in waves.items():
-        cfg = CONTAINER_WAVES.get(wave_name, CONTAINER_WAVES["proc_cpu"])
+        cfg = build_wave_container_spec(
+            wave_name,
+            pred_names,
+            accept_noncommercial=accept_noncommercial,
+            topiary_spec=topiary_spec,
+        )
         sdef = _WAVE_SHARD_DEFAULTS.get(wave_name, _WAVE_SHARD_DEFAULTS["proc_cpu"])
         is_proc_only = wave_name == "proc_cpu"
         total_work = eff_inputs if is_proc_only else eff_inputs * eff_alleles
+
+        cpu = int(cfg["cpu"])
+        memory_gb = int(cfg["memory_gb"])
+        gpu = cfg.get("gpu")
+        default_conc = int(sdef["default_max_concurrency"])
+        min_items = int(sdef["min_shard_items"])
+        max_items = int(sdef["max_shard_items"])
+        throughput = float(sdef["throughput_per_sec"])
+
+        # Pack multi-core VMs on GCP/AWS/Brev instead of 200-400 tiny VMs (#1003)
+        if is_vm_backend:
+            if gpu is None:
+                if wave_name in ("dtu_cpu", "hlapollo_cpu"):
+                    cpu = max(cpu, 16)
+                    memory_gb = max(memory_gb, 32)
+                    throughput = throughput * max(1.0, cpu / float(max(1, int(cfg["cpu"]))))
+                    min_items = max(min_items, 100_000)
+                    max_items = max(max_items, 500_000)
+                else:
+                    cpu = max(cpu, 8)
+                    memory_gb = max(memory_gb, 32)
+                default_conc = min(default_conc, 4)
+            else:
+                default_conc = min(default_conc, 4)
 
         if shard_size is not None:
             chosen_shard_items = int(shard_size)
             n_shards = max(1, math.ceil(eff_inputs / chosen_shard_items))
         else:
-            raw_target_items = int(round(float(sdef["throughput_per_sec"]) * float(target_shard_seconds)))
-            chosen_shard_items = max(
-                int(sdef["min_shard_items"]),
-                min(int(sdef["max_shard_items"]), raw_target_items),
-            )
+            raw_target_items = int(round(throughput * float(target_shard_seconds)))
+            chosen_shard_items = max(min_items, min(max_items, raw_target_items))
             n_shards = max(1, math.ceil(total_work / max(1, chosen_shard_items)))
 
         wave_conc = (
             min(int(max_concurrency), n_shards)
             if max_concurrency is not None
-            else min(int(sdef["default_max_concurrency"]), n_shards)
+            else min(default_conc, n_shards)
         )
         wave_conc = max(1, wave_conc)
         timeout_sec = max(1800, int(round(float(target_shard_seconds) * 6.0)))
@@ -236,10 +278,13 @@ def build_runplz_wave_specs(
                 wave_name=wave_name,
                 predictors=tuple(pred_names),
                 base_image=str(cfg["base_image"]),
-                gpu=cfg.get("gpu"),
-                memory_gb=int(cfg["memory_gb"]),
-                cpu=int(cfg["cpu"]),
+                gpu=gpu,
+                memory_gb=memory_gb,
+                cpu=cpu,
+                system_packages=tuple(cfg.get("system_packages", ())),
                 pip_packages=tuple(cfg.get("pip_packages", ())),
+                setup_commands=tuple(cfg.get("setup_commands", ())),
+                manual_assets=tuple(cfg.get("manual_assets", ())),
                 env=dict(cfg.get("env", {})),
                 cwd=cfg.get("cwd"),
                 n_shards=n_shards,
@@ -358,6 +403,31 @@ def make_runplz_group_id(
     return raw[:95]
 
 
+def _flank_column_suffix(capability: PredictorCapability) -> str:
+    """Return canonical column suffix for explicit flank overrides (``""``, ``"_no_flank"``, or ``"_flank<N>"``)."""
+    _, override = parse_flank_variant_spec(capability.name)
+    if override is None:
+        return ""
+    if override == 0:
+        return "_no_flank"
+    return f"_flank{override}"
+
+
+def _base_predictor_name(capability: PredictorCapability) -> str:
+    base, _ = parse_flank_variant_spec(capability.name)
+    return base.lower()
+
+
+def _ctor_accepts_kwarg(ctor: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(ctor)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def instantiate_mhctools_predictor(
     capability: PredictorCapability,
     alleles: Sequence[str],
@@ -372,9 +442,11 @@ def instantiate_mhctools_predictor(
 
     Respects target *species* cleanly (for example passing
     ``human_only=(species == "homo_sapiens")`` to :class:`mhctools.Pepsickle`
-    instead of hard-coding human-only models on mouse or dog proteomes) and
-    explicitly sets ``presentation_allele_mode`` (``"per_allele"`` for reusable
-    single-allele archives vs. ``"haplotype"`` for joint sample allele sets) on
+    instead of hard-coding human-only models on mouse or dog proteomes),
+    honors flank-blind variants (``use_flanks=False`` / ``use_context=False``)
+    when the underlying adapter supports them, and explicitly sets
+    ``presentation_allele_mode`` (``"per_allele"`` for reusable single-allele
+    archives vs. ``"haplotype"`` for joint sample allele sets) on
     haplotype-aware predictors such as :class:`mhctools.MHCflurry`.
     """
     if live_predictor is not None:
@@ -384,7 +456,8 @@ def instantiate_mhctools_predictor(
 
     norm_species = normalize_species_name(species)
     name = capability.mhctools_name
-    if capability.name in ("mhcflurry", "mhcflurry-no-flank"):
+    base_name = _base_predictor_name(capability)
+    if base_name == "mhcflurry" or name == "mhcflurry":
         from mhctools import MHCflurry
 
         try:
@@ -452,27 +525,15 @@ def instantiate_mhctools_predictor(
 
     resolve_predictor_fn = getattr(mhctools_cli_args, "resolve_predictor", None)
     ctor = None
-    if capability.program_name is not None and callable(resolve_predictor_fn):
-        # Construct via mhctools.cli.args.resolve_predictor or bind program_name
-        # onto the registered wrapper class (works for both flanked and -no-flank).
-        try:
-            base_ctor = resolve_predictor_fn(name)
-        except KeyError:
-            base_ctor = None
-        if base_ctor is not None:
-            if capability.is_allele_dependent:
-                return base_ctor(alleles=list(alleles), program_name=capability.program_name)
-            return base_ctor(program_name=capability.program_name)
-
-    predictor_registry = getattr(mhctools_cli_args, "_PREDICTORS", None) or getattr(
-        mhctools_cli_args, "mhc_predictors", {}
-    )
     if callable(resolve_predictor_fn):
         try:
             ctor = resolve_predictor_fn(name)
         except KeyError:
             ctor = None
     if ctor is None:
+        predictor_registry = getattr(mhctools_cli_args, "_PREDICTORS", None) or getattr(
+            mhctools_cli_args, "mhc_predictors", {}
+        )
         ctor = predictor_registry.get(name)
     if ctor is None:
         raise ValueError(
@@ -481,6 +542,11 @@ def instantiate_mhctools_predictor(
     extra_kwargs: dict[str, Any] = {}
     if capability.program_name is not None:
         extra_kwargs["program_name"] = capability.program_name
+    if not capability.use_flanks:
+        if _ctor_accepts_kwarg(ctor, "use_flanks"):
+            extra_kwargs["use_flanks"] = False
+        elif _ctor_accepts_kwarg(ctor, "use_context"):
+            extra_kwargs["use_context"] = False
     if capability.is_allele_dependent:
         return ctor(alleles=list(alleles), **extra_kwargs)
     return ctor(**extra_kwargs)
@@ -488,26 +554,30 @@ def instantiate_mhctools_predictor(
 
 def _column_prefix_for(capability: PredictorCapability) -> str:
     name = capability.name
+    base_name = _base_predictor_name(capability)
     if name == "mhcflurry":
         return "mhcflurry"
     if name == "mhcflurry-no-flank":
         return "mhcflurry_no_flank"
-    if name.startswith("netmhcpan") or name.startswith("netmhciipan"):
+    if base_name.startswith("netmhcpan") or base_name.startswith("netmhciipan"):
         if capability.program_name:
             return re.sub(r"[^a-z0-9]+", "_", capability.program_name.lower()).strip("_")
-        return "netmhciipan" if name.startswith("netmhciipan") else "netmhcpan"
+        return "netmhciipan" if base_name.startswith("netmhciipan") else "netmhcpan"
     return name.replace("-", "_")
 
 
 def _predict_pepsickle_multi_mode(
     predictor: Any,
     input_df: pd.DataFrame,
+    capability: PredictorCapability | None = None,
 ) -> pd.DataFrame:
     """Run single-pass 4-mode Pepsickle scoring when ``predict_multi_mode`` is available."""
     modes = ("cterm", "nterm_cterm", "internal_survival", "cterm_max_internal")
     peptides = input_df["peptide"].tolist()
     n_flanks = input_df["n_flank"].tolist()
     c_flanks = input_df["c_flank"].tolist()
+    suffix = _flank_column_suffix(capability) if capability is not None else ""
+    col_prefix = f"pepsickle{suffix}_human"
 
     out = input_df[["peptide", "n_flank", "c_flank"]].copy()
     multi_fn = getattr(predictor, "predict_multi_mode", None)
@@ -516,12 +586,12 @@ def _predict_pepsickle_multi_mode(
         for mode in modes:
             results = mode_results.get(mode, [])
             scores = _extract_first_scores(results, len(peptides))
-            out[f"pepsickle_human_{mode}"] = scores
+            out[f"{col_prefix}_{mode}"] = scores
         return out
 
     # Fallback for older mhctools or stub predictors without predict_multi_mode
     results = _call_predictor_batch(predictor, peptides, n_flanks=n_flanks, c_flanks=c_flanks)
-    out["pepsickle_human_cterm"] = _extract_first_scores(results, len(peptides))
+    out[f"{col_prefix}_cterm"] = _extract_first_scores(results, len(peptides))
     return out
 
 
@@ -536,6 +606,8 @@ def _predict_precursor_overhangs(
 
     out = input_df[["peptide", "n_flank", "c_flank"]].copy() if capability.uses_flanking_sequences else input_df[["peptide"]].copy()
     prefix = _column_prefix_for(capability)
+    base_name = _base_predictor_name(capability)
+    suffix = _flank_column_suffix(capability)
     max_prec = capability.max_precursor_length
 
     # Compute k=0 score (mature peptide) and max over k=0..flank_radius_n within max_precursor_length
@@ -543,7 +615,7 @@ def _predict_precursor_overhangs(
     k0_indices = [
         i for i, p in enumerate(peptides)
         if (max_prec is None or len(p) <= max_prec)
-        and (capability.name != "eramer" or len(p) >= 9)
+        and (base_name != "eramer" or len(p) >= 9)
     ]
     if k0_indices:
         k0_peps = [peptides[i] for i in k0_indices]
@@ -573,15 +645,15 @@ def _predict_precursor_overhangs(
                     if np.isnan(max_scores[idx]) or val > max_scores[idx]:
                         max_scores[idx] = val
 
-    if capability.name == "eramer":
-        out["eramer_internal"] = k0_scores
-        out["eramer_prec"] = max_scores
-    elif capability.name in ("human-tapsmm", "mouse-tapsmm"):
-        out["tapsmm_k0"] = k0_scores
-        out["tapsmm_max_k0_4"] = max_scores
-    elif capability.name == "deeptap":
-        out["deeptap_k0"] = k0_scores
-        out["deeptap_max_k0_4"] = max_scores
+    if base_name == "eramer":
+        out[f"eramer{suffix}_internal"] = k0_scores
+        out[f"eramer{suffix}_prec"] = max_scores
+    elif base_name in ("human-tapsmm", "mouse-tapsmm"):
+        out[f"tapsmm{suffix}_k0"] = k0_scores
+        out[f"tapsmm{suffix}_max_k0_{capability.flank_radius_n}"] = max_scores
+    elif base_name == "deeptap":
+        out[f"deeptap{suffix}_k0"] = k0_scores
+        out[f"deeptap{suffix}_max_k0_{capability.flank_radius_n}"] = max_scores
     else:
         out[f"{prefix}_k0"] = k0_scores
         out[f"{prefix}_max_overhang"] = max_scores
@@ -760,6 +832,8 @@ def _assign_canonical_prediction_fields(
 ) -> None:
     """Map one mhctools ``Prediction`` onto canonical proteome archive columns."""
     name = capability.name
+    base_name = _base_predictor_name(capability)
+    flank_suffix = _flank_column_suffix(capability)
     kind_lower = kind_str.lower()
 
     def _f(x: Any) -> float:
@@ -771,44 +845,54 @@ def _assign_canonical_prediction_fields(
         except (TypeError, ValueError):
             return float("nan")
 
-    if name == "mhcflurry":
-        if "affinity" in kind_lower:
-            row["mhcflurry_ba"] = _f(value if value is not None else score)
-            row["mhcflurry_ba_pr"] = _f(percentile_rank)
-        elif "processing" in kind_lower:
-            row["mhcflurry_proc"] = _f(score if score is not None else value)
+    if base_name == "mhcflurry":
+        if flank_suffix == "":
+            if "affinity" in kind_lower:
+                row["mhcflurry_ba"] = _f(value if value is not None else score)
+                row["mhcflurry_ba_pr"] = _f(percentile_rank)
+            elif "processing" in kind_lower:
+                row["mhcflurry_proc"] = _f(score if score is not None else value)
+            else:
+                row["mhcflurry_pres"] = _f(score if score is not None else value)
+                row["mhcflurry_pres_pr"] = _f(percentile_rank)
+        elif flank_suffix == "_no_flank":
+            if "affinity" in kind_lower:
+                row["mhcflurry_ba_no_flank"] = _f(value if value is not None else score)
+                row["mhcflurry_ba_no_flank_pr"] = _f(percentile_rank)
+            elif "processing" in kind_lower:
+                row["mhcflurry_proc_no_flank"] = _f(score if score is not None else value)
+            else:
+                row["mhcflurry_pres_no_flank"] = _f(score if score is not None else value)
+                row["mhcflurry_pres_no_flank_pr"] = _f(percentile_rank)
         else:
-            row["mhcflurry_pres"] = _f(score if score is not None else value)
-            row["mhcflurry_pres_pr"] = _f(percentile_rank)
-    elif name == "mhcflurry-no-flank":
-        if "affinity" in kind_lower:
-            row["mhcflurry_ba_no_flank"] = _f(value if value is not None else score)
-            row["mhcflurry_ba_no_flank_pr"] = _f(percentile_rank)
-        elif "processing" in kind_lower:
-            row["mhcflurry_proc_no_flank"] = _f(score if score is not None else value)
-        else:
-            row["mhcflurry_pres_no_flank"] = _f(score if score is not None else value)
-            row["mhcflurry_pres_no_flank_pr"] = _f(percentile_rank)
-    elif name.startswith("netmhcpan") or name.startswith("netmhciipan"):
+            # Explicit custom flank radius (e.g. mhcflurry-flank5 -> mhcflurry_flank5_pres, ...)
+            p = f"mhcflurry{flank_suffix}"
+            if "affinity" in kind_lower:
+                row[f"{p}_ba"] = _f(value if value is not None else score)
+                row[f"{p}_ba_pr"] = _f(percentile_rank)
+            elif "processing" in kind_lower:
+                row[f"{p}_proc"] = _f(score if score is not None else value)
+            else:
+                row[f"{p}_pres"] = _f(score if score is not None else value)
+                row[f"{p}_pres_pr"] = _f(percentile_rank)
+    elif base_name.startswith("netmhcpan") or base_name.startswith("netmhciipan"):
         prefix = _column_prefix_for(capability)
-        nf_suffix = "_no_flank" if name.endswith("-no-flank") else ""
-        base_mode_name = name[: -len("-no-flank")] if nf_suffix else name
-        requested_ba_only = base_mode_name.endswith("-ba")
-        requested_el_only = base_mode_name.endswith("-el")
+        requested_ba_only = base_name.endswith("-ba")
+        requested_el_only = base_name.endswith("-el")
         if "affinity" in kind_lower or (not kind_lower and requested_ba_only):
             if not requested_el_only:
-                row[f"{prefix}_ba{nf_suffix}"] = _f(value if value is not None else score)
-                row[f"{prefix}_ba{nf_suffix}_pr"] = _f(percentile_rank)
+                row[f"{prefix}_ba{flank_suffix}"] = _f(value if value is not None else score)
+                row[f"{prefix}_ba{flank_suffix}_pr"] = _f(percentile_rank)
         else:
             if not requested_ba_only:
-                row[f"{prefix}_el{nf_suffix}"] = _f(score if score is not None else value)
-                row[f"{prefix}_el{nf_suffix}_pr"] = _f(percentile_rank)
-    elif name == "deepmhciipro-el":
-        row["deepmhciipro_el"] = _f(score if score is not None else value)
+                row[f"{prefix}_el{flank_suffix}"] = _f(score if score is not None else value)
+                row[f"{prefix}_el{flank_suffix}_pr"] = _f(percentile_rank)
+    elif base_name == "deepmhciipro-el":
+        row[f"deepmhciipro{flank_suffix}_el"] = _f(score if score is not None else value)
         if percentile_rank is not None:
-            row["deepmhciipro_el_pr"] = _f(percentile_rank)
-    elif name == "deepmhciipro-ba":
-        row["deepmhciipro_ba"] = _f(value if value is not None else score)
+            row[f"deepmhciipro{flank_suffix}_el_pr"] = _f(percentile_rank)
+    elif base_name == "deepmhciipro-ba":
+        row[f"deepmhciipro{flank_suffix}_ba"] = _f(value if value is not None else score)
     elif name == "mhcprime":
         row["mhcprime_score"] = _f(score if score is not None else value)
         row["mhcprime_pr"] = _f(percentile_rank)
@@ -832,10 +916,11 @@ def _assign_canonical_prediction_fields(
             row["caphla_el_pr"] = _f(percentile_rank)
     elif name == "caphla-ba":
         row["caphla_ba"] = _f(value if value is not None else score)
-    elif name == "hlapollo":
-        row["hlapollo_logit"] = _f(score if score is not None else value)
+    elif base_name == "hlapollo":
+        p = f"hlapollo{flank_suffix}"
+        row[f"{p}_logit"] = _f(score if score is not None else value)
         if percentile_rank is not None:
-            row["hlapollo_global_pr"] = _f(percentile_rank)
+            row[f"{p}_global_pr"] = _f(percentile_rank)
     else:
         prefix = _column_prefix_for(capability)
         if "affinity" in kind_lower:
@@ -850,21 +935,23 @@ def _assign_canonical_prediction_fields(
 
 def _primary_score_and_rank_columns(capability: PredictorCapability, df: pd.DataFrame) -> tuple[str | None, str | None]:
     name = capability.name
+    base_name = _base_predictor_name(capability)
+    flank_suffix = _flank_column_suffix(capability)
     if name == "bigmhc-el":
         return ("bigmhc_el" if "bigmhc_el" in df.columns else None), "bigmhc_el_pr"
     if name == "caphla-el":
         return ("caphla_el" if "caphla_el" in df.columns else None), "caphla_el_pr"
-    if name == "hlapollo":
-        return ("hlapollo_logit" if "hlapollo_logit" in df.columns else None), "hlapollo_per_allele_pr"
+    if base_name == "hlapollo":
+        p = f"hlapollo{flank_suffix}"
+        return (f"{p}_logit" if f"{p}_logit" in df.columns else None), f"{p}_per_allele_pr"
     prefix = _column_prefix_for(capability)
-    nf_suffix = "_no_flank" if name.endswith("-no-flank") else ""
     score_col = next(
         (
             c
             for c in (
-                f"{prefix}_score{nf_suffix}",
-                f"{prefix}_el{nf_suffix}",
-                f"{prefix}_pres{nf_suffix}",
+                f"{prefix}_score{flank_suffix}",
+                f"{prefix}_el{flank_suffix}",
+                f"{prefix}_pres{flank_suffix}",
                 f"{prefix}_score",
                 f"{prefix}_el",
                 f"{prefix}_pres",
@@ -1636,8 +1723,8 @@ def run_predictor_local(
         step = max(1, int(chunk_size))
         for start in range(0, len(delta_inputs), step):
             batch_df = delta_inputs.iloc[start : start + step].reset_index(drop=True)
-            if capability.name == "pepsickle":
-                part_df = _predict_pepsickle_multi_mode(predictor, batch_df)
+            if _base_predictor_name(capability) == "pepsickle":
+                part_df = _predict_pepsickle_multi_mode(predictor, batch_df, capability)
             elif capability.max_precursor_length is not None:
                 part_df = _predict_precursor_overhangs(predictor, batch_df, capability)
             else:
@@ -1680,6 +1767,22 @@ def run_predictor_local(
     base_key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
     key_cols = [*base_key_cols, "allele"]
 
+    # Worker-side per-model allele check against locally installed catalogs (#1003)
+    skipped_unsupported_alleles: list[dict[str, str]] = []
+    if live_predictor is None and alleles:
+        _, definitive_rej, _ = _mhctools_filter_supported_alleles(capability, alleles)
+        if definitive_rej:
+            rej_set = {a for a, _ in definitive_rej}
+            for rej_al, rej_reason in definitive_rej:
+                logger.warning(
+                    "Skipping unsupported allele %s for %s on worker: %s",
+                    rej_al,
+                    capability.name,
+                    rej_reason,
+                )
+                skipped_unsupported_alleles.append({"allele": rej_al, "reason": rej_reason})
+            alleles = [a for a in alleles if a not in rej_set]
+
     if not alleles or eligible_inputs.empty:
         return pd.DataFrame(columns=key_cols), {
             **cap_stats,
@@ -1688,6 +1791,7 @@ def run_predictor_local(
             "alleles_reused": 0,
             "n_scored": 0,
             "n_reused": 0,
+            "skipped_unsupported_alleles": skipped_unsupported_alleles,
             "float_precision": float_precision,
             "compact_ids": bool(compact_ids),
             "schema_layout": "per_allele_v2",
@@ -2522,6 +2626,215 @@ def _compact_work_shards_into_archive(
     return {"compacted_files": merged_files}
 
 
+def _collect_published_shard_dir(
+    shard_dir: Path,
+    work_root: Path,
+) -> Path:
+    """Download Parquet files referenced by ``.runplz/publication.json`` when present (#1001)."""
+    receipt_path = shard_dir / ".runplz" / "publication.json"
+    if not receipt_path.is_file():
+        return shard_dir
+    # If files were already collected locally alongside metadata, use them directly
+    if any(
+        (shard_dir / sub).is_dir() and any((shard_dir / sub).rglob("*.parquet"))
+        for sub in ("pmhc", "processing", "calibration")
+    ):
+        return shard_dir
+    try:
+        pub_mod = importlib.import_module("runplz.storage.publication")
+        receipt = pub_mod.read_publication_receipt(receipt_path)
+    except Exception as exc:
+        logger.warning("Could not read runplz publication receipt at %s: %s", receipt_path, exc)
+        return shard_dir
+
+    collect_dir = work_root / "collected" / f"{shard_dir.parent.name}_{shard_dir.name}"
+    collect_dir.mkdir(parents=True, exist_ok=True)
+    for dest in getattr(receipt, "destinations", ()) or ():
+        if getattr(dest, "status", None) != "published":
+            continue
+        dest_name = getattr(dest, "name", "")
+        if not dest_name:
+            continue
+        try:
+            pub_mod.collect_from_receipt(receipt, dest_name, collect_dir)
+        except Exception as exc:
+            logger.warning(
+                "collect_from_receipt failed for destination %s (%s): %s",
+                dest_name,
+                receipt_path,
+                exc,
+            )
+    return collect_dir
+
+
+def parse_backend_options(
+    raw_options: Sequence[str] | Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Parse repeatable ``KEY=VAL`` backend option strings or a mapping into typed values (#1003).
+
+    Coerces ``true``/``false`` to ``bool``, integer strings to ``int``,
+    ``none``/``null`` to ``None``, and comma-separated tuple fields
+    (``fallback_zones``, ``exclude_gpus``, ``exclude``, ``exclude_providers``)
+    to ``tuple[str, ...]``.
+    """
+    if not raw_options:
+        return {}
+    tuple_keys = frozenset({
+        "fallback_zones",
+        "exclude_gpus",
+        "exclude",
+        "exclude_providers",
+        "dns_fallback_nameservers",
+        "sync_outputs_patterns",
+    })
+    out: dict[str, Any] = {}
+    if isinstance(raw_options, Mapping):
+        items = list(raw_options.items())
+    else:
+        items = []
+        for entry in raw_options:
+            text = str(entry).strip()
+            if not text:
+                continue
+            if "=" not in text:
+                raise ValueError(
+                    f"Invalid --backend-option {entry!r}; expected KEY=VALUE format."
+                )
+            k, v = text.split("=", 1)
+            items.append((k.strip(), v.strip()))
+
+    for raw_k, raw_v in items:
+        key = str(raw_k).strip().replace("-", "_")
+        if not key:
+            raise ValueError(f"Backend option key cannot be empty in {raw_k!r}.")
+        if isinstance(raw_v, str):
+            low = raw_v.strip().lower()
+            if key in tuple_keys:
+                val: Any = tuple(tok.strip() for tok in raw_v.split(",") if tok.strip())
+            elif low in ("true", "yes", "1") and key not in ("project", "zone", "region", "host", "instance"):
+                val = True
+            elif low in ("false", "no", "0") and key not in ("project", "zone", "region", "host", "instance"):
+                val = False
+            elif low in ("none", "null"):
+                val = None
+            elif re.fullmatch(r"-?\d+", raw_v.strip()) and key not in ("project", "zone", "region", "host", "instance", "account_id"):
+                val = int(raw_v.strip())
+            else:
+                val = raw_v.strip()
+        else:
+            val = tuple(raw_v) if (key in tuple_keys and isinstance(raw_v, list)) else raw_v
+        out[key] = val
+    return out
+
+
+def _build_runplz_app_and_bind_kwargs(
+    runplz_mod: Any,
+    runplz_backend: str,
+    *,
+    backend_options: Mapping[str, Any] | None,
+    archive_root: Path,
+    effective_group_id: str,
+    repo_root: Path,
+    detach: bool,
+    uses_gcs: bool,
+) -> tuple[Any, dict[str, Any], dict[str, Any], Any | None]:
+    """Construct a ``runplz.App`` with typed backend config (e.g. ``GcpConfig``) and bind kwargs (#1001, #1003)."""
+    opts = parse_backend_options(backend_options)
+    bind_only_keys = frozenset({"instance", "host", "outputs_dir", "build", "detach", "worker_lifetime_seconds", "repo_root", "group_id", "stage"})
+    pool_keys = frozenset({"worker_lifetime_seconds", "worker_idle_seconds", "worker_max_concurrency"})
+
+    pool_opts = {k: opts[k] for k in pool_keys if k in opts and opts[k] is not None}
+    cfg_opts = {k: v for k, v in opts.items() if k not in bind_only_keys and k not in pool_keys}
+
+    app_kwargs: dict[str, Any] = {"name": "topiary-predict-proteome"}
+    active_cfg: Any | None = None
+
+    config_cls_map = {
+        "gcp": ("GcpConfig", "gcp_config"),
+        "aws": ("AwsConfig", "aws_config"),
+        "brev": ("BrevConfig", "brev_config"),
+        "modal": ("ModalConfig", "modal_config"),
+        "ssh": ("SshConfig", "ssh_config"),
+        "slurm": ("SlurmConfig", "slurm_config"),
+        "colab": ("ColabConfig", "colab_config"),
+        "cloudflare": ("CloudflareConfig", "cloudflare_config"),
+    }
+    entry = config_cls_map.get(runplz_backend)
+    app_accepts_cfg = (
+        entry is not None
+        and entry[1] in _filter_callable_kwargs(runplz_mod.App, {entry[1]: None})
+    )
+    if entry is not None and app_accepts_cfg:
+        cls_name, attr_name = entry
+        cfg_cls = getattr(runplz_mod, cls_name, None)
+        if cfg_cls is None and hasattr(runplz_mod, "__file__"):
+            try:
+                cfg_mod = importlib.import_module("runplz.config")
+                cfg_cls = getattr(cfg_mod, cls_name, None)
+            except Exception:
+                cfg_cls = None
+        if cfg_cls is not None:
+            if runplz_backend == "gcp":
+                gcp_opts = dict(cfg_opts)
+                if not gcp_opts.get("project"):
+                    env_proj = (
+                        os.environ.get("GOOGLE_CLOUD_PROJECT")
+                        or os.environ.get("GCLOUD_PROJECT")
+                        or os.environ.get("CLOUDSDK_CORE_PROJECT")
+                        or ""
+                    ).strip()
+                    if env_proj:
+                        gcp_opts["project"] = env_proj
+                if not gcp_opts.get("zone"):
+                    env_zone = (
+                        os.environ.get("CLOUDSDK_COMPUTE_ZONE")
+                        or os.environ.get("GCP_ZONE")
+                        or ""
+                    ).strip()
+                    if env_zone:
+                        gcp_opts["zone"] = env_zone
+                if uses_gcs and not gcp_opts.get("scopes"):
+                    # GCE default VM scope is read-only storage; GCS staging/publication needs cloud-platform.
+                    gcp_opts["scopes"] = "cloud-platform"
+                if detach and "detach" not in gcp_opts:
+                    gcp_opts["detach"] = True
+                if not gcp_opts.get("project") or not gcp_opts.get("zone"):
+                    raise ValueError(
+                        "GCP backend requires project and zone: pass --gcp-project PROJECT "
+                        "--gcp-zone ZONE (or backend_options={'project': ..., 'zone': ...}, "
+                        "or set GOOGLE_CLOUD_PROJECT and CLOUDSDK_COMPUTE_ZONE)."
+                    )
+                active_cfg = cfg_cls(**gcp_opts)
+                app_kwargs[attr_name] = active_cfg
+            elif runplz_backend == "aws":
+                aws_opts = dict(cfg_opts)
+                if not aws_opts.get("region"):
+                    env_reg = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+                    if env_reg:
+                        aws_opts["region"] = env_reg
+                active_cfg = cfg_cls(**aws_opts)
+                app_kwargs[attr_name] = active_cfg
+            elif cfg_opts:
+                active_cfg = cfg_cls(**cfg_opts)
+                app_kwargs[attr_name] = active_cfg
+
+    filtered_app_kwargs = _filter_callable_kwargs(runplz_mod.App, app_kwargs)
+    app = runplz_mod.App(**filtered_app_kwargs)
+
+    bind_candidates: dict[str, Any] = {
+        "outputs_dir": str(archive_root / ".work" / "runplz_out"),
+        "group_id": effective_group_id,
+        "repo_root": repo_root,
+    }
+    if detach:
+        bind_candidates["detach"] = True
+    for k in bind_only_keys:
+        if k in opts and opts[k] is not None:
+            bind_candidates[k] = opts[k]
+    bind_kwargs = _filter_callable_kwargs(app.bind, bind_candidates)
+    return app, bind_kwargs, pool_opts, active_cfg
+
+
 def _register_runplz_function(
     app: Any,
     runplz_mod: Any,
@@ -2532,12 +2845,14 @@ def _register_runplz_function(
     outputs: Sequence[Any] | None,
     stage_name: str,
 ) -> Any:
-    """Decorate a module-level worker function with exact ``runplz`` resource, retry, workload, and storage kwargs."""
+    """Decorate a module-level worker function with exact ``runplz`` image, env, retry, workload, and storage kwargs."""
     image = runplz_mod.Image.from_registry(spec.base_image)
+    if spec.system_packages and hasattr(image, "apt_install"):
+        image = image.apt_install(*spec.system_packages)
     if spec.pip_packages and hasattr(image, "pip_install"):
         image = image.pip_install(*spec.pip_packages)
-    if spec.env and hasattr(image, "env"):
-        image = image.env(spec.env)
+    if spec.setup_commands and hasattr(image, "run_commands"):
+        image = image.run_commands(*spec.setup_commands)
 
     retries_obj = _build_runplz_retries(runplz_mod, spec)
     pred_tag = spec.predictors[0] if len(spec.predictors) == 1 else spec.wave_name
@@ -2555,6 +2870,8 @@ def _register_runplz_function(
         "retries": retries_obj,
         "stage": stage_name,
     }
+    if spec.env:
+        raw_kwargs["env"] = dict(spec.env)
     if workload_obj is not None:
         raw_kwargs["workload"] = workload_obj
     if volumes:
@@ -2620,10 +2937,16 @@ def _execute_decorated_wave(
             if hasattr(item, "ok"):
                 if item.ok:
                     val = item.value if isinstance(item.value, dict) else {"value": item.value}
+                    out_dir_attr = getattr(item, "outputs_dir", None)
                     val = {
                         **val,
                         "shard_index": payload.get("shard_index", idx),
                         "attempts": int(getattr(item, "attempts", 1) or 1),
+                        **(
+                            {"runplz_outputs_dir": str(out_dir_attr)}
+                            if out_dir_attr is not None
+                            else {}
+                        ),
                     }
                     succeeded.append(val)
                 else:
@@ -2690,6 +3013,9 @@ def dispatch_runplz_dag(
     keep_prefilter_scores: bool = False,
     storage_target: ProteomeStorageTarget | None = None,
     dtu_tarball: str | Path | None = None,
+    dtu_tarballs: Sequence[str | Path] | None = None,
+    tools_dir: str | Path | None = None,
+    accept_noncommercial: bool = False,
     species: str = "human",
     float_precision: str = "float32",
     compact_ids: bool = False,
@@ -2702,26 +3028,35 @@ def dispatch_runplz_dag(
     backend_options: Mapping[str, Any] | None = None,
     progress_tracker: ProteomeProgressTracker | None = None,
 ) -> dict[str, Any]:
-    """Execute the 4-stage concurrent ``runplz`` cloud DAG (#964).
+    """Execute the 4-stage concurrent ``runplz`` cloud DAG (#964, #1001, #1003).
 
     - **Stage 0 (Context Sharding & Storage Volumes)**: writes deterministic
       context shards under ``.work/contexts/`` (length-bucketed when CPU waves
-      are active) and attaches read-only ``runplz.storage.volume`` mounts +
-      direct ``runplz.storage.output`` publication descriptors.
+      are active), uploads shards (and ``proteins.parquet`` when flanks are
+      unstored) to cloud storage when *storage_target* is remote, and attaches
+      read-only ``runplz.storage.volume`` mounts (``kind="prefix"`` for cloud
+      directories) + direct ``runplz.storage.output(..., retention="retain")``
+      publication descriptors.
     - **Stage 1 (Remote Calibration + Optional Prefilter)**: spawns 10k
       reference calibration concurrently via ``fn.spawn()`` + ``runplz.gather()``
-      and fans out prefilter shards via ``fn.map()`` (marking raw prefilter
-      outputs ``retention="ephemeral"`` unless *keep_prefilter_scores* is set).
+      and fans out prefilter shards via ``fn.map()``, persisting and forwarding
+      Stage 1b ``per_allele_passing`` masks into Stage 2 when
+      ``prefilter_scope="per-allele"``.
     - **Stage 2 (Concurrent Heterogeneous Predictor Waves)**: runs independent
-      container waves in parallel (wrapping VM backends ``gcp``/``aws``/``brev``
-      in ``app.reuse_workers()`` when available) with ``runplz.Retries`` OOM /
-      timeout escalation and ``return_exceptions=True`` so single-shard
-      failures never kill sibling shards.
-    - **Stage 3 (Compaction & Failure Accounting)**: merges completed shard
-      outputs into flat ``pmhc/<predictor>/<SAFE_ALLELE>.parquet`` and
-      ``processing/<predictor>.parquet`` files and records any failed shards to
+      container waves in parallel using standalone zero-relative-import
+      :mod:`topiary.proteome.cloud_worker` entrypoints, wrapping VM backends
+      (``gcp``/``aws``/``brev``) in ``app.reuse_workers(lifetime_seconds=...,
+      idle_seconds=..., max_concurrency=...)`` with ``runplz.Retries`` OOM /
+      timeout escalation and ``return_exceptions=True``.
+    - **Stage 3 (Collection, Compaction & Failure Accounting)**: collects
+      remote shard outputs from ``$RUNPLZ_OUT`` (via ``ShardResult.outputs_dir``
+      and ``.runplz/publication.json`` receipts), merges into flat
+      ``pmhc/<predictor>/<SAFE_ALLELE>.parquet`` and
+      ``processing/<predictor>.parquet`` files, and records failed shards to
       ``.work/failed_shards.json`` for delta ``--resume``.
     """
+    from . import cloud_worker
+
     runplz = importlib.import_module("runplz")
     archive_root = Path(archive_dir).expanduser().resolve()
     archive_root.mkdir(parents=True, exist_ok=True)
@@ -2744,40 +3079,72 @@ def dispatch_runplz_dag(
     if target.is_cloud:
         for desc in context_shards:
             sync_file_to_cloud(Path(desc["path"]), target)
+        staged_prots = work_root / "contexts" / "proteins.parquet"
+        if staged_prots.is_file():
+            sync_file_to_cloud(staged_prots, target)
 
     storage_spec = build_runplz_storage_spec(
         target,
         contexts_dir=work_root / "contexts",
         dtu_tarball=dtu_tarball,
+        dtu_tarballs=dtu_tarballs,
+        tools_dir=tools_dir,
         keep_prefilter_scores=keep_prefilter_scores,
     )
     volumes = storage_spec.get("volumes") or None
     outputs = storage_spec.get("outputs") or None
     pf_outputs = storage_spec.get("prefilter_outputs") or outputs
 
-    app = runplz.App(name="topiary-predict-proteome")
+    uses_gcs = target.scheme == "gs" or any(
+        is_cloud_storage_uri(item) and str(item).strip().lower().startswith("gs://")
+        for item in (tools_dir, dtu_tarball, *(dtu_tarballs or ()))
+        if item is not None
+    )
     effective_group_id = group_id or make_runplz_group_id(species, None, str(archive_root))
+    worker_repo_root = Path(cloud_worker.__file__).resolve().parent
+    app, bind_kwargs, pool_opts, active_cfg = _build_runplz_app_and_bind_kwargs(
+        runplz,
+        runplz_backend,
+        backend_options=backend_options,
+        archive_root=archive_root,
+        effective_group_id=effective_group_id,
+        repo_root=worker_repo_root,
+        detach=detach,
+        uses_gcs=uses_gcs,
+    )
 
-    # Pre-register module-level workers before App.bind() (runplz requires at least one
-    # @app.function or explicit repo_root when binding).
+    # Extract plain underlying callables from cloud_worker.py so runplz.bootstrap
+    # finds module.<function_name>.local inside the remote container (#1001).
+    cal_worker_fn = getattr(cloud_worker.run_calibration_shard, "fn", cloud_worker.run_calibration_shard)
+    pf_worker_fn = getattr(cloud_worker.run_prefilter_shard, "fn", cloud_worker.run_prefilter_shard)
+
+    # Pre-register module-level workers before App.bind()
     cal_fn: Any | None = None
     if calibrate_ranks and calibration_predictors:
+        cal_cfg = build_wave_container_spec(
+            "torch_pmhc_gpu",
+            calibration_predictors,
+            accept_noncommercial=accept_noncommercial,
+        )
         cal_spec = WaveExecutionSpec(
             wave_name="calibration",
             predictors=tuple(calibration_predictors),
-            base_image=CONTAINER_WAVES["torch_pmhc_gpu"]["base_image"],
-            gpu="L4",
-            memory_gb=24,
-            cpu=4,
-            pip_packages=tuple(CONTAINER_WAVES["torch_pmhc_gpu"]["pip_packages"]),
-            env={},
+            base_image=str(cal_cfg["base_image"]),
+            gpu=cal_cfg.get("gpu"),
+            memory_gb=int(cal_cfg["memory_gb"]),
+            cpu=int(cal_cfg["cpu"]),
+            system_packages=tuple(cal_cfg.get("system_packages", ())),
+            pip_packages=tuple(cal_cfg.get("pip_packages", ())),
+            setup_commands=tuple(cal_cfg.get("setup_commands", ())),
+            manual_assets=tuple(cal_cfg.get("manual_assets", ())),
+            env=dict(cal_cfg.get("env", {})),
             n_shards=len(calibration_predictors),
             max_concurrency=min(8, len(calibration_predictors)),
         )
         cal_fn = _register_runplz_function(
             app,
             runplz,
-            _run_remote_calibration_worker,
+            cal_worker_fn,
             spec=cal_spec,
             volumes=volumes,
             outputs=outputs,
@@ -2786,22 +3153,30 @@ def dispatch_runplz_dag(
 
     pf_fn: Any | None = None
     if prefilter_predictors:
+        pf_cfg = build_wave_container_spec(
+            "mhcflurry_gpu",
+            prefilter_predictors,
+            accept_noncommercial=accept_noncommercial,
+        )
         pf_spec = WaveExecutionSpec(
             wave_name="prefilter",
             predictors=tuple(prefilter_predictors),
-            base_image=CONTAINER_WAVES["mhcflurry_gpu"]["base_image"],
-            gpu="L4",
-            memory_gb=24,
-            cpu=4,
-            pip_packages=tuple(CONTAINER_WAVES["mhcflurry_gpu"]["pip_packages"]),
-            env={},
+            base_image=str(pf_cfg["base_image"]),
+            gpu=pf_cfg.get("gpu"),
+            memory_gb=int(pf_cfg["memory_gb"]),
+            cpu=int(pf_cfg["cpu"]),
+            system_packages=tuple(pf_cfg.get("system_packages", ())),
+            pip_packages=tuple(pf_cfg.get("pip_packages", ())),
+            setup_commands=tuple(pf_cfg.get("setup_commands", ())),
+            manual_assets=tuple(pf_cfg.get("manual_assets", ())),
+            env=dict(pf_cfg.get("env", {})),
             n_shards=max(1, len(context_shards)),
             max_concurrency=min(24, max(1, len(context_shards))),
         )
         pf_fn = _register_runplz_function(
             app,
             runplz,
-            _run_remote_prefilter_worker,
+            pf_worker_fn,
             spec=pf_spec,
             volumes=volumes,
             outputs=pf_outputs,
@@ -2810,26 +3185,18 @@ def dispatch_runplz_dag(
 
     wave_fns: dict[str, Any] = {}
     for spec in wave_specs:
+        raw_wave_obj = getattr(cloud_worker, f"run_{spec.wave_name}_shard", cloud_worker.run_wave_shard)
+        this_wave_fn = getattr(raw_wave_obj, "fn", raw_wave_obj)
         wave_fns[spec.wave_name] = _register_runplz_function(
             app,
             runplz,
-            _run_remote_wave_worker,
+            this_wave_fn,
             spec=spec,
             volumes=volumes,
             outputs=outputs,
             stage_name=f"stage2_{spec.wave_name}",
         )
 
-    bind_candidates: dict[str, Any] = {
-        "outputs_dir": str(archive_root),
-        "group_id": effective_group_id,
-        "repo_root": Path(__file__).resolve().parents[2],
-    }
-    if detach:
-        bind_candidates["detach"] = True
-    if backend_options:
-        bind_candidates.update(backend_options)
-    bind_kwargs = _filter_callable_kwargs(app.bind, bind_candidates)
     app.bind(runplz_backend, **bind_kwargs)
 
     al_by_pred = alleles_by_predictor or {}
@@ -2837,14 +3204,48 @@ def dispatch_runplz_dag(
     stage1_calibration_receipts: dict[str, Any] = {}
     stage1_prefilter_receipt: dict[str, Any] | None = None
     shard_dirs_to_compact: list[Path] = []
+    per_allele_passing_path: str | None = None
 
-    # Optional VM worker pool context for gcp / aws / brev backends
+    # Optional VM worker pool context for gcp / aws / brev backends (#1001)
+    cfg_blocks_pool = active_cfg is not None and (
+        bool(getattr(active_cfg, "dry_run", False))
+        or str(getattr(active_cfg, "on_finish", "delete")) == "leave"
+        or (not bool(getattr(active_cfg, "use_docker", True)) and getattr(active_cfg, "native_environment", None) is None)
+    )
     use_vm_pool = (
         not detach
+        and not cfg_blocks_pool
         and runplz_backend in _VM_POOL_BACKENDS
         and callable(getattr(app, "reuse_workers", None))
     )
-    pool_ctx = app.reuse_workers() if use_vm_pool else nullcontext()
+    if use_vm_pool:
+        default_lifetime = max(
+            7200,
+            max((int(s.timeout_seconds) for s in wave_specs), default=3600) * 2,
+        )
+        lifetime_s = int(pool_opts.get("worker_lifetime_seconds") or default_lifetime)
+        idle_s = min(lifetime_s, int(pool_opts.get("worker_idle_seconds") or 600))
+        max_pool_conc = max(
+            1,
+            int(
+                pool_opts.get("worker_max_concurrency")
+                or max((int(s.max_concurrency) for s in wave_specs), default=1)
+            ),
+        )
+        reuse_kwargs = _filter_callable_kwargs(
+            app.reuse_workers,
+            {
+                "lifetime_seconds": lifetime_s,
+                "idle_seconds": idle_s,
+                "max_concurrency": max_pool_conc,
+            },
+        )
+        pool_ctx = app.reuse_workers(**reuse_kwargs)
+    else:
+        pool_ctx = nullcontext()
+
+    def _collect_shard_dir(candidate_dir: Path) -> Path:
+        return _collect_published_shard_dir(candidate_dir, work_root)
 
     with pool_ctx:
         # Stage 1a: Concurrent remote 10k reference calibration via fn.spawn() + gather()
@@ -2866,7 +3267,7 @@ def dispatch_runplz_dag(
                 futs = [cal_fn.spawn(p) for p in cal_payloads]
                 gather_kw = _filter_callable_kwargs(runplz.gather, {"return_exceptions": True})
                 cal_results = runplz.gather(futs, **gather_kw)
-                for p, res in zip(cal_payloads, cal_results, strict=True):
+                for p, fut, res in zip(cal_payloads, futs, cal_results, strict=True):
                     if isinstance(res, BaseException):
                         all_failed_shards.append({
                             "wave_name": "calibration",
@@ -2877,6 +3278,9 @@ def dispatch_runplz_dag(
                         })
                     else:
                         stage1_calibration_receipts[str(p["predictor"])] = res
+                        fut_out = getattr(fut, "outputs_dir", None)
+                        if fut_out is not None and Path(fut_out).is_dir():
+                            shard_dirs_to_compact.append(_collect_shard_dir(Path(fut_out)))
                         shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
             else:
                 succ, fail = _execute_decorated_wave(
@@ -2884,6 +3288,8 @@ def dispatch_runplz_dag(
                 )
                 for item in succ:
                     stage1_calibration_receipts[str(item.get("predictor", "cal"))] = item
+                    if item.get("runplz_outputs_dir"):
+                        shard_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
                 for p in cal_payloads:
                     shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
                 all_failed_shards.extend(fail)
@@ -2908,7 +3314,7 @@ def dispatch_runplz_dag(
                     "resume": bool(resume),
                     "float_precision": float_precision,
                     "compact_ids": bool(compact_ids),
-                    "retention": "permanent" if keep_prefilter_scores else "ephemeral",
+                    "retention": "retain" if keep_prefilter_scores else "ephemeral",
                 }
                 for idx, cshard in enumerate(context_shards)
             ]
@@ -2919,10 +3325,15 @@ def dispatch_runplz_dag(
                 detach=False,
             )
             all_failed_shards.extend(pf_fail)
-            pf_dirs = [Path(str(p["shard_output_dir"])) for p in pf_payloads]
+            pf_dirs: list[Path] = []
+            for item in pf_succ:
+                if item.get("runplz_outputs_dir"):
+                    pf_dirs.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
+            pf_dirs.extend(Path(str(p["shard_output_dir"])) for p in pf_payloads)
             _compact_work_shards_into_archive(archive_root, pf_dirs, float_precision=float_precision)
-            # Re-shard passing contexts if screen outputs were written
-            filtered_ctx, _, pf_stats = build_adaptive_prefilter(
+
+            # Re-shard passing contexts AND preserve per-allele mask for Stage 2 (#1001)
+            filtered_ctx, per_allele_passing, pf_stats = build_adaptive_prefilter(
                 archive_root,
                 prefilter_predictors,
                 ctx_frame,
@@ -2934,9 +3345,18 @@ def dispatch_runplz_dag(
             stage1_prefilter_receipt = {
                 "shards_succeeded": len(pf_succ),
                 "shards_failed": len(pf_fail),
-                "retention": "permanent" if keep_prefilter_scores else "ephemeral",
+                "retention": "retain" if keep_prefilter_scores else "ephemeral",
                 "stats": pf_stats,
             }
+            if per_allele_passing is not None:
+                mask_file = work_root / "contexts" / "per_allele_passing.json"
+                write_json_atomic(
+                    {al: sorted(peps) for al, peps in per_allele_passing.items()},
+                    mask_file,
+                )
+                per_allele_passing_path = str(mask_file)
+                if target.is_cloud:
+                    sync_file_to_cloud(mask_file, target)
             if not filtered_ctx.empty and len(filtered_ctx) < len(ctx_frame):
                 context_shards = write_context_shards(
                     filtered_ctx,
@@ -2944,6 +3364,9 @@ def dispatch_runplz_dag(
                     shard_size=max(1, default_ctx_chunk),
                     partition_by_length=has_cpu_fanout,
                 )
+                if target.is_cloud:
+                    for desc in context_shards:
+                        sync_file_to_cloud(Path(desc["path"]), target)
             if not keep_prefilter_scores and pf_out_root.is_dir():
                 shutil.rmtree(pf_out_root, ignore_errors=True)
 
@@ -2952,7 +3375,7 @@ def dispatch_runplz_dag(
         wave_payload_map: dict[str, list[dict[str, Any]]] = {}
         for spec in wave_specs:
             w_out_root = work_root / "waves" / spec.wave_name
-            wave_payload_map[spec.wave_name] = _build_wave_shard_payloads(
+            w_payloads = _build_wave_shard_payloads(
                 spec,
                 archive_root=archive_root,
                 storage_uri=target.raw_uri,
@@ -2967,6 +3390,10 @@ def dispatch_runplz_dag(
                 allowed_lengths_by_predictor=allowed_lengths_by_predictor,
                 shard_output_root=w_out_root,
             )
+            if per_allele_passing_path is not None:
+                for p in w_payloads:
+                    p["per_allele_passing_path"] = per_allele_passing_path
+            wave_payload_map[spec.wave_name] = w_payloads
 
         def _run_one_wave(spec: WaveExecutionSpec) -> tuple[str, dict[str, Any], list[dict[str, Any]], list[Path]]:
             t0 = time.monotonic()
@@ -2985,7 +3412,10 @@ def dispatch_runplz_dag(
             elapsed = round(time.monotonic() - t0, 3)
             hw_label = f"{spec.gpu}/{spec.cpu}cpu" if spec.gpu else f"{spec.cpu}cpu/{spec.memory_gb}GB"
             pred_merged: dict[str, Any] = {}
+            collected_dirs: list[Path] = []
             for item in succ:
+                if item.get("runplz_outputs_dir"):
+                    collected_dirs.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
                 shard_idx = int(item.get("shard_index", 0))
                 shard_sec = float(item.get("elapsed_seconds") or 0.0)
                 if isinstance(item.get("predictors"), Mapping):
@@ -3027,7 +3457,7 @@ def dispatch_runplz_dag(
                         error=err_msg,
                         wave=spec.wave_name,
                     )
-            dirs = [Path(p["shard_output_dir"]) for p in payloads]
+            dirs = [*collected_dirs, *(Path(p["shard_output_dir"]) for p in payloads)]
             rec = {
                 "wave_name": spec.wave_name,
                 "status": "detached" if detach else ("partial_failure" if fail else "succeeded"),
@@ -3180,14 +3610,155 @@ def _resolve_worker_proteins_df(payload: Mapping[str, Any]) -> pd.DataFrame | No
     return None
 
 
+def _resolve_worker_output_dir(payload: Mapping[str, Any]) -> Path:
+    """Resolve the writable worker output directory, preferring ``$RUNPLZ_OUT`` inside containers (#1001)."""
+    env_out = os.environ.get("RUNPLZ_OUT", "").strip()
+    if env_out:
+        out_dir = Path(env_out)
+    else:
+        out_dir = Path(str(payload.get("shard_output_dir") or payload["archive_dir"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _resolve_worker_per_allele_passing(payload: Mapping[str, Any]) -> dict[str, set[str]] | None:
+    """Load persisted Stage 1b per-allele prefilter mask inside a remote worker (#1001)."""
+    candidates: list[Path] = []
+    mask_path = payload.get("per_allele_passing_path")
+    if mask_path:
+        p = Path(str(mask_path))
+        candidates.append(p)
+        candidates.append(Path("/inputs/contexts") / p.name)
+    candidates.append(Path("/inputs/contexts/per_allele_passing.json"))
+    for cand in candidates:
+        if cand.is_file():
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping):
+                return {str(al): set(str(x) for x in peps) for al, peps in raw.items()}
+    return None
+
+
+def _prepare_worker_tools_env(
+    payload: Mapping[str, Any],
+    *,
+    dtu_mount: Path = Path("/inputs/dtu"),
+) -> dict[str, Any]:
+    """Unpack staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003)."""
+    roots_to_scan: list[Path] = []
+    if dtu_mount.exists():
+        roots_to_scan.append(dtu_mount)
+    if not roots_to_scan:
+        return {"extracted_dirs": [], "path_entries": []}
+
+    extract_base = Path(tempfile.gettempdir()) / "topiary_worker_tools"
+    extract_base.mkdir(parents=True, exist_ok=True)
+    extracted_dirs: list[Path] = []
+    search_roots: list[Path] = []
+
+    def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        marker = dest_dir / ".extracted_ok"
+        if marker.is_file():
+            return
+        name_low = archive_path.name.lower()
+        if tarfile.is_tarfile(archive_path):
+            with tarfile.open(archive_path, "r:*") as tf:
+                try:
+                    tf.extractall(dest_dir, filter="data")
+                except TypeError:
+                    tf.extractall(dest_dir)
+            marker.write_text("ok\n", encoding="utf-8")
+        elif name_low.endswith(".zip") or zipfile.is_zipfile(archive_path):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(dest_dir)
+            marker.write_text("ok\n", encoding="utf-8")
+
+    for mount_root in roots_to_scan:
+        if mount_root.is_file():
+            slug = hashlib.sha256(str(mount_root).encode("utf-8")).hexdigest()[:10]
+            dest = extract_base / f"tool_{slug}"
+            _safe_extract_archive(mount_root, dest)
+            extracted_dirs.append(dest)
+            search_roots.append(dest)
+        elif mount_root.is_dir():
+            search_roots.append(mount_root)
+            for item in sorted(mount_root.rglob("*")):
+                if not item.is_file():
+                    continue
+                low = item.name.lower()
+                if low.endswith((".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".zip")):
+                    slug = hashlib.sha256(str(item).encode("utf-8")).hexdigest()[:10]
+                    dest = extract_base / f"{item.stem}_{slug}"
+                    _safe_extract_archive(item, dest)
+                    extracted_dirs.append(dest)
+                    search_roots.append(dest)
+
+    # Discover executable directories (bin/, netMHCpan*, netMHCIIpan*, netMHCstabpan*, MixMHC*, HLApollo*)
+    exec_prefixes = (
+        "netmhcpan",
+        "netmhciipan",
+        "netmhcstabpan",
+        "netmhc",
+        "netchop",
+        "mixmhcpred",
+        "mixmhc2pred",
+        "prime",
+        "hlapollo",
+    )
+    path_entries: list[str] = []
+
+    def _add_path_dir(d: Path) -> None:
+        s = str(d)
+        if s not in path_entries:
+            path_entries.append(s)
+
+    for sroot in search_roots:
+        if (sroot / "bin").is_dir():
+            _add_path_dir(sroot / "bin")
+            if any((sroot / "bin").glob("netMHC*")) and not os.environ.get("NETMHC_BUNDLE_HOME"):
+                os.environ["NETMHC_BUNDLE_HOME"] = str(sroot)
+        for cand in sorted(sroot.rglob("*")):
+            if cand.is_dir():
+                if cand.name == "bin":
+                    _add_path_dir(cand)
+                    if any(cand.glob("netMHC*")) and not os.environ.get("NETMHC_BUNDLE_HOME"):
+                        os.environ["NETMHC_BUNDLE_HOME"] = str(cand.parent)
+                continue
+            low_name = cand.name.lower()
+            if any(low_name.startswith(pref) for pref in exec_prefixes) and not low_name.endswith(
+                (".tar.gz", ".tgz", ".tar", ".zip", ".txt", ".md", ".pdf", ".dat", ".csv", ".tsv", ".py")
+            ):
+                try:
+                    cur_mode = cand.stat().st_mode
+                    if not (cur_mode & stat.S_IXUSR):
+                        cand.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                except OSError:
+                    pass
+                _add_path_dir(cand.parent)
+                if low_name.startswith("hlapollo") and not os.environ.get("HLAPOLLO_HOME"):
+                    os.environ["HLAPOLLO_HOME"] = str(cand.parent)
+
+    if path_entries:
+        existing_path = os.environ.get("PATH", "")
+        new_entries = [p for p in path_entries if p not in existing_path.split(os.pathsep)]
+        if new_entries:
+            os.environ["PATH"] = os.pathsep.join([*new_entries, existing_path]) if existing_path else os.pathsep.join(new_entries)
+        if not os.environ.get("MHCTOOLS_DTU_CACHE"):
+            os.environ["MHCTOOLS_DTU_CACHE"] = str(search_roots[0])
+
+    return {
+        "extracted_dirs": [str(p) for p in extracted_dirs],
+        "path_entries": path_entries,
+    }
+
+
 def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 1a worker executing 10k reference calibration inside a ``runplz`` container."""
     from .planning import resolve_predictor_capability
 
     t0 = time.monotonic()
-    archive_dir = Path(payload["archive_dir"])
-    out_dir = Path(payload.get("shard_output_dir") or archive_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_worker_tools_env(payload)
+    out_dir = _resolve_worker_output_dir(payload)
     contexts_df = _resolve_worker_contexts_df(payload)
     proteins_df = (
         _resolve_worker_proteins_df(payload)
@@ -3227,19 +3798,19 @@ def _run_remote_prefilter_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
-    """Module-level Stage 2 worker executed inside a ``runplz`` container for one shard."""
+    """Module-level Stage 2 worker executed inside a ``runplz`` container for one shard (#1001, #1003)."""
     from .planning import resolve_predictor_capability
 
     t0 = time.monotonic()
-    archive_dir = Path(payload["archive_dir"])
-    out_dir = Path(payload.get("shard_output_dir") or archive_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_worker_tools_env(payload)
+    out_dir = _resolve_worker_output_dir(payload)
     contexts_df = _resolve_worker_contexts_df(payload)
     proteins_df = (
         _resolve_worker_proteins_df(payload)
         if contexts_need_flank_reconstruction(contexts_df)
         else None
     )
+    per_allele_passing = _resolve_worker_per_allele_passing(payload)
     default_alleles = tuple(payload.get("alleles", ()))
     al_by_pred = payload.get("alleles_by_predictor") or {}
     lens_by_pred = payload.get("allowed_lengths_by_predictor") or {}
@@ -3264,6 +3835,7 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
             species=species,
             resume=resume,
             allowed_lengths=allowed_lens,
+            per_allele_peptides=per_allele_passing if cap.is_allele_dependent else None,
             calibrate_ranks=calibrate_ranks,
             float_precision=float_precision,
             compact_ids=compact_ids,

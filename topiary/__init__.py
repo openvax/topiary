@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.65.0"
+__version__ = "6.66.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -193,6 +193,7 @@ if TYPE_CHECKING:
         build_adaptive_prefilter as build_adaptive_prefilter,
         build_allele_compatibility_matrix as build_allele_compatibility_matrix,
         build_runplz_workload as build_runplz_workload,
+        build_wave_container_spec as build_wave_container_spec,
         calibrate_estimate_from_pilot as calibrate_estimate_from_pilot,
         classify_alleles_for_planning as classify_alleles_for_planning,
         compute_auroc as compute_auroc,
@@ -226,6 +227,8 @@ if TYPE_CHECKING:
         normalize_excluded_alleles as normalize_excluded_alleles,
         pack_protein_sequences as pack_protein_sequences,
         parse_allele_weights as parse_allele_weights,
+        parse_backend_options as parse_backend_options,
+        parse_flank_variant_spec as parse_flank_variant_spec,
         parse_storage_target as parse_storage_target,
         plan_proteome_run as plan_proteome_run,
         predict_cell_line as predict_cell_line,
@@ -852,6 +855,7 @@ LAZY_EXPORTS = {
     'build_adaptive_prefilter': ('.proteome', 'build_adaptive_prefilter'),
     'build_allele_compatibility_matrix': ('.proteome', 'build_allele_compatibility_matrix'),
     'build_runplz_workload': ('.proteome', 'build_runplz_workload'),
+    'build_wave_container_spec': ('.proteome', 'build_wave_container_spec'),
     'calibrate_estimate_from_pilot': ('.proteome', 'calibrate_estimate_from_pilot'),
     'classify_alleles_for_planning': ('.proteome', 'classify_alleles_for_planning'),
     'compute_auroc': ('.proteome', 'compute_auroc'),
@@ -885,6 +889,8 @@ LAZY_EXPORTS = {
     'normalize_excluded_alleles': ('.proteome', 'normalize_excluded_alleles'),
     'pack_protein_sequences': ('.proteome', 'pack_protein_sequences'),
     'parse_allele_weights': ('.proteome', 'parse_allele_weights'),
+    'parse_backend_options': ('.proteome', 'parse_backend_options'),
+    'parse_flank_variant_spec': ('.proteome', 'parse_flank_variant_spec'),
     'parse_storage_target': ('.proteome', 'parse_storage_target'),
     'plan_proteome_run': ('.proteome', 'plan_proteome_run'),
     'predict_cell_line': ('.proteome', 'predict_cell_line'),
