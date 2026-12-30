@@ -90,6 +90,7 @@ def _binding_aware_self_evidence(reference, peptides, *, alleles, predictions,
     records = _evidence_records(predictions, observation=False)
     matches = _match_self_peptides(
         reference, peptides, alleles=alleles, predictions=records,
+        _prevalidated_predictions=records,
         max_mismatches=max_mismatches, max_edits=max_edits,
         excluded_gene_ids=excluded_gene_ids, in_scope_roles=in_scope_roles,
         observations=observations)

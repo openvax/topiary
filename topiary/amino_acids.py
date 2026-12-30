@@ -132,6 +132,13 @@ def blosum62_distance_matrix():
     return distances
 
 
+_ASCII_ENCODING_LUT = np.full(256, UNKNOWN_AMINO_ACID_INDEX, dtype=np.int8)
+for _aa_char, _aa_idx in AMINO_ACID_INDEX.items():
+    _ASCII_ENCODING_LUT[ord(_aa_char.upper())] = _aa_idx
+    _ASCII_ENCODING_LUT[ord(_aa_char.lower())] = _aa_idx
+_ASCII_ENCODING_LUT.flags.writeable = False
+
+
 def encode_amino_acids(sequences, length):
     """Encode amino-acid sequences as compact integer rows.
 
@@ -153,8 +160,22 @@ def encode_amino_acids(sequences, length):
         unknown index.
     """
     sequences = list(sequences)
+    n = len(sequences)
+    if n == 0 or length == 0:
+        return np.full((n, length), UNKNOWN_AMINO_ACID_INDEX, dtype=np.int8)
+
+    # Fast vectorized ASCII LUT path for uniform-length ASCII peptides (#983).
+    if all(len(s) == length for s in sequences):
+        try:
+            raw = "".join(sequences).encode("ascii")
+        except UnicodeEncodeError:
+            pass
+        else:
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(n, length)
+            return _ASCII_ENCODING_LUT[arr]
+
     encoded = np.full(
-        (len(sequences), length), UNKNOWN_AMINO_ACID_INDEX, dtype=np.int8,
+        (n, length), UNKNOWN_AMINO_ACID_INDEX, dtype=np.int8,
     )
     for row, sequence in enumerate(sequences):
         for column, amino_acid in enumerate(sequence[:length]):

@@ -51,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
@@ -64,6 +65,8 @@ from .inputs import iter_fasta_records
 
 from .amino_acids import (
     AA21_AMINO_ACIDS,
+    AMINO_ACID_INDEX,
+    AMINO_ACIDS,
     blosum62_distance_matrix,
     encode_amino_acids,
 )
@@ -380,9 +383,10 @@ class SelfProteome:
                 continue
             self._resolve_length(L, items, results, metric=metric)
 
-        # Check 1aa indel neighbors when enabled.  An indel match
-        # at edit_distance=1 beats a same-length match at edit_distance≥2.
+        # Check 1aa indel neighbors when enabled (deduplicated per unique
+        # upper-case peptide so repeated queries share one indel lookup, #983).
         if include_indels:
+            indel_cache: Dict[str, Optional[dict]] = {}
             for idx, pep in enumerate(peptides):
                 current = results[idx]
                 if current is None:
@@ -390,9 +394,16 @@ class SelfProteome:
                 best_edit = current.get("self_nearest_edit_distance")
                 if best_edit is not None and best_edit <= 1:
                     continue
-                indel_hit = self._check_indel_neighbors(pep, metric)
-                if indel_hit is not None:
-                    results[idx] = indel_hit
+                upper = pep.upper()
+                if upper in indel_cache:
+                    cached_hit = indel_cache[upper]
+                else:
+                    cached_hit = self._check_indel_neighbors(upper, metric)
+                    indel_cache[upper] = cached_hit
+                if cached_hit is not None:
+                    hit = dict(cached_hit)
+                    hit["peptide"] = pep
+                    results[idx] = hit
 
         return pd.DataFrame(results)
 
@@ -405,6 +416,80 @@ class SelfProteome:
             self._reference_sets_cache[L] = set(peps)
         return self._reference_sets_cache[L]
 
+    def _reference_index_map(self, L: int) -> Dict[str, int]:
+        """Lazy-built peptide -> insertion-order index map at length L (#983)."""
+        if not hasattr(self, "_reference_index_maps_cache"):
+            self._reference_index_maps_cache: Dict[int, Dict[str, int]] = {}
+        if L not in self._reference_index_maps_cache:
+            peps = self._reference_peptides.get(L, [])
+            self._reference_index_maps_cache[L] = {pep: i for i, pep in enumerate(peps)}
+        return self._reference_index_maps_cache[L]
+
+    def _n_unsupported(self, L: int) -> int:
+        """Cached count of reference peptides at length L containing non-AA21 symbols (#983)."""
+        if not hasattr(self, "_unsupported_counts_cache"):
+            self._unsupported_counts_cache: Dict[int, int] = {}
+        if L not in self._unsupported_counts_cache:
+            array = self._reference_arrays.get(L)
+            if array is None or len(array) == 0:
+                self._unsupported_counts_cache[L] = 0
+            else:
+                u_index = AMINO_ACID_INDEX["U"]
+                n_std = len(AMINO_ACIDS)
+                self._unsupported_counts_cache[L] = sum(
+                    int(((chunk >= n_std) & (chunk != u_index)).any(axis=1).sum())
+                    for start in range(0, len(array), 65536)
+                    for chunk in (array[start:start + 65536],)
+                )
+        return self._unsupported_counts_cache[L]
+
+    def _hamming_seed_index(
+        self, L: int, radius: int,
+    ) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Dict[str, List[int]], ...]]:
+        """Lazy exact pigeonhole block index for Hamming radius >= 2 (#983)."""
+        if not hasattr(self, "_hamming_seed_cache"):
+            self._hamming_seed_cache: Dict[Tuple[int, int], Tuple[Tuple[Tuple[int, int], ...], Tuple[Dict[str, List[int]], ...]]] = {}
+        key = (L, radius)
+        if key not in self._hamming_seed_cache:
+            n_blocks = radius + 1
+            base = L // n_blocks
+            rem = L % n_blocks
+            spans: List[Tuple[int, int]] = []
+            pos = 0
+            for b in range(n_blocks):
+                w = base + (1 if b < rem else 0)
+                spans.append((pos, pos + w))
+                pos += w
+            tables: List[Dict[str, List[int]]] = [defaultdict(list) for _ in range(n_blocks)]
+            peps = self._reference_peptides.get(L, [])
+            for idx, pep in enumerate(peps):
+                for b, (s, e) in enumerate(spans):
+                    tables[b][pep[s:e]].append(idx)
+            self._hamming_seed_cache[key] = (
+                tuple(spans),
+                tuple(dict(t) for t in tables),
+            )
+        return self._hamming_seed_cache[key]
+
+    def _kmer_seed_index(self, L: int, k: int) -> Dict[str, List[int]]:
+        """Lazy exact k-mer substring index for Levenshtein radius >= 2 (#983)."""
+        if not hasattr(self, "_kmer_seed_cache"):
+            self._kmer_seed_cache: Dict[Tuple[int, int], Dict[str, List[int]]] = {}
+        key = (L, k)
+        if key not in self._kmer_seed_cache:
+            table: Dict[str, List[int]] = defaultdict(list)
+            peps = self._reference_peptides.get(L, [])
+            n_windows = L - k + 1
+            for idx, pep in enumerate(peps):
+                seen_kmers: Set[str] = set()
+                for s in range(n_windows):
+                    kmer = pep[s:s + k]
+                    if kmer not in seen_kmers:
+                        seen_kmers.add(kmer)
+                        table[kmer].append(idx)
+            self._kmer_seed_cache[key] = dict(table)
+        return self._kmer_seed_cache[key]
+
     def _check_indel_neighbors(
         self, peptide: str, metric: str,
     ) -> Optional[dict]:
@@ -413,29 +498,32 @@ class SelfProteome:
         for the first hit found (edit_distance=1), or ``None``.
 
         Deletion: remove one character at each position → L-1 length.
-        Insertion: insert one of 20 AAs at each position → L+1 length.
+        Insertion: insert one of 21 AAs at each position → L+1 length.
 
-        ~L + L×20 ≈ 200 hash-set lookups for a 9-mer.  Fast.
+        ~L + L×21 ≈ 200 hash-set lookups for a 9-mer.  Fast.
         """
         query = peptide.upper()
         L = len(query)
-        # Try deletions first (cheaper: L lookups vs L×20 for insertions)
-        ref_set_del = self._reference_set(L - 1) if L > 1 else set()
-        for i in range(L):
-            candidate = query[:i] + query[i + 1:]
-            if candidate in ref_set_del:
-                return self._indel_row(
-                    peptide, candidate, L - 1, "deletion", metric,
-                )
+        # Try deletions first (cheaper: L lookups vs L×21 for insertions)
+        if L > 1:
+            ref_set_del = self._reference_set(L - 1)
+            if ref_set_del:
+                for i in range(L):
+                    candidate = query[:i] + query[i + 1:]
+                    if candidate in ref_set_del:
+                        return self._indel_row(
+                            peptide, candidate, L - 1, "deletion", metric,
+                        )
         # Try insertions
         ref_set_ins = self._reference_set(L + 1)
-        for i in range(L + 1):
-            for aa in AA21_AMINO_ACIDS:
-                candidate = query[:i] + aa + query[i:]
-                if candidate in ref_set_ins:
-                    return self._indel_row(
-                        peptide, candidate, L + 1, "insertion", metric,
-                    )
+        if ref_set_ins:
+            for i in range(L + 1):
+                for aa in AA21_AMINO_ACIDS:
+                    candidate = query[:i] + aa + query[i:]
+                    if candidate in ref_set_ins:
+                        return self._indel_row(
+                            peptide, candidate, L + 1, "insertion", metric,
+                        )
         return None
 
     def _indel_row(
@@ -486,15 +574,65 @@ class SelfProteome:
     ) -> None:
         ref_arr = self._reference_arrays[L]
         ref_peps = self._reference_peptides[L]
+        ref_set = self._reference_set(L)
         use_blosum = metric == "blosum62"
         costs = blosum62_distance_matrix() if use_blosum else None
+        ref_version = self.reference_version
+
+        def _make_row(orig_pep: str, ref_pep: str, edit_dist: int, blosum_dist: Optional[int]) -> dict:
+            prov = self._provenance.get(ref_pep)
+            if prov:
+                gene_id, transcript_id, offset = prov[0]
+            else:
+                gene_id, transcript_id, offset = None, None, None
+            row = {
+                "peptide": orig_pep,
+                "self_nearest_peptide": ref_pep,
+                "self_nearest_peptide_length": L,
+                "self_nearest_edit_distance": edit_dist,
+                "self_nearest_gene_id": gene_id,
+                "self_nearest_transcript_id": transcript_id,
+                "self_nearest_reference_offset": offset,
+                "self_nearest_reference_version": ref_version,
+            }
+            if use_blosum:
+                row["self_nearest_blosum_distance"] = blosum_dist
+            return row
+
+        # Deduplicate queries by uppercase sequence and short-circuit exact
+        # self matches in O(1) without touching the chunked distance matrix (#983).
+        grouped: Dict[str, List[Tuple[int, str]]] = {}
+        for orig_idx, orig_pep in items:
+            grouped.setdefault(orig_pep.upper(), []).append((orig_idx, orig_pep))
+
+        non_exact_uppers: List[str] = []
+        for upper_pep, occurrences in grouped.items():
+            if upper_pep in ref_set:
+                if use_blosum:
+                    assert costs is not None
+                    q_enc = encode_amino_acids([upper_pep], L)[0]
+                    exact_blosum = int(costs[q_enc, q_enc].sum())
+                else:
+                    exact_blosum = None
+                template = _make_row(upper_pep, upper_pep, 0, exact_blosum)
+                for orig_idx, orig_pep in occurrences:
+                    row = dict(template)
+                    row["peptide"] = orig_pep
+                    results[orig_idx] = row
+            else:
+                non_exact_uppers.append(upper_pep)
+
+        if not non_exact_uppers:
+            return
+
         item_size = costs.itemsize if costs is not None else np.dtype(bool).itemsize
         max_pairs = max(1, _NEAREST_WORK_BYTES // (L * item_size + np.dtype(np.int64).itemsize))
         chunk_size = min(1000, max_pairs)
 
-        for start in range(0, len(items), chunk_size):
-            end = min(start + chunk_size, len(items))
-            q_chunk = encode_amino_acids([pep for _, pep in items[start:end]], L)
+        for start in range(0, len(non_exact_uppers), chunk_size):
+            end = min(start + chunk_size, len(non_exact_uppers))
+            chunk_peps = non_exact_uppers[start:end]
+            q_chunk = encode_amino_acids(chunk_peps, L)
             rows = np.arange(len(q_chunk))
             ref_step = max(1, max_pairs // len(q_chunk))
             best_dist = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
@@ -530,26 +668,18 @@ class SelfProteome:
                     best_hamming[improved] = local_ham[improved]
                     best_idx[improved] = offset + local_idx[improved]
 
-            for k, (orig_idx, orig_pep) in enumerate(items[start:end]):
+            for k, upper_pep in enumerate(chunk_peps):
                 ref_pep = ref_peps[int(best_idx[k])]
-                prov = self._provenance.get(ref_pep)
-                if prov:
-                    gene_id, transcript_id, offset = prov[0]
-                else:
-                    gene_id, transcript_id, offset = None, None, None
-                row = {
-                    "peptide": orig_pep,
-                    "self_nearest_peptide": ref_pep,
-                    "self_nearest_peptide_length": L,
-                    "self_nearest_edit_distance": int(best_hamming[k]),
-                    "self_nearest_gene_id": gene_id,
-                    "self_nearest_transcript_id": transcript_id,
-                    "self_nearest_reference_offset": offset,
-                    "self_nearest_reference_version": self.reference_version,
-                }
-                if use_blosum:
-                    row["self_nearest_blosum_distance"] = int(best_dist[k])
-                results[orig_idx] = row
+                template = _make_row(
+                    upper_pep,
+                    ref_pep,
+                    int(best_hamming[k]),
+                    int(best_dist[k]) if use_blosum else None,
+                )
+                for orig_idx, orig_pep in grouped[upper_pep]:
+                    row = dict(template)
+                    row["peptide"] = orig_pep
+                    results[orig_idx] = row
 
     # --- constructors ---
 
@@ -1010,7 +1140,67 @@ def _cta_label(
 
 def _iter_ensembl_proteins(genome, gene_filter):
     """Yield ``(gene_id, transcript_id, protein_id, sequence)`` tuples for
-    every protein whose gene passes ``gene_filter``."""
+    every protein whose gene passes ``gene_filter``.
+
+    Uses a single batched SQLite CDS query when *genome* exposes pyensembl's
+    ``db`` handle, avoiding ~200k per-protein SQLite round-trips while
+    preserving exact ``genome.protein_ids()`` order (#983).
+    """
+    db = getattr(genome, "db", None)
+    if (
+        db is not None
+        and callable(getattr(db, "run_sql_query", None))
+        and callable(getattr(db, "column_exists", None))
+        and db.column_exists("CDS", "protein_id") is True
+        and db.column_exists("CDS", "gene_id") is True
+    ):
+        has_tx = db.column_exists("CDS", "transcript_id") is True
+        if has_tx:
+            rows = db.run_sql_query(
+                "SELECT DISTINCT protein_id, gene_id, transcript_id "
+                "FROM CDS WHERE protein_id IS NOT NULL",
+                query_params=[],
+            )
+        else:
+            rows = db.run_sql_query(
+                "SELECT DISTINCT protein_id, gene_id "
+                "FROM CDS WHERE protein_id IS NOT NULL",
+                query_params=[],
+            )
+        if not isinstance(rows, (list, tuple)):
+            rows = None
+    else:
+        rows = None
+    if rows is not None:
+        gene_ids_by_pid: Dict[str, Set[str]] = defaultdict(set)
+        tx_ids_by_pid: Dict[str, Set[str]] = defaultdict(set)
+        for row in rows:
+            pid = row[0]
+            gid = row[1]
+            if not pid:
+                continue
+            pid_str = str(pid)
+            if gid:
+                gene_ids_by_pid[pid_str].add(str(gid))
+            if has_tx and row[2]:
+                tx_ids_by_pid[pid_str].add(str(row[2]))
+
+        for protein_id in genome.protein_ids():
+            pid_str = str(protein_id)
+            gids = gene_ids_by_pid.get(pid_str)
+            if not gids or len(gids) != 1:
+                continue
+            gene_id = next(iter(gids))
+            if not gene_filter(gene_id):
+                continue
+            tids = tx_ids_by_pid.get(pid_str)
+            transcript_id = next(iter(tids)) if tids and len(tids) == 1 else protein_id
+            seq = genome.protein_sequence(protein_id)
+            if not seq:
+                continue
+            yield gene_id, transcript_id, protein_id, seq
+        return
+
     for protein_id in genome.protein_ids():
         try:
             gene_id = genome.gene_id_of_protein_id(protein_id)
@@ -1148,6 +1338,8 @@ def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
         # Normalize soft-masked / lowercase protein residues to uppercase so
         # _reference_peptides, _reference_set, and _reference_arrays agree.
         seq = str(seq).upper()
+        gene_key = sys.intern(gene_id) if isinstance(gene_id, str) else gene_id
+        tx_key = sys.intern(transcript_id) if isinstance(transcript_id, str) else transcript_id
         digest_item = (
             [gene_id, transcript_id, seq]
             if base_offset == 0
@@ -1159,10 +1351,11 @@ def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
         for L in peptide_lengths:
             if L > len(seq):
                 continue
+            pep_bucket = peptides_by_length[L]
             for offset in range(len(seq) - L + 1):
                 pep = seq[offset:offset + L]
-                peptides_by_length[L][pep] = None
-                provenance[pep].append((gene_id, transcript_id, base_offset + offset))
+                pep_bucket[pep] = None
+                provenance[pep].append((gene_key, tx_key, base_offset + offset))
 
     for line in extra_digest_lines:
         content.update((line + "\n").encode())
