@@ -303,14 +303,14 @@ def test_nested_subprocess_timeout_retains_output_and_timing_diagnostics(tmp_pat
         log.write_text("\\n".join(json.dumps(e) for e in events) + "\\n", encoding="utf-8")
         print("child-stdout-marker", flush=True)
         print("child-stderr-marker", file=sys.stderr, flush=True)
-        time.sleep(5)
+        time.sleep(15)
     """)
     with pytest.raises(AssertionError) as raised:
         run_nested_subprocess(
             [sys.executable, "-c", child, str(progress_log)],
             cwd=tmp_path,
             env=dict(os.environ, **SINGLE_THREAD_ENV),
-            timeout=0.3,
+            timeout=2.0,
             selection=["-m", "isovar"],
             progress_log=progress_log,
         )

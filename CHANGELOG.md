@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.57.0
+
+- Accelerate `SelfProteome`, `self_evidence` / `self_binding`, amino-acid encoding, and peptide properties (#983):
+  - **Vectorized ASCII-LUT `encode_amino_acids()` (`topiary/amino_acids.py`)**: encode uniform-length ASCII peptide sequences through a read-only 256-entry `int8` lookup table via `np.frombuffer`, preserving exact mixed-length/non-ASCII fallback semantics (>100x faster on large peptide arrays).
+  - **Deduplicated & exact-match-short-circuited `SelfProteome.nearest()` (`topiary/self_proteome.py`)**: deduplicate queries by uppercase sequence across both same-length and 1-aa indel passes, resolve exact self matches in O(1) (preserving AA21 selenocysteine `U` distance `15` and Hamming tie-breaking), skip empty indel hash-set loops, cache per-length `n_unsupported` counts, batch Ensembl protein-to-gene/transcript resolution into one SQLite query in `_iter_ensembl_proteins()`, and intern repeated gene/transcript IDs in `_build_index()`.
+  - **Exact 1-edit neighborhood & pigeonhole seed indexing (`topiary/self_evidence.py`, `topiary/self_binding.py`)**: replace O(Q x N) full-proteome scans in `match_candidates()` with exact O(L x 21) 1-edit neighborhood lookup (`max_mismatches=1` / `max_edits=1`) and exact `(radius + 1)` pigeonhole block / k-mer seed indexing (`max_mismatches>=2` / `max_edits>=2`), preserving exact candidate sets and reference insertion order while eliminating double `_evidence_records()` validation in `binding_evidence()`.
+  - **Factorized peptide property evaluation (`topiary/properties.py`)**: deduplicate unique peptides via `pd.factorize` with single-pass string validation in `_series_property()` and share one factorization across all requested columns in `add_peptide_properties()`.
+
 ## 6.56.0
 
 - Optimize allele canonicalization, MHC scope resolution, `CachedPredictor`, and table serialization (#984):

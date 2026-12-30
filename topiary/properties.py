@@ -296,16 +296,71 @@ def _scalar_tcr_hydrophobicity(peptide):
 # ---------------------------------------------------------------------------
 
 
-def _validate_non_null_strings(values) -> None:
+def _factorize_peptides(peptides):
+    """Factorize a peptide Series once and validate unique non-null strings (#983)."""
     import pandas as pd
 
-    if isinstance(values.dtype, pd.StringDtype):
-        return
-    for item in values:
-        if not isinstance(item, str):
-            raise TypeError(
-                f"Expected string or null peptide values, got {type(item).__name__}."
-            )
+    codes, uniques = pd.factorize(peptides, sort=False)
+    unique_list = uniques.tolist()
+    if not isinstance(peptides.dtype, pd.StringDtype):
+        for item in unique_list:
+            if not isinstance(item, str):
+                raise TypeError(
+                    f"Expected string or null peptide values, got {type(item).__name__}."
+                )
+    has_nulls = bool((codes < 0).any())
+    all_null = len(unique_list) == 0
+    return codes, unique_list, has_nulls, all_null
+
+
+def _eval_property_on_factorized(
+    codes,
+    unique_list,
+    index,
+    scalar_fn,
+    *,
+    kind: str,
+    vectorized_fn=None,
+    has_nulls: bool,
+    all_null: bool,
+    upper_series=None,
+):
+    """Evaluate a property once per unique peptide and scatter back via *codes* (#983)."""
+    import numpy as np
+    import pandas as pd
+
+    n = len(codes)
+    if n == 0:
+        empty_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
+        return pd.Series([], index=index, dtype=empty_dtype)
+    if all_null:
+        if kind == "bool":
+            return pd.Series([pd.NA] * n, index=index, dtype="boolean")
+        return pd.Series(np.nan, index=index, dtype="float64")
+
+    if vectorized_fn is not None:
+        if upper_series is None:
+            upper_series = pd.Series(unique_list, dtype="str").str.upper()
+        unique_computed = vectorized_fn(upper_series).to_numpy()
+    else:
+        unique_computed = [scalar_fn(p) for p in unique_list]
+
+    if not has_nulls:
+        target_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
+        unique_arr = np.asarray(unique_computed, dtype=target_dtype)
+        return pd.Series(unique_arr[codes], index=index, dtype=target_dtype)
+
+    valid_mask = codes >= 0
+    if kind == "bool":
+        unique_arr = np.asarray([bool(v) for v in unique_computed], dtype=object)
+        raw_bool = np.full(n, pd.NA, dtype=object)
+        raw_bool[valid_mask] = unique_arr[codes[valid_mask]]
+        return pd.Series(raw_bool, index=index, dtype="boolean")
+
+    unique_arr = np.asarray(unique_computed, dtype=float)
+    raw_float = np.full(n, np.nan, dtype=float)
+    raw_float[valid_mask] = unique_arr[codes[valid_mask]]
+    return pd.Series(raw_float, index=index, dtype="float64")
 
 
 def _series_property(
@@ -325,46 +380,22 @@ def _series_property(
       strings and return ``NaN`` (``float64``) for numeric/count properties and
       ``pd.NA`` (nullable ``boolean``) for boolean properties.
     """
-    import numpy as np
     import pandas as pd
+
     if len(peptides) == 0:
         empty_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
         return pd.Series([], index=peptides.index, dtype=empty_dtype)
-
-    null_mask = peptides.isna()
-    has_nulls = bool(null_mask.any())
-    if not has_nulls:
-        _validate_non_null_strings(peptides)
-        if vectorized_fn is not None:
-            result = vectorized_fn(peptides.astype(str).str.upper())
-            target_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
-            return result.astype(target_dtype)
-        values = [scalar_fn(p) for p in peptides]
-        target_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
-        return pd.Series(values, index=peptides.index, dtype=target_dtype)
-
-    valid = ~null_mask
-    valid_mask = valid.to_numpy(dtype=bool)
-    if not valid_mask.any():
-        if kind == "bool":
-            return pd.Series([pd.NA] * len(peptides), index=peptides.index, dtype="boolean")
-        return pd.Series(np.nan, index=peptides.index, dtype="float64")
-
-    valid_peptides = peptides.loc[valid]
-    _validate_non_null_strings(valid_peptides)
-    if vectorized_fn is not None:
-        computed = vectorized_fn(valid_peptides.astype(str).str.upper()).to_numpy()
-    else:
-        computed = [scalar_fn(p) for p in valid_peptides]
-
-    if kind == "bool":
-        raw_bool = np.full(len(peptides), pd.NA, dtype=object)
-        raw_bool[valid_mask] = [bool(v) for v in computed]
-        return pd.Series(raw_bool, index=peptides.index, dtype="boolean")
-
-    raw_float = np.full(len(peptides), np.nan, dtype=float)
-    raw_float[valid_mask] = np.asarray(computed, dtype=float)
-    return pd.Series(raw_float, index=peptides.index, dtype="float64")
+    codes, unique_list, has_nulls, all_null = _factorize_peptides(peptides)
+    return _eval_property_on_factorized(
+        codes,
+        unique_list,
+        peptides.index,
+        scalar_fn,
+        kind=kind,
+        vectorized_fn=vectorized_fn,
+        has_nulls=has_nulls,
+        all_null=all_null,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -620,6 +651,28 @@ def peptide_properties(
     return {name: _SCALAR_PROPERTIES[name](peptide) for name in names}
 
 
+_PROPERTY_SPECS = {
+    "charge":                    (_scalar_charge, "float", None),
+    "hydrophobicity":            (_scalar_hydrophobicity, "float", None),
+    "aromaticity":               (_scalar_aromaticity, "int", lambda s: s.str.count("[FWY]")),
+    "molecular_weight":          (_scalar_molecular_weight, "float", None),
+    "cysteine_count":            (_scalar_cysteine_count, "int", lambda s: s.str.count("C")),
+    "instability_index":         (_instability_index, "float", None),
+    "max_7mer_hydrophobicity":   (_scalar_max_7mer_hydrophobicity, "float", None),
+    "cterm_7mer_hydrophobicity": (_scalar_cterm_7mer_hydrophobicity, "float", None),
+    "difficult_nterm":           (_scalar_difficult_nterm, "bool", lambda s: s.str[0].isin(_DIFFICULT_NTERM)),
+    "difficult_cterm":           (_scalar_difficult_cterm, "bool", lambda s: s.str[-1].isin({"C", "P"})),
+    "c_terminal_cysteine":       (_scalar_c_terminal_cysteine, "bool", lambda s: s.str[-1].eq("C")),
+    "c_terminal_proline":        (_scalar_c_terminal_proline, "bool", lambda s: s.str[-1].eq("P")),
+    "n_terminal_asparagine":     (_scalar_n_terminal_asparagine, "bool", lambda s: s.str[0].eq("N")),
+    "n_terminal_methionine":     (_scalar_n_terminal_methionine, "bool", lambda s: s.str[0].eq("M")),
+    "asp_pro_bonds":             (_scalar_asp_pro_bonds, "int", lambda s: s.str.count("DP")),
+    "tcr_charge":                (_scalar_tcr_charge, "float", None),
+    "tcr_aromaticity":           (_scalar_tcr_aromaticity, "float", None),
+    "tcr_hydrophobicity":        (_scalar_tcr_hydrophobicity, "float", None),
+}
+
+
 def add_peptide_properties(
     df,
     groups=None,
@@ -657,6 +710,8 @@ def add_peptide_properties(
     pd.DataFrame
         Copy with new property columns added.
     """
+    import pandas as pd
+
     if peptide_column not in df.columns:
         raise ValueError(
             f"Column {peptide_column!r} not found. "
@@ -667,9 +722,34 @@ def add_peptide_properties(
 
     df = df.copy()
     peptides = df[peptide_column]
+    if len(peptides) == 0:
+        for name in names:
+            _, kind, _ = _PROPERTY_SPECS[name]
+            empty_dtype = {"float": "float64", "int": "int64", "bool": "bool"}[kind]
+            df[prefix + name] = pd.Series([], index=peptides.index, dtype=empty_dtype)
+        return df
+
+    # Factorize and validate unique peptides once across all requested properties (#983).
+    codes, unique_list, has_nulls, all_null = _factorize_peptides(peptides)
+    upper_series = (
+        pd.Series(unique_list, dtype="str").str.upper()
+        if not all_null
+        and any(_PROPERTY_SPECS[name][2] is not None for name in names)
+        else None
+    )
     for name in names:
-        compute_fn, _ = _PROPERTIES[name]
-        df[prefix + name] = compute_fn(peptides)
+        scalar_fn, kind, vec_fn = _PROPERTY_SPECS[name]
+        df[prefix + name] = _eval_property_on_factorized(
+            codes,
+            unique_list,
+            peptides.index,
+            scalar_fn,
+            kind=kind,
+            vectorized_fn=vec_fn,
+            has_nulls=has_nulls,
+            all_null=all_null,
+            upper_series=upper_series,
+        )
 
     return df
 
