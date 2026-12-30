@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.59.0"
+__version__ = "6.60.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -165,6 +165,7 @@ if TYPE_CHECKING:
         PREDICTOR_THROUGHPUT_PROFILES as PREDICTOR_THROUGHPUT_PROFILES,
         RANKING_PRESETS as RANKING_PRESETS,
         AlleleCompatibilityReport as AlleleCompatibilityReport,
+        AlleleDepletionRecord as AlleleDepletionRecord,
         AllelePanelResolution as AllelePanelResolution,
         CellLineProfile as CellLineProfile,
         PilotCalibrationReport as PilotCalibrationReport,
@@ -178,6 +179,10 @@ if TYPE_CHECKING:
         ProteomeExecutionPlan as ProteomeExecutionPlan,
         ProteomeProgressTracker as ProteomeProgressTracker,
         ProteomeStorageTarget as ProteomeStorageTarget,
+        TrypticQcSummary as TrypticQcSummary,
+        allele_locus as allele_locus,
+        audit_allele_depletion as audit_allele_depletion,
+        audit_tryptic_contamination as audit_tryptic_contamination,
         build_adaptive_prefilter as build_adaptive_prefilter,
         build_allele_compatibility_matrix as build_allele_compatibility_matrix,
         build_runplz_workload as build_runplz_workload,
@@ -203,6 +208,9 @@ if TYPE_CHECKING:
         load_sample_genotypes_file as load_sample_genotypes_file,
         lookup_hitlist_cell_line_ms_studies as lookup_hitlist_cell_line_ms_studies,
         materialize_sample_table as materialize_sample_table,
+        mask_loh_alleles as mask_loh_alleles,
+        normalize_excluded_alleles as normalize_excluded_alleles,
+        parse_allele_weights as parse_allele_weights,
         parse_storage_target as parse_storage_target,
         plan_proteome_run as plan_proteome_run,
         predict_cell_line as predict_cell_line,
@@ -796,6 +804,7 @@ LAZY_EXPORTS = {
     'PREDICTOR_THROUGHPUT_PROFILES': ('.proteome', 'PREDICTOR_THROUGHPUT_PROFILES'),
     'RANKING_PRESETS': ('.proteome', 'RANKING_PRESETS'),
     'AlleleCompatibilityReport': ('.proteome', 'AlleleCompatibilityReport'),
+    'AlleleDepletionRecord': ('.proteome', 'AlleleDepletionRecord'),
     'AllelePanelResolution': ('.proteome', 'AllelePanelResolution'),
     'CellLineProfile': ('.proteome', 'CellLineProfile'),
     'PilotCalibrationReport': ('.proteome', 'PilotCalibrationReport'),
@@ -809,6 +818,10 @@ LAZY_EXPORTS = {
     'ProteomeExecutionPlan': ('.proteome', 'ProteomeExecutionPlan'),
     'ProteomeProgressTracker': ('.proteome', 'ProteomeProgressTracker'),
     'ProteomeStorageTarget': ('.proteome', 'ProteomeStorageTarget'),
+    'TrypticQcSummary': ('.proteome', 'TrypticQcSummary'),
+    'allele_locus': ('.proteome', 'allele_locus'),
+    'audit_allele_depletion': ('.proteome', 'audit_allele_depletion'),
+    'audit_tryptic_contamination': ('.proteome', 'audit_tryptic_contamination'),
     'build_adaptive_prefilter': ('.proteome', 'build_adaptive_prefilter'),
     'build_allele_compatibility_matrix': ('.proteome', 'build_allele_compatibility_matrix'),
     'build_runplz_workload': ('.proteome', 'build_runplz_workload'),
@@ -834,6 +847,9 @@ LAZY_EXPORTS = {
     'load_sample_genotypes_file': ('.proteome', 'load_sample_genotypes_file'),
     'lookup_hitlist_cell_line_ms_studies': ('.proteome', 'lookup_hitlist_cell_line_ms_studies'),
     'materialize_sample_table': ('.proteome', 'materialize_sample_table'),
+    'mask_loh_alleles': ('.proteome', 'mask_loh_alleles'),
+    'normalize_excluded_alleles': ('.proteome', 'normalize_excluded_alleles'),
+    'parse_allele_weights': ('.proteome', 'parse_allele_weights'),
     'parse_storage_target': ('.proteome', 'parse_storage_target'),
     'plan_proteome_run': ('.proteome', 'plan_proteome_run'),
     'predict_cell_line': ('.proteome', 'predict_cell_line'),

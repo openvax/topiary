@@ -1699,6 +1699,8 @@ class ProteomeExecutionPlan:
     pilot: bool = False
     pilot_shards: int = 1
     spec_source: str | None = None
+    excluded_alleles: tuple[str, ...] = ()
+    allele_weights: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1706,6 +1708,8 @@ class ProteomeExecutionPlan:
             "ensembl_release": self.ensembl_release,
             "assembly": self.assembly,
             "alleles": list(self.alleles),
+            "excluded_alleles": list(self.excluded_alleles),
+            "allele_weights": dict(self.allele_weights),
             "allele_panels": list(self.allele_panels),
             "cell_lines": list(self.cell_lines),
             "sample_allele_sets": {k: list(v) for k, v in self.sample_allele_sets.items()},
@@ -1779,6 +1783,15 @@ class ProteomeExecutionPlan:
             f"Topiary Proteome Scan Plan ({self.species}, release={self.ensembl_release}, assembly={self.assembly})",
             f"  Compute backend: {self.backend_resolution['resolved_backend']} ({self.backend_resolution['execution_mode']}) — {self.backend_resolution['reason']}",
             f"  MHC alleles: {allele_desc}",
+        ]
+        if self.excluded_alleles:
+            lines.append(
+                f"  Excluded alleles (LOH / masked): {', '.join(self.excluded_alleles)}"
+            )
+        if self.allele_weights:
+            w_desc = ", ".join(f"{al}={w:g}" for al, w in sorted(self.allele_weights.items()))
+            lines.append(f"  Allele weights: {w_desc}")
+        lines.extend([
             f"  Peptide lengths: {length_desc} | Flanking context: {self.flank_length} aa N/C",
             f"  Screening mode: {pf_desc}",
             f"  Translation efficiency: {self.translation_model} (weight_alpha={self.translation_weight_alpha})",
@@ -1794,7 +1807,7 @@ class ProteomeExecutionPlan:
                 else ""
             ),
             "  Models & biological scope:",
-        ]
+        ])
         for cap in self.capabilities:
             pstats = self.per_predictor_stats.get(cap.name, {})
             n_in = int(pstats.get("n_unique_inputs", 0))

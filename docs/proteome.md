@@ -346,3 +346,42 @@ Class I alleles are requested (and vice versa).
 | `proteome-full` | `proteome-open` + `netmhcpan42-el`, `netmhcpan42-ba`, `netmhcstabpan`, `bigmhc-el`, `bigmhc-im`, `hlapollo`, `netmhciipan43-el`, `netmhciipan43-ba`, `mixmhc2pred`, `netcleave-i` | Requires `--accept-noncommercial` |
 | `processing-full` | `pepsickle`, `netcleave-i`, `deeptap`, `eramer`, `human-tapsmm`, `merops` | Requires `--accept-noncommercial` (`netcleave-i`) |
 | `all-installed` | All open-source predictors from `proteome-full` (plus licensed models with `--accept-noncommercial`) | Controlled by `--accept-noncommercial` |
+
+## Functional HLA LOH QC, tryptic carryover QC, and v2 ranking presets
+
+Tumor samples frequently lose expression of individual MHC alleles (functional
+HLA loss of heterozygosity or locus silencing), and legacy immunopeptidomics
+datasets can contain full-tryptic serum or housekeeping background. Topiary
+provides `mhcgnomes`-backed QC audits, allele masking/weighting, and LOH-aware
+ranking presets across both Python and CLI workflows:
+
+- **`audit_allele_depletion()`**: Compares Top-0.1% strong-binder MS recovery at
+  expressed loci (`TPM >= 10`) for every allele against both the sample's best
+  classical HLA-A/B allele (or best active allele on non-human species) and its
+  same-locus sister allele, flagging alleles below `8%` of best HLA-A/B and
+  `<= 32%` of the sister allele alongside 9-mer P2/P9 anchor motif summaries.
+- **`audit_tryptic_contamination()`**: Quantifies MS non-binders
+  (`%Rank > 5%`) and full-tryptic signatures (preceding `K`/`R` and C-terminal
+  `K`/`R`), flagging carryover when non-binders reach `>= 5%` and full-tryptic
+  peptides reach `>= 35%` (or `>= 50%` C-terminal `K`/`R` without flanks).
+- **`--exclude-alleles` / `--allele-weights`** (and `mask_loh_alleles()`):
+  Exclude functionally lost alleles or assign per-allele presentation weights
+  (`ALLELE=WEIGHT`, attached as `allele_weight` and applied to ranking scores)
+  in `predict_proteome()`, `materialize_sample_table()`, and
+  `topiary predict-proteome`. When Hitlist MS ligands are attached on a run,
+  Topiary automatically records allele depletion and tryptic QC summaries in
+  `manifest.json["qc"]`.
+
+Built-in v2 `RANKING_PRESETS` (selected with `--rank-expr <preset>`):
+
+| Preset | Formula summary |
+|---|---|
+| `open-source-default` | `where(mhc_gene == 'C', 0.50, 1.0)` * 50/50 `inv_rank_geomean` (`mhcflurry`, `mhcprime`) * `pepsickle` (`clip(0.05, 1.0) ** 0.15`) * `log2(1 + relative_protein_synthesis_rate)` |
+| `open-source-3model` | Same locus, cleavage, and synthesis terms with 43/43/14 `inv_rank_geomean` (`mhcflurry`, `mhcprime`, `bigmhc` EL) |
+| `explicit-cysteine-rescue` | Applies `0.50 * core + 0.50 * locus_weight * inv_rank(netmhcpan BA, 0.01)` strictly to cysteine-containing peptides (`count('C') > 0`) |
+| `three-model-equal` | Equal 1/3 `inv_rank_geomean` (`mhcflurry`, `mhcprime`, `hlapollo`) + `pepsickle` + synthesis |
+| `pan-mammalian` | 50/50 `inv_rank_geomean` (`mhcflurry`, `netmhcpan` EL) + `pepsickle` + synthesis |
+| `mhcflurry-synthesis` | Single-model `mhcflurry` inverse rank + HLA-C `0.50` weight + synthesis |
+
+`NetMHCstabpan` stability predictions remain intentionally excluded from all
+default ranking presets.

@@ -706,6 +706,8 @@ class ProteomeArchive:
         include_haplotype: bool = True,
         include_rankings: bool = True,
         only_mutants: bool = False,
+        exclude_alleles: str | Iterable[str] | None = None,
+        allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
     ) -> pd.DataFrame:
         """One-liner to materialize a cell line or sample's predictions, haplotype scores, and reference expression."""
         return self.materialize_sample_table(
@@ -717,6 +719,8 @@ class ProteomeArchive:
             include_rankings=include_rankings,
             attach_cell_line_expression=attach_cell_line_expression,
             only_mutants=only_mutants,
+            exclude_alleles=exclude_alleles,
+            allele_weights=allele_weights,
         )
 
     def cell_line(
@@ -730,6 +734,8 @@ class ProteomeArchive:
         include_haplotype: bool = True,
         include_rankings: bool = True,
         only_mutants: bool = False,
+        exclude_alleles: str | Iterable[str] | None = None,
+        allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
     ) -> pd.DataFrame:
         """Alias of :meth:`sample` for retrieving a single cell line's flat joined table."""
         return self.sample(
@@ -741,6 +747,8 @@ class ProteomeArchive:
             include_haplotype=include_haplotype,
             include_rankings=include_rankings,
             only_mutants=only_mutants,
+            exclude_alleles=exclude_alleles,
+            allele_weights=allele_weights,
         )
 
     def materialize_sample_table(
@@ -758,6 +766,8 @@ class ProteomeArchive:
         gene_ids: Iterable[str] | None = None,
         context_sources: Iterable[str] | None = None,
         only_mutants: bool = False,
+        exclude_alleles: str | Iterable[str] | None = None,
+        allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
     ) -> pd.DataFrame:
         """Convenience wrapper around :func:`materialize_sample_table`."""
         return materialize_sample_table(
@@ -774,6 +784,8 @@ class ProteomeArchive:
             gene_ids=gene_ids,
             context_sources=context_sources,
             only_mutants=only_mutants,
+            exclude_alleles=exclude_alleles,
+            allele_weights=allele_weights,
         )
 
 
@@ -792,6 +804,8 @@ def materialize_sample_table(
     gene_ids: Iterable[str] | None = None,
     context_sources: Iterable[str] | None = None,
     only_mutants: bool = False,
+    exclude_alleles: str | Iterable[str] | None = None,
+    allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
 ) -> pd.DataFrame:
     """Join a normalized proteome archive into one flat sample table using per-allele streaming I/O.
 
@@ -827,11 +841,31 @@ def materialize_sample_table(
         Optional ``context_source`` filter (e.g. ``["somatic_variant", "ncorf"]``).
     only_mutants : bool, default False
         When ``True``, restrict to contexts with ``is_mutant == True``.
+    exclude_alleles : str or iterable of str, optional
+        Canonicalized via ``mhcgnomes``. Excluded (e.g. functionally lost LOH)
+        alleles are removed from the materialized allele grid while preserving
+        all remaining candidate contexts.
+    allele_weights : str, sequence of str, or mapping of str to float, optional
+        Optional per-allele presentation weights (e.g.
+        ``{"HLA-B*08:01": 0.0, "HLA-C*07:06": 0.25}`` or
+        ``"HLA-B*08:01=0.0,HLA-C*07:06=0.25"``). Attached as a float64
+        ``allele_weight`` column (defaulting unmentioned alleles to ``1.0``).
 
     Returns
     -------
     pandas.DataFrame
     """
+    from .qc import (
+        normalize_excluded_alleles,
+        parse_allele_weights,
+        validate_allele_exclusion_and_weights,
+    )
+
+    excluded_canon = normalize_excluded_alleles(exclude_alleles)
+    excluded_set = set(excluded_canon)
+    parsed_weights = parse_allele_weights(allele_weights)
+    validate_allele_exclusion_and_weights(excluded_canon, parsed_weights)
+
     archive = ProteomeArchive(archive_dir)
     base = archive.contexts().copy()
 
@@ -947,7 +981,11 @@ def materialize_sample_table(
 
     if has_allele_source:
         allele_grid = target_alleles if target_alleles is not None else sorted(observed_alleles_set)
-        if target_alleles is not None and len(target_alleles) == 0:
+        if excluded_set:
+            allele_grid = [a for a in allele_grid if a not in excluded_set]
+            if rank_df is not None and "allele" in rank_df.columns:
+                rank_df = rank_df.loc[~rank_df["allele"].isin(excluded_set)].reset_index(drop=True)
+        if (target_alleles is not None and len(target_alleles) == 0) or (excluded_set and not allele_grid):
             flat = base.iloc[0:0].copy()
             flat["allele"] = pd.Series(dtype="object")
             for pred_name in pmhc_names:
@@ -987,6 +1025,8 @@ def materialize_sample_table(
             flat = base.copy()
             for pred_name in pmhc_names:
                 p_df = _canonicalize_allele_column(archive.pmhc(pred_name, alleles=target_alleles))
+                if excluded_set and "allele" in p_df.columns:
+                    p_df = p_df.loc[~p_df["allele"].isin(excluded_set)].reset_index(drop=True)
                 if not p_df.empty:
                     flat = _left_join_context_table(flat, p_df)
             if rank_df is not None and not rank_df.empty:
@@ -995,6 +1035,16 @@ def materialize_sample_table(
         flat = base
         if rank_df is not None and not rank_df.empty:
             flat = _left_join_context_table(flat, rank_df)
+
+    if parsed_weights:
+        if "allele" in flat.columns:
+            flat["allele_weight"] = (
+                flat["allele"]
+                .map(lambda a: parsed_weights.get(str(a), 1.0))
+                .astype("float64")
+            )
+        else:
+            flat["allele_weight"] = pd.Series(1.0, index=flat.index, dtype="float64")
 
     if output_path is not None:
         out_p = Path(output_path).expanduser()

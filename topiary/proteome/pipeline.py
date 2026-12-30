@@ -125,6 +125,13 @@ from .planning import (
     resolve_required_flank_length,
     should_use_local_fast_path,
 )
+from .qc import (
+    audit_allele_depletion,
+    audit_tryptic_contamination,
+    normalize_excluded_alleles,
+    parse_allele_weights,
+    validate_allele_exclusion_and_weights,
+)
 from .scheduling import (
     PilotCalibrationReport,
     PilotWaveMeasurement,
@@ -151,12 +158,48 @@ VALID_TRANSLATION_MODELS: tuple[str, ...] = (
     "none",
 )
 
+_PEPSICKLE_FACTOR_EXPR = (
+    "peptide_view(processing['pepsickle'].score).fillna(1.0).clip(0.05, 1.0) ** 0.15"
+)
+_OPEN_SOURCE_CORE_EXPR = (
+    "where(mhc_gene == 'C', 0.50, 1.0) * "
+    "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
+    "floor=0.01, weights=[0.50, 0.50]) * "
+    + _PEPSICKLE_FACTOR_EXPR
+)
+
 RANKING_PRESETS: dict[str, str] = {
     "open-source-default": (
+        _OPEN_SOURCE_CORE_EXPR + " * (1 + relative_protein_synthesis_rate).log2()"
+    ),
+    "open-source-3model": (
         "where(mhc_gene == 'C', 0.50, 1.0) * "
         "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
-        "floor=0.01, weights=[0.60, 0.40]) * "
-        "(1 + relative_protein_synthesis_rate).log2()"
+        "presentation['bigmhc'].rank, floor=0.01, weights=[0.43, 0.43, 0.14]) * "
+        + _PEPSICKLE_FACTOR_EXPR
+        + " * (1 + relative_protein_synthesis_rate).log2()"
+    ),
+    "explicit-cysteine-rescue": (
+        "where(count('C') > 0, "
+        "0.50 * "
+        + _OPEN_SOURCE_CORE_EXPR
+        + " + 0.50 * where(mhc_gene == 'C', 0.50, 1.0) * affinity['netmhcpan'].rank.inv_rank(0.01), "
+        + _OPEN_SOURCE_CORE_EXPR
+        + ") * (1 + relative_protein_synthesis_rate).log2()"
+    ),
+    "three-model-equal": (
+        "where(mhc_gene == 'C', 0.50, 1.0) * "
+        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
+        "presentation['hlapollo'].rank, floor=0.01) * "
+        + _PEPSICKLE_FACTOR_EXPR
+        + " * (1 + relative_protein_synthesis_rate).log2()"
+    ),
+    "pan-mammalian": (
+        "where(mhc_gene == 'C', 0.50, 1.0) * "
+        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['netmhcpan'].rank, "
+        "floor=0.01, weights=[0.50, 0.50]) * "
+        + _PEPSICKLE_FACTOR_EXPR
+        + " * (1 + relative_protein_synthesis_rate).log2()"
     ),
     "mhcflurry-synthesis": (
         "where(mhc_gene == 'C', 0.50, 1.0) * "
@@ -734,17 +777,35 @@ def _normalize_prefilter_spec(
     return None
 
 
+def _node_references_column(node: Any, column_name: str) -> bool:
+    """Return True if *node* references ``Column(column_name)`` anywhere in its AST."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur is None:
+            continue
+        if getattr(cur, "col_name", None) == column_name:
+            return True
+        child_fn = getattr(cur, "child_nodes", None)
+        if callable(child_fn):
+            stack.extend(child_fn())
+    return False
+
+
 def _evaluate_archive_rankings(
     archive_dir: Path,
     *,
     alleles: Sequence[str],
     rank_expr: str | Any,
+    exclude_alleles: Sequence[str] | None = None,
+    allele_weights: Mapping[str, float] | None = None,
 ) -> pd.DataFrame:
     """Evaluate a Topiary DSL ranking expression over the archive's materialized predictions."""
     from ..ranking import as_dsl_node, evaluate_scores
 
     expr_str = RANKING_PRESETS.get(rank_expr, rank_expr) if isinstance(rank_expr, str) else rank_expr
     node = as_dsl_node(expr_str)
+    weights_map = dict(allele_weights) if allele_weights else {}
 
     flat = materialize_sample_table(
         archive_dir,
@@ -752,12 +813,14 @@ def _evaluate_archive_rankings(
         include_processing=True,
         include_pmhc=True,
         include_rankings=False,
+        exclude_alleles=exclude_alleles or None,
+        allele_weights=weights_map or None,
     )
     if flat.empty:
         return pd.DataFrame(columns=["peptide", "n_flank", "c_flank", "allele", "rank_score"])
 
     # Convert canonical wide pMHC columns into Topiary long-form rows when the expression
-    # references Presentation[...] / Affinity[...], otherwise evaluate directly on flat columns.
+    # references Presentation[...] / Affinity[...] / Processing[...], otherwise evaluate directly on flat columns.
     long_rows: list[dict[str, Any]] = []
     meta_cols = [
         c for c in flat.columns
@@ -767,6 +830,7 @@ def _evaluate_archive_rankings(
             "n_flank",
             "c_flank",
             "allele",
+            "allele_weight",
             PEPTIDE_TPM_COLUMN,
             "alt_tpm",
             "gene_tpm",
@@ -797,6 +861,18 @@ def _evaluate_archive_rankings(
         spec for spec in method_specs
         if spec[2] in flat.columns or spec[3] in flat.columns
     ]
+    pepsickle_col = next(
+        (
+            c
+            for c in (
+                "pepsickle_human_nterm_cterm",
+                "pepsickle_human_cterm",
+                "pepsickle_cterm",
+            )
+            if c in flat.columns
+        ),
+        None,
+    )
     if active_specs and "allele" in flat.columns:
         base_records: list[dict[str, Any]] = [
             {str(k): v for k, v in rec.items()}
@@ -817,19 +893,53 @@ def _evaluate_archive_rankings(
                     "value": sc if kind_name == "pMHC_affinity" else float("nan"),
                     "percentile_rank": pr,
                 })
+        if pepsickle_col is not None:
+            # Emit one allele-free antigen_processing row per unique (peptide, n_flank, c_flank)
+            # so peptide_view(processing['pepsickle'].score) projects cleanly with zero warnings.
+            seen_ctx: set[tuple[str, str, str]] = set()
+            pep_vals = flat[pepsickle_col].tolist()
+            for rec, psc in zip(base_records, pep_vals, strict=True):
+                ctx_key = (
+                    str(rec.get("peptide", "")),
+                    str(rec.get("n_flank", "")),
+                    str(rec.get("c_flank", "")),
+                )
+                if ctx_key in seen_ctx:
+                    continue
+                seen_ctx.add(ctx_key)
+                long_rows.append({
+                    **rec,
+                    "allele": "",
+                    "source_sequence_name": f"{rec.get('n_flank', '')}|{rec.get('c_flank', '')}",
+                    "peptide_offset": 0,
+                    "kind": "antigen_processing",
+                    "prediction_method_name": "pepsickle",
+                    "predictor_version": "",
+                    "score": psc,
+                    "value": float("nan"),
+                    "percentile_rank": float("nan"),
+                })
         eval_df = pd.DataFrame(long_rows)
         eval_df["rank_score"] = evaluate_scores(
             eval_df,
             node,
             group_keys=["peptide", "source_sequence_name", "allele"],
         ).to_numpy(dtype="float64")
+        # Exclude allele-free processing helper rows from the per-allele rankings table
+        allele_rows = eval_df.loc[eval_df["allele"].fillna("").astype(str) != ""]
+        key_cols = ["peptide", "n_flank", "c_flank", "allele", "source_sequence_name", "rank_score"]
+        if "allele_weight" in allele_rows.columns:
+            key_cols.append("allele_weight")
         key_df = (
-            eval_df[
-                ["peptide", "n_flank", "c_flank", "allele", "source_sequence_name", "rank_score"]
-            ]
+            allele_rows[key_cols]
             .drop_duplicates(subset=["peptide", "source_sequence_name", "allele"])
             .reset_index(drop=True)
         )
+        if weights_map and "allele_weight" in key_df.columns and not _node_references_column(node, "allele_weight"):
+            key_df["rank_score"] = (
+                key_df["rank_score"].to_numpy(dtype="float64")
+                * key_df["allele_weight"].to_numpy(dtype="float64")
+            )
         return (
             key_df[["peptide", "n_flank", "c_flank", "allele", "rank_score"]]
             .sort_values("rank_score", ascending=False, na_position="last", kind="mergesort")
@@ -840,6 +950,11 @@ def _evaluate_archive_rankings(
     group_keys = ["peptide", "n_flank", "c_flank"] + (["allele"] if "allele" in flat.columns else [])
     scored = flat[group_keys].copy()
     scored["rank_score"] = evaluate_scores(flat, node, group_keys=group_keys).to_numpy(dtype="float64")
+    if weights_map and "allele_weight" in flat.columns and not _node_references_column(node, "allele_weight"):
+        scored["rank_score"] = (
+            scored["rank_score"].to_numpy(dtype="float64")
+            * flat["allele_weight"].to_numpy(dtype="float64")
+        )
     out = scored.drop_duplicates(subset=group_keys).reset_index(drop=True)
     return out.sort_values("rank_score", ascending=False, na_position="last", kind="mergesort").reset_index(drop=True)
 
@@ -852,13 +967,18 @@ def _resolve_samples_and_alleles(
     allele_sets: Mapping[str, Sequence[str]] | None,
     samples_file: str | Path | None = None,
     haplotype_mode: bool = False,
+    exclude_alleles: str | Iterable[str] | None = None,
 ) -> tuple[
     AllelePanelResolution,
     dict[str, tuple[str, ...]],
     dict[str, CellLineProfile],
     tuple[str, ...],
+    tuple[str, ...],
 ]:
     """Resolve union alleles plus named sample/cell-line genotypes for haplotype-aware models."""
+    excluded_canon = normalize_excluded_alleles(exclude_alleles)
+    excluded_set = set(excluded_canon)
+
     cell_tokens: list[str] = []
     if cell_lines is not None:
         raw_items = [cell_lines] if isinstance(cell_lines, str) else list(cell_lines)
@@ -899,10 +1019,25 @@ def _resolve_samples_and_alleles(
         alleles=combined_explicit or None,
         allele_panels=allele_panels,
     )
+    if excluded_set:
+        resolution = AllelePanelResolution(
+            alleles=tuple(a for a in resolution.alleles if a not in excluded_set),
+            class1_alleles=tuple(a for a in resolution.class1_alleles if a not in excluded_set),
+            class2_alleles=tuple(a for a in resolution.class2_alleles if a not in excluded_set),
+            other_alleles=tuple(a for a in resolution.other_alleles if a not in excluded_set),
+            sources_by_allele={
+                a: s for a, s in resolution.sources_by_allele.items() if a not in excluded_set
+            },
+            requested_panels=resolution.requested_panels,
+        )
+        sample_sets = {
+            sname: tuple(a for a in sals if a not in excluded_set)
+            for sname, sals in sample_sets.items()
+        }
     if haplotype_mode and not sample_sets and resolution.alleles:
         sample_sets["sample"] = resolution.alleles
 
-    return resolution, sample_sets, cell_profiles, tuple(cell_profiles.keys())
+    return resolution, sample_sets, cell_profiles, tuple(cell_profiles.keys()), excluded_canon
 
 
 def plan_proteome_run(
@@ -926,6 +1061,8 @@ def plan_proteome_run(
     extra_proteins: str | Path | Mapping[str, str] | None = None,
     extra_peptides: str | Path | pd.DataFrame | None = None,
     alleles: Iterable[str] | None = None,
+    exclude_alleles: str | Iterable[str] | None = None,
+    allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
     allele_panels: str | Sequence[str] | None = None,
     cell_lines: str | Sequence[str] | None = None,
     allele_sets: Mapping[str, Sequence[str]] | None = None,
@@ -984,14 +1121,17 @@ def plan_proteome_run(
     backend_info = resolve_execution_backend(backend)
     require_dtu = backend_info["execution_mode"] == "runplz"
 
-    allele_resolution, sample_sets, _, resolved_cell_lines = _resolve_samples_and_alleles(
+    allele_resolution, sample_sets, _, resolved_cell_lines, excluded_canon = _resolve_samples_and_alleles(
         alleles=alleles,
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
         samples_file=samples_file,
         haplotype_mode=haplotype_mode,
+        exclude_alleles=exclude_alleles,
     )
+    parsed_allele_weights = parse_allele_weights(allele_weights)
+    validate_allele_exclusion_and_weights(excluded_canon, parsed_allele_weights)
     norm_alleles = allele_resolution.alleles
     has_c1 = bool(allele_resolution.class1_alleles or allele_resolution.other_alleles)
     has_c2 = bool(allele_resolution.class2_alleles)
@@ -1233,6 +1373,8 @@ def plan_proteome_run(
         pilot=bool(pilot),
         pilot_shards=max(1, int(pilot_shards)),
         spec_source=spec_source,
+        excluded_alleles=excluded_canon,
+        allele_weights=parsed_allele_weights,
     )
 
 
@@ -1286,6 +1428,8 @@ def load_proteome_run_spec(path: str | Path) -> dict[str, Any]:
         "extra_proteins",
         "extra_peptides",
         "alleles",
+        "exclude_alleles",
+        "allele_weights",
         "allele_panels",
         "cell_lines",
         "samples_file",
@@ -1348,6 +1492,10 @@ def load_proteome_run_spec(path: str | Path) -> dict[str, Any]:
             if key in ("allele_panels", "cell_lines", "reuse_archives", "alleles", "class1_lengths", "class2_lengths") and val == []:
                 continue
             kwargs[key] = val
+
+    # Backward compatibility for plan.json / manifest.json "excluded_alleles" field
+    if data.get("excluded_alleles") and "exclude_alleles" not in kwargs:
+        kwargs["exclude_alleles"] = list(data["excluded_alleles"])
 
     # Unpack predictors from plan.json (list of dicts), manifest.json (dict), or YAML (str / list[str])
     if "predictors" in data and data["predictors"] is not None:
@@ -1638,6 +1786,8 @@ def predict_proteome(
     extra_proteins: str | Path | Mapping[str, str] | None = None,
     extra_peptides: str | Path | pd.DataFrame | None = None,
     alleles: Iterable[str] | None = None,
+    exclude_alleles: str | Iterable[str] | None = None,
+    allele_weights: str | Sequence[str] | Mapping[str, float] | None = None,
     allele_panels: str | Sequence[str] | None = None,
     cell_lines: str | Sequence[str] | None = None,
     allele_sets: Mapping[str, Sequence[str]] | None = None,
@@ -1775,14 +1925,17 @@ def predict_proteome(
         and sequences is None
     )
 
-    allele_resolution, sample_sets, cell_profiles, resolved_cell_lines = _resolve_samples_and_alleles(
+    allele_resolution, sample_sets, cell_profiles, resolved_cell_lines, excluded_canon = _resolve_samples_and_alleles(
         alleles=alleles,
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
         samples_file=samples_file,
         haplotype_mode=haplotype_mode,
+        exclude_alleles=exclude_alleles,
     )
+    parsed_allele_weights = parse_allele_weights(allele_weights)
+    validate_allele_exclusion_and_weights(excluded_canon, parsed_allele_weights)
     has_c1 = bool(allele_resolution.class1_alleles or allele_resolution.other_alleles)
     has_c2 = bool(allele_resolution.class2_alleles)
     all_lengths, c1_lengths, c2_lengths = _resolve_length_configuration(
@@ -1844,6 +1997,8 @@ def predict_proteome(
         ensembl_release=corpus.provenance.get("ensembl_release", ensembl_release),
         assembly=corpus.provenance.get("assembly", assembly),
         alleles=alleles,
+        exclude_alleles=exclude_alleles,
+        allele_weights=allele_weights,
         allele_panels=allele_panels,
         cell_lines=cell_lines,
         allele_sets=allele_sets,
@@ -2615,6 +2770,8 @@ def predict_proteome(
         "assembly": plan.assembly,
         "ensembl_release": plan.ensembl_release,
         "alleles": list(plan.alleles),
+        "excluded_alleles": list(excluded_canon),
+        "allele_weights": dict(parsed_allele_weights),
         "allele_panels": list(plan.allele_panels),
         "cell_lines": list(plan.cell_lines),
         "sample_allele_sets": {k: list(v) for k, v in plan.sample_allele_sets.items()},
@@ -2702,12 +2859,59 @@ def predict_proteome(
             out_root,
             alleles=plan.alleles,
             rank_expr=rank_expr,
+            exclude_alleles=excluded_canon or None,
+            allele_weights=parsed_allele_weights or None,
         )
         write_parquet_atomic(rankings_df, out_root / "rankings.parquet")
         manifest["rank_expr"] = rank_expr if isinstance(rank_expr, str) else repr(rank_expr)
         manifest["rankings_path"] = str(out_root / "rankings.parquet")
         write_json_atomic(manifest, out_root / "manifest.json")
         tracker.update_stage("rankings", "succeeded", detail=f"{len(rankings_df):,} ranked rows")
+
+    # Optional automated MS QC (allele depletion / LOH audit + tryptic carryover QC)
+    # when Hitlist observed MS ligands are attached on this run (#978).
+    if (
+        not detach
+        and "hitlist_ms_observed" in enriched_contexts.columns
+        and bool(enriched_contexts["hitlist_ms_observed"].fillna(False).astype(bool).any())
+        and plan.alleles
+    ):
+        try:
+            from dataclasses import asdict
+
+            qc_flat = materialize_sample_table(
+                out_root,
+                alleles=plan.alleles,
+                include_processing=False,
+                include_pmhc=True,
+                include_haplotype=False,
+                include_rankings=False,
+            )
+            loh_records = audit_allele_depletion(qc_flat, ms_col="hitlist_ms_observed")
+            tryptic_summary = audit_tryptic_contamination(qc_flat, ms_col="hitlist_ms_observed")
+            flagged_loh = [r.allele for r in loh_records if r.flagged_loh]
+            if flagged_loh:
+                logger.warning(
+                    "Functional MHC allele depletion / LOH suspected in MS audit: %s "
+                    "(re-run or materialize with --exclude-alleles to mask depleted alleles).",
+                    ", ".join(flagged_loh),
+                )
+            if tryptic_summary.flagged_tryptic_carryover:
+                logger.warning(
+                    "Tryptic carryover suspected in MS ligands: %.1f%% non-binders (>%.1f%% rank), "
+                    "%.1f%% full-tryptic.",
+                    tryptic_summary.nonbinder_pct,
+                    tryptic_summary.nonbinder_rank_cutoff,
+                    tryptic_summary.full_tryptic_pct,
+                )
+            manifest["qc"] = {
+                "flagged_loh_alleles": flagged_loh,
+                "allele_depletion": [asdict(r) for r in loh_records],
+                "tryptic_contamination": asdict(tryptic_summary),
+            }
+            write_json_atomic(manifest, out_root / "manifest.json")
+        except ValueError as exc:
+            logger.debug("Skipped automated MS QC audit: %s", exc)
 
     failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
     final_status = (
@@ -2729,6 +2933,8 @@ def predict_proteome(
         materialize_sample_table(
             out_root,
             alleles=plan.alleles if plan.alleles else None,
+            exclude_alleles=excluded_canon or None,
+            allele_weights=parsed_allele_weights or None,
             output_path=materialize_output,
         )
 
