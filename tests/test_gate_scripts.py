@@ -14,6 +14,9 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 def _fake_python(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("""#!/usr/bin/env bash
+if [[ "${1:-}" == "-m" && "${2:-}" == "pytest" && -n "${IMPORT_BUDGET_LOG:-}" ]]; then
+    echo "$TOPIARY_IMPORT_WORKERS" > "$IMPORT_BUDGET_LOG"
+fi
 if [[ "${1:-}" == "-c" && "${2:-}" == *fcntl.flock* ]]; then
     exit "${LOCK_STATUS:-0}"
 fi
@@ -132,7 +135,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
     if script_name == "test.sh":
         expected = [
             "-c import xdist",
-            "-m pytest -n 1 --max-worker-restart=0 --cov=topiary/ --cov-report=term-missing tests",
+            "-m pytest --cov=topiary/ --cov-report=term-missing tests",
         ]
         assert f"python={selected}" in result.stderr
     assert invocations == expected
@@ -142,7 +145,7 @@ def test_gate_resolves_virtualenv_python_when_python_is_unset(
 @pytest.mark.parametrize(
     "xdist_status, expected_pytest",
     (
-        ("0", "-m pytest -n 1 --max-worker-restart=0 --cov=topiary/ --cov-report=term-missing tests selected-test"),
+        ("0", "-m pytest --cov=topiary/ --cov-report=term-missing tests selected-test"),
         ("1", "-m pytest --cov=topiary/ --cov-report=term-missing tests selected-test"),
     ),
 )
@@ -261,3 +264,19 @@ def test_a_temp_root_the_caller_chose_is_used_and_left_alone(tmp_path):
     assert root == str(chosen)
     # Not ours to remove, even after a passing run.
     assert chosen.is_dir()
+
+
+@pytest.mark.parametrize("args, expected", [
+    ([], 1),
+    (["-n", "0"], 1),
+    (["-n", "1"], 1),
+    (["-n", "2"], 3),
+])
+def test_import_children_share_the_pytest_budget(tmp_path, args, expected):
+    log = tmp_path / "import-workers"
+    result, _, _ = _run_gate(tmp_path, "test.sh", *args, env_updates={
+        "TEST_SH_MIN": "4", "TEST_SH_MAX": "4", "XDIST_IMPORT_STATUS": "0",
+        "IMPORT_BUDGET_LOG": str(log),
+    })
+    assert result.returncode == 0, result.stderr
+    assert int(log.read_text()) == expected
