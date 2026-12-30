@@ -366,6 +366,16 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
     if actual != expected:
         raise ValueError(f"Protein fallback lacks complete kind/allele/occurrence coverage ({len(expected - actual)} missing)")
 
+    # Match pd.DataFrame(records) dtype inference on object-dtype measurement
+    # columns carrying mixed None + numeric values (e.g. ERAMER boundary rows
+    # with None score alongside float scores).
+    for col in ("score", "value", "affinity", "percentile_rank"):
+        if col not in filtered.columns or filtered[col].dtype != object:
+            continue
+        non_null = [v for v in filtered[col].tolist() if v is not None and not (pd.api.types.is_scalar(v) and pd.isna(v))]
+        if non_null and all(isinstance(v, Real) and not isinstance(v, bool) for v in non_null):
+            filtered[col] = pd.to_numeric(filtered[col], errors="raise").astype("float64")
+
     out_cols = list(dict.fromkeys([
         *filtered.columns,
         "prediction_mhc_dependence",
