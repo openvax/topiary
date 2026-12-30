@@ -541,8 +541,15 @@ def test_build_wave_container_spec_and_per_model_allele_compatibility():
     assert "H2-Kb" not in report.compatible_alleles_by_predictor["hlapollo"]
 
 
-def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys):
+def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys, monkeypatch):
     """--tools-dir gs://... satisfies DTU staging on cloud runs and GCP CLI flags parse cleanly (#1003)."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules,
+        "runplz",
+        SimpleNamespace(resolve_backend=lambda backend="auto", **kw: backend),
+    )
     resolved = resolve_predictor_list(
         ["netmhcpan42-el"],
         species="human",

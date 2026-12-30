@@ -78,20 +78,21 @@ def run_wave_shard(payload: dict[str, Any]) -> dict[str, Any]:
     return _wave_impl(payload)
 
 
-try:
-    _runplz = importlib.import_module("runplz")
+if __name__ != "topiary.proteome.cloud_worker":
+    try:
+        _runplz = importlib.import_module("runplz")
 
-    _default_app = _runplz.App(name="topiary-predict-proteome")
-    _default_image = _runplz.Image.from_registry("python:3.12-slim")
+        _default_app = _runplz.App(name="topiary-predict-proteome")
+        _default_image = _runplz.Image.from_registry("python:3.12-slim")
 
-    run_calibration_shard = _default_app.function(image=_default_image)(run_calibration_shard)
-    run_prefilter_shard = _default_app.function(image=_default_image)(run_prefilter_shard)
-    run_mhcflurry_gpu_shard = _default_app.function(image=_default_image)(run_mhcflurry_gpu_shard)
-    run_torch_pmhc_gpu_shard = _default_app.function(image=_default_image)(run_torch_pmhc_gpu_shard)
-    run_proc_cpu_shard = _default_app.function(image=_default_image)(run_proc_cpu_shard)
-    run_hlapollo_cpu_shard = _default_app.function(image=_default_image)(run_hlapollo_cpu_shard)
-    run_dtu_cpu_shard = _default_app.function(image=_default_image)(run_dtu_cpu_shard)
-    run_wave_shard = _default_app.function(image=_default_image)(run_wave_shard)
-except ImportError:
-    # Keep plain callables available when topiary[cloud] / runplz is not installed.
-    pass
+        run_calibration_shard = _default_app.function(image=_default_image)(run_calibration_shard)
+        run_prefilter_shard = _default_app.function(image=_default_image)(run_prefilter_shard)
+        run_mhcflurry_gpu_shard = _default_app.function(image=_default_image)(run_mhcflurry_gpu_shard)
+        run_torch_pmhc_gpu_shard = _default_app.function(image=_default_image)(run_torch_pmhc_gpu_shard)
+        run_proc_cpu_shard = _default_app.function(image=_default_image)(run_proc_cpu_shard)
+        run_hlapollo_cpu_shard = _default_app.function(image=_default_image)(run_hlapollo_cpu_shard)
+        run_dtu_cpu_shard = _default_app.function(image=_default_image)(run_dtu_cpu_shard)
+        run_wave_shard = _default_app.function(image=_default_image)(run_wave_shard)
+    except ImportError:
+        # Keep plain callables available when topiary[cloud] / runplz is not installed.
+        pass
