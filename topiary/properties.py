@@ -1,7 +1,7 @@
 """Peptide-intrinsic, process-agnostic amino-acid properties.
 
 Every property in this module is a pure function of a single amino-acid string
-(``peptide: str -> float | int | bool``) covering 158 descriptors across ten
+(``peptide: str -> float | int | bool``) covering 164 descriptors across ten
 named groups:
 
 * ``"core"`` — length, mass, optical UV280 extinction, entropy/complexity,
@@ -39,8 +39,10 @@ named groups:
   Calis et al. (2013) position-weighted immunogenicity score (plus legacy
   core fields).
 * ``"predicted"`` — lightweight L2-regularized sequence probability models
-  calibrated on open ``pepsynth`` v0.2.0 datasets (``on_resin_aggregation_prob``,
-  ``solution_aggregation_prob``, ``protected_insolubility_prob``).
+  calibrated on open ``pepsynth`` v0.4.0 datasets (``on_resin_aggregation_prob``,
+  ``solution_aggregation_prob``, ``protected_insolubility_prob``,
+  ``ambient_batch_failure_prob``, ``jpt_spot_unrecovered_prob``,
+  ``gmp_purity_risk_prob``, ``aqueous_21d_degradation_prob``).
 
 Three entry points:
 
@@ -551,6 +553,7 @@ DifficultNterm = _singleton("difficult_nterm")
 DifficultCterm = _singleton("difficult_cterm")
 CTerminalCysteine = _singleton("c_terminal_cysteine")
 CTerminalProline = _singleton("c_terminal_proline")
+CTerminalProPro = _singleton("c_terminal_pro_pro")
 CTerminalHistidine = _singleton("c_terminal_histidine")
 CTerminalGlycine = _singleton("c_terminal_glycine")
 CTerminalBetaBranched = _singleton("c_terminal_beta_branched")
@@ -590,6 +593,7 @@ MinAsnDeamidationT50Days = _singleton("min_asn_deamidation_t50_days")
 MinGlnDeamidationT50Days = _singleton("min_gln_deamidation_t50_days")
 MinDeamidationHalfLifeDays = _singleton("min_deamidation_half_life_days")
 DeamidationHazardSum = _singleton("deamidation_hazard_sum")
+FastDeamidationSites = _singleton("fast_deamidation_sites")
 AsnGlyCount = _singleton("asn_gly_count")
 AsnSerCount = _singleton("asn_ser_count")
 AsnThrCount = _singleton("asn_thr_count")
@@ -615,6 +619,10 @@ CalisImmunogenicityScore = _singleton("calis_immunogenicity_score")
 OnResinAggregationProb = _singleton("on_resin_aggregation_prob")
 SolutionAggregationProb = _singleton("solution_aggregation_prob")
 ProtectedInsolubilityProb = _singleton("protected_insolubility_prob")
+AmbientBatchFailureProb = _singleton("ambient_batch_failure_prob")
+JptSpotUnrecoveredProb = _singleton("jpt_spot_unrecovered_prob")
+GmpPurityRiskProb = _singleton("gmp_purity_risk_prob")
+Aqueous21dDegradationProb = _singleton("aqueous_21d_degradation_prob")
 
 __all__ = [
     "PARAKEET_PROPERTIES_THRESHOLD",
@@ -732,6 +740,7 @@ __all__ = [
     "DifficultCterm",
     "CTerminalCysteine",
     "CTerminalProline",
+    "CTerminalProPro",
     "CTerminalHistidine",
     "CTerminalGlycine",
     "CTerminalBetaBranched",
@@ -769,6 +778,7 @@ __all__ = [
     "MinGlnDeamidationT50Days",
     "MinDeamidationHalfLifeDays",
     "DeamidationHazardSum",
+    "FastDeamidationSites",
     "AsnGlyCount",
     "AsnSerCount",
     "AsnThrCount",
@@ -790,4 +800,8 @@ __all__ = [
     "OnResinAggregationProb",
     "SolutionAggregationProb",
     "ProtectedInsolubilityProb",
+    "AmbientBatchFailureProb",
+    "JptSpotUnrecoveredProb",
+    "GmpPurityRiskProb",
+    "Aqueous21dDegradationProb",
 ]

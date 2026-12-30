@@ -5,7 +5,7 @@ peptide string (`peptide: str -> float | int | bool`) and use them directly
 in ranking expressions or downstream vaccine-selection pipelines such as
 [Vaxrank](https://github.com/openvax/vaxrank).
 
-Topiary covers 158 single-peptide descriptors across ten named groups, backed
+Topiary covers 164 single-peptide descriptors across ten named groups, backed
 by primary-literature lookup tables and a fused multi-threaded
 [Parakeet](https://github.com/iskandr/parakeet) batch kernel. Whole-antigen
 window selection, SPPS resin/coupling chemistry profiles, and multi-peptide
@@ -18,7 +18,7 @@ pooling remain in downstream libraries (`vaxrank`).
 ```python
 from topiary import add_peptide_properties
 
-# Add all 158 registered properties
+# Add all 164 registered properties
 df = add_peptide_properties(df)
 
 # Named groups
@@ -41,7 +41,7 @@ least 2,048 unique peptides (or 256 once the kernel is warm) run through a
 single fused Parakeet `@par.jit` pass over `parakeet.RaggedArray[uint8]`,
 falling back transparently to the single-pass Python/NumPy engine for smaller
 batches or environments without a native C compiler. Both backends agree within
-`1e-12` across all 158 descriptors.
+`1e-12` across all 164 descriptors.
 
 ### On a single peptide
 
@@ -138,7 +138,7 @@ Contains `aa_fraction_A`, `aa_fraction_C`, …, `aa_fraction_Y` (`float`, length
 
 | Column | Type | Definition / Primary Source |
 |--------|------|-----------------------------|
-| `c_terminal_cysteine`, `c_terminal_proline`, `difficult_cterm` | `bool` | C-terminal `C`, `P`, or `{C, P}` |
+| `c_terminal_cysteine`, `c_terminal_proline`, `c_terminal_pro_pro`, `difficult_cterm` | `bool` | C-terminal `C`, `P`, `PP` (60.3% JPT ester DKP loss), or `{C, P}` |
 | `c_terminal_histidine`, `c_terminal_glycine`, `c_terminal_beta_branched`, `c_terminal_acidic` | `bool` | C-terminal `H` (epimerization), `G`, `{V, I, T}`, or `{D, E}` |
 | `penultimate_proline`, `c_terminal_gly_gly`, `dkp_prone_cterm` | `bool` | Diketopiperazine cleavage motifs (`*P`, `P*`, `GG`; Behrendt et al. 2016) |
 | `difficult_nterm`, `n_terminal_asparagine`, `n_terminal_methionine`, `n_terminal_glutamine`, `n_terminal_glutamate`, `n_terminal_cysteine`, `n_terminal_tryptophan`, `n_terminal_proline`, `n_terminal_beta_branched` | `bool` | N-terminal pyroglutamate (`Q, E`), oxidation (`C, M, W`), and slow-coupling (`P, V, I, T`) flags |
@@ -158,7 +158,7 @@ Contains `aa_fraction_A`, `aa_fraction_C`, …, `aa_fraction_Y` (`float`, length
 | `instability_index` | `float` | Guruprasad et al. (1990) 400-entry `DIWV` instability index (`> 40` = unstable) |
 | `asp_pro_bonds`, `glu_pro_bonds` | `int` | Acid-labile `DP` (Landon 1977) and `EP` dipeptide counts |
 | `min_asn_deamidation_t50_days`, `min_gln_deamidation_t50_days`, `min_deamidation_half_life_days` | `float` | Exact Robinson & Robinson (*PNAS* 2001 / *J. Pept. Res.* 2004) 20x20 Asn and 20x20 Gln pentapeptide deamidation half-lives in days (37 °C, pH 7.4; `inf` when no internal sites exist) |
-| `deamidation_hazard_sum` | `float` | First-order total deamidation hazard `sum(ln(2) / t50)` across internal `N` and `Q` sites (`day^-1`) |
+| `deamidation_hazard_sum`, `fast_deamidation_sites` | `float` / `int` | First-order total deamidation hazard `sum(ln(2) / t50)` (`day^-1`) and count of internal Asn sites with `t50 < 10 days` |
 | `asn_gly_count`, `asn_ser_count`, `asn_thr_count`, `asn_his_count` | `int` | Fast-deamidating `Asn-Xaa` dipeptide counts |
 | `methionine_count`, `tryptophan_count`, `oxidation_prone_count` | `int` | `M`, `W`, and combined `M + C + W + H` oxidation burden |
 | `odd_cysteine_count`, `vicinal_cysteine_count` | `bool` / `int` | Unpaired thiol flag (`n_C % 2 == 1`) and `CC` + `CXC` vicinal cysteine pair count |
@@ -176,13 +176,17 @@ Includes the four legacy core fields plus:
 
 ### `"predicted"` — calibrated sequence-intrinsic probability models
 
-Shipped as static pure-NumPy/Parakeet L2-regularized logistic weights in `topiary/peptide_property_models.json` calibrated on open `pepsynth v0.2.0` datasets (inspect provenance, DOIs, SHA-256 digests, and 5-fold CV metrics with `property_model_metadata()`):
+Shipped as static pure-NumPy/Parakeet L2-regularized logistic weights in `topiary/peptide_property_models.json` calibrated on open `pepsynth v0.4.0` datasets (inspect provenance, DOIs, SHA-256 digests, and 5-fold CV metrics with `property_model_metadata()`):
 
 | Column | Training source | 5-fold CV AUROC |
 |--------|-----------------|-----------------|
 | `on_resin_aggregation_prob` | AI4Aggregation UZH + MIT Peptimizer (`N = 561`) | `0.7361` |
 | `solution_aggregation_prob` | CPAD 2.0 / WALTZ-DB 2.0 / AmyLoad (`N = 2,031`, leak-free in-fold PSSM CV) | `0.8702` |
 | `protected_insolubility_prob` | PeptSol protected intermediates (`N = 66` parents / 1,213 solvent tests) | `0.6821` |
+| `ambient_batch_failure_prob` | PepSySco TC Peptide Lab ambient batch Fmoc-SPPS (`N = 1,771`; Truex ~30-mer transfer `0.755`) | `0.7797` |
+| `jpt_spot_unrecovered_prob` | Wilhelm 2021 JPT SPOT HLA Class II (`N = 10,000`, excludes C-terminal His MS confounder) | `0.7783` |
+| `gmp_purity_risk_prob` | CRG 2023 JPT ProteomeTools tryptic (`N = 9,999`, C-term/N-Pro agnostic; Truex `<95%` purity transfer `0.805`) | `0.7330` |
+| `aqueous_21d_degradation_prob` | CRG 2023 21-day aqueous stability at 4 °C in 0.1% FA (`N = 10,000`, Cluster 2 vs. 3) | `0.6708` |
 
 ## Using properties in ranking expressions
 
@@ -215,6 +219,6 @@ with matching dtypes.
 ```python
 from topiary import available_properties, property_model_metadata
 
-print(len(available_properties()))  # 158
+print(len(available_properties()))  # 164
 print(property_model_metadata()["models"]["solution_aggregation_prob"]["cv_auroc"])
 ```

@@ -256,6 +256,10 @@ def test_property_kernel_input_validation_and_metadata():
         "on_resin_aggregation_prob",
         "solution_aggregation_prob",
         "protected_insolubility_prob",
+        "ambient_batch_failure_prob",
+        "jpt_spot_unrecovered_prob",
+        "gmp_purity_risk_prob",
+        "aqueous_21d_degradation_prob",
     ):
         spec = meta["models"][model_name]
         assert spec["n_train"] > 0
