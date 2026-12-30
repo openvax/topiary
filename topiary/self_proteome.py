@@ -42,9 +42,13 @@ healthy-tissue presentation, TCR recognition or absence of biological risk.
 
 Algorithm
 ---------
-SIMD-vectorized distance against int8-encoded reference arrays. Indels
-follow-up alongside seed-and-extend for larger reference corpora.  See
-#124 for the benchmark plan driving the eventual algorithm choice.
+Compact flat-array CSR buckets (5-bit ``uint64`` k-mer packing for lengths
+1–12 and fixed-width byte windows for longer peptides) paired with
+Parakeet-compiled kernels in :mod:`topiary.self_kernels` (``par.allpairs`` +
+``par.fold`` for ``nearest()``, early-exit ``par.parfor`` for bounded Hamming
+scans, and Myers' 64-bit bit-parallel edit distance for bounded Levenshtein
+scans), with identical pure-NumPy fallbacks for tiny inputs or environments
+without a native compiler.
 """
 from __future__ import annotations
 
@@ -53,9 +57,11 @@ import json
 import logging
 import sys
 from collections import defaultdict
+from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -67,14 +73,29 @@ from .amino_acids import (
     AA21_AMINO_ACIDS,
     AMINO_ACID_INDEX,
     AMINO_ACIDS,
+    UNKNOWN_AMINO_ACID_INDEX,
+    _ASCII_ENCODING_LUT,
     blosum62_distance_matrix,
     encode_amino_acids,
 )
+from .self_kernels import (
+    CODE_TO_ASCII,
+    DEFAULT_NUMPY_WORK_BYTES,
+    MAX_PACKED_KMER_LENGTH,
+    decode_kmer_keys,
+    encode_kmer_keys,
+    extract_byte_windows,
+    nearest_blosum62,
+    nearest_hamming,
+    pack_single_peptide,
+    packed_1del_neighbors,
+    packed_1ins_neighbors,
+)
 
 
-# Cap the comparison tensor and its int64 reduction together, independent
-# of the number of reference sequences. The index itself stays resident.
-_NEAREST_WORK_BYTES = 32 * 1024 * 1024
+# Cap the pure-NumPy fallback's temporary comparison tensor and reduction.
+# Parakeet scans fuse distance + reduction without materializing pair tensors.
+_NEAREST_WORK_BYTES = DEFAULT_NUMPY_WORK_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +195,220 @@ def _resolve_cta_gene_ids(
 
 
 # ---------------------------------------------------------------------------
+# Compact per-length index storage (zero upfront string / provenance dicts)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordTable:
+    genes: Tuple[Any, ...]
+    transcripts: Tuple[Any, ...]
+    base_offsets: np.ndarray  # int64[n_records]
+
+
+@dataclass(slots=True)
+class _LengthBucket:
+    """Compact flat-array storage for all distinct peptides of one length ``L``."""
+
+    length: int
+    array: np.ndarray  # int8[M, L] in first-appearance insertion order
+    records: Optional[_RecordTable]
+    sorted_keys: Optional[np.ndarray]  # uint64[M] (L<=12 known) or V{L}[M] (ASCII)
+    sorted_to_ins: Optional[np.ndarray]  # int64[M]
+    ins_to_sorted: Optional[np.ndarray]  # int64[M]
+    group_starts: Optional[np.ndarray]  # int64[M] in sorted-key order
+    group_ends: Optional[np.ndarray]  # int64[M] in sorted-key order
+    prov_rec: Optional[np.ndarray]  # int32[total_occ]
+    prov_pos: Optional[np.ndarray]  # int32[total_occ]
+    unique_bytes: Optional[np.ndarray]  # uint8[M, L] only if non-known ASCII chars exist
+    n_unsupported: int
+    is_u64: bool
+    peptides: Optional["_PeptideSequence"] = None
+    fallback_peptides: Optional[List[str]] = None
+    fallback_index: Optional[Dict[str, int]] = None
+    fallback_provenance: Optional[Dict[str, List[Tuple[Any, Any, int]]]] = None
+
+    def __len__(self) -> int:
+        return int(len(self.array))
+
+    def decode(self, idx: int) -> str:
+        if self.fallback_peptides is not None:
+            return self.fallback_peptides[idx]
+        if self.unique_bytes is not None:
+            return self.unique_bytes[idx].tobytes().decode("ascii")
+        return CODE_TO_ASCII[self.array[idx]].tobytes().decode("ascii")
+
+    def lookup_sorted_rank(self, peptide: str) -> Optional[int]:
+        if len(peptide) != self.length or len(self.array) == 0:
+            return None
+        if self.is_u64:
+            assert self.sorted_keys is not None
+            key = pack_single_peptide(peptide)
+            if key is None:
+                return None
+            pos = int(np.searchsorted(self.sorted_keys, np.uint64(key)))
+            if pos < len(self.sorted_keys) and int(self.sorted_keys[pos]) == key:
+                return pos
+            return None
+        if self.sorted_keys is not None:
+            if not peptide.isascii():
+                return None
+            q_void = np.frombuffer(peptide.encode("ascii"), dtype=self.sorted_keys.dtype)[0]
+            pos = int(np.searchsorted(self.sorted_keys, q_void))
+            if pos < len(self.sorted_keys) and self.sorted_keys[pos] == q_void:
+                return pos
+            return None
+        if self.fallback_index is not None:
+            return self.fallback_index.get(peptide)
+        return None
+
+    def lookup_index(self, peptide: str) -> Optional[int]:
+        rank = self.lookup_sorted_rank(peptide)
+        if rank is None:
+            return None
+        if self.sorted_to_ins is None:
+            return rank
+        return int(self.sorted_to_ins[rank])
+
+    def lookup_u64_indices(self, keys_u64: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized binary search of ``uint64`` candidate keys against ``sorted_keys``.
+
+        Returns ``(query_positions, ref_insertion_indices)`` for every hit,
+        preserving the input order of *keys_u64*.
+        """
+        assert self.is_u64 and self.sorted_keys is not None and self.sorted_to_ins is not None
+        if len(keys_u64) == 0 or len(self.sorted_keys) == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty
+        pos = np.searchsorted(self.sorted_keys, keys_u64)
+        in_bounds = pos < len(self.sorted_keys)
+        safe_pos = np.where(in_bounds, pos, 0)
+        matched = in_bounds & (self.sorted_keys[safe_pos] == keys_u64)
+        hit_q = np.flatnonzero(matched).astype(np.int64, copy=False)
+        if len(hit_q) == 0:
+            return hit_q, np.empty(0, dtype=np.int64)
+        hit_ref = self.sorted_to_ins[pos[hit_q]]
+        return hit_q, hit_ref
+
+    def provenance_for_rank(self, rank: int) -> List[Tuple[Any, Any, int]]:
+        if self.fallback_provenance is not None and self.fallback_peptides is not None:
+            return list(self.fallback_provenance.get(self.fallback_peptides[rank], ()))
+        assert (
+            self.records is not None
+            and self.group_starts is not None
+            and self.group_ends is not None
+            and self.prov_rec is not None
+            and self.prov_pos is not None
+        )
+        lo = int(self.group_starts[rank])
+        hi = int(self.group_ends[rank])
+        recs = self.prov_rec[lo:hi]
+        poss = self.prov_pos[lo:hi]
+        genes = self.records.genes
+        txs = self.records.transcripts
+        bases = self.records.base_offsets
+        return [
+            (genes[int(r)], txs[int(r)], int(bases[int(r)]) + int(p))
+            for r, p in zip(recs, poss)
+        ]
+
+    def first_provenance_for_index(self, idx: int) -> Tuple[Any, Any, Any]:
+        if self.fallback_provenance is not None and self.fallback_peptides is not None:
+            prov = self.fallback_provenance.get(self.fallback_peptides[idx])
+            return prov[0] if prov else (None, None, None)
+        assert (
+            self.records is not None
+            and self.ins_to_sorted is not None
+            and self.group_starts is not None
+            and self.prov_rec is not None
+            and self.prov_pos is not None
+        )
+        rank = int(self.ins_to_sorted[idx])
+        pos0 = int(self.group_starts[rank])
+        r = int(self.prov_rec[pos0])
+        p = int(self.prov_pos[pos0])
+        return (
+            self.records.genes[r],
+            self.records.transcripts[r],
+            int(self.records.base_offsets[r]) + p,
+        )
+
+
+class _PeptideSequence(SequenceABC[str]):
+    """Read-only lazy sequence view decoding peptides from a :class:`_LengthBucket`."""
+
+    __slots__ = ("_bucket",)
+
+    def __init__(self, bucket: _LengthBucket):
+        self._bucket = bucket
+
+    def __len__(self) -> int:
+        return len(self._bucket)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self._bucket))
+            return [self._bucket.decode(i) for i in range(start, stop, step)]
+        n = len(self._bucket)
+        i = int(index)
+        if i < 0:
+            i += n
+        if i < 0 or i >= n:
+            raise IndexError(index)
+        return self._bucket.decode(i)
+
+    def __contains__(self, item: object) -> bool:
+        if not isinstance(item, str):
+            return False
+        return self._bucket.lookup_sorted_rank(item) is not None
+
+
+class _ProvenanceView(MappingABC[str, List[Tuple[Any, Any, int]]]):
+    """Read-only lazy mapping view resolving peptide provenance from CSR buckets."""
+
+    __slots__ = ("_buckets",)
+
+    def __init__(self, buckets: Dict[int, _LengthBucket]):
+        self._buckets = buckets
+
+    def __contains__(self, peptide: object) -> bool:
+        if not isinstance(peptide, str):
+            return False
+        bucket = self._buckets.get(len(peptide))
+        return bucket is not None and bucket.lookup_sorted_rank(peptide) is not None
+
+    def __getitem__(self, peptide: str) -> List[Tuple[Any, Any, int]]:
+        if not isinstance(peptide, str):
+            raise KeyError(peptide)
+        bucket = self._buckets.get(len(peptide))
+        if bucket is None:
+            raise KeyError(peptide)
+        rank = bucket.lookup_sorted_rank(peptide)
+        if rank is None:
+            raise KeyError(peptide)
+        return bucket.provenance_for_rank(rank)
+
+    def get(self, key: object, default=None):
+        if not isinstance(key, str):
+            return default
+        bucket = self._buckets.get(len(key))
+        if bucket is None:
+            return default
+        rank = bucket.lookup_sorted_rank(key)
+        if rank is None:
+            return default
+        return bucket.provenance_for_rank(rank)
+
+    def __iter__(self):
+        for bucket in self._buckets.values():
+            for idx in range(len(bucket)):
+                yield bucket.decode(idx)
+
+    def __len__(self) -> int:
+        return sum(len(bucket) for bucket in self._buckets.values())
+
+
+# ---------------------------------------------------------------------------
 # SelfProteome
 # ---------------------------------------------------------------------------
 
@@ -181,9 +416,11 @@ def _resolve_cta_gene_ids(
 class SelfProteome:
     """Reference proteome for cross-reactivity / nearest-self lookups.
 
-    Constructed via :meth:`from_fasta`, :meth:`from_ensembl`, or
-    :meth:`from_peptides` (test helper).  Holds per-length reference
-    arrays + a provenance index, and answers :meth:`nearest` queries.
+    Constructed via :meth:`from_fasta`, :meth:`from_ensembl`,
+    :meth:`from_oncoref_bundle`, or :meth:`from_peptides` (test helper).
+    Holds compact per-length encoded arrays + CSR provenance tables, and
+    answers :meth:`nearest`, :meth:`match_candidates`, and
+    :meth:`binding_evidence` queries.
     """
 
     def __init__(
@@ -194,9 +431,10 @@ class SelfProteome:
         release: Optional[str],
         include_label: str,
         content_digest: str,
-        reference_arrays: Dict[int, np.ndarray],
-        reference_peptides: Dict[int, List[str]],
-        provenance: Dict[str, List[Tuple[str, str, int]]],
+        buckets: Optional[Dict[int, _LengthBucket]] = None,
+        reference_arrays: Optional[Dict[int, np.ndarray]] = None,
+        reference_peptides: Optional[Dict[int, Sequence[str]]] = None,
+        provenance: Optional[Mapping[str, List[Tuple[Any, Any, int]]]] = None,
         origin_roles: Optional[Dict[Tuple[str, str], Tuple[str, str]]] = None,
         bundle_metadata: Optional[Dict[str, Any]] = None,
     ):
@@ -205,9 +443,21 @@ class SelfProteome:
         self.release = release
         self.include_label = include_label
         self.content_digest = content_digest
-        self._reference_arrays = reference_arrays
-        self._reference_peptides = reference_peptides
-        self._provenance = provenance
+        self._buckets: Dict[int, _LengthBucket] = buckets if buckets is not None else {}
+        if buckets is not None:
+            self._reference_arrays: Dict[int, np.ndarray] = {
+                L: b.array for L, b in buckets.items()
+            }
+            self._reference_peptides: Dict[int, Sequence[str]] = {
+                L: b.peptides for L, b in buckets.items() if b.peptides is not None
+            }
+            self._provenance: Mapping[str, List[Tuple[Any, Any, int]]] = _ProvenanceView(
+                self._buckets
+            )
+        else:
+            self._reference_arrays = dict(reference_arrays or {})
+            self._reference_peptides = dict(reference_peptides or {})
+            self._provenance = dict(provenance or {})
         self._origin_roles = origin_roles
         self.bundle_metadata = dict(bundle_metadata) if bundle_metadata is not None else None
 
@@ -220,6 +470,18 @@ class SelfProteome:
     @property
     def n_reference_peptides(self) -> int:
         return sum(len(v) for v in self._reference_peptides.values())
+
+    def __contains__(self, peptide: object) -> bool:
+        if not isinstance(peptide, str):
+            return False
+        return self._lookup_index(len(peptide), peptide.upper()) is not None
+
+    def provenance(self, peptide: str) -> List[Tuple[Any, Any, int]]:
+        """Return all ``(gene_id, transcript_id, offset)`` origins for *peptide*.
+
+        Returns an empty list when *peptide* is absent from this corpus.
+        """
+        return list(self._provenance.get(peptide.upper(), ()))
 
     @property
     def reference_version(self) -> str:
@@ -407,134 +669,115 @@ class SelfProteome:
 
         return pd.DataFrame(results)
 
-    def _reference_set(self, L: int) -> set:
-        """Lazy-built set of reference peptide strings at length L."""
-        if not hasattr(self, "_reference_sets_cache"):
-            self._reference_sets_cache: Dict[int, set] = {}
-        if L not in self._reference_sets_cache:
-            peps = self._reference_peptides.get(L, [])
-            self._reference_sets_cache[L] = set(peps)
-        return self._reference_sets_cache[L]
+    def _synced_bucket(self, L: int) -> Optional[_LengthBucket]:
+        """Return the compact bucket for length *L* unless externally mutated."""
+        bucket = self._buckets.get(L)
+        if (
+            bucket is not None
+            and self._reference_arrays.get(L) is bucket.array
+            and self._reference_peptides.get(L) is bucket.peptides
+        ):
+            return bucket
+        return None
 
-    def _reference_index_map(self, L: int) -> Dict[str, int]:
-        """Lazy-built peptide -> insertion-order index map at length L (#983)."""
-        if not hasattr(self, "_reference_index_maps_cache"):
-            self._reference_index_maps_cache: Dict[int, Dict[str, int]] = {}
-        if L not in self._reference_index_maps_cache:
-            peps = self._reference_peptides.get(L, [])
-            self._reference_index_maps_cache[L] = {pep: i for i, pep in enumerate(peps)}
-        return self._reference_index_maps_cache[L]
+    def _lookup_index(self, L: int, upper_peptide: str) -> Optional[int]:
+        """Return insertion-order index of *upper_peptide* at length *L*, or ``None``."""
+        bucket = self._synced_bucket(L)
+        if bucket is not None:
+            return bucket.lookup_index(upper_peptide)
+        peps = self._reference_peptides.get(L)
+        if not peps:
+            return None
+        try:
+            return peps.index(upper_peptide)
+        except ValueError:
+            return None
 
     def _n_unsupported(self, L: int) -> int:
-        """Cached count of reference peptides at length L containing non-AA21 symbols (#983)."""
-        if not hasattr(self, "_unsupported_counts_cache"):
-            self._unsupported_counts_cache: Dict[int, int] = {}
-        if L not in self._unsupported_counts_cache:
-            array = self._reference_arrays.get(L)
-            if array is None or len(array) == 0:
-                self._unsupported_counts_cache[L] = 0
-            else:
-                u_index = AMINO_ACID_INDEX["U"]
-                n_std = len(AMINO_ACIDS)
-                self._unsupported_counts_cache[L] = sum(
-                    int(((chunk >= n_std) & (chunk != u_index)).any(axis=1).sum())
-                    for start in range(0, len(array), 65536)
-                    for chunk in (array[start:start + 65536],)
-                )
-        return self._unsupported_counts_cache[L]
+        """Count of reference peptides at length *L* containing non-AA21 symbols."""
+        bucket = self._synced_bucket(L)
+        if bucket is not None:
+            return bucket.n_unsupported
+        array = self._reference_arrays.get(L)
+        if array is None or len(array) == 0:
+            return 0
+        u_index = AMINO_ACID_INDEX["U"]
+        n_std = len(AMINO_ACIDS)
+        return sum(
+            int(((chunk >= n_std) & (chunk != u_index)).any(axis=1).sum())
+            for start in range(0, len(array), 65536)
+            for chunk in (array[start:start + 65536],)
+        )
 
-    def _hamming_seed_index(
-        self, L: int, radius: int,
-    ) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Dict[str, List[int]], ...]]:
-        """Lazy exact pigeonhole block index for Hamming radius >= 2 (#983)."""
-        if not hasattr(self, "_hamming_seed_cache"):
-            self._hamming_seed_cache: Dict[Tuple[int, int], Tuple[Tuple[Tuple[int, int], ...], Tuple[Dict[str, List[int]], ...]]] = {}
-        key = (L, radius)
-        if key not in self._hamming_seed_cache:
-            n_blocks = radius + 1
-            base = L // n_blocks
-            rem = L % n_blocks
-            spans: List[Tuple[int, int]] = []
-            pos = 0
-            for b in range(n_blocks):
-                w = base + (1 if b < rem else 0)
-                spans.append((pos, pos + w))
-                pos += w
-            tables: List[Dict[str, List[int]]] = [defaultdict(list) for _ in range(n_blocks)]
-            peps = self._reference_peptides.get(L, [])
-            for idx, pep in enumerate(peps):
-                for b, (s, e) in enumerate(spans):
-                    tables[b][pep[s:e]].append(idx)
-            self._hamming_seed_cache[key] = (
-                tuple(spans),
-                tuple(dict(t) for t in tables),
-            )
-        return self._hamming_seed_cache[key]
-
-    def _kmer_seed_index(self, L: int, k: int) -> Dict[str, List[int]]:
-        """Lazy exact k-mer substring index for Levenshtein radius >= 2 (#983)."""
-        if not hasattr(self, "_kmer_seed_cache"):
-            self._kmer_seed_cache: Dict[Tuple[int, int], Dict[str, List[int]]] = {}
-        key = (L, k)
-        if key not in self._kmer_seed_cache:
-            table: Dict[str, List[int]] = defaultdict(list)
-            peps = self._reference_peptides.get(L, [])
-            n_windows = L - k + 1
-            for idx, pep in enumerate(peps):
-                seen_kmers: Set[str] = set()
-                for s in range(n_windows):
-                    kmer = pep[s:s + k]
-                    if kmer not in seen_kmers:
-                        seen_kmers.add(kmer)
-                        table[kmer].append(idx)
-            self._kmer_seed_cache[key] = dict(table)
-        return self._kmer_seed_cache[key]
+    def _first_provenance(
+        self, L: int, ref_idx: Optional[int], ref_pep: str,
+    ) -> Tuple[Any, Any, Any]:
+        bucket = self._synced_bucket(L)
+        if bucket is not None and ref_idx is not None:
+            return bucket.first_provenance_for_index(ref_idx)
+        prov = self._provenance.get(ref_pep)
+        if prov:
+            return prov[0]
+        return None, None, None
 
     def _check_indel_neighbors(
         self, peptide: str, metric: str,
     ) -> Optional[dict]:
-        """Check if any 1-insertion or 1-deletion neighbor of ``peptide``
-        exists in the reference at lengths L±1.  Returns a result row
-        for the first hit found (edit_distance=1), or ``None``.
+        """Check if any 1-deletion (L-1) or 1-insertion (L+1) neighbor exists.
 
-        Deletion: remove one character at each position → L-1 length.
-        Insertion: insert one of 21 AAs at each position → L+1 length.
-
-        ~L + L×21 ≈ 200 hash-set lookups for a 9-mer.  Fast.
+        Returns a result row for the first hit found (deletions checked before
+        insertions, in position and AA21 order), or ``None``.
         """
         query = peptide.upper()
         L = len(query)
-        # Try deletions first (cheaper: L lookups vs L×21 for insertions)
+        q_key = pack_single_peptide(query)
+
+        # Try 1-deletions first (L probes at length L - 1).
         if L > 1:
-            ref_set_del = self._reference_set(L - 1)
-            if ref_set_del:
+            del_len = L - 1
+            bucket_del = self._synced_bucket(del_len)
+            if bucket_del is not None and bucket_del.is_u64 and q_key is not None:
+                hit_q, hit_ref = bucket_del.lookup_u64_indices(packed_1del_neighbors(q_key, L))
+                if len(hit_q) > 0:
+                    ref_idx = int(hit_ref[0])
+                    return self._indel_row(
+                        peptide, bucket_del.decode(ref_idx), del_len, "deletion", metric, ref_idx=ref_idx,
+                    )
+            elif self._reference_peptides.get(del_len):
                 for i in range(L):
                     candidate = query[:i] + query[i + 1:]
-                    if candidate in ref_set_del:
+                    ref_idx = self._lookup_index(del_len, candidate)
+                    if ref_idx is not None:
                         return self._indel_row(
-                            peptide, candidate, L - 1, "deletion", metric,
+                            peptide, candidate, del_len, "deletion", metric, ref_idx=ref_idx,
                         )
-        # Try insertions
-        ref_set_ins = self._reference_set(L + 1)
-        if ref_set_ins:
+
+        # Try 1-insertions ((L + 1) * 21 probes at length L + 1).
+        ins_len = L + 1
+        bucket_ins = self._synced_bucket(ins_len)
+        if bucket_ins is not None and bucket_ins.is_u64 and q_key is not None and ins_len <= MAX_PACKED_KMER_LENGTH:
+            hit_q, hit_ref = bucket_ins.lookup_u64_indices(packed_1ins_neighbors(q_key, L))
+            if len(hit_q) > 0:
+                ref_idx = int(hit_ref[0])
+                return self._indel_row(
+                    peptide, bucket_ins.decode(ref_idx), ins_len, "insertion", metric, ref_idx=ref_idx,
+                )
+        elif self._reference_peptides.get(ins_len):
             for i in range(L + 1):
                 for aa in AA21_AMINO_ACIDS:
                     candidate = query[:i] + aa + query[i:]
-                    if candidate in ref_set_ins:
+                    ref_idx = self._lookup_index(ins_len, candidate)
+                    if ref_idx is not None:
                         return self._indel_row(
-                            peptide, candidate, L + 1, "insertion", metric,
+                            peptide, candidate, ins_len, "insertion", metric, ref_idx=ref_idx,
                         )
         return None
 
     def _indel_row(
         self, peptide: str, match: str, match_len: int,
-        edit_type: str, metric: str,
+        edit_type: str, metric: str, *, ref_idx: Optional[int] = None,
     ) -> dict:
-        prov = self._provenance.get(match)
-        if prov:
-            gene_id, transcript_id, offset = prov[0]
-        else:
-            gene_id, transcript_id, offset = None, None, None
+        gene_id, transcript_id, offset = self._first_provenance(match_len, ref_idx, match)
         row = {
             "peptide": peptide,
             "self_nearest_peptide": match,
@@ -574,17 +817,18 @@ class SelfProteome:
     ) -> None:
         ref_arr = self._reference_arrays[L]
         ref_peps = self._reference_peptides[L]
-        ref_set = self._reference_set(L)
         use_blosum = metric == "blosum62"
         costs = blosum62_distance_matrix() if use_blosum else None
         ref_version = self.reference_version
 
-        def _make_row(orig_pep: str, ref_pep: str, edit_dist: int, blosum_dist: Optional[int]) -> dict:
-            prov = self._provenance.get(ref_pep)
-            if prov:
-                gene_id, transcript_id, offset = prov[0]
-            else:
-                gene_id, transcript_id, offset = None, None, None
+        def _make_row(
+            orig_pep: str,
+            ref_pep: str,
+            ref_idx: int,
+            edit_dist: int,
+            blosum_dist: Optional[int],
+        ) -> dict:
+            gene_id, transcript_id, offset = self._first_provenance(L, ref_idx, ref_pep)
             row = {
                 "peptide": orig_pep,
                 "self_nearest_peptide": ref_pep,
@@ -600,21 +844,22 @@ class SelfProteome:
             return row
 
         # Deduplicate queries by uppercase sequence and short-circuit exact
-        # self matches in O(1) without touching the chunked distance matrix (#983).
+        # self matches in O(log M) via the sorted key index (#983).
         grouped: Dict[str, List[Tuple[int, str]]] = {}
         for orig_idx, orig_pep in items:
             grouped.setdefault(orig_pep.upper(), []).append((orig_idx, orig_pep))
 
         non_exact_uppers: List[str] = []
         for upper_pep, occurrences in grouped.items():
-            if upper_pep in ref_set:
+            exact_idx = self._lookup_index(L, upper_pep)
+            if exact_idx is not None:
                 if use_blosum:
                     assert costs is not None
                     q_enc = encode_amino_acids([upper_pep], L)[0]
-                    exact_blosum = int(costs[q_enc, q_enc].sum())
+                    exact_blosum: Optional[int] = int(costs[q_enc, q_enc].sum())
                 else:
                     exact_blosum = None
-                template = _make_row(upper_pep, upper_pep, 0, exact_blosum)
+                template = _make_row(upper_pep, upper_pep, exact_idx, 0, exact_blosum)
                 for orig_idx, orig_pep in occurrences:
                     row = dict(template)
                     row["peptide"] = orig_pep
@@ -625,61 +870,33 @@ class SelfProteome:
         if not non_exact_uppers:
             return
 
-        item_size = costs.itemsize if costs is not None else np.dtype(bool).itemsize
-        max_pairs = max(1, _NEAREST_WORK_BYTES // (L * item_size + np.dtype(np.int64).itemsize))
-        chunk_size = min(1000, max_pairs)
+        q_arr = encode_amino_acids(non_exact_uppers, L)
+        backend = "numpy" if _NEAREST_WORK_BYTES != DEFAULT_NUMPY_WORK_BYTES else "auto"
+        if use_blosum:
+            assert costs is not None
+            best_idx, best_blosum, best_hamming = nearest_blosum62(
+                q_arr, ref_arr, costs, backend=backend, work_bytes=_NEAREST_WORK_BYTES,
+            )
+        else:
+            best_idx, best_hamming = nearest_hamming(
+                q_arr, ref_arr, backend=backend, work_bytes=_NEAREST_WORK_BYTES,
+            )
+            best_blosum = None
 
-        for start in range(0, len(non_exact_uppers), chunk_size):
-            end = min(start + chunk_size, len(non_exact_uppers))
-            chunk_peps = non_exact_uppers[start:end]
-            q_chunk = encode_amino_acids(chunk_peps, L)
-            rows = np.arange(len(q_chunk))
-            ref_step = max(1, max_pairs // len(q_chunk))
-            best_dist = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
-            best_hamming = np.full(len(q_chunk), np.iinfo(np.int64).max, dtype=np.int64)
-            best_idx = np.zeros(len(q_chunk), dtype=np.intp)
-            for offset in range(0, len(ref_arr), ref_step):
-                reference = ref_arr[offset:offset + ref_step]
-                if costs is None:
-                    distances = (q_chunk[:, None, :] != reference[None, :, :]).sum(axis=2, dtype=np.int64)
-                    local_idx = distances.argmin(axis=1)
-                    local_dist = distances[rows, local_idx]
-                    del distances
-                    # Strict improvement preserves the first reference on ties.
-                    improved = local_dist < best_dist
-                    best_dist[improved] = local_dist[improved]
-                    best_hamming[improved] = local_dist[improved]
-                    best_idx[improved] = offset + local_idx[improved]
-                else:
-                    distances = costs[q_chunk[:, None, :], reference[None, :, :]].sum(axis=2, dtype=np.int64)
-                    hamming = (q_chunk[:, None, :] != reference[None, :, :]).sum(axis=2, dtype=np.int64)
-                    # Tie-break equal BLOSUM62 distances by strictly lower Hamming
-                    # distance so exact AA21 selenocysteine (U) self matches beat
-                    # 1-mismatch neighbors even when (U, U) carries fixed cost 15 (#980).
-                    composite = distances * (L + 1) + hamming
-                    local_idx = composite.argmin(axis=1)
-                    local_dist = distances[rows, local_idx]
-                    local_ham = hamming[rows, local_idx]
-                    del distances, hamming, composite
-                    improved = (local_dist < best_dist) | (
-                        (local_dist == best_dist) & (local_ham < best_hamming)
-                    )
-                    best_dist[improved] = local_dist[improved]
-                    best_hamming[improved] = local_ham[improved]
-                    best_idx[improved] = offset + local_idx[improved]
-
-            for k, upper_pep in enumerate(chunk_peps):
-                ref_pep = ref_peps[int(best_idx[k])]
-                template = _make_row(
-                    upper_pep,
-                    ref_pep,
-                    int(best_hamming[k]),
-                    int(best_dist[k]) if use_blosum else None,
-                )
-                for orig_idx, orig_pep in grouped[upper_pep]:
-                    row = dict(template)
-                    row["peptide"] = orig_pep
-                    results[orig_idx] = row
+        for k, upper_pep in enumerate(non_exact_uppers):
+            ref_idx = int(best_idx[k])
+            ref_pep = ref_peps[ref_idx]
+            template = _make_row(
+                upper_pep,
+                ref_pep,
+                ref_idx,
+                int(best_hamming[k]),
+                int(best_blosum[k]) if best_blosum is not None else None,
+            )
+            for orig_idx, orig_pep in grouped[upper_pep]:
+                row = dict(template)
+                row["peptide"] = orig_pep
+                results[orig_idx] = row
 
     # --- constructors ---
 
@@ -701,7 +918,7 @@ class SelfProteome:
         ``transcript_id`` in the provenance index since this constructor
         doesn't distinguish between them.
         """
-        reference_arrays, reference_peptides, provenance, digest = _build_index(
+        buckets, digest = _build_index(
             (
                 (source_id, source_id, source_id, seq)
                 for source_id, seq in peptides_by_source.items()
@@ -714,9 +931,7 @@ class SelfProteome:
             release=release,
             include_label=include_label,
             content_digest=digest,
-            reference_arrays=reference_arrays,
-            reference_peptides=reference_peptides,
-            provenance=provenance,
+            buckets=buckets,
         )
 
     @classmethod
@@ -745,18 +960,14 @@ class SelfProteome:
         records = [(name, name, name, sequence)
                    for name, sequence in iter_fasta_records(path)]
         include_label, records = _apply_fasta_scope(include, records)
-        reference_arrays, reference_peptides, provenance, digest = _build_index(
-            records, peptide_lengths,
-        )
+        buckets, digest = _build_index(records, peptide_lengths)
         return cls(
             source="fasta",
             species=species,
             release=release,
             include_label=include_label,
             content_digest=digest,
-            reference_arrays=reference_arrays,
-            reference_peptides=reference_peptides,
-            provenance=provenance,
+            buckets=buckets,
         )
 
     @classmethod
@@ -836,9 +1047,7 @@ class SelfProteome:
             min_tissue_ntpm=min_tissue_ntpm,
         )
         records = list(_iter_ensembl_proteins(genome, gene_filter))
-        reference_arrays, reference_peptides, provenance, digest = _build_index(
-            records, peptide_lengths,
-        )
+        buckets, digest = _build_index(records, peptide_lengths)
         return cls(
             source="ensembl",
             species=species,
@@ -847,9 +1056,7 @@ class SelfProteome:
             release=str(release if release is not None else genome.release),
             include_label=include_label,
             content_digest=digest,
-            reference_arrays=reference_arrays,
-            reference_peptides=reference_peptides,
-            provenance=provenance,
+            buckets=buckets,
         )
 
     @classmethod
@@ -949,7 +1156,7 @@ class SelfProteome:
             "role_policy_id": role_policy_id,
             "include": include,
         }
-        reference_arrays, reference_peptides, provenance, digest = _build_index(
+        buckets, digest = _build_index(
             records,
             lengths,
             extra_digest_lines=(
@@ -973,9 +1180,7 @@ class SelfProteome:
             release=reference_id,
             include_label=include_label,
             content_digest=digest,
-            reference_arrays=reference_arrays,
-            reference_peptides=reference_peptides,
-            provenance=provenance,
+            buckets=buckets,
             origin_roles=origin_roles,
             bundle_metadata=metadata,
         )
@@ -1302,32 +1507,120 @@ def _extract_oncoref_bundle_records(bundle, *, min_length: int, allowed_roles: f
 # ---------------------------------------------------------------------------
 
 
+def _dedupe_sorted_keys(
+    keys: np.ndarray,
+    rec_ids: np.ndarray,
+    positions: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Group occurrences by key while preserving exact first-appearance order.
+
+    Returns ``(sorted_unique_keys, sorted_to_ins, ins_to_sorted, group_starts,
+    group_ends, prov_rec, prov_pos)``.
+    """
+    total = len(keys)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    prov_rec = rec_ids[order]
+    prov_pos = positions[order]
+
+    is_new = np.empty(total, dtype=np.bool_)
+    is_new[0] = True
+    is_new[1:] = sorted_keys[1:] != sorted_keys[:-1]
+    group_starts = np.flatnonzero(is_new).astype(np.int64, copy=False)
+    group_ends = np.empty_like(group_starts)
+    group_ends[:-1] = group_starts[1:]
+    group_ends[-1] = total
+
+    first_occ = order[group_starts]
+    ins_to_sorted = np.argsort(first_occ).astype(np.int64, copy=False)
+    sorted_to_ins = np.empty(len(ins_to_sorted), dtype=np.int64)
+    sorted_to_ins[ins_to_sorted] = np.arange(len(ins_to_sorted), dtype=np.int64)
+    sorted_unique_keys = sorted_keys[group_starts]
+    return (
+        sorted_unique_keys,
+        sorted_to_ins,
+        ins_to_sorted,
+        group_starts,
+        group_ends,
+        prov_rec,
+        prov_pos,
+    )
+
+
+def _count_unsupported(array: np.ndarray) -> int:
+    if len(array) == 0:
+        return 0
+    u_index = AMINO_ACID_INDEX["U"]
+    n_std = len(AMINO_ACIDS)
+    return int(((array >= n_std) & (array != u_index)).any(axis=1).sum())
+
+
+def _build_non_ascii_buckets(
+    seqs: List[str],
+    genes: List[Any],
+    transcripts: List[Any],
+    base_offsets: List[int],
+    peptide_lengths: List[int],
+) -> Dict[int, _LengthBucket]:
+    """Tiny fallback when input sequences contain non-ASCII characters."""
+    buckets: Dict[int, _LengthBucket] = {}
+    for L in peptide_lengths:
+        pep_dict: Dict[str, None] = {}
+        prov: Dict[str, List[Tuple[Any, Any, int]]] = defaultdict(list)
+        for gene, tx, base_off, seq in zip(genes, transcripts, base_offsets, seqs):
+            if L > len(seq):
+                continue
+            for offset in range(len(seq) - L + 1):
+                pep = seq[offset:offset + L]
+                pep_dict[pep] = None
+                prov[pep].append((gene, tx, base_off + offset))
+        peps = list(pep_dict.keys())
+        if not peps:
+            continue
+        arr = encode_amino_acids(peps, L)
+        bucket = _LengthBucket(
+            length=L,
+            array=arr,
+            records=None,
+            sorted_keys=None,
+            sorted_to_ins=None,
+            ins_to_sorted=None,
+            group_starts=None,
+            group_ends=None,
+            prov_rec=None,
+            prov_pos=None,
+            unique_bytes=None,
+            n_unsupported=_count_unsupported(arr),
+            is_u64=False,
+            fallback_peptides=peps,
+            fallback_index={pep: i for i, pep in enumerate(peps)},
+            fallback_provenance=dict(prov),
+        )
+        bucket.peptides = _PeptideSequence(bucket)
+        buckets[L] = bucket
+    return buckets
+
+
 def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
-    """Build per-length reference arrays and a provenance index.
+    """Build compact per-length reference buckets and provenance CSR tables.
 
     ``records`` yields ``(gene_id, transcript_id, protein_id, sequence)`` or
     ``(gene_id, transcript_id, protein_id, sequence, base_offset)``.
 
-    Returns (reference_arrays, reference_peptides, provenance, digest) where:
-    - ``reference_arrays[L]`` is an ``(M_L, L)`` int8 NumPy array.
-    - ``reference_peptides[L]`` is a list of peptide strings aligned to
-      the rows of ``reference_arrays[L]``.
-    - ``provenance[peptide]`` is a list of
-      ``(gene_id, transcript_id, offset)`` tuples — one entry per
-      occurrence, so paralogs / repeats all contribute.
-    - ``digest`` is 12 hex characters of SHA-256 over exactly what the
-      index is built from: each record's gene id, transcript id and
-      sequence (plus base offset when nonzero), in order (order decides
-      ties between equally near peptides), then any extra metadata lines
-      and the lengths actually indexed.
+    Returns ``(buckets, digest)`` where ``buckets[L]`` is a
+    :class:`_LengthBucket` storing encoded ``(M_L, L)`` ``int8`` arrays in
+    exact first-appearance insertion order together with sorted keys and CSR
+    provenance pointers (zero upfront Python peptide string or dict
+    allocation). ``digest`` is 12 hex characters of SHA-256 over the input
+    records in order, extra metadata lines, and indexed lengths.
     """
     content = hashlib.sha256()
-    peptide_lengths = sorted(set(peptide_lengths))
-    # Dedupe peptides per length while accumulating provenance.
-    peptides_by_length: Dict[int, Dict[str, None]] = {
-        L: {} for L in peptide_lengths
-    }
-    provenance: Dict[str, List[Tuple[str, str, int]]] = defaultdict(list)
+    lengths_sorted = sorted(set(peptide_lengths))
+    genes: List[Any] = []
+    transcripts: List[Any] = []
+    base_offsets: List[int] = []
+    seqs: List[str] = []
+    all_ascii = True
 
     for record in records:
         if len(record) == 5:
@@ -1335,8 +1628,6 @@ def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
         else:
             gene_id, transcript_id, _protein_id, seq = record
             base_offset = 0
-        # Normalize soft-masked / lowercase protein residues to uppercase so
-        # _reference_peptides, _reference_set, and _reference_arrays agree.
         seq = str(seq).upper()
         gene_key = sys.intern(gene_id) if isinstance(gene_id, str) else gene_id
         tx_key = sys.intern(transcript_id) if isinstance(transcript_id, str) else transcript_id
@@ -1345,41 +1636,109 @@ def _build_index(records, peptide_lengths, *, extra_digest_lines=()):
             if base_offset == 0
             else [gene_id, transcript_id, seq, base_offset]
         )
-        content.update(
-            (json.dumps(digest_item, default=repr) + "\n").encode()
-        )
-        for L in peptide_lengths:
-            if L > len(seq):
-                continue
-            pep_bucket = peptides_by_length[L]
-            for offset in range(len(seq) - L + 1):
-                pep = seq[offset:offset + L]
-                pep_bucket[pep] = None
-                provenance[pep].append((gene_key, tx_key, base_offset + offset))
+        content.update((json.dumps(digest_item, default=repr) + "\n").encode())
+        genes.append(gene_key)
+        transcripts.append(tx_key)
+        base_offsets.append(int(base_offset))
+        seqs.append(seq)
+        if all_ascii and not seq.isascii():
+            all_ascii = False
 
     for line in extra_digest_lines:
         content.update((line + "\n").encode())
 
-    reference_peptides: Dict[int, List[str]] = {}
-    reference_arrays: Dict[int, np.ndarray] = {}
-    for L, pep_dict in peptides_by_length.items():
-        peps = list(pep_dict.keys())
-        if not peps:
-            # A requested length no source sequence was long enough to
-            # yield. Recording an empty bucket would make
-            # ``peptide_lengths`` claim a coverage the proteome does not
-            # have, and makes "no bucket" and "empty bucket" two
-            # different answers to one question.
-            continue
-        reference_peptides[L] = peps
-        reference_arrays[L] = encode_amino_acids(peps, L)
+    buckets: Dict[int, _LengthBucket] = {}
+    if seqs and lengths_sorted:
+        if not all_ascii:
+            buckets = _build_non_ascii_buckets(
+                seqs, genes, transcripts, base_offsets, lengths_sorted,
+            )
+        else:
+            record_table = _RecordTable(
+                genes=tuple(genes),
+                transcripts=tuple(transcripts),
+                base_offsets=np.array(base_offsets, dtype=np.int64),
+            )
+            seq_lens = np.array([len(s) for s in seqs], dtype=np.int64)
+            protein_starts = np.zeros(len(seqs) + 1, dtype=np.int64)
+            protein_starts[1:] = np.cumsum(seq_lens)
+            raw_bytes = np.frombuffer("".join(seqs).encode("ascii"), dtype=np.uint8)
+            protein_codes = _ASCII_ENCODING_LUT[raw_bytes]
+            all_known_codes = bool(np.all(protein_codes < UNKNOWN_AMINO_ACID_INDEX))
+            u_index = AMINO_ACID_INDEX["U"]
+            n_std = len(AMINO_ACIDS)
+            all_aa21 = bool(np.all((protein_codes < n_std) | (protein_codes == u_index)))
+
+            for L in lengths_sorted:
+                counts = np.maximum(seq_lens - L + 1, 0)
+                total = int(counts.sum())
+                if total == 0:
+                    continue
+                occ_offsets = np.zeros(len(seqs) + 1, dtype=np.int64)
+                occ_offsets[1:] = np.cumsum(counts)
+
+                if all_known_codes and 1 <= L <= MAX_PACKED_KMER_LENGTH:
+                    keys, rec_ids, positions = encode_kmer_keys(
+                        protein_codes, protein_starts, occ_offsets, L,
+                    )
+                    (
+                        sorted_unique_keys,
+                        sorted_to_ins,
+                        ins_to_sorted,
+                        group_starts,
+                        group_ends,
+                        prov_rec,
+                        prov_pos,
+                    ) = _dedupe_sorted_keys(keys, rec_ids, positions)
+                    unique_keys = sorted_unique_keys[ins_to_sorted]
+                    ref_arr = decode_kmer_keys(unique_keys, L)
+                    unique_bytes = None
+                    is_u64 = True
+                else:
+                    windows, rec_ids, positions = extract_byte_windows(
+                        raw_bytes, protein_starts, occ_offsets, L,
+                    )
+                    void_keys = np.ascontiguousarray(windows).view(f"V{L}").ravel()
+                    (
+                        sorted_unique_keys,
+                        sorted_to_ins,
+                        ins_to_sorted,
+                        group_starts,
+                        group_ends,
+                        prov_rec,
+                        prov_pos,
+                    ) = _dedupe_sorted_keys(void_keys, rec_ids, positions)
+                    unique_void = np.ascontiguousarray(sorted_unique_keys[ins_to_sorted])
+                    unique_raw = unique_void.view(np.uint8).reshape(-1, L)
+                    ref_arr = _ASCII_ENCODING_LUT[unique_raw]
+                    unique_bytes = None if all_known_codes else unique_raw
+                    is_u64 = False
+
+                n_unsupported = 0 if all_aa21 else _count_unsupported(ref_arr)
+                bucket = _LengthBucket(
+                    length=L,
+                    array=ref_arr,
+                    records=record_table,
+                    sorted_keys=sorted_unique_keys,
+                    sorted_to_ins=sorted_to_ins,
+                    ins_to_sorted=ins_to_sorted,
+                    group_starts=group_starts,
+                    group_ends=group_ends,
+                    prov_rec=prov_rec,
+                    prov_pos=prov_pos,
+                    unique_bytes=unique_bytes,
+                    n_unsupported=n_unsupported,
+                    is_u64=is_u64,
+                )
+                bucket.peptides = _PeptideSequence(bucket)
+                buckets[L] = bucket
 
     logging.info(
         "SelfProteome index: %d distinct peptides across lengths %s",
-        sum(len(v) for v in reference_peptides.values()),
-        peptide_lengths,
+        sum(len(b) for b in buckets.values()),
+        lengths_sorted,
     )
     # A requested length with no bucket is not part of what was indexed.
-    content.update(f"lengths:{sorted(reference_arrays)}".encode())
+    content.update(f"lengths:{sorted(buckets)}".encode())
     digest = content.hexdigest()[:12]
-    return reference_arrays, reference_peptides, dict(provenance), digest
+    return buckets, digest

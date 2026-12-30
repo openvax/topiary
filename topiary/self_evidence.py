@@ -7,12 +7,20 @@ import math
 from collections import defaultdict
 
 from .alleles import _canonical_allele_or_missing
-import numpy as np
 import pandas as pd
 
 from .amino_acids import AA21_AMINO_ACIDS, encode_amino_acids
 from .ranking import is_stated, row_mhc_dependence
 from .result import TopiaryResult
+from .self_kernels import (
+    MAX_PACKED_KMER_LENGTH,
+    hamming_within_radius,
+    levenshtein_within_radius,
+    pack_single_peptide,
+    packed_1del_neighbors,
+    packed_1ins_neighbors,
+    packed_1sub_neighbors,
+)
 from .serialization import normalize_python_types
 
 
@@ -636,22 +644,6 @@ def _evidence_records(data, *, observation):
     return records
 
 
-def _levenshtein_chunk(chunk: np.ndarray, query: np.ndarray) -> np.ndarray:
-    """Compute exact Levenshtein distances from *query* to every row of *chunk*."""
-    length = chunk.shape[1]
-    previous = np.broadcast_to(np.arange(length + 1), (len(chunk), length + 1)).copy()
-    current = np.empty_like(previous)
-    for i, residue in enumerate(query, 1):
-        current[:, 0] = i
-        for j in range(1, length + 1):
-            current[:, j] = np.minimum(
-                np.minimum(previous[:, j] + 1, current[:, j - 1] + 1),
-                previous[:, j - 1] + (chunk[:, j - 1] != residue),
-            )
-        previous, current = current, previous
-    return previous[:, -1]
-
-
 def _search(reference, peptide, radius, supported, unsupported):
     if not set(peptide) <= supported:
         return [], False, "query_sequence_unsupported"
@@ -661,60 +653,28 @@ def _search(reference, peptide, radius, supported, unsupported):
         return [], False, "reference_length_unavailable"
     complete, reason = not unsupported, "unsupported_reference_sequences" if unsupported else None
     if radius == 0:
-        # Exact matching requires no sequence-model assumption or distance matrix.
-        return ([(peptide, 0)] if peptide in reference._reference_set(length) else []), complete, reason
-    if radius == 1 and len(candidates) > 512:
-        # Exact 1-substitution neighborhood lookup: O(L * 21) hash probes
-        # preserving reference insertion order (#983).
-        index_map = reference._reference_index_map(length)
-        hits: list[tuple[int, str, int]] = []
-        pos0 = index_map.get(peptide)
-        if pos0 is not None:
-            hits.append((pos0, peptide, 0))
-        for i, orig_aa in enumerate(peptide):
-            prefix = peptide[:i]
-            suffix = peptide[i + 1:]
-            for aa in AA21_AMINO_ACIDS:
-                if aa == orig_aa:
-                    continue
-                cand = prefix + aa + suffix
-                pos = index_map.get(cand)
-                if pos is not None:
-                    hits.append((pos, cand, 1))
-        hits.sort(key=lambda item: item[0])
-        return [(cand, dist) for _, cand, dist in hits], complete, reason
+        found = reference._lookup_index(length, peptide) is not None
+        return ([(peptide, 0)] if found else []), complete, reason
+
+    bucket = reference._synced_bucket(length)
+    if radius == 1 and bucket is not None and bucket.is_u64 and len(bucket) > 512:
+        q_key = pack_single_peptide(peptide)
+        if q_key is not None:
+            hits: dict[int, tuple[str, int]] = {}
+            pos0 = bucket.lookup_index(peptide)
+            if pos0 is not None:
+                hits[pos0] = (peptide, 0)
+            _, ref_indices = bucket.lookup_u64_indices(packed_1sub_neighbors(q_key, length))
+            for ref_idx in ref_indices:
+                idx = int(ref_idx)
+                if idx not in hits:
+                    hits[idx] = (bucket.decode(idx), 1)
+            return [hits[pos] for pos in sorted(hits)], complete, reason
+
     query = encode_amino_acids([peptide], length)[0]
     array = reference._reference_arrays[length]
-    if radius >= 2 and len(candidates) > 4096 and length // (radius + 1) >= 2:
-        # Exact pigeonhole seed index: at least one of (radius + 1) disjoint
-        # blocks must match identically (#983).
-        spans, tables = reference._hamming_seed_index(length, radius)
-        cand_indices_set: set[int] = set()
-        for (s, e), table in zip(spans, tables, strict=True):
-            bucket = table.get(peptide[s:e])
-            if bucket:
-                cand_indices_set.update(bucket)
-        if not cand_indices_set:
-            return [], complete, reason
-        cand_indices = sorted(cand_indices_set)
-        matches = []
-        for start in range(0, len(cand_indices), 65536):
-            batch = cand_indices[start:start + 65536]
-            sub = array[batch]
-            distances = (sub != query).sum(axis=1)
-            for local_idx in np.flatnonzero(distances <= radius):
-                candidate = candidates[batch[int(local_idx)]]
-                if set(candidate) <= supported:
-                    matches.append((candidate, int(distances[local_idx])))
-        return matches, complete, reason
-    matches = []
-    for start in range(0, len(array), 65536):
-        distances = (array[start:start + 65536] != query).sum(axis=1)
-        for index in np.flatnonzero(distances <= radius):
-            candidate = candidates[start + int(index)]
-            if not set(candidate) <= supported:
-                continue
-            matches.append((candidate, int(distances[index])))
+    indices, dists = hamming_within_radius(query, array, radius)
+    matches = [(candidates[int(idx)], int(d)) for idx, d in zip(indices, dists)]
     return matches, complete, reason
 
 
@@ -729,62 +689,12 @@ def _search_edits(reference, peptide, radius, supported, coverage):
             return [], False, "reference_length_unavailable"
         if facts["n_unsupported"]:
             reasons.add("unsupported_reference_sequences")
-        if peptide in reference._reference_set(q_len):
+        if reference._lookup_index(q_len, peptide) is not None:
             matches.append((peptide, 0))
         return matches, not reasons, ";".join(sorted(reasons)) or None
 
-    if radius == 1:
-        # Exact 1-edit neighborhood lookup across lengths L-1, L, L+1 in
-        # ascending length and reference insertion order (#983).
-        for length in range(max(1, q_len - 1), q_len + 2):
-            facts = coverage[str(length)]
-            if not facts["n_peptides"]:
-                reasons.add("reference_length_unavailable")
-                continue
-            if facts["n_unsupported"]:
-                reasons.add("unsupported_reference_sequences")
-            index_map = reference._reference_index_map(length)
-            hits: dict[int, tuple[str, int]] = {}
-            if length == q_len - 1:
-                for i in range(q_len):
-                    cand = peptide[:i] + peptide[i + 1:]
-                    pos = index_map.get(cand)
-                    if pos is not None and pos not in hits:
-                        hits[pos] = (cand, 1)
-            elif length == q_len:
-                pos0 = index_map.get(peptide)
-                if pos0 is not None:
-                    hits[pos0] = (peptide, 0)
-                for i, orig_aa in enumerate(peptide):
-                    prefix = peptide[:i]
-                    suffix = peptide[i + 1:]
-                    for aa in AA21_AMINO_ACIDS:
-                        if aa == orig_aa:
-                            continue
-                        cand = prefix + aa + suffix
-                        pos = index_map.get(cand)
-                        if pos is not None and pos not in hits:
-                            hits[pos] = (cand, 1)
-            else:  # length == q_len + 1
-                for i in range(q_len + 1):
-                    prefix = peptide[:i]
-                    suffix = peptide[i:]
-                    for aa in AA21_AMINO_ACIDS:
-                        cand = prefix + aa + suffix
-                        pos = index_map.get(cand)
-                        if pos is not None and pos not in hits:
-                            hits[pos] = (cand, 1)
-            for pos in sorted(hits):
-                matches.append(hits[pos])
-        return matches, not reasons, ";".join(sorted(reasons)) or None
-
     query = encode_amino_acids([peptide], q_len)[0]
-    k_seed = q_len // (radius + 1)
-    query_seeds = (
-        [peptide[i * k_seed:(i + 1) * k_seed] for i in range(radius + 1)]
-        if k_seed >= 2
-        else []
-    )
+    q_key = pack_single_peptide(peptide) if radius == 1 else None
     for length in range(max(1, q_len - radius), q_len + radius + 1):
         facts = coverage[str(length)]
         if not facts["n_peptides"]:
@@ -792,33 +702,45 @@ def _search_edits(reference, peptide, radius, supported, coverage):
             continue
         if facts["n_unsupported"]:
             reasons.add("unsupported_reference_sequences")
+
+        bucket = reference._synced_bucket(length)
+        if (
+            radius == 1
+            and q_key is not None
+            and bucket is not None
+            and bucket.is_u64
+            and len(bucket) > 512
+            and length <= MAX_PACKED_KMER_LENGTH
+        ):
+            hits: dict[int, tuple[str, int]] = {}
+            if length == q_len - 1:
+                _, ref_indices = bucket.lookup_u64_indices(packed_1del_neighbors(q_key, q_len))
+                for ref_idx in ref_indices:
+                    idx = int(ref_idx)
+                    if idx not in hits:
+                        hits[idx] = (bucket.decode(idx), 1)
+            elif length == q_len:
+                pos0 = bucket.lookup_index(peptide)
+                if pos0 is not None:
+                    hits[pos0] = (peptide, 0)
+                _, ref_indices = bucket.lookup_u64_indices(packed_1sub_neighbors(q_key, q_len))
+                for ref_idx in ref_indices:
+                    idx = int(ref_idx)
+                    if idx not in hits:
+                        hits[idx] = (bucket.decode(idx), 1)
+            else:
+                _, ref_indices = bucket.lookup_u64_indices(packed_1ins_neighbors(q_key, q_len))
+                for ref_idx in ref_indices:
+                    idx = int(ref_idx)
+                    if idx not in hits:
+                        hits[idx] = (bucket.decode(idx), 1)
+            for pos in sorted(hits):
+                matches.append(hits[pos])
+            continue
+
         array = reference._reference_arrays[length]
         candidates = reference._reference_peptides[length]
-        if query_seeds and len(candidates) > 4096 and length >= k_seed:
-            # Exact pigeonhole k-mer seed index: any string within edit
-            # distance <= radius must contain >= 1 disjoint k-mer of query (#983).
-            kmer_table = reference._kmer_seed_index(length, k_seed)
-            cand_indices_set: set[int] = set()
-            for seed in query_seeds:
-                bucket = kmer_table.get(seed)
-                if bucket:
-                    cand_indices_set.update(bucket)
-            if not cand_indices_set:
-                continue
-            cand_indices = sorted(cand_indices_set)
-            for start in range(0, len(cand_indices), 65536):
-                batch = cand_indices[start:start + 65536]
-                distances = _levenshtein_chunk(array[batch], query)
-                for local_idx in np.flatnonzero(distances <= radius):
-                    candidate = candidates[batch[int(local_idx)]]
-                    if set(candidate) <= supported:
-                        matches.append((candidate, int(distances[local_idx])))
-            continue
-        for start in range(0, len(array), 65536):
-            chunk = array[start:start + 65536]
-            distances = _levenshtein_chunk(chunk, query)
-            for index in np.flatnonzero(distances <= radius):
-                candidate = candidates[start + int(index)]
-                if set(candidate) <= supported:
-                    matches.append((candidate, int(distances[index])))
+        indices, dists = levenshtein_within_radius(query, array, radius)
+        for idx, d in zip(indices, dists):
+            matches.append((candidates[int(idx)], int(d)))
     return matches, not reasons, ";".join(sorted(reasons)) or None

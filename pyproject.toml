@@ -26,6 +26,7 @@ readme = "README.md"
 dynamic = ["version"]
 dependencies = [
     "numpy>=2.0.0,<3.0.0",
+    "parakeet>=2.1.0",
     "pandas>=3,<4",
     # Parquet I/O. The only pandas engine that keeps DataFrame.attrs, which
     # historical Parquet tables use; floor matches gtfparse's.
