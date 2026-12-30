@@ -192,6 +192,26 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Text file with one MHC allele per line.",
     )
     models.add_argument(
+        "--exclude-alleles",
+        nargs="+",
+        default=None,
+        help=(
+            "MHC allele(s) to exclude from scoring, ranking, and sample "
+            "materialization (e.g. functionally lost LOH alleles such as "
+            "HLA-B*08:01 HLA-C*07:06; space- or comma-separated)."
+        ),
+    )
+    models.add_argument(
+        "--allele-weights",
+        nargs="+",
+        default=None,
+        help=(
+            "Optional per-allele presentation weights applied during ranking "
+            "and attached to materialized sample tables as 'allele_weight' "
+            "(format: ALLELE=WEIGHT, e.g. 'HLA-B*08:01=0.0,HLA-C*07:06=0.25')."
+        ),
+    )
+    models.add_argument(
         "--allele-panels",
         "--allele-panel",
         dest="allele_panels",
@@ -834,6 +854,8 @@ def main(args_list: list[str] | None = None) -> int:
             "extra_proteins": args.extra_proteins,
             "extra_peptides": args.extra_peptides,
             "alleles": alleles or None,
+            "exclude_alleles": args.exclude_alleles,
+            "allele_weights": args.allele_weights,
             "allele_panels": args.allele_panels,
             "cell_lines": args.cell_lines,
             "samples_file": args.samples_file,
@@ -913,6 +935,8 @@ def main(args_list: list[str] | None = None) -> int:
                 "extra_proteins": "extra_proteins",
                 "extra_peptides": "extra_peptides",
                 "allele_panels": "allele_panels",
+                "exclude_alleles": "exclude_alleles",
+                "allele_weights": "allele_weights",
                 "cell_lines": "cell_lines",
                 "samples_file": "samples_file",
                 "haplotype_mode": "haplotype_mode",

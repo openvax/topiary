@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.60.0
+
+- Add functional MHC LOH auditing, tryptic carryover QC, allele exclusion/weighting, and v2 LOH-aware proteome ranking presets (#978):
+  - **New `topiary.proteome.qc` module (exported from `topiary` and `topiary.proteome`)**:
+    - `audit_allele_depletion()` and `AlleleDepletionRecord`: `mhcgnomes`-backed per-allele Top-0.1% strong-binder MS recovery audit across human HLA and non-human MHC loci (mouse H2, canine DLA, etc.) on both wide and materialized long tables, flagging severely depleted alleles (`< 8%` best HLA-A/B and `<= 32%` same-locus sister allele at `TPM >= 10`) with 9-mer P2/P9 anchor motif summaries.
+    - `audit_tryptic_contamination()` and `TrypticQcSummary`: quantifies non-binder (`%Rank > 5%`) and full-tryptic (preceding `K`/`R` + C-terminal `K`/`R`) MS carryover with top non-binder source gene counts.
+    - `mask_loh_alleles()`, `allele_locus()`, `normalize_excluded_alleles()`, and `parse_allele_weights()`: canonicalize excluded alleles and per-allele weights via `mhcgnomes` and mask LOH alleles to non-binder values while keeping the full candidate denominator intact.
+  - **`--exclude-alleles` and `--allele-weights` across Python & CLI**: supported in `materialize_sample_table()`, `ProteomeArchive.materialize_sample_table()` / `.sample()` / `.cell_line()`, `plan_proteome_run()`, `predict_proteome()`, `load_proteome_run_spec()`, and `topiary predict-proteome`. Automatically runs MS allele depletion and tryptic carryover QC into `manifest.json["qc"]` when Hitlist MS ligands are attached.
+  - **v2 LOH-aware `RANKING_PRESETS` (`topiary/proteome/pipeline.py`)**: updated `open-source-default` to symmetric 50/50 `MHCflurry` x `MHCPrime` + `Pepsickle` (`clip(0.05, 1.0) ** 0.15`) + synthesis; added `open-source-3model` (43/43/14 + `BigMHC EL`), `explicit-cysteine-rescue` (cysteine-gated 50/50 `NetMHCpan BA`), `three-model-equal` (equal 1/3 `MHCflurry`/`MHCPrime`/`HLApollo` + `Pepsickle`), and `pan-mammalian` (50/50 `MHCflurry`/`NetMHCpan EL` + `Pepsickle`), keeping `NetMHCstabpan` excluded from defaults; updated `_evaluate_archive_rankings()` to emit allele-free `pepsickle` `antigen_processing` rows cleanly for `peptide_view(processing['pepsickle'].score)`.
+
 ## 6.59.0
 
 - Optimize predictor pipeline, `peptide_occurrences`, `evidence`, fragments, and `protein_synthesis` (#982):
