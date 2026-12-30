@@ -48,6 +48,7 @@ PIRL-UNC 4-quantity abundance vocabulary (``orfdata``, ``isovar``,
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import functools
 import math
 from numbers import Real
@@ -599,14 +600,24 @@ def _is_coding_row(biotype: Any, is_coding: Any) -> bool:
     return cleaned not in NONCODING_TRANSCRIPT_BIOTYPES
 
 
-def _normalize_peptide_transcript_rows(
+def _normalize_peptide_transcript_edges(
     peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
     *,
     peptide_column: str,
     transcript_id_column: str | None,
     biotype_column: str | None,
     exclude_noncoding: bool,
-) -> tuple[list[str], dict[str, list[str]], dict[str, str], int | None, str | None, str | None]:
+) -> tuple[
+    list[str],
+    list[str],
+    np.ndarray,
+    np.ndarray,
+    dict[str, str],
+    int | None,
+    str | None,
+    str | None,
+]:
+    """Normalize *peptide_transcripts* into dense integer ``(e_pep, e_tid)`` CSR edge arrays."""
     release = _extract_ensembl_release(peptide_transcripts, label="peptide_transcripts")
     species = _extract_single_string_meta(
         peptide_transcripts,
@@ -621,29 +632,49 @@ def _normalize_peptide_transcript_rows(
         label="peptide_transcripts",
         field_name="assembly",
     )
-    peptide_order: list[str] = []
-    seen_peptides: set[str] = set()
-    by_peptide: dict[str, list[str]] = {}
-    seen_pairs: set[tuple[str, str]] = set()
     versions: dict[str, str] = {}
 
     if isinstance(peptide_transcripts, Mapping):
+        peptide_order: list[str] = []
+        pep_to_idx: dict[str, int] = {}
+        unique_tids: list[str] = []
+        tid_to_idx: dict[str, int] = {}
+        e_pep_list: list[int] = []
+        e_tid_list: list[int] = []
+        seen_pairs: set[tuple[int, int]] = set()
         for raw_pep, tids in peptide_transcripts.items():
             if not isinstance(raw_pep, str) or not raw_pep.strip():
                 continue
             pep = raw_pep.strip()
-            if pep not in seen_peptides:
-                seen_peptides.add(pep)
+            p_idx = pep_to_idx.get(pep)
+            if p_idx is None:
+                p_idx = len(peptide_order)
+                pep_to_idx[pep] = p_idx
                 peptide_order.append(pep)
-                by_peptide[pep] = []
             for raw_tid in tids:
                 tid, ver = _split_transcript_id_and_version(raw_tid)
                 if tid:
                     _record_version(versions, tid, ver, label="peptide_transcripts")
-                    if (pep, tid) not in seen_pairs:
-                        seen_pairs.add((pep, tid))
-                        by_peptide[pep].append(tid)
-        return peptide_order, by_peptide, versions, release, species, assembly
+                    t_idx = tid_to_idx.get(tid)
+                    if t_idx is None:
+                        t_idx = len(unique_tids)
+                        tid_to_idx[tid] = t_idx
+                        unique_tids.append(tid)
+                    pair = (p_idx, t_idx)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        e_pep_list.append(p_idx)
+                        e_tid_list.append(t_idx)
+        return (
+            peptide_order,
+            unique_tids,
+            np.asarray(e_pep_list, dtype=np.int64),
+            np.asarray(e_tid_list, dtype=np.int64),
+            versions,
+            release,
+            species,
+            assembly,
+        )
 
     if not isinstance(peptide_transcripts, pd.DataFrame):
         raise TypeError(
@@ -672,44 +703,168 @@ def _normalize_peptide_transcript_rows(
     has_is_coding = "is_coding" in peptide_transcripts.columns
     has_ver = "transcript_version" in peptide_transcripts.columns
 
-    peptides_col = peptide_transcripts[peptide_column].tolist()
-    tids_col = peptide_transcripts[tid_col].tolist()
-    vers_col = (
-        peptide_transcripts["transcript_version"].tolist()
-        if has_ver
-        else [None] * len(peptides_col)
-    )
-    biotypes_col = (
-        peptide_transcripts[resolved_biotype_col].tolist()
-        if resolved_biotype_col is not None
-        else [None] * len(peptides_col)
-    )
-    is_coding_col = (
-        peptide_transcripts["is_coding"].tolist()
-        if has_is_coding
-        else [None] * len(peptides_col)
-    )
+    if peptide_transcripts.empty:
+        return (
+            [],
+            [],
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            versions,
+            release,
+            species,
+            assembly,
+        )
 
-    for raw_pep, raw_tid, raw_ver, bt, coding_flag in zip(
-        peptides_col, tids_col, vers_col, biotypes_col, is_coding_col, strict=True
-    ):
-        if not isinstance(raw_pep, str) or not raw_pep.strip():
-            continue
-        pep = raw_pep.strip()
-        if pep not in seen_peptides:
-            seen_peptides.add(pep)
-            peptide_order.append(pep)
-            by_peptide[pep] = []
-        if exclude_noncoding and not _is_coding_row(bt, coding_flag):
-            continue
-        tid, ver = _split_transcript_id_and_version(raw_tid, raw_ver)
-        if tid:
-            _record_version(versions, tid, ver, label="peptide_transcripts")
-            if (pep, tid) not in seen_pairs:
-                seen_pairs.add((pep, tid))
-                by_peptide[pep].append(tid)
+    raw_peps = peptide_transcripts[peptide_column]
+    if pd.api.types.is_string_dtype(raw_peps.dtype):
+        stripped = raw_peps.str.strip()
+        valid_pep_mask = (stripped.notna() & (stripped != "")).to_numpy(dtype=np.bool_)
+    else:
+        is_str_mask = raw_peps.map(lambda v: isinstance(v, str)).to_numpy(dtype=np.bool_)
+        stripped = pd.Series(
+            [v.strip() if isinstance(v, str) else "" for v in raw_peps.tolist()],
+            index=peptide_transcripts.index,
+        )
+        valid_pep_mask = is_str_mask & (stripped != "").to_numpy(dtype=np.bool_)
 
-    return peptide_order, by_peptide, versions, release, species, assembly
+    if not valid_pep_mask.any():
+        return (
+            [],
+            [],
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            versions,
+            release,
+            species,
+            assembly,
+        )
+
+    valid_idx = np.flatnonzero(valid_pep_mask)
+    pep_codes, pep_uniques = pd.factorize(stripped.iloc[valid_idx], sort=False)
+    peptide_order = pep_uniques.tolist()
+
+    # Vectorized coding-biotype filtering evaluating _is_coding_row only on unique values
+    if exclude_noncoding and (has_is_coding or resolved_biotype_col is not None):
+        coding_mask = np.ones(len(valid_idx), dtype=np.bool_)
+        if has_is_coding:
+            ic_series = peptide_transcripts["is_coding"].iloc[valid_idx]
+            ic_codes, ic_uniques = pd.factorize(ic_series, sort=False, use_na_sentinel=True)
+            ic_valid = np.array(
+                [_is_coding_row(None, u) for u in ic_uniques.tolist()],
+                dtype=np.bool_,
+            )
+            has_ic = ic_codes >= 0
+            if resolved_biotype_col is not None:
+                bt_series = peptide_transcripts[resolved_biotype_col].iloc[valid_idx]
+                bt_codes, bt_uniques = pd.factorize(bt_series, sort=False, use_na_sentinel=True)
+                bt_valid = np.array(
+                    [_is_coding_row(u, None) for u in bt_uniques.tolist()],
+                    dtype=np.bool_,
+                )
+                bt_ok = np.where(bt_codes >= 0, bt_valid[np.maximum(bt_codes, 0)], True)
+                coding_mask = np.where(has_ic, ic_valid[np.maximum(ic_codes, 0)], bt_ok)
+            else:
+                coding_mask = np.where(has_ic, ic_valid[np.maximum(ic_codes, 0)], True)
+        elif resolved_biotype_col is not None:
+            bt_series = peptide_transcripts[resolved_biotype_col].iloc[valid_idx]
+            bt_codes, bt_uniques = pd.factorize(bt_series, sort=False, use_na_sentinel=True)
+            bt_valid = np.array(
+                [_is_coding_row(u, None) for u in bt_uniques.tolist()],
+                dtype=np.bool_,
+            )
+            coding_mask = np.where(bt_codes >= 0, bt_valid[np.maximum(bt_codes, 0)], True)
+        keep_pos = np.flatnonzero(coding_mask)
+        if len(keep_pos) == 0:
+            return (
+                peptide_order,
+                [],
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                versions,
+                release,
+                species,
+                assembly,
+            )
+        row_positions = valid_idx[keep_pos]
+        edge_pep = pep_codes[keep_pos].astype(np.int64, copy=False)
+    else:
+        row_positions = valid_idx
+        edge_pep = pep_codes.astype(np.int64, copy=False)
+
+    # Normalize transcript IDs + versions on unique raw values only (O(unique transcripts))
+    raw_tids = peptide_transcripts[tid_col].iloc[row_positions]
+    unique_tids: list[str] = []
+    tid_to_idx: dict[str, int] = {}
+
+    if not has_ver:
+        raw_codes, raw_uniques = pd.factorize(raw_tids, sort=False, use_na_sentinel=True)
+        mapped_tids = np.full(len(raw_uniques), -1, dtype=np.int64)
+        for u_i, raw_tid in enumerate(raw_uniques.tolist()):
+            tid, ver = _split_transcript_id_and_version(raw_tid)
+            if tid:
+                _record_version(versions, tid, ver, label="peptide_transcripts")
+                t_idx = tid_to_idx.get(tid)
+                if t_idx is None:
+                    t_idx = len(unique_tids)
+                    tid_to_idx[tid] = t_idx
+                    unique_tids.append(tid)
+                mapped_tids[u_i] = t_idx
+        edge_tid = np.where(raw_codes >= 0, mapped_tids[np.maximum(raw_codes, 0)], -1)
+    else:
+        raw_vers = peptide_transcripts["transcript_version"].iloc[row_positions]
+        pair_df = pd.DataFrame({
+            "_tid": raw_tids.to_numpy(),
+            "_ver": raw_vers.to_numpy(),
+        })
+        p_codes, p_uniques = pd.MultiIndex.from_frame(pair_df).factorize(sort=False)
+        assert isinstance(p_uniques, pd.MultiIndex)
+        mapped_tids = np.full(len(p_uniques), -1, dtype=np.int64)
+        uniq_tids_lvl = p_uniques.get_level_values(0).tolist()
+        uniq_vers_lvl = p_uniques.get_level_values(1).tolist()
+        for u_i, (raw_tid, raw_ver) in enumerate(zip(uniq_tids_lvl, uniq_vers_lvl, strict=True)):
+            tid, ver = _split_transcript_id_and_version(raw_tid, raw_ver)
+            if tid:
+                _record_version(versions, tid, ver, label="peptide_transcripts")
+                t_idx = tid_to_idx.get(tid)
+                if t_idx is None:
+                    t_idx = len(unique_tids)
+                    tid_to_idx[tid] = t_idx
+                    unique_tids.append(tid)
+                mapped_tids[u_i] = t_idx
+        edge_tid = np.where(p_codes >= 0, mapped_tids[np.maximum(p_codes, 0)], -1)
+
+    valid_edge = edge_tid >= 0
+    if not valid_edge.any():
+        return (
+            peptide_order,
+            [],
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            versions,
+            release,
+            species,
+            assembly,
+        )
+
+    e_pep = edge_pep[valid_edge]
+    e_tid = edge_tid[valid_edge]
+
+    # Deduplicate (e_pep, e_tid) preserving exact first-appearance order
+    n_t = len(unique_tids)
+    n_p = len(peptide_order)
+    if len(e_pep) > 1:
+        if n_p * n_t < (1 << 62):
+            pair_key = e_pep * np.int64(n_t) + e_tid
+            _, first_idx = np.unique(pair_key, return_index=True)
+            first_idx.sort()
+            e_pep = e_pep[first_idx]
+            e_tid = e_tid[first_idx]
+        else:
+            dedup = pd.DataFrame({"p": e_pep, "t": e_tid}).drop_duplicates(keep="first")
+            e_pep = dedup["p"].to_numpy(dtype=np.int64)
+            e_tid = dedup["t"].to_numpy(dtype=np.int64)
+
+    return peptide_order, unique_tids, e_pep, e_tid, versions, release, species, assembly
 
 
 _UNIT_ALIASES: dict[str, str] = {
@@ -854,8 +1009,337 @@ def _resolve_translation_units(
     )
 
 
-def predict_protein_synthesis_rate(
-    peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
+@dataclass(frozen=True)
+class PreparedTranscriptAbundance:
+    """Pre-parsed transcript mRNA TPM and translation-rate tables for fast streaming synthesis rollup.
+
+    Created once via :func:`prepare_transcript_abundance` and reused across
+    streaming peptide buckets via :meth:`predict` so 200k-transcript tables are
+    parsed and validated once instead of once per bucket.
+    """
+
+    tpm_map: dict[str, float | None] | None
+    rate_map: dict[str, float | None] | None
+    score_map: dict[str, float | None] | None
+    reason_map: dict[str, str]
+    has_reason_column: bool
+    resolved_units: str | None
+    relative_mode: bool
+    ln_mode: bool
+    log2_mode: bool
+    alpha_val: float
+    rate_out_col: str
+    score_out_col: str
+    synth_out_col: str
+    version_maps: tuple[tuple[str, dict[str, str]], ...]
+    release_items: tuple[tuple[str, int | None], ...]
+    species_items: tuple[tuple[str, str | None], ...]
+    assembly_items: tuple[tuple[str, str | None], ...]
+    score_source_attrs: dict[Any, Any]
+
+    def output_columns(self, peptide_column: str = "peptide") -> list[str]:
+        """Return exact output column list emitted by :meth:`predict`."""
+        cols = [
+            peptide_column,
+            PEPTIDE_TPM_COLUMN,
+            self.rate_out_col,
+            self.score_out_col,
+            self.synth_out_col,
+            "n_encoding_coding_transcripts",
+            "n_expressed_coding_transcripts",
+            "n_translation_matched_transcripts",
+            "n_translation_missing_transcripts",
+        ]
+        if self.has_reason_column or self.reason_map:
+            cols.append("unavailable_reasons")
+        return cols
+
+    def predict(
+        self,
+        peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
+        *,
+        require_release_match: bool = True,
+        exclude_noncoding: bool = True,
+        peptide_column: str = "peptide",
+        transcript_id_column: str | None = None,
+        biotype_column: str | None = None,
+    ) -> pd.DataFrame:
+        """Aggregate transcript mRNA TPM and translation rate onto *peptide_transcripts* in pure NumPy."""
+        (
+            peptide_order,
+            unique_tids,
+            e_pep,
+            e_tid,
+            pt_versions,
+            pt_release,
+            pt_species,
+            pt_assembly,
+        ) = _normalize_peptide_transcript_edges(
+            peptide_transcripts,
+            peptide_column=peptide_column,
+            transcript_id_column=transcript_id_column,
+            biotype_column=biotype_column,
+            exclude_noncoding=exclude_noncoding,
+        )
+
+        version_maps = [("peptide_transcripts", pt_versions), *self.version_maps]
+        release_items = [*self.release_items, ("peptide_transcripts", pt_release)]
+        species_items = [*self.species_items, ("peptide_transcripts", pt_species)]
+        assembly_items = [*self.assembly_items, ("peptide_transcripts", pt_assembly)]
+
+        stated_releases = {k: v for k, v in release_items if v is not None}
+        stated_species = {k: v for k, v in species_items if v is not None}
+        stated_assemblies = {k: v for k, v in assembly_items if v is not None}
+        if require_release_match:
+            if len(set(stated_releases.values())) > 1:
+                details = ", ".join(f"{k}={v}" for k, v in stated_releases.items())
+                raise ValueError(
+                    f"Ensembl release mismatch across transcript inputs ({details}); "
+                    "refusing to silently zero abundance across mismatched transcript releases."
+                )
+            if len(set(stated_species.values())) > 1:
+                details = ", ".join(f"{k}={v!r}" for k, v in stated_species.items())
+                raise ValueError(
+                    f"Species mismatch across transcript inputs ({details})."
+                )
+            if len(set(stated_assemblies.values())) > 1:
+                details = ", ".join(f"{k}={v!r}" for k, v in stated_assemblies.items())
+                raise ValueError(
+                    f"Assembly mismatch across transcript inputs ({details})."
+                )
+            _validate_version_agreement(version_maps)
+
+        resolved_release = next(iter(stated_releases.values())) if stated_releases else None
+        resolved_species = next(iter(stated_species.values())) if stated_species else None
+        resolved_assembly = next(iter(stated_assemblies.values())) if stated_assemblies else None
+
+        if require_release_match and unique_tids:
+            tid_set = set(unique_tids)
+            for map_label, mapping in (
+                ("transcript_tpm", self.tpm_map),
+                ("transcript_translation", self.rate_map),
+            ):
+                if mapping is not None and len(mapping) > 0 and not (tid_set & set(mapping)):
+                    raise ValueError(
+                        f"Zero transcript ID overlap between peptide_transcripts and {map_label}; "
+                        "check Ensembl release / transcript ID format (pass require_release_match=False to override)."
+                    )
+
+        cols = self.output_columns(peptide_column=peptide_column)
+        n_peps = len(peptide_order)
+        if n_peps == 0:
+            result = pd.DataFrame(columns=cols)
+        else:
+            n_tids = len(unique_tids)
+            tpm_map = self.tpm_map
+            rate_map = self.rate_map
+            score_map = self.score_map
+            reason_map = self.reason_map
+
+            # Populate compact 1D transcript-level vectors (O(unique_tids))
+            tid_has_rate = np.zeros(n_tids, dtype=np.bool_)
+            tid_rate = np.ones(n_tids, dtype=np.float64)
+            if rate_map is not None and n_tids > 0:
+                for i, tid in enumerate(unique_tids):
+                    r_val = rate_map.get(tid)
+                    if r_val is not None:
+                        tid_has_rate[i] = True
+                        tid_rate[i] = r_val
+
+            tid_has_score = np.zeros(n_tids, dtype=np.bool_)
+            tid_score = np.zeros(n_tids, dtype=np.float64)
+            if score_map is not None and n_tids > 0:
+                for i, tid in enumerate(unique_tids):
+                    s_val = score_map.get(tid)
+                    if s_val is not None:
+                        tid_has_score[i] = True
+                        tid_score[i] = s_val
+
+            if len(e_pep) > 0:
+                n_coding = np.bincount(e_pep, minlength=n_peps).astype(np.int64)
+                e_has_rate = tid_has_rate[e_tid]
+                e_rate = tid_rate[e_tid]
+                rate_matched = np.bincount(e_pep, weights=e_has_rate, minlength=n_peps).astype(np.int64)
+                rate_missing = n_coding - rate_matched
+                sum_rates = np.bincount(
+                    e_pep, weights=np.where(e_has_rate, e_rate, 0.0), minlength=n_peps
+                )
+                if score_map is not None:
+                    e_has_score = tid_has_score[e_tid]
+                    e_score = tid_score[e_tid]
+                    score_matched = np.bincount(e_pep, weights=e_has_score, minlength=n_peps)
+                    sum_scores = np.bincount(
+                        e_pep, weights=np.where(e_has_score, e_score, 0.0), minlength=n_peps
+                    )
+                else:
+                    e_has_score = np.zeros(len(e_pep), dtype=np.bool_)
+                    e_score = np.zeros(len(e_pep), dtype=np.float64)
+                    score_matched = np.zeros(n_peps, dtype=np.float64)
+                    sum_scores = np.zeros(n_peps, dtype=np.float64)
+            else:
+                n_coding = np.zeros(n_peps, dtype=np.int64)
+                rate_matched = np.zeros(n_peps, dtype=np.int64)
+                rate_missing = np.zeros(n_peps, dtype=np.int64)
+                sum_rates = np.zeros(n_peps, dtype=np.float64)
+                score_matched = np.zeros(n_peps, dtype=np.float64)
+                sum_scores = np.zeros(n_peps, dtype=np.float64)
+                e_has_rate = np.zeros(0, dtype=np.bool_)
+                e_rate = np.zeros(0, dtype=np.float64)
+                e_has_score = np.zeros(0, dtype=np.bool_)
+                e_score = np.zeros(0, dtype=np.float64)
+
+            unweighted_rate = np.divide(
+                sum_rates, rate_matched, out=np.full(n_peps, np.nan), where=rate_matched > 0
+            )
+            unweighted_score = (
+                np.divide(
+                    sum_scores, score_matched, out=np.full(n_peps, np.nan), where=score_matched > 0
+                )
+                if score_map is not None
+                else np.full(n_peps, np.nan)
+            )
+
+            if tpm_map is not None:
+                if len(e_pep) > 0:
+                    tid_unmeasured = np.zeros(n_tids, dtype=np.bool_)
+                    tid_tpm = np.zeros(n_tids, dtype=np.float64)
+                    for i, tid in enumerate(unique_tids):
+                        if tid in tpm_map:
+                            raw_tpm = tpm_map[tid]
+                            if raw_tpm is None:
+                                tid_unmeasured[i] = True
+                            else:
+                                tid_tpm[i] = raw_tpm
+                    e_unmeas = tid_unmeasured[e_tid]
+                    e_tpm = np.where(e_unmeas, 0.0, tid_tpm[e_tid])
+                    e_expr = e_tpm > 0.0
+                    has_unmeasured = np.bincount(e_pep, weights=e_unmeas, minlength=n_peps) > 0
+                    n_expressed = np.bincount(e_pep, weights=e_expr, minlength=n_peps).astype(np.int64)
+                    tpm_sum = np.bincount(e_pep, weights=e_tpm, minlength=n_peps)
+                    # Missing/NaN rate or weight acts neutrally (1.0x) inside RNA synthesis summing.
+                    synthesis_sum = np.bincount(e_pep, weights=e_tpm * e_rate, minlength=n_peps)
+                    w_rate_mask = e_expr & e_has_rate
+                    w_rate_num = np.bincount(
+                        e_pep, weights=np.where(w_rate_mask, e_tpm * e_rate, 0.0), minlength=n_peps
+                    )
+                    w_rate_den = np.bincount(
+                        e_pep, weights=np.where(w_rate_mask, e_tpm, 0.0), minlength=n_peps
+                    )
+                    weighted_rate = np.divide(
+                        w_rate_num, w_rate_den, out=np.full(n_peps, np.nan), where=w_rate_den > 0.0
+                    )
+                    eff_rate = np.where(
+                        (~has_unmeasured) & (w_rate_den > 0.0), weighted_rate, unweighted_rate
+                    )
+                    if score_map is not None:
+                        w_score_mask = e_expr & e_has_score
+                        w_score_num = np.bincount(
+                            e_pep,
+                            weights=np.where(w_score_mask, e_tpm * e_score, 0.0),
+                            minlength=n_peps,
+                        )
+                        w_score_den = np.bincount(
+                            e_pep, weights=np.where(w_score_mask, e_tpm, 0.0), minlength=n_peps
+                        )
+                        weighted_score = np.divide(
+                            w_score_num,
+                            w_score_den,
+                            out=np.full(n_peps, np.nan),
+                            where=w_score_den > 0.0,
+                        )
+                        eff_score = np.where(
+                            (~has_unmeasured) & (w_score_den > 0.0),
+                            weighted_score,
+                            unweighted_score,
+                        )
+                    else:
+                        eff_score = np.full(n_peps, np.nan)
+                    tpm_sum = np.where(has_unmeasured, np.nan, tpm_sum)
+                    synthesis_sum = np.where(has_unmeasured, np.nan, synthesis_sum)
+                else:
+                    tpm_sum = np.zeros(n_peps, dtype=np.float64)
+                    synthesis_sum = np.zeros(n_peps, dtype=np.float64)
+                    n_expressed = np.zeros(n_peps, dtype=np.int64)
+                    eff_rate = unweighted_rate
+                    eff_score = unweighted_score
+            else:
+                # DNA-only mode: peptide_tpm and synthesis rate stay NaN (no RNA measured).
+                # Aggregate per-transcript linear rates arithmetically across all
+                # scales (log2, ln, ln_residual, linear) so DNA-only matches
+                # equal-TPM and 0-TPM RNA-mode averaging (#980).
+                tpm_sum = np.full(n_peps, np.nan, dtype=np.float64)
+                synthesis_sum = np.full(n_peps, np.nan, dtype=np.float64)
+                n_expressed = np.zeros(n_peps, dtype=np.int64)
+                eff_rate = unweighted_rate
+                eff_score = unweighted_score
+
+            data: dict[str, Any] = {
+                peptide_column: peptide_order,
+                PEPTIDE_TPM_COLUMN: tpm_sum,
+                self.rate_out_col: eff_rate,
+                self.score_out_col: eff_score,
+                self.synth_out_col: synthesis_sum,
+                "n_encoding_coding_transcripts": n_coding,
+                "n_expressed_coding_transcripts": n_expressed,
+                "n_translation_matched_transcripts": rate_matched,
+                "n_translation_missing_transcripts": rate_missing,
+            }
+
+            if self.has_reason_column or reason_map:
+                reasons_out: list[Any] = [pd.NA] * n_peps
+                if reason_map and len(e_pep) > 0:
+                    tid_reasons = [reason_map.get(tid) for tid in unique_tids]
+                    tid_has_reason = np.array([bool(r) for r in tid_reasons], dtype=np.bool_)
+                    miss_mask = (~e_has_rate) & tid_has_reason[e_tid]
+                    if miss_mask.any():
+                        per_pep_reasons: dict[int, list[str]] = {}
+                        for p_i, t_i in zip(
+                            e_pep[miss_mask].tolist(), e_tid[miss_mask].tolist(), strict=True
+                        ):
+                            r_str = tid_reasons[t_i]
+                            if r_str:
+                                bucket = per_pep_reasons.setdefault(p_i, [])
+                                if r_str not in bucket:
+                                    bucket.append(r_str)
+                        for p_i, r_list in per_pep_reasons.items():
+                            reasons_out[p_i] = ";".join(r_list)
+                data["unavailable_reasons"] = pd.Series(reasons_out, dtype="str")
+
+            result = pd.DataFrame(data, columns=cols)
+
+        for key in ("model", "model_version", "training_revision", "panel", "transfer"):
+            if key in self.score_source_attrs:
+                result.attrs[key] = self.score_source_attrs[key]
+        if self.relative_mode:
+            out_units = (
+                LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
+                if self.resolved_units == LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
+                or self.score_map is not None
+                else RELATIVE_TRANSLATION_WEIGHT_UNITS
+            )
+            result.attrs["translation_score_units"] = out_units
+            result.attrs["units"] = out_units
+        elif self.ln_mode:
+            result.attrs["topiary_translation_efficiency_alpha"] = self.alpha_val
+            result.attrs["translation_score_units"] = LN_TRANSLATION_EFFICIENCY_UNITS
+            result.attrs["units"] = LN_TRANSLATION_EFFICIENCY_UNITS
+        elif self.log2_mode:
+            result.attrs["topiary_translation_efficiency_alpha"] = self.alpha_val
+            result.attrs["translation_score_units"] = LOG2_TRANSLATION_EFFICIENCY_UNITS
+            result.attrs["units"] = LOG2_TRANSLATION_EFFICIENCY_UNITS
+        elif self.resolved_units == LINEAR_TRANSLATION_RATE_UNITS:
+            result.attrs["translation_score_units"] = LINEAR_TRANSLATION_RATE_UNITS
+            result.attrs["units"] = LINEAR_TRANSLATION_RATE_UNITS
+        if resolved_release is not None:
+            result.attrs["ensembl_release"] = resolved_release
+        if resolved_species is not None:
+            result.attrs["species"] = resolved_species
+        if resolved_assembly is not None:
+            result.attrs["assembly"] = resolved_assembly
+        return result
+
+
+def prepare_transcript_abundance(
     transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
     *,
     transcript_translation: Mapping[str, Any] | pd.DataFrame | Any | None = None,
@@ -865,130 +1349,18 @@ def predict_protein_synthesis_rate(
     ensembl_release: int | None = None,
     species: str | None = None,
     assembly: str | None = None,
-    require_release_match: bool = True,
-    exclude_noncoding: bool = True,
-    peptide_column: str = "peptide",
     transcript_id_column: str | None = None,
     tpm_column: str | None = None,
-    biotype_column: str | None = None,
-) -> pd.DataFrame:
-    """Predict per-peptide mRNA TPM and nascent protein synthesis rate across coding transcripts.
+) -> PreparedTranscriptAbundance:
+    """Parse and validate transcript TPM and translation efficiency tables once for reuse across batches.
 
-    Uses a single ``transcript_translation`` input paired with explicit
-    ``ln_`` / ``log2_`` / ``linear_`` scale semantics so callers never have to
-    guess base-*e* vs. base-2 vs. linear transforms:
-
-    - **Self-describing tables** (such as ``orfdata.load_translation_table()``,
-      :func:`load_orfdata_translation_table`, or
-      :func:`predict_orfdata_translation_weights`) carry their own ``units``
-      metadata and dispatch automatically with ``transcript_translation=table``.
-    - **Untagged DataFrames** with one canonical column
-      (``ln_translation_efficiency_residual``, ``ln_translation_efficiency``,
-      ``log2_translation_efficiency``, ``translation_rate``, or
-      ``relative_translation_weight``) infer the matching scale automatically.
-    - **Bare ``{transcript_id: float}`` mappings** require explicit
-      ``translation_units=...`` (Topiary refuses to guess between base *e*,
-      base 2, and linear).
-
-    Supported scales:
-
-    1. ``"ln_compositional_regression_residual"`` (also accepting ``orfdata 0.85.x``
-       ``"compositional_regression_residual"``; RiboNN and ``orfdata`` CPU
-       translation model natural-log CLR residuals): applies ``exp(score)`` per
-       transcript (or reuses precomputed ``relative_translation_weight`` when
-       present) and emits ``peptide_tpm``, ``relative_translation_weight``,
-       ``ln_translation_efficiency_residual``, and
-       ``relative_protein_synthesis_rate`` (weighted TPM, never labeled as
-       absolute copies per cell per hour).
-    2. ``"relative_translation_weight"``: pre-exponentiated dimensionless
-       weights emitting ``relative_translation_weight`` and
-       ``relative_protein_synthesis_rate``.
-    3. ``"ln_translation_efficiency"`` (UTR-LM translation efficiency heads,
-       Cao-RF, MTtrans Ribo-seq ``ln(RPF / mRNA)``): applies
-       ``exp(alpha * score)`` and emits ``peptide_tpm``, ``translation_rate``,
-       ``ln_translation_efficiency``, and ``protein_synthesis_rate``.
-    4. ``"log2_translation_efficiency"`` (classical paired Ribo-seq
-       ``log2(RPF / mRNA)`` from Ingolia / Xtail / DeltaTE / RiboDiff):
-       applies ``2^(alpha * score)`` and emits ``peptide_tpm``,
-       ``translation_rate``, ``log2_translation_efficiency``, and
-       ``protein_synthesis_rate``.
-    5. ``"linear_translation_rate"`` (also accepting ``"linear_rate"``; direct
-       paired Ribo-seq ``RPF / mRNA`` or calibrated synthesis rate): uses
-       supplied non-negative linear rates directly and emits ``peptide_tpm``,
-       ``translation_rate``, ``log2_translation_efficiency`` (``NaN``), and
-       ``protein_synthesis_rate``.
-    6. ``"linear_mean_ribosome_load"`` / ``"mean_ribosome_load"`` (Optimus
-       5-Prime, FramePool, UTR-LM mean ribosome load head): rejected loudly so
-       linear ribosomes/mRNA are never exponentiated.
-
-    Missingness and scope rules:
-
-    - **RNA mode** (``transcript_tpm is not None``): a transcript lacking a
-      finite rate/weight (such as an unannotated 5' UTR) contributes neutral
-      ``1.0`` inside the synthesis sum so expressed candidates are not dropped,
-      while ``translation_rate`` / ``relative_translation_weight`` and the log
-      efficiency / residual summary remain explicitly ``NaN`` when no encoding
-      transcript has an estimate.
-    - **DNA-only mode** (``transcript_tpm is None``): ``peptide_tpm`` and
-      ``protein_synthesis_rate`` / ``relative_protein_synthesis_rate`` stay
-      ``NaN``.
-    - **Scope validation** (``require_release_match=True``): checks matching
-      ``species``, ``assembly``, ``ensembl_release``, and transcript versions
-      before stripping Ensembl versions, and rejects conflicting or unsupported
-      ``units``.
-
-    Parameters
-    ----------
-    peptide_transcripts : pandas.DataFrame or mapping
-        Mapping ``{peptide: iterable_of_transcript_ids}`` or DataFrame with
-        ``peptide`` and ``transcript_id`` columns (plus optional ``biotype`` /
-        ``transcript_biotype`` or boolean ``is_coding``).
-    transcript_tpm : mapping or pandas.DataFrame, optional
-        Transcript-level linear TPM. ``None`` selects DNA-only mode.
-    transcript_translation : mapping, pandas.DataFrame, or orfdata TranslationTable, optional
-        Transcript-level translation efficiency scores, residuals, linear
-        rates, or relative weights.
-    translation_units : str, optional
-        Explicit scale for *transcript_translation*: one of
-        ``"ln_compositional_regression_residual"``,
-        ``"ln_translation_efficiency"``, ``"log2_translation_efficiency"``,
-        ``"linear_translation_rate"``, or ``"relative_translation_weight"``
-        (also accepting ``"compositional_regression_residual"`` and
-        ``"linear_rate"``). Optional when *transcript_translation* carries
-        ``units`` metadata or an unambiguous canonical column; required for
-        bare mappings.
-    translation_column : str, optional
-        Explicit value column override when *transcript_translation* is a
-        DataFrame.
-    alpha : float, optional
-        Exponent scaling factor valid only with ``"ln_translation_efficiency"``
-        (``exp(alpha * score)``) or ``"log2_translation_efficiency"``
-        (``2^(alpha * score)``).
-    ensembl_release : int, optional
-        Expected Ensembl release verified across all transcript inputs.
-    species : str, optional
-        Expected species verified across inputs that declare ``species``.
-    assembly : str, optional
-        Expected genome assembly verified across inputs that declare ``assembly``.
-    require_release_match : bool, default True
-        When ``True``, reject conflicting ``species``/``assembly``/
-        ``ensembl_release`` metadata, conflicting transcript versions, and
-        zero transcript-ID overlap.
-    exclude_noncoding : bool, default True
-        Exclude retained-intron, NMD, and non-coding transcripts when
-        ``biotype`` or ``is_coding`` is supplied in *peptide_transcripts*.
-    peptide_column : str, default "peptide"
-        Peptide column name in *peptide_transcripts*.
-    transcript_id_column : str, optional
-        Explicit transcript ID column override.
-    tpm_column, biotype_column : str, optional
-        Explicit column name overrides for TPM and biotype tables.
+    Used internally by :func:`predict_protein_synthesis_rate` and directly by
+    streaming proteome extraction so 200k-transcript tables are normalized once
+    instead of once per peptide bucket.
 
     Returns
     -------
-    pandas.DataFrame
-        One row per peptide with mRNA TPM, translation rate/weight, synthesis
-        rate, and matched/missing transcript counts.
+    PreparedTranscriptAbundance
     """
     if transcript_translation is None:
         if translation_units is not None:
@@ -1037,34 +1409,10 @@ def predict_protein_synthesis_rate(
     expected_species = normalize_species_name(species) if species is not None else None
     expected_assembly = assembly.strip() if isinstance(assembly, str) and assembly.strip() else None
 
-    (
-        peptide_order,
-        by_peptide,
-        pt_versions,
-        pt_release,
-        pt_species,
-        pt_assembly,
-    ) = _normalize_peptide_transcript_rows(
-        peptide_transcripts,
-        peptide_column=peptide_column,
-        transcript_id_column=transcript_id_column,
-        biotype_column=biotype_column,
-        exclude_noncoding=exclude_noncoding,
-    )
-
-    version_maps: list[tuple[str, dict[str, str]]] = [("peptide_transcripts", pt_versions)]
-    release_items: list[tuple[str, int | None]] = [
-        ("expected", ensembl_release),
-        ("peptide_transcripts", pt_release),
-    ]
-    species_items: list[tuple[str, str | None]] = [
-        ("expected", expected_species),
-        ("peptide_transcripts", pt_species),
-    ]
-    assembly_items: list[tuple[str, str | None]] = [
-        ("expected", expected_assembly),
-        ("peptide_transcripts", pt_assembly),
-    ]
+    version_maps: list[tuple[str, dict[str, str]]] = []
+    release_items: list[tuple[str, int | None]] = [("expected", ensembl_release)]
+    species_items: list[tuple[str, str | None]] = [("expected", expected_species)]
+    assembly_items: list[tuple[str, str | None]] = [("expected", expected_assembly)]
 
     tpm_map: dict[str, float | None] | None = None
     if transcript_tpm is not None:
@@ -1212,44 +1560,6 @@ def predict_protein_synthesis_rate(
         species_items.append(("transcript_translation", tr_species))
         assembly_items.append(("transcript_translation", tr_assembly))
 
-    stated_releases = {k: v for k, v in release_items if v is not None}
-    stated_species = {k: v for k, v in species_items if v is not None}
-    stated_assemblies = {k: v for k, v in assembly_items if v is not None}
-    if require_release_match:
-        if len(set(stated_releases.values())) > 1:
-            details = ", ".join(f"{k}={v}" for k, v in stated_releases.items())
-            raise ValueError(
-                f"Ensembl release mismatch across transcript inputs ({details}); "
-                "refusing to silently zero abundance across mismatched transcript releases."
-            )
-        if len(set(stated_species.values())) > 1:
-            details = ", ".join(f"{k}={v!r}" for k, v in stated_species.items())
-            raise ValueError(
-                f"Species mismatch across transcript inputs ({details})."
-            )
-        if len(set(stated_assemblies.values())) > 1:
-            details = ", ".join(f"{k}={v!r}" for k, v in stated_assemblies.items())
-            raise ValueError(
-                f"Assembly mismatch across transcript inputs ({details})."
-            )
-        _validate_version_agreement(version_maps)
-
-    resolved_release = next(iter(stated_releases.values())) if stated_releases else None
-    resolved_species = next(iter(stated_species.values())) if stated_species else None
-    resolved_assembly = next(iter(stated_assemblies.values())) if stated_assemblies else None
-
-    all_coding_tids = {tid for tids in by_peptide.values() for tid in tids}
-    if require_release_match and all_coding_tids:
-        for map_label, mapping in (
-            ("transcript_tpm", tpm_map),
-            ("transcript_translation", rate_map),
-        ):
-            if mapping is not None and len(mapping) > 0 and not (all_coding_tids & set(mapping)):
-                raise ValueError(
-                    f"Zero transcript ID overlap between peptide_transcripts and {map_label}; "
-                    "check Ensembl release / transcript ID format (pass require_release_match=False to override)."
-                )
-
     if relative_mode:
         rate_out_col = RELATIVE_TRANSLATION_WEIGHT_COLUMN
         score_out_col = LN_TRANSLATION_EFFICIENCY_RESIDUAL_COLUMN
@@ -1263,183 +1573,184 @@ def predict_protein_synthesis_rate(
         score_out_col = LOG2_TRANSLATION_EFFICIENCY_COLUMN
         synth_out_col = PROTEIN_SYNTHESIS_RATE_COLUMN
 
-    rows: list[dict[str, Any]] = []
-    for pep in peptide_order:
-        tids = by_peptide[pep]
-        n_coding = len(tids)
+    return PreparedTranscriptAbundance(
+        tpm_map=tpm_map,
+        rate_map=rate_map,
+        score_map=score_map,
+        reason_map=reason_map,
+        has_reason_column=has_reason_column,
+        resolved_units=resolved_units,
+        relative_mode=relative_mode,
+        ln_mode=ln_mode,
+        log2_mode=log2_mode,
+        alpha_val=alpha_val,
+        rate_out_col=rate_out_col,
+        score_out_col=score_out_col,
+        synth_out_col=synth_out_col,
+        version_maps=tuple(version_maps),
+        release_items=tuple(release_items),
+        species_items=tuple(species_items),
+        assembly_items=tuple(assembly_items),
+        score_source_attrs=score_source_attrs,
+    )
 
-        rate_matched = 0
-        rate_missing = 0
-        finite_rates: list[float] = []
-        finite_scores: list[float] = []
-        missing_reasons: list[str] = []
-        for tid in tids:
-            r_val = None if rate_map is None else rate_map.get(tid)
-            if r_val is None:
-                rate_missing += 1
-                reason = reason_map.get(tid)
-                if reason and reason not in missing_reasons:
-                    missing_reasons.append(reason)
-            else:
-                rate_matched += 1
-                finite_rates.append(r_val)
-            if score_map is not None:
-                s_val = score_map.get(tid)
-                if s_val is not None:
-                    finite_scores.append(s_val)
 
-        if tpm_map is not None:
-            tpm_sum = 0.0
-            synthesis_sum = 0.0
-            weighted_rate_num = 0.0
-            weighted_rate_den = 0.0
-            weighted_score_num = 0.0
-            weighted_score_den = 0.0
-            n_expressed = 0
-            has_unmeasured_tpm = False
-            for tid in tids:
-                if tid in tpm_map:
-                    raw_tpm = tpm_map[tid]
-                    if raw_tpm is None:
-                        has_unmeasured_tpm = True
-                        continue
-                    tpm = raw_tpm
-                else:
-                    tpm = 0.0
-                if tpm > 0.0:
-                    n_expressed += 1
-                tpm_sum += tpm
-                r_val = None if rate_map is None else rate_map.get(tid)
-                # Missing/NaN rate or weight acts neutrally (1.0x) inside RNA synthesis summing.
-                rate_eff = 1.0 if r_val is None else r_val
-                synthesis_sum += tpm * rate_eff
-                if r_val is not None and tpm > 0.0:
-                    weighted_rate_num += tpm * r_val
-                    weighted_rate_den += tpm
-                if score_map is not None:
-                    s_val = score_map.get(tid)
-                    if s_val is not None and tpm > 0.0:
-                        weighted_score_num += tpm * s_val
-                        weighted_score_den += tpm
+def predict_protein_synthesis_rate(
+    peptide_transcripts: pd.DataFrame | Mapping[str, Iterable[str]],
+    transcript_tpm: Mapping[str, Any] | pd.DataFrame | None = None,
+    *,
+    transcript_translation: Mapping[str, Any] | pd.DataFrame | Any | None = None,
+    translation_units: str | None = None,
+    translation_column: str | None = None,
+    alpha: float | None = None,
+    ensembl_release: int | None = None,
+    species: str | None = None,
+    assembly: str | None = None,
+    require_release_match: bool = True,
+    exclude_noncoding: bool = True,
+    peptide_column: str = "peptide",
+    transcript_id_column: str | None = None,
+    tpm_column: str | None = None,
+    biotype_column: str | None = None,
+) -> pd.DataFrame:
+    """Predict per-peptide mRNA TPM and nascent protein synthesis rate across coding transcripts.
 
-            if has_unmeasured_tpm:
-                tpm_sum = float("nan")
-                synthesis_sum = float("nan")
-                eff_rate = (
-                    sum(finite_rates) / len(finite_rates)
-                    if finite_rates
-                    else float("nan")
-                )
-                eff_score = (
-                    sum(finite_scores) / len(finite_scores)
-                    if score_map is not None and finite_scores
-                    else float("nan")
-                )
-            else:
-                if weighted_rate_den > 0.0:
-                    eff_rate = weighted_rate_num / weighted_rate_den
-                elif finite_rates:
-                    eff_rate = sum(finite_rates) / len(finite_rates)
-                else:
-                    eff_rate = float("nan")
+    Uses a single ``transcript_translation`` input paired with explicit
+    ``ln_`` / ``log2_`` / ``linear_`` scale semantics so callers never have to
+    guess base-*e* vs. base-2 vs. linear transforms:
 
-                if score_map is None:
-                    eff_score = float("nan")
-                elif weighted_score_den > 0.0:
-                    eff_score = weighted_score_num / weighted_score_den
-                elif finite_scores:
-                    eff_score = sum(finite_scores) / len(finite_scores)
-                else:
-                    eff_score = float("nan")
+    - **Self-describing tables** (such as ``orfdata.load_translation_table()``,
+      :func:`load_orfdata_translation_table`, or
+      :func:`predict_orfdata_translation_weights`) carry their own ``units``
+      metadata and dispatch automatically with ``transcript_translation=table``.
+    - **Untagged DataFrames** with one canonical column
+      (``ln_translation_efficiency_residual``, ``ln_translation_efficiency``,
+      ``log2_translation_efficiency``, ``translation_rate``, or
+      ``relative_translation_weight``) infer the matching scale automatically.
+    - **Bare ``{transcript_id: float}`` mappings** require explicit
+      ``translation_units=...`` (Topiary refuses to guess between base *e*,
+      base 2, and linear).
 
-            row_dict: dict[str, Any] = {
-                peptide_column: pep,
-                PEPTIDE_TPM_COLUMN: tpm_sum,
-                rate_out_col: eff_rate,
-                score_out_col: eff_score,
-                synth_out_col: synthesis_sum,
-                "n_encoding_coding_transcripts": n_coding,
-                "n_expressed_coding_transcripts": n_expressed,
-                "n_translation_matched_transcripts": rate_matched,
-                "n_translation_missing_transcripts": rate_missing,
-            }
-        else:
-            # DNA-only mode: peptide_tpm and synthesis rate stay NaN (no RNA measured).
-            # Aggregate per-transcript linear rates arithmetically across all
-            # scales (log2, ln, ln_residual, linear) so DNA-only matches
-            # equal-TPM and 0-TPM RNA-mode averaging (#980).
-            mean_score = (
-                sum(finite_scores) / len(finite_scores)
-                if score_map is not None and finite_scores
-                else float("nan")
-            )
-            dna_rate = (
-                sum(finite_rates) / len(finite_rates)
-                if finite_rates
-                else float("nan")
-            )
-            row_dict: dict[str, Any] = {
-                peptide_column: pep,
-                PEPTIDE_TPM_COLUMN: float("nan"),
-                rate_out_col: dna_rate,
-                score_out_col: mean_score,
-                synth_out_col: float("nan"),
-                "n_encoding_coding_transcripts": n_coding,
-                "n_expressed_coding_transcripts": 0,
-                "n_translation_matched_transcripts": rate_matched,
-                "n_translation_missing_transcripts": rate_missing,
-            }
+    Supported scales:
 
-        if has_reason_column or reason_map:
-            row_dict["unavailable_reasons"] = (
-                ";".join(missing_reasons) if missing_reasons else pd.NA
-            )
-        rows.append(row_dict)
+    1. ``"ln_compositional_regression_residual"`` (also accepting ``orfdata 0.85.x``
+       ``"compositional_regression_residual"``; RiboNN and ``orfdata`` CPU
+       translation model natural-log CLR residuals): applies ``exp(score)`` per
+       transcript (or reuses precomputed ``relative_translation_weight`` when
+       present) and emits ``peptide_tpm``, ``relative_translation_weight``,
+       ``ln_translation_efficiency_residual``, and
+       ``relative_protein_synthesis_rate`` (weighted TPM, never labeled as
+       absolute copies per cell per hour).
+    2. ``"relative_translation_weight"``: pre-exponentiated dimensionless
+       weights emitting ``relative_translation_weight`` and
+       ``relative_protein_synthesis_rate``.
+    3. ``"ln_translation_efficiency"`` (UTR-LM translation efficiency heads,
+       Cao-RF, MTtrans Ribo-seq ``ln(RPF / mRNA)``): applies
+       ``exp(alpha * score)`` and emits ``peptide_tpm``, ``translation_rate``,
+       ``ln_translation_efficiency``, and ``protein_synthesis_rate``.
+    4. ``"log2_translation_efficiency"`` (classical paired Ribo-seq
+       ``log2(RPF / mRNA)`` from Ingolia / Xtail / DeltaTE / RiboDiff):
+       applies ``2^(alpha * score)`` and emits ``peptide_tpm``,
+       ``translation_rate``, ``log2_translation_efficiency``, and
+       ``protein_synthesis_rate``.
+    5. ``"linear_translation_rate"`` (also accepting ``"linear_rate"``; direct
+       paired Ribo-seq ``RPF / mRNA`` or calibrated synthesis rate): uses
+       supplied non-negative linear rates directly and emits ``peptide_tpm``,
+       ``translation_rate``, ``log2_translation_efficiency`` (``NaN``), and
+       ``protein_synthesis_rate``.
+    6. ``"linear_mean_ribosome_load"`` / ``"mean_ribosome_load"`` (Optimus
+       5-Prime, FramePool, UTR-LM mean ribosome load head): rejected loudly so
+       linear ribosomes/mRNA are never exponentiated.
 
-    cols = [
-        peptide_column,
-        PEPTIDE_TPM_COLUMN,
-        rate_out_col,
-        score_out_col,
-        synth_out_col,
-        "n_encoding_coding_transcripts",
-        "n_expressed_coding_transcripts",
-        "n_translation_matched_transcripts",
-        "n_translation_missing_transcripts",
-    ]
-    if has_reason_column or reason_map:
-        cols.append("unavailable_reasons")
-    result = pd.DataFrame(rows, columns=cols)
-    for key in ("model", "model_version", "training_revision", "panel", "transfer"):
-        if key in score_source_attrs:
-            result.attrs[key] = score_source_attrs[key]
-    if relative_mode:
-        out_units = (
-            LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
-            if resolved_units == LN_COMPOSITIONAL_REGRESSION_RESIDUAL_UNITS
-            or score_map is not None
-            else RELATIVE_TRANSLATION_WEIGHT_UNITS
-        )
-        result.attrs["translation_score_units"] = out_units
-        result.attrs["units"] = out_units
-    elif ln_mode:
-        result.attrs["topiary_translation_efficiency_alpha"] = alpha_val
-        result.attrs["translation_score_units"] = LN_TRANSLATION_EFFICIENCY_UNITS
-        result.attrs["units"] = LN_TRANSLATION_EFFICIENCY_UNITS
-    elif log2_mode:
-        result.attrs["topiary_translation_efficiency_alpha"] = alpha_val
-        result.attrs["translation_score_units"] = LOG2_TRANSLATION_EFFICIENCY_UNITS
-        result.attrs["units"] = LOG2_TRANSLATION_EFFICIENCY_UNITS
-    elif resolved_units == LINEAR_TRANSLATION_RATE_UNITS:
-        result.attrs["translation_score_units"] = LINEAR_TRANSLATION_RATE_UNITS
-        result.attrs["units"] = LINEAR_TRANSLATION_RATE_UNITS
-    if resolved_release is not None:
-        result.attrs["ensembl_release"] = resolved_release
-    if resolved_species is not None:
-        result.attrs["species"] = resolved_species
-    if resolved_assembly is not None:
-        result.attrs["assembly"] = resolved_assembly
-    return result
+    Missingness and scope rules:
+
+    - **RNA mode** (``transcript_tpm is not None``): a transcript lacking a
+      finite rate/weight (such as an unannotated 5' UTR) contributes neutral
+      ``1.0`` inside the synthesis sum so expressed candidates are not dropped,
+      while ``translation_rate`` / ``relative_translation_weight`` and the log
+      efficiency / residual summary remain explicitly ``NaN`` when no encoding
+      transcript has an estimate.
+    - **DNA-only mode** (``transcript_tpm is None``): ``peptide_tpm`` and
+      ``protein_synthesis_rate`` / ``relative_protein_synthesis_rate`` stay
+      ``NaN``.
+    - **Scope validation** (``require_release_match=True``): checks matching
+      ``species``, ``assembly``, ``ensembl_release``, and transcript versions
+      before stripping Ensembl versions, and rejects conflicting or unsupported
+      ``units``.
+
+    Parameters
+    ----------
+    peptide_transcripts : pandas.DataFrame or mapping
+        Mapping ``{peptide: iterable_of_transcript_ids}`` or DataFrame with
+        ``peptide`` and ``transcript_id`` columns (plus optional ``biotype`` /
+        ``transcript_biotype`` or boolean ``is_coding``).
+    transcript_tpm : mapping or pandas.DataFrame, optional
+        Transcript-level linear TPM. ``None`` selects DNA-only mode.
+    transcript_translation : mapping, pandas.DataFrame, or orfdata TranslationTable, optional
+        Transcript-level translation efficiency scores, residuals, linear
+        rates, or relative weights.
+    translation_units : str, optional
+        Explicit scale for *transcript_translation*: one of
+        ``"ln_compositional_regression_residual"``,
+        ``"ln_translation_efficiency"``, ``"log2_translation_efficiency"``,
+        ``"linear_translation_rate"``, or ``"relative_translation_weight"``
+        (also accepting ``"compositional_regression_residual"`` and
+        ``"linear_rate"``). Optional when *transcript_translation* carries
+        ``units`` metadata or an unambiguous canonical column; required for
+        bare mappings.
+    translation_column : str, optional
+        Explicit value column override when *transcript_translation* is a
+        DataFrame.
+    alpha : float, optional
+        Exponent scaling factor valid only with ``"ln_translation_efficiency"``
+        (``exp(alpha * score)``) or ``"log2_translation_efficiency"``
+        (``2^(alpha * score)``).
+    ensembl_release : int, optional
+        Expected Ensembl release verified across all transcript inputs.
+    species : str, optional
+        Expected species verified across inputs that declare ``species``.
+    assembly : str, optional
+        Expected genome assembly verified across inputs that declare ``assembly``.
+    require_release_match : bool, default True
+        When ``True``, reject conflicting ``species``/``assembly``/
+        ``ensembl_release`` metadata, conflicting transcript versions, and
+        zero transcript-ID overlap.
+    exclude_noncoding : bool, default True
+        Exclude retained-intron, NMD, and non-coding transcripts when
+        ``biotype`` or ``is_coding`` is supplied in *peptide_transcripts*.
+    peptide_column : str, default "peptide"
+        Peptide column name in *peptide_transcripts*.
+    transcript_id_column : str, optional
+        Explicit transcript ID column override.
+    tpm_column, biotype_column : str, optional
+        Explicit column name overrides for TPM and biotype tables.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per peptide with mRNA TPM, translation rate/weight, synthesis
+        rate, and matched/missing transcript counts.
+    """
+    prepared = prepare_transcript_abundance(
+        transcript_tpm=transcript_tpm,
+        transcript_translation=transcript_translation,
+        translation_units=translation_units,
+        translation_column=translation_column,
+        alpha=alpha,
+        ensembl_release=ensembl_release,
+        species=species,
+        assembly=assembly,
+        transcript_id_column=transcript_id_column,
+        tpm_column=tpm_column,
+    )
+    return prepared.predict(
+        peptide_transcripts,
+        require_release_match=require_release_match,
+        exclude_noncoding=exclude_noncoding,
+        peptide_column=peptide_column,
+        transcript_id_column=transcript_id_column,
+        biotype_column=biotype_column,
+    )
 
 
 def attach_protein_synthesis_rate(

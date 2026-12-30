@@ -549,6 +549,26 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         ),
     )
     exec_grp.add_argument(
+        "--occurrences-storage",
+        default="compact",
+        choices=("compact", "full", "none"),
+        help=(
+            "How to store peptide_occurrences.parquet: compact (default; coordinate-only "
+            "context_id/seq_id/start_pos ~2 B/row ZSTD, transparently restored by "
+            "ProteomeArchive.occurrences()), full (legacy string columns), or none."
+        ),
+    )
+    exec_grp.add_argument(
+        "--no-store-flanks",
+        action="store_true",
+        default=False,
+        help=(
+            "Omit 30-aa n_flank/c_flank strings from contexts.parquet (~3x smaller "
+            "disk and RAM); flanks of any radius are reconstructed on demand from "
+            "proteins.parquet for flank-aware predictors and ProteomeArchive reads."
+        ),
+    )
+    exec_grp.add_argument(
         "--materialize",
         default=None,
         help="Optional flat joined sample Parquet/TSV/CSV output path.",
@@ -922,6 +942,8 @@ def main(args_list: list[str] | None = None) -> int:
             "netmhcpan_tarball": args.netmhcpan_tarball,
             "float_precision": args.float_precision,
             "compact_ids": args.compact_ids,
+            "occurrences_storage": args.occurrences_storage,
+            "store_flanks": not args.no_store_flanks,
             "backend": args.backend,
             "backend_options": backend_options or None,
             "storage_profile": args.storage_profile,
@@ -1002,6 +1024,8 @@ def main(args_list: list[str] | None = None) -> int:
                 "netmhcpan_tarball": "netmhcpan_tarball",
                 "float_precision": "float_precision",
                 "compact_ids": "compact_ids",
+                "occurrences_storage": "occurrences_storage",
+                "store_flanks": "no_store_flanks",
                 "backend": "backend",
                 "storage_profile": "storage_profile",
                 "endpoint_url": "endpoint_url",

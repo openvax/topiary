@@ -40,6 +40,7 @@ import pyarrow.parquet as pq
 
 from ..alleles import canonical_allele_name
 from ..serialization import normalize_python_types
+from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 
 VALID_FLOAT_PRECISIONS: tuple[str, ...] = ("float32", "float16", "float64", "preserve")
 
@@ -400,6 +401,18 @@ def _collect_pmhc_files_for_predictor(
     return [], False
 
 
+def _archive_flank_length(archive_root: Path) -> int:
+    manifest_p = archive_root / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            data = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(data, Mapping) and data.get("flank_length") is not None:
+                return int(data["flank_length"])
+        except Exception:
+            pass
+    return 15
+
+
 def _restore_compact_context_columns(
     df: pd.DataFrame,
     archive_root: Path,
@@ -416,12 +429,30 @@ def _restore_compact_context_columns(
         if not ctx_path.is_file():
             return df
         schema_names = set(pq.read_schema(ctx_path).names)
-        read_cols = ["context_id", "peptide"]
-        if include_flanks is not False and {"n_flank", "c_flank"}.issubset(schema_names):
-            read_cols.extend(["n_flank", "c_flank"])
         if "context_id" not in schema_names:
             return df
+        read_cols = ["context_id", "peptide"]
+        if include_flanks is not False:
+            for c in ("n_flank", "c_flank", "primary_seq_id", "primary_start_pos", "peptide_length"):
+                if c in schema_names:
+                    read_cols.append(c)
         contexts_lookup = pd.read_parquet(ctx_path, columns=read_cols)
+
+    # Restrict lookup to matched context_ids before optional on-demand flank reconstruction
+    needed_ids = set(df["context_id"].dropna().tolist())
+    contexts_lookup = contexts_lookup.loc[contexts_lookup["context_id"].isin(needed_ids)].copy()
+
+    if (
+        include_flanks is not False
+        and contexts_need_flank_reconstruction(contexts_lookup)
+        and (archive_root / "proteins.parquet").is_file()
+    ):
+        proteins_df = pd.read_parquet(archive_root / "proteins.parquet")
+        contexts_lookup = reconstruct_context_flanks(
+            contexts_lookup,
+            proteins_df,
+            flank_length=_archive_flank_length(archive_root),
+        )
 
     join_cols = [c for c in ("peptide", "n_flank", "c_flank") if c in contexts_lookup.columns and c not in df.columns]
     if include_flanks is False:
@@ -475,11 +506,64 @@ class ProteomeArchive:
         p = self.root / "transcripts.parquet"
         return pd.read_parquet(p) if p.is_file() else None
 
-    def occurrences(self) -> pd.DataFrame:
-        return pd.read_parquet(self.root / "peptide_occurrences.parquet")
+    def occurrences(self, *, restore_sequences: bool = True) -> pd.DataFrame:
+        """Read ``peptide_occurrences.parquet``, restoring compact coordinate rows on demand."""
+        occ_path = self.root / "peptide_occurrences.parquet"
+        df = pd.read_parquet(occ_path)
+        if not restore_sequences or "peptide" in df.columns or "context_id" not in df.columns:
+            return df
+        ctx_path = self.root / "contexts.parquet"
+        if not ctx_path.is_file():
+            return df
+        ctx_schema = set(pq.read_schema(ctx_path).names)
+        ctx_cols = [
+            c
+            for c in ("context_id", "peptide", "peptide_length", "n_flank", "c_flank")
+            if c in ctx_schema
+        ]
+        ctx_df = pd.read_parquet(ctx_path, columns=ctx_cols).drop_duplicates(subset=["context_id"])
+        merged = df.merge(ctx_df, on="context_id", how="left")
+        if contexts_need_flank_reconstruction(merged) and (self.root / "proteins.parquet").is_file():
+            merged = reconstruct_context_flanks(
+                merged,
+                self.proteins(),
+                flank_length=_archive_flank_length(self.root),
+                seq_id_col="seq_id",
+                start_pos_col="start_pos",
+            )
+        for col in ("n_flank", "c_flank"):
+            if col not in merged.columns:
+                merged[col] = ""
+        return pd.DataFrame({
+            "peptide": merged["peptide"],
+            "seq_id": merged["seq_id"].astype("int64"),
+            "start_pos": merged["start_pos"].astype("int64"),
+            "n_flank": merged["n_flank"],
+            "c_flank": merged["c_flank"],
+        })
 
-    def contexts(self) -> pd.DataFrame:
-        return pd.read_parquet(self.root / "contexts.parquet")
+    def contexts(self, *, include_flanks: bool | None = None) -> pd.DataFrame:
+        """Read ``contexts.parquet``, reconstructing unstored flanks from ``proteins.parquet`` on demand."""
+        ctx_path = self.root / "contexts.parquet"
+        if include_flanks is False:
+            schema_names = pq.read_schema(ctx_path).names
+            keep = [c for c in schema_names if c not in ("n_flank", "c_flank")]
+            return pd.read_parquet(ctx_path, columns=keep)
+        df = pd.read_parquet(ctx_path)
+        if contexts_need_flank_reconstruction(df) and (self.root / "proteins.parquet").is_file():
+            reconstructed = reconstruct_context_flanks(
+                df,
+                self.proteins(),
+                flank_length=_archive_flank_length(self.root),
+            )
+            # Keep biological column order consistent with store_flanks=True archives
+            if "peptide" in reconstructed.columns:
+                cols = [c for c in reconstructed.columns if c not in ("n_flank", "c_flank")]
+                pep_pos = cols.index("peptide") + 1
+                ordered = cols[:pep_pos] + ["n_flank", "c_flank"] + cols[pep_pos:]
+                return reconstructed[ordered]
+            return reconstructed
+        return df
 
     def alleles(self) -> pd.DataFrame | None:
         p = alleles_parquet_path(self.root)

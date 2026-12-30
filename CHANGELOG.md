@@ -1,5 +1,23 @@
 # Changelog
 
+## 6.65.0
+
+- Replace Python-loop proteome extraction, k-mer exclusion, synthesis aggregation, and AUROC tie handling with bounded-memory pure-NumPy and PyArrow streaming implementations (no Parakeet dependency required):
+  - **Streaming pure-NumPy + PyArrow proteome extraction & on-demand flank reconstruction (`topiary/proteome/corpus.py`)**:
+    - Added public `PackedProteinBuffer`, `pack_protein_sequences()`, `iter_peptide_context_batches()`, `stream_peptide_contexts_to_parquet()`, `reconstruct_context_flanks()`, and `contexts_need_flank_reconstruction()` (exported from `topiary` and `topiary.proteome`).
+    - Packs unique protein sequences once into a single null-padded `uint8` buffer (~35 MB for the human proteome), screens non-canonical amino acids via a 1D prefix sum, streams one `(length, first_aa)` bucket at a time with two-stage `uint64` -> `V{L+2F}` exact deduplication, and materializes strings in C++ via `pyarrow.FixedSizeBinaryArray` + `pc.utf8_ltrim`/`pc.utf8_rtrim`. Peak extraction memory drops from tens of gigabytes to < 350 MB while keeping all occurrences of each peptide in the same bucket for exact streaming abundance rollup.
+    - Added `include_occurrences` and `include_flanks` options to `extract_peptide_contexts()` and recorded `primary_start_pos` on every context row.
+  - **Compact coordinate-only occurrences & optional flank-free archives (`topiary/proteome/archive.py`, `planning.py`, `execution.py`, `pipeline.py`, `report.py`, `topiary/cli/proteome.py`)**:
+    - Added `occurrences_storage="compact" | "full" | "none"` (`--occurrences-storage`, defaulting to `"compact"`) and `store_flanks=True | False` (`--no-store-flanks`) to `predict_proteome()`, `plan_proteome_run()`, `load_proteome_run_spec()`, and `topiary predict-proteome`.
+    - `predict_proteome()` now streams extracted contexts, per-bucket abundance enrichment, and optional compact `(context_id, seq_id, start_pos)` occurrences directly to ZSTD Parquet without holding all lengths' occurrence strings in RAM, and `plan_proteome_run()` skips materializing occurrences and flank strings altogether.
+    - `filter_contexts_for_capability()`, `run_predictor_local()`, `run_haplotype_predictor_local()`, `calibrate_predictor_on_proteome()`, `write_context_shards()`, `ProteomeArchive.contexts()`, `ProteomeArchive.occurrences()`, `ProteomeArchive.pmhc()`/`.processing()`/`.haplotype()`, `materialize_sample_table()`, and `generate_proteome_report()` all reconstruct flanks on demand from `proteins.parquet` and transparently restore sequence columns from compact occurrences.
+    - Deduplicated unique `(gene_id, gene_symbol)` pairs in `_prepare_abundance_enricher()` so OncoRef `cancer_type` proxy lookups run once per unique gene instead of once per peptide context row.
+  - **Vectorized reference k-mer exclusion (`topiary/inputs.py`)**:
+    - Replaced the Python string-slicing generator in `exclude_by()` with chunked pure-NumPy `uint8` / `uint64` / `V{k}` scanning over a null-separated flat reference buffer (`_match_kmers_against_reference_numpy()`), preserving exact boundary safety and non-ASCII fallback behavior.
+  - **Vectorized CSR peptide-to-transcript synthesis aggregation & AUROC tie runs (`topiary/protein_synthesis.py`, `topiary/proteome/report.py`)**:
+    - Added public `PreparedTranscriptAbundance` and `prepare_transcript_abundance()` (exported from `topiary`) so 200k-transcript mRNA TPM and translation tables are parsed and validated once across streaming batches, and replaced per-peptide/per-transcript Python dict loops in `predict_protein_synthesis_rate()` with factorized CSR edge indexing and `np.bincount` reductions.
+    - Replaced the Python tie-run loop in `compute_auroc()` with vectorized `np.repeat()`.
+
 ## 6.64.0
 
 - Expand `topiary.properties` into a 158-descriptor, single-peptide, process-agnostic biophysical, SPPS chemistry, stability, immunogenicity, and calibrated sequence-probability library backed by a single-pass Parakeet batch kernel (#996):

@@ -122,8 +122,8 @@ for pos, row in enumerate(rows, 1):
             ('ALL', 'VNQ'): 0.50,
             ('GGG', 'TTT'): 0.10,
             ('XXX', 'VNQ'): 0.30,
+            ('AAA', 'VNQ'): 0.30,
             ('ALL', 'LCG'): 0.45,
-            ('GGG', 'TTT'): 0.10,
         }.get((n_ctx, c_ctx), 0.22)
         el_score = round(ver_bonus + ctx_delta, 4)
         el_rank = round(max(0.05, 5.0 * (1.0 - el_score)), 4)
@@ -297,9 +297,9 @@ def test_proteome_class1_compares_pan_minor_versions_and_flanks(
     tmp_path: Path,
 ):
     # Three contexts for the exact same 11-mer ALWGPDPAAAF:
-    #   ctx_all:  n_flank='LLPLLALL' (3-aa 'ALL'), c_flank='VNQHLC' (3-aa 'VNQ')
-    #   ctx_ggg:  n_flank='GGGGG'    (3-aa 'GGG'), c_flank='TTTTT'  (3-aa 'TTT')
-    #   ctx_nterm: n_flank=''        (3-aa 'XXX'), c_flank='VNQ'    (3-aa 'VNQ')
+    #   ctx_all:   n_flank='LLPLLALL' (3-aa 'ALL'), c_flank='VNQHLC' (3-aa 'VNQ')
+    #   ctx_ggg:   n_flank='GGGGG'    (3-aa 'GGG'), c_flank='TTTTT'  (3-aa 'TTT')
+    #   ctx_nterm: n_flank=''         (3-aa 'AAA' on mhctools>=4.53 / 'XXX' on 4.52), c_flank='VNQ'
     sequences = {
         "prot_all": "LLPLLALL" + CLASS_I_PEP + "VNQHLC",
         "prot_ggg": "GGGGG" + CLASS_I_PEP + "TTTTT",

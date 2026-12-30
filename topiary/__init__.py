@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.64.0"
+__version__ = "6.65.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -149,6 +149,7 @@ if TYPE_CHECKING:
         SUPPORTED_ORFDATA_TRANSLATION_UNITS as SUPPORTED_ORFDATA_TRANSLATION_UNITS,
         SUPPORTED_TRANSLATION_UNITS as SUPPORTED_TRANSLATION_UNITS,
         TRANSLATION_RATE_COLUMN as TRANSLATION_RATE_COLUMN,
+        PreparedTranscriptAbundance as PreparedTranscriptAbundance,
         attach_protein_synthesis_rate as attach_protein_synthesis_rate,
         hla_c_locus_weight as hla_c_locus_weight,
         inv_rank_synthesis_expression as inv_rank_synthesis_expression,
@@ -157,6 +158,7 @@ if TYPE_CHECKING:
         odds_synthesis_expression as odds_synthesis_expression,
         predict_orfdata_translation_weights as predict_orfdata_translation_weights,
         predict_protein_synthesis_rate as predict_protein_synthesis_rate,
+        prepare_transcript_abundance as prepare_transcript_abundance,
     )
     from .proteome import (
         GLOBAL100_CLASS1_ALLELES as GLOBAL100_CLASS1_ALLELES,
@@ -169,6 +171,7 @@ if TYPE_CHECKING:
         AllelePanelResolution as AllelePanelResolution,
         CellLineProfile as CellLineProfile,
         ChemistryBiasRecord as ChemistryBiasRecord,
+        PackedProteinBuffer as PackedProteinBuffer,
         PilotCalibrationReport as PilotCalibrationReport,
         PilotWaveMeasurement as PilotWaveMeasurement,
         PredictorCapability as PredictorCapability,
@@ -195,6 +198,7 @@ if TYPE_CHECKING:
         compute_auroc as compute_auroc,
         compute_average_precision as compute_average_precision,
         compute_precision_at_k as compute_precision_at_k,
+        contexts_need_flank_reconstruction as contexts_need_flank_reconstruction,
         describe_cell_line as describe_cell_line,
         dispatch_runplz_dag as dispatch_runplz_dag,
         estimate_proteome_cost_and_schedule as estimate_proteome_cost_and_schedule,
@@ -206,6 +210,7 @@ if TYPE_CHECKING:
         generate_proteome_report as generate_proteome_report,
         inspect_proteome_status as inspect_proteome_status,
         is_cloud_storage_uri as is_cloud_storage_uri,
+        iter_peptide_context_batches as iter_peptide_context_batches,
         list_allele_panels as list_allele_panels,
         list_cell_lines as list_cell_lines,
         load_cell_line_expression as load_cell_line_expression,
@@ -219,12 +224,14 @@ if TYPE_CHECKING:
         materialize_sample_table as materialize_sample_table,
         mask_loh_alleles as mask_loh_alleles,
         normalize_excluded_alleles as normalize_excluded_alleles,
+        pack_protein_sequences as pack_protein_sequences,
         parse_allele_weights as parse_allele_weights,
         parse_storage_target as parse_storage_target,
         plan_proteome_run as plan_proteome_run,
         predict_cell_line as predict_cell_line,
         predict_proteome as predict_proteome,
         predict_proteome_from_spec as predict_proteome_from_spec,
+        reconstruct_context_flanks as reconstruct_context_flanks,
         render_proteome_dashboard as render_proteome_dashboard,
         resolve_allele_panels as resolve_allele_panels,
         resolve_cell_line_profile as resolve_cell_line_profile,
@@ -232,6 +239,7 @@ if TYPE_CHECKING:
         resolve_predictor_capability as resolve_predictor_capability,
         safe_allele_filename as safe_allele_filename,
         should_use_local_fast_path as should_use_local_fast_path,
+        stream_peptide_contexts_to_parquet as stream_peptide_contexts_to_parquet,
     )
     from .class1_presentation import (
         Class1Presentation as Class1Presentation,
@@ -802,6 +810,7 @@ LAZY_EXPORTS = {
     'SUPPORTED_ORFDATA_TRANSLATION_UNITS': ('.protein_synthesis', 'SUPPORTED_ORFDATA_TRANSLATION_UNITS'),
     'SUPPORTED_TRANSLATION_UNITS': ('.protein_synthesis', 'SUPPORTED_TRANSLATION_UNITS'),
     'TRANSLATION_RATE_COLUMN': ('.protein_synthesis', 'TRANSLATION_RATE_COLUMN'),
+    'PreparedTranscriptAbundance': ('.protein_synthesis', 'PreparedTranscriptAbundance'),
     'attach_protein_synthesis_rate': ('.protein_synthesis', 'attach_protein_synthesis_rate'),
     'hla_c_locus_weight': ('.protein_synthesis', 'hla_c_locus_weight'),
     'inv_rank_synthesis_expression': ('.protein_synthesis', 'inv_rank_synthesis_expression'),
@@ -810,6 +819,7 @@ LAZY_EXPORTS = {
     'odds_synthesis_expression': ('.protein_synthesis', 'odds_synthesis_expression'),
     'predict_orfdata_translation_weights': ('.protein_synthesis', 'predict_orfdata_translation_weights'),
     'predict_protein_synthesis_rate': ('.protein_synthesis', 'predict_protein_synthesis_rate'),
+    'prepare_transcript_abundance': ('.protein_synthesis', 'prepare_transcript_abundance'),
     'GLOBAL100_CLASS1_ALLELES': ('.proteome', 'GLOBAL100_CLASS1_ALLELES'),
     'IEDB27_CLASS2_ALLELES': ('.proteome', 'IEDB27_CLASS2_ALLELES'),
     'MODEL_PRESETS': ('.proteome', 'MODEL_PRESETS'),
@@ -820,6 +830,7 @@ LAZY_EXPORTS = {
     'AllelePanelResolution': ('.proteome', 'AllelePanelResolution'),
     'CellLineProfile': ('.proteome', 'CellLineProfile'),
     'ChemistryBiasRecord': ('.proteome', 'ChemistryBiasRecord'),
+    'PackedProteinBuffer': ('.proteome', 'PackedProteinBuffer'),
     'PilotCalibrationReport': ('.proteome', 'PilotCalibrationReport'),
     'PilotWaveMeasurement': ('.proteome', 'PilotWaveMeasurement'),
     'PredictorCapability': ('.proteome', 'PredictorCapability'),
@@ -846,6 +857,7 @@ LAZY_EXPORTS = {
     'compute_auroc': ('.proteome', 'compute_auroc'),
     'compute_average_precision': ('.proteome', 'compute_average_precision'),
     'compute_precision_at_k': ('.proteome', 'compute_precision_at_k'),
+    'contexts_need_flank_reconstruction': ('.proteome', 'contexts_need_flank_reconstruction'),
     'describe_cell_line': ('.proteome', 'describe_cell_line'),
     'dispatch_runplz_dag': ('.proteome', 'dispatch_runplz_dag'),
     'estimate_proteome_cost_and_schedule': ('.proteome', 'estimate_proteome_cost_and_schedule'),
@@ -857,6 +869,7 @@ LAZY_EXPORTS = {
     'generate_proteome_report': ('.proteome', 'generate_proteome_report'),
     'inspect_proteome_status': ('.proteome', 'inspect_proteome_status'),
     'is_cloud_storage_uri': ('.proteome', 'is_cloud_storage_uri'),
+    'iter_peptide_context_batches': ('.proteome', 'iter_peptide_context_batches'),
     'list_allele_panels': ('.proteome', 'list_allele_panels'),
     'list_cell_lines': ('.proteome', 'list_cell_lines'),
     'load_cell_line_expression': ('.proteome', 'load_cell_line_expression'),
@@ -870,12 +883,14 @@ LAZY_EXPORTS = {
     'materialize_sample_table': ('.proteome', 'materialize_sample_table'),
     'mask_loh_alleles': ('.proteome', 'mask_loh_alleles'),
     'normalize_excluded_alleles': ('.proteome', 'normalize_excluded_alleles'),
+    'pack_protein_sequences': ('.proteome', 'pack_protein_sequences'),
     'parse_allele_weights': ('.proteome', 'parse_allele_weights'),
     'parse_storage_target': ('.proteome', 'parse_storage_target'),
     'plan_proteome_run': ('.proteome', 'plan_proteome_run'),
     'predict_cell_line': ('.proteome', 'predict_cell_line'),
     'predict_proteome': ('.proteome', 'predict_proteome'),
     'predict_proteome_from_spec': ('.proteome', 'predict_proteome_from_spec'),
+    'reconstruct_context_flanks': ('.proteome', 'reconstruct_context_flanks'),
     'render_proteome_dashboard': ('.proteome', 'render_proteome_dashboard'),
     'resolve_allele_panels': ('.proteome', 'resolve_allele_panels'),
     'resolve_cell_line_profile': ('.proteome', 'resolve_cell_line_profile'),
@@ -883,6 +898,7 @@ LAZY_EXPORTS = {
     'resolve_predictor_capability': ('.proteome', 'resolve_predictor_capability'),
     'safe_allele_filename': ('.proteome', 'safe_allele_filename'),
     'should_use_local_fast_path': ('.proteome', 'should_use_local_fast_path'),
+    'stream_peptide_contexts_to_parquet': ('.proteome', 'stream_peptide_contexts_to_parquet'),
     'Class1Presentation': ('.class1_presentation', 'Class1Presentation'),
     'presentation_contributions': ('.class1_presentation', 'presentation_contributions'),
     'SelectionPolicy': ('.selection_policy', 'SelectionPolicy'),
