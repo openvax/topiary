@@ -8762,16 +8762,21 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     assert isinstance(inv_rank_geomean(Presentation["mhcflurry"].rank), object)
 
 
-@pytest.mark.parametrize("model", ["class1-processing", "mouse-class1-processing"])
-def test_composite_cli_uses_default_or_repeated_lengths_without_legacy_destination(model):
+@pytest.mark.parametrize("model,weights", [
+    ("class1-processing", "mhcflurry_processing=1"),
+    ("mouse-class1-processing", "tap_smm_mouse=1"),
+])
+def test_composite_cli_uses_default_or_repeated_lengths_without_legacy_destination(model, weights):
     from topiary.cli.args import DEFAULT_CLASS1_EPITOPE_LENGTHS, arg_parser, predictors_from_args
 
-    args = arg_parser.parse_args(["--predictor", model])
+    # Only length selection is under test. Avoid the optional DeepTAP snapshot.
+    options = ["--predictor", model, "--class1-processing-weights", weights]
+    args = arg_parser.parse_args(options)
     # Exercise a caller that only provides the current length field.
     vars(args).pop("mhc_epitope_lengths", None)
     default, = predictors_from_args(args)
     selected, = predictors_from_args(arg_parser.parse_args([
-        "--predictor", model, "--peptide-lengths", "8-9", "--mhc-peptide-lengths", "11",
+        *options, "--peptide-lengths", "8-9", "--mhc-peptide-lengths", "11",
     ]))
     assert list(default.default_peptide_lengths) == list(DEFAULT_CLASS1_EPITOPE_LENGTHS)
     assert list(selected.default_peptide_lengths) == [8, 9, 11]

@@ -193,7 +193,7 @@ def cached_predictor_from_args(args) -> CachedPredictor:
             cache.default_peptide_lengths = requested
         except ValueError as error:
             raise ValueError(
-                f"--peptide-lengths: {error}"
+                f"--peptide-lengths / --mhc-peptide-lengths: {error}"
             ) from error
     return cache
 
