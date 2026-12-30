@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.61.0
+
+- Add scientific proteome diagnostic report mode (`topiary proteome-report` and `predict-proteome --report`, #979):
+  - **New `topiary/proteome/report.py` (`mhcgnomes`-backed, optional `topiary[report]` extra)**:
+    - `generate_proteome_report()` returning `ProteomeReportResult` with paths to a multi-page `proteome_report.pdf`, independent 300-DPI single-panel `figures/*.png` (never multi-panel grids), and `proteome_report_summary.json`.
+    - Supports both normalized `ProteomeArchive` directories (streamed one allele file at a time in `O(N_contexts)` RAM, falling back to remaining active alleles after LOH exclusion) and flat Parquet/TSV/CSV prediction tables (with PyArrow schema column projection for low-memory reading and automatic best-allele collapse on long materialized tables).
+    - Operates in both **MS-validated mode** (functional MHC LOH allele-depletion audit, non-binder and full-tryptic carryover QC, germline vs. LOH-aware raw and prevalence-matched AUPRC / AUROC / Top-k precision / CTA AUPRC scoreboard, pairwise predictor Top-1% Jaccard concordance heatmap, Cysteine/Methionine/hydrophilicity/P1 basic bias audit, expression stratum recovery, and top-20 ranked candidates) and **prediction-only mode** (per-allele strong-binder load, peptide length distribution, predictor concordance, chemistry bias, expression distribution, and top-20 candidates).
+    - Pure NumPy exact metrics (`compute_average_precision()`, `compute_auroc()`, `compute_precision_at_k()`) with no `scikit-learn` dependency.
+  - **CLI & pipeline integration (`topiary/cli/proteome.py`, `topiary/cli/script.py`, `topiary/proteome/pipeline.py`)**:
+    - Added `topiary proteome-report <archive_or_table> --output-dir <dir>` CLI subcommand (`--sample-id`, `--ms-col`, `--exclude-alleles`, `--auto-loh` / `--no-auto-loh`, `--target-prevalence`, `--top-k`, `--dpi`).
+    - Added `--report` / `--report-dir` to `topiary predict-proteome` and `report=` / `report_dir=` to `predict_proteome()` and `predict_cell_line()` (auto-writing into `<archive>/report/` and recording report artifact paths in `manifest.json["report"]`).
+  - Added `report = ["matplotlib>=3.8", "reportlab>=4.0"]` optional extra in `pyproject.toml`.
+
 ## 6.60.0
 
 - Add functional MHC LOH auditing, tryptic carryover QC, allele exclusion/weighting, and v2 LOH-aware proteome ranking presets (#978):

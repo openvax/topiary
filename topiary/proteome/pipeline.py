@@ -1484,6 +1484,8 @@ def load_proteome_run_spec(path: str | Path) -> dict[str, Any]:
         "pilot_shards",
         "yes",
         "materialize_output",
+        "report",
+        "report_dir",
     )
     for key in direct_keys:
         if key in data and data[key] is not None:
@@ -1853,6 +1855,8 @@ def predict_proteome(
     hitlist_acquisition_modes: Sequence[str] | None = None,
     dry_run: bool = False,
     materialize_output: str | Path | None = None,
+    report: bool = False,
+    report_dir: str | Path | None = None,
     include_transcript_sequences: bool = False,
 ) -> ProteomeArchive | ProteomeExecutionPlan:
     """Run the end-to-end whole-proteome pMHC, processing, translation efficiency, and expression pipeline.
@@ -2938,6 +2942,34 @@ def predict_proteome(
             output_path=materialize_output,
         )
 
+    if report and not detach:
+        from .report import generate_proteome_report
+
+        target_report_dir = (
+            Path(report_dir).expanduser() if report_dir is not None else (out_root / "report")
+        )
+        sample_label = (
+            resolved_cell_lines[0]
+            if len(resolved_cell_lines) == 1
+            else out_root.name
+        )
+        report_res = generate_proteome_report(
+            out_root,
+            target_report_dir,
+            sample_id=sample_label,
+            exclude_alleles=excluded_canon or None,
+        )
+        manifest["report"] = {
+            "mode": report_res.mode,
+            "output_dir": str(report_res.output_dir),
+            "pdf_path": str(report_res.pdf_path),
+            "summary_json_path": str(report_res.summary_json_path),
+            "figure_paths": {k: str(v) for k, v in report_res.figure_paths.items()},
+        }
+        write_json_atomic(manifest, out_root / "manifest.json")
+        if storage_target.is_cloud:
+            sync_directory_to_cloud(storage_target, include_work=False)
+
     return ProteomeArchive(out_root)
 
 
@@ -2953,6 +2985,8 @@ def predict_cell_line(
     hitlist_bundle: str | Path | None = None,
     hitlist_acquisition_modes: Sequence[str] | None = None,
     haplotype_mode: bool = True,
+    report: bool = False,
+    report_dir: str | Path | None = None,
     **kwargs: Any,
 ) -> ProteomeArchive | ProteomeExecutionPlan:
     """High-level one-call entry point to score a cell line with automatic genotype, expression, reuse, and Hitlist MS provenance.
@@ -3023,5 +3057,7 @@ def predict_cell_line(
         hitlist_bundle=hitlist_bundle,
         hitlist_acquisition_modes=hitlist_acquisition_modes,
         predictors=predictors,
+        report=report,
+        report_dir=report_dir,
         **kwargs,
     )

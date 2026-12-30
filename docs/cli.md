@@ -22,6 +22,7 @@ genomic libraries:
 topiary list-predictors       # grouped list of every supported --predictor name
 topiary list-columns          # default output columns (same as --print-columns)
 topiary predict-proteome -h   # whole-proteome multi-model sweep CLI
+topiary proteome-report -h    # scientific PDF + 300-DPI PNG diagnostic report CLI
 ```
 
 ## Predictors and alleles

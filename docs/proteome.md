@@ -385,3 +385,37 @@ Built-in v2 `RANKING_PRESETS` (selected with `--rank-expr <preset>`):
 
 `NetMHCstabpan` stability predictions remain intentionally excluded from all
 default ranking presets.
+
+## Scientific diagnostic reports (`topiary proteome-report` and `--report`)
+
+Alongside the operational run dashboard (`dashboard.html`), Topiary generates
+publication-clean scientific diagnostic reports from either a completed
+`ProteomeArchive` directory or any flat Parquet/TSV/CSV prediction table
+(requires `pip install 'topiary[report]'` for `matplotlib` and `reportlab`):
+
+```bash
+# Generate a report from a completed archive into <archive>/report/
+topiary proteome-report ./human_archive --output-dir ./human_archive/report
+
+# Or run automatically at the end of a proteome sweep
+topiary predict-proteome \
+  --cell-lines JY \
+  --model-preset class1-core \
+  --attach-hitlist-ligands \
+  --report \
+  --output-dir ./jy_archive
+```
+
+In Python, call `generate_proteome_report(input_path, output_dir, ...)` (or pass
+`report=True` to `predict_proteome()` / `predict_cell_line()`). Every run writes:
+
+- `proteome_report.pdf` — multi-page summary PDF with executive metrics, allele
+  LOH audit table, predictor scoreboard, embedded figures, and top-20 ranked
+  candidates.
+- `figures/*.png` — up to six independent 300-DPI single-panel PNGs (allele
+  recovery / LOH audit or strong-binder load, non-binder and tryptic carryover
+  QC or length distribution, raw vs. prevalence-matched AUPRC benchmark with
+  pre-LOH markers, pairwise predictor Top-1% Jaccard concordance heatmap,
+  Cysteine representation audit, and expression stratification).
+- `proteome_report_summary.json` — machine-readable JSON summary of all audits,
+  metrics, and figure paths.
