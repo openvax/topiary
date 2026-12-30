@@ -4,6 +4,7 @@ from numbers import Integral, Real
 from itertools import repeat
 import math
 from collections.abc import Mapping
+from typing import Any
 
 from .alleles import canonical_allele_name
 import pandas as pd
@@ -172,88 +173,215 @@ def validate_protein_predictions(predictions, sequences, model, *, peptide_lengt
     offset_column = "offset" if "offset" in raw else "peptide_offset"
     if required - set(raw) or offset_column not in raw:
         raise ValueError("Protein fallback requires explicit source, coordinate, peptide, kind and allele")
-    for row in raw.to_dict("records"):
-        peptide, name, offset = row["peptide"], row["source_sequence_name"], row[offset_column]
-        if not isinstance(peptide, str) or not peptide or not isinstance(name, str) or name not in sequences:
-            raise ValueError("Protein fallback returned an unknown source or invalid peptide")
-        if isinstance(offset, bool) or not isinstance(offset, Real):
+
+    # Vectorized / deduplicated raw coordinate validation without raw.to_dict("records") (#982).
+    seq_upper = {name: seq.upper() for name, seq in sequences.items()}
+    offsets_series = raw[offset_column]
+    offsets_int: list[int]
+    if pd.api.types.is_integer_dtype(offsets_series.dtype) and not pd.api.types.is_bool_dtype(offsets_series.dtype):
+        if offsets_series.isna().any() or bool((offsets_series < 0).any()):
             raise ValueError("Protein fallback offsets must be nonnegative integers")
-        if isinstance(offset, Integral):
-            offset_int = int(offset)
-            if offset_int < 0:
+        offsets_int = [int(v) for v in offsets_series.tolist()]
+    else:
+        offsets_int = []
+        for offset in offsets_series.tolist():
+            if isinstance(offset, bool) or not isinstance(offset, Real):
                 raise ValueError("Protein fallback offsets must be nonnegative integers")
-        else:
-            offset_val = float(offset)
-            if not math.isfinite(offset_val) or offset_val < 0 or not offset_val.is_integer():
-                raise ValueError("Protein fallback offsets must be nonnegative integers")
-            offset_int = int(offset_val)
-        if sequences[name][offset_int:offset_int + len(peptide)].upper() != peptide.upper():
-            raise ValueError("Protein fallback peptide does not match its source coordinate")
-        for column in ("peptide_length", "length"):
-            if column in row and (isinstance(row[column], bool) or row[column] != len(peptide)):
+            if isinstance(offset, Integral):
+                offset_int = int(offset)
+                if offset_int < 0:
+                    raise ValueError("Protein fallback offsets must be nonnegative integers")
+            else:
+                offset_val = float(offset)
+                if not math.isfinite(offset_val) or offset_val < 0 or not offset_val.is_integer():
+                    raise ValueError("Protein fallback offsets must be nonnegative integers")
+                offset_int = int(offset_val)
+            offsets_int.append(offset_int)
+
+    raw_peptides = raw["peptide"].tolist()
+    raw_names = raw["source_sequence_name"].tolist()
+    verified_coords: set[tuple[str, int, str]] = set()
+    for name, offset_int, peptide in zip(raw_names, offsets_int, raw_peptides, strict=True):
+        if not isinstance(peptide, str) or not peptide or not isinstance(name, str) or name not in seq_upper:
+            raise ValueError("Protein fallback returned an unknown source or invalid peptide")
+        coord_key = (name, offset_int, peptide)
+        if coord_key not in verified_coords:
+            if seq_upper[name][offset_int : offset_int + len(peptide)] != peptide.upper():
+                raise ValueError("Protein fallback peptide does not match its source coordinate")
+            verified_coords.add(coord_key)
+
+    for column in ("peptide_length", "length"):
+        if column not in raw.columns:
+            continue
+        col_s = raw[column]
+        if pd.api.types.is_bool_dtype(col_s.dtype):
+            raise ValueError("Protein fallback peptide length disagrees with its sequence")
+        if pd.api.types.is_integer_dtype(col_s.dtype):
+            if not col_s.eq(raw["peptide"].str.len()).all():
                 raise ValueError("Protein fallback peptide length disagrees with its sequence")
+        else:
+            for val, pep in zip(col_s.tolist(), raw_peptides, strict=True):
+                if isinstance(val, bool) or val != len(pep):
+                    raise ValueError("Protein fallback peptide length disagrees with its sequence")
+
     frame = annotate_protein_prediction_context(from_predictions(raw), model)
-    frame["allele"] = frame.allele.map(lambda value: canonical_allele_name(value) if is_stated(value) else "")
-    actual, records = set(), []
-    measurements = set()
-    for row in frame.to_dict("records"):
-        kind = row["kind"]
-        if kind not in support:
-            raise ValueError("Protein fallback returned an undeclared prediction kind")
-        mode = support[kind]["mhc_dependence"]
-        reported = row.get("prediction_mhc_dependence")
-        if reported is not None and not pd.isna(reported) and reported != mode:
+    uniq_alleles = pd.unique(frame["allele"].to_numpy(copy=False))
+    allele_map = {
+        val: (canonical_allele_name(val) if is_stated(val) else "")
+        for val in uniq_alleles
+    }
+    frame["allele"] = frame["allele"].map(allele_map)
+    if frame["allele"].isna().any():
+        frame["allele"] = frame["allele"].fillna("")
+
+    if not frame["kind"].isin(support).all():
+        raise ValueError("Protein fallback returned an undeclared prediction kind")
+    kind_to_mode = {k: spec["mhc_dependence"] for k, spec in support.items()}
+    mode_series = frame["kind"].map(kind_to_mode)
+    if "prediction_mhc_dependence" in frame.columns:
+        reported = frame["prediction_mhc_dependence"]
+        if (reported.notna() & reported.ne(mode_series)).any():
             raise ValueError("Protein fallback returned a different MHC dependence")
-        row["prediction_mhc_dependence"] = mode
-        allowed_alleles = {""} if mode == "none" else set(alleles)
-        if mode == "haplotype":
-            allowed_alleles.add("")
-        if row["allele"] not in allowed_alleles:
+    frame["prediction_mhc_dependence"] = mode_series
+
+    allele_set_allowed = set(alleles)
+    none_mask = mode_series.eq("none")
+    if none_mask.any() and not frame.loc[none_mask, "allele"].eq("").all():
+        raise ValueError("Protein fallback returned an allele outside its configured scope")
+    single_mask = mode_series.eq("single_allele")
+    if single_mask.any() and not frame.loc[single_mask, "allele"].isin(allele_set_allowed).all():
+        raise ValueError("Protein fallback returned an allele outside its configured scope")
+    hap_mask = mode_series.eq("haplotype")
+    if hap_mask.any():
+        if not frame.loc[hap_mask, "allele"].isin(allele_set_allowed | {""}).all():
             raise ValueError("Protein fallback returned an allele outside its configured scope")
-        if mode == "haplotype":
-            genotype = prediction_mhc_scope(None, dependence=mode, allele_set=row.get("allele_set"))
-            configured = prediction_mhc_scope(None, dependence=mode, allele_set=alleles)
-            if genotype is not None and genotype != configured:
-                raise ValueError("Protein fallback returned a different genotype")
-            row["allele_set"] = format_allele_set(alleles)
-        flag = _flank_flag(row.get("prediction_flanks_supplied"))
-        if flag is None:
-            # Nested caches may retain legacy unknown context. Absence of a
-            # model declaration is not evidence that the inputs were unused.
-            declared_flanks = getattr(model, "uses_flanking_sequences", None)
-            flag = None if declared_flanks is None else bool(declared_flanks)
-        row["prediction_flanks_supplied"] = flag
-        sequence, offset = sequences[row["source_sequence_name"]], int(row["peptide_offset"])
-        for column in ("n_flank", "c_flank"):
-            value = row.get(column)
+        configured_hap = prediction_mhc_scope(None, dependence="haplotype", allele_set=alleles)
+        formatted_alleles = format_allele_set(alleles)
+        if "allele_set" in frame.columns:
+            for raw_aset in pd.unique(frame.loc[hap_mask, "allele_set"].to_numpy(copy=False)):
+                genotype = prediction_mhc_scope(None, dependence="haplotype", allele_set=raw_aset)
+                if genotype is not None and genotype != configured_hap:
+                    raise ValueError("Protein fallback returned a different genotype")
+        else:
+            frame["allele_set"] = ""
+        frame.loc[hap_mask, "allele_set"] = formatted_alleles
+
+    declared_flanks = getattr(model, "uses_flanking_sequences", None)
+    default_flag = None if declared_flanks is None else bool(declared_flanks)
+    if "prediction_flanks_supplied" in frame.columns:
+        raw_flags = frame["prediction_flanks_supplied"].tolist()
+        resolved_flags = [
+            default_flag if (f := _flank_flag(v)) is None else f
+            for v in raw_flags
+        ]
+    else:
+        resolved_flags = [default_flag] * len(frame)
+    frame["prediction_flanks_supplied"] = resolved_flags
+
+    # Validate flank context on deduplicated (source, offset, peptide, flanks, flags, limits) tuples (#982).
+    has_n_flank = "n_flank" in frame.columns
+    has_c_flank = "c_flank" in frame.columns
+    has_n_lim = "prediction_n_flank_limit" in frame.columns
+    has_c_lim = "prediction_c_flank_limit" in frame.columns
+    f_names = frame["source_sequence_name"].tolist()
+    f_offsets = [int(v) for v in frame["peptide_offset"].tolist()]
+    f_peps = frame["peptide"].tolist()
+    f_n_flanks = frame["n_flank"].tolist() if has_n_flank else [None] * len(frame)
+    f_c_flanks = frame["c_flank"].tolist() if has_c_flank else [None] * len(frame)
+    f_n_lims = frame["prediction_n_flank_limit"].tolist() if has_n_lim else [None] * len(frame)
+    f_c_lims = frame["prediction_c_flank_limit"].tolist() if has_c_lim else [None] * len(frame)
+
+    checked_contexts: set[tuple[Any, ...]] = set()
+    for name, offset_i, pep, nf, cf, flag, nlim, clim in zip(
+        f_names, f_offsets, f_peps, f_n_flanks, f_c_flanks, resolved_flags, f_n_lims, f_c_lims, strict=True
+    ):
+        ctx_key = (
+            name,
+            offset_i,
+            pep,
+            nf if isinstance(nf, str) else (None if pd.api.types.is_scalar(nf) and pd.isna(nf) else (type(nf), nf)),
+            cf if isinstance(cf, str) else (None if pd.api.types.is_scalar(cf) and pd.isna(cf) else (type(cf), cf)),
+            flag,
+            None if (nlim is None or pd.isna(nlim)) else int(nlim),
+            None if (clim is None or pd.isna(clim)) else int(clim),
+        )
+        if ctx_key in checked_contexts:
+            continue
+        sequence = sequences[name]
+        for column, value in (("n_flank", nf), ("c_flank", cf)):
             if flag and not isinstance(value, str):
                 raise ValueError("Protein fallback must report both supplied inference flanks")
             if is_stated(value) and not isinstance(value, str):
                 raise ValueError("Protein fallback flanks must be strings")
             flank = _flank_key(value)
-            observed = (sequence[max(0, offset - len(flank)):offset] if column == "n_flank"
-                        else sequence[offset + len(row["peptide"]):offset + len(row["peptide"]) + len(flank)])
+            observed = (
+                sequence[max(0, offset_i - len(flank)) : offset_i]
+                if column == "n_flank"
+                else sequence[offset_i + len(pep) : offset_i + len(pep) + len(flank)]
+            )
             if flank and observed.upper() != flank:
                 raise ValueError("Protein fallback returned flank context from another occurrence")
-        if not prediction_matches_protein_context(row, sequence, offset):
+        probe = {
+            "peptide": pep,
+            "n_flank": nf,
+            "c_flank": cf,
+            "prediction_flanks_supplied": flag,
+            "prediction_n_flank_limit": nlim,
+            "prediction_c_flank_limit": clim,
+        }
+        if not prediction_matches_protein_context(probe, sequence, offset_i):
             raise ValueError("Protein fallback inference context does not match the occurrence")
-        if len(row["peptide"]) not in lengths:
-            continue
-        scope = prediction_mhc_scope(row["allele"], dependence=mode, allele_set=row.get("allele_set"))
-        key = (row["source_sequence_name"], offset, len(row["peptide"]), kind, scope)
-        method = (
-            row.get("prediction_method_name")
-            if kind in MULTI_METHOD_OCCURRENCE_KINDS
-            else None
-        )
-        measurement = (key, method if is_stated(method) else None)
+        checked_contexts.add(ctx_key)
+
+    lengths_set = set(lengths)
+    keep_len = frame["peptide_length"].isin(lengths_set)
+    filtered = frame.loc[keep_len].reset_index(drop=True)
+
+    actual: set[tuple[Any, ...]] = set()
+    measurements: set[tuple[Any, ...]] = set()
+    k_names = filtered["source_sequence_name"].tolist()
+    k_offsets = [int(v) for v in filtered["peptide_offset"].tolist()]
+    k_lens = [int(v) for v in filtered["peptide_length"].tolist()]
+    k_kinds = filtered["kind"].tolist()
+    k_modes = filtered["prediction_mhc_dependence"].tolist()
+    k_alleles = filtered["allele"].tolist()
+    k_asets = filtered["allele_set"].tolist() if "allele_set" in filtered.columns else [None] * len(filtered)
+    k_methods = (
+        filtered["prediction_method_name"].tolist()
+        if "prediction_method_name" in filtered.columns
+        else [None] * len(filtered)
+    )
+    for name, offset_i, pep_len, kind, mode, allele, aset, method in zip(
+        k_names, k_offsets, k_lens, k_kinds, k_modes, k_alleles, k_asets, k_methods, strict=True
+    ):
+        scope = prediction_mhc_scope(allele, dependence=mode, allele_set=aset)
+        key = (name, offset_i, pep_len, kind, scope)
+        eff_method = method if kind in MULTI_METHOD_OCCURRENCE_KINDS else None
+        measurement = (key, eff_method if is_stated(eff_method) else None)
         if measurement in measurements:
             raise ValueError("Protein fallback returned duplicate occurrence predictions")
         measurements.add(measurement)
         actual.add(key)
-        records.append(row)
+
     if actual != expected:
         raise ValueError(f"Protein fallback lacks complete kind/allele/occurrence coverage ({len(expected - actual)} missing)")
-    return pd.DataFrame(records, columns=list(dict.fromkeys([*frame.columns, "prediction_mhc_dependence",
-                                                          "prediction_flanks_supplied", "allele_set",
-                                                          "prediction_n_flank_limit", "prediction_c_flank_limit"])))
+
+    # Match pd.DataFrame(records) dtype inference on object-dtype measurement
+    # columns carrying mixed None + numeric values (e.g. ERAMER boundary rows
+    # with None score alongside float scores).
+    for col in ("score", "value", "affinity", "percentile_rank"):
+        if col not in filtered.columns or filtered[col].dtype != object:
+            continue
+        non_null = [v for v in filtered[col].tolist() if v is not None and not (pd.api.types.is_scalar(v) and pd.isna(v))]
+        if non_null and all(isinstance(v, Real) and not isinstance(v, bool) for v in non_null):
+            filtered[col] = pd.to_numeric(filtered[col], errors="raise").astype("float64")
+
+    out_cols = list(dict.fromkeys([
+        *filtered.columns,
+        "prediction_mhc_dependence",
+        "prediction_flanks_supplied",
+        "allele_set",
+        "prediction_n_flank_limit",
+        "prediction_c_flank_limit",
+    ]))
+    return filtered.reindex(columns=out_cols)

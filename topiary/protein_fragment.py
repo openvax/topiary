@@ -1563,11 +1563,18 @@ def fragments_from_dataframe(df, *, sequence_column=None):
         ])
         if column in df.columns
     ]
-    frame = df[columns].astype(object)
+    frame = df[columns].copy()
     if "mutation_intervals_in_peptide" in frame:
         frame["mutation_intervals_in_peptide"] = frame["mutation_intervals_in_peptide"].map(
             lambda value: json.dumps(normalize_python_types(value))
             if isinstance(value, (list, tuple)) else value)
+    # Deduplicate repeated multi-allele / multi-predictor raw rows before
+    # running stated_values and count/number validation across every column (#982).
+    try:
+        frame = frame.drop_duplicates()
+    except TypeError:
+        pass
+    frame = frame.astype(object)
     # Sequence columns can hold legitimate amino-acid strings such as "NAN"
     # or "NAT" (Asn-Ala-Asn / Asn-Ala-Thr), so exempt them from NULL_TEXT
     # stripping and only drop true missing or whitespace-only entries (#980).

@@ -160,21 +160,20 @@ def _iter_panel_leaf_steps(model):
 
 
 def _partition_occurrence_batches(
-    frame, *, use_flanks, has_flanks, genotypes, has_peptide_input, model,
+    frame, *, use_flanks, has_flanks, genotypes, has_peptide_input, model_spec: _OccurrenceModelSpec,
 ):
-    """Group occurrences into conflict-free batched inference rounds (#826).
+    """Group occurrences into conflict-free batched inference rounds (#826, #982).
 
     Partitions first by batch-incompatible keys ``(sample_name,
-    candidate_sample, has_flank_flag, genotype)``, deduplicates identical
+    candidate_sample, has_flank_flag, genotype)``, ignores flanks for
+    flank-blind models, deduplicates identical
     ``(peptide, n_flank, c_flank, alt_tpm, inference_id)`` contexts within each
-    partition, and packs distinct peptides (even with distinct flanks or
-    ``alt_tpm``) into the same batched model call. Only when the *same*
-    peptide string appears under multiple distinct contexts does it spill into
-    an additional round, preserving exact per-peptide validation and merge.
+    partition, and packs distinct peptides into the same batched model call.
     """
     import mhctools
     from .class1_presentation import Class1Presentation
 
+    model = model_spec.model
     presentation_types = tuple(
         cls
         for cls in (Class1Presentation, getattr(mhctools, "Class1Presentation", None))
@@ -183,6 +182,7 @@ def _partition_occurrence_batches(
     expression = isinstance(model, presentation_types) and "alt_tpm" in frame
     has_sample = "sample_name" in frame
     has_cand_sample = "candidate_sample" in frame
+    flank_dep = model_spec.flank_dependent
 
     # outer_key -> {context_key -> [row_indices]}
     outer_groups: dict[tuple[Any, ...], dict[tuple[Any, ...], list[int]]] = {}
@@ -197,7 +197,7 @@ def _partition_occurrence_batches(
     tpm_col = frame["alt_tpm"].tolist() if expression else [None] * len(frame)
 
     for index in range(len(frame)):
-        flank_flag = bool(use_flanks and has_flanks_col[index])
+        flank_flag = bool(use_flanks and flank_dep and has_flanks_col[index])
         nf = n_flanks_col[index] if flank_flag else None
         cf = c_flanks_col[index] if flank_flag else None
         s1 = None if (sample_col[index] is None or pd.isna(sample_col[index])) else sample_col[index]
@@ -233,43 +233,88 @@ def _validate_partition_predictions(
     predicted, *, peptides, model_spec: _OccurrenceModelSpec, flank_contexts,
 ):
     """Validate coverage, MHC scope, and per-peptide flank compatibility for one batch."""
+    from .protein_predictions import MULTI_METHOD_OCCURRENCE_KINDS
+
     support = model_spec.support
     alleles = model_spec.alleles
     if predicted.empty:
         raise ValueError(f"Model returned no prediction for {peptides}")
     peptide_set = set(peptides)
-    if not predicted.peptide.isin(peptide_set).all():
+    if not predicted["peptide"].isin(peptide_set).all():
         raise ValueError("Model returned a different peptide than the requested occurrences")
-    if not predicted.kind.isin(support).all():
+    if not predicted["kind"].isin(support).all():
         raise ValueError("Model returned an undeclared prediction kind")
-    predicted["allele"] = predicted.allele.map(
-        lambda value: canonical_allele_name(value) if isinstance(value, str) and value.strip() else ""
-    )
-    allele_set = set(alleles)
-    grouped = {
-        key: sub
-        for key, sub in predicted.groupby(["peptide", "kind"], sort=False)
-    }
-    for peptide in peptides:
-        for kind, spec in support.items():
-            rows = grouped.get((peptide, kind))
-            dependence = spec["mhc_dependence"]
-            expected_alleles = allele_set if dependence == "single_allele" else None
-            actual = set(rows.allele) if rows is not None else set()
-            if rows is None or rows.empty or (expected_alleles is not None and expected_alleles != actual):
-                raise ValueError(f"Model returned no complete {kind} prediction for {peptide}/{','.join(alleles)}")
-            if dependence == "none" and actual != {""}:
-                raise ValueError(f"Allele-free {kind} output must not name an allele")
-            if dependence == "haplotype" and not actual <= allele_set | {""}:
-                raise ValueError("Haplotype output names an allele outside the configured genotype")
-            # Composite and component processing/cleavage share a kind, never a method.
-            from .protein_predictions import MULTI_METHOD_OCCURRENCE_KINDS
 
-            identity = ["allele"]
-            if kind in MULTI_METHOD_OCCURRENCE_KINDS and "prediction_method_name" in rows:
-                identity.append("prediction_method_name")
-            if rows.duplicated(identity).any() or (dependence == "haplotype" and len(rows) != 1):
-                raise ValueError(f"Conflicting or ambiguous {kind} predictions for {peptide}")
+    uniq_alleles = pd.unique(predicted["allele"].to_numpy(copy=False))
+    allele_map = {
+        value: (canonical_allele_name(value) if isinstance(value, str) and value.strip() else "")
+        for value in uniq_alleles
+    }
+    predicted["allele"] = predicted["allele"].map(allele_map).fillna("")
+
+    allele_set = set(alleles)
+    n_peptides = len(peptide_set)
+    n_alleles = len(allele_set)
+    has_method_col = "prediction_method_name" in predicted.columns
+
+    # Vectorized per-kind coverage & duplicate checks instead of O(N_peptides) groupby (#982).
+    for kind, spec in support.items():
+        k_rows = predicted.loc[predicted["kind"].eq(kind)]
+        dependence = spec["mhc_dependence"]
+        if k_rows.empty:
+            raise ValueError(
+                f"Model returned no complete {kind} prediction for {peptides[0]}/{','.join(alleles)}"
+            )
+        if dependence == "none":
+            if not k_rows["allele"].eq("").all():
+                raise ValueError(f"Allele-free {kind} output must not name an allele")
+            if k_rows["peptide"].nunique() != n_peptides:
+                present_peps = set(k_rows["peptide"].unique())
+                missing_pep = next(p for p in peptides if p not in present_peps)
+                raise ValueError(
+                    f"Model returned no complete {kind} prediction for {missing_pep}/{','.join(alleles)}"
+                )
+        elif dependence == "haplotype":
+            if not k_rows["allele"].isin(allele_set | {""}).all():
+                raise ValueError("Haplotype output names an allele outside the configured genotype")
+            if k_rows["peptide"].nunique() != n_peptides:
+                present_peps = set(k_rows["peptide"].unique())
+                missing_pep = next(p for p in peptides if p not in present_peps)
+                raise ValueError(
+                    f"Model returned no complete {kind} prediction for {missing_pep}/{','.join(alleles)}"
+                )
+            if len(k_rows) != n_peptides:
+                dup_pep = k_rows.loc[k_rows["peptide"].duplicated(keep=False), "peptide"].iloc[0]
+                raise ValueError(f"Conflicting or ambiguous {kind} predictions for {dup_pep}")
+        else:
+            # single_allele
+            if not k_rows["allele"].isin(allele_set).all():
+                bad_pep = k_rows.loc[~k_rows["allele"].isin(allele_set), "peptide"].iloc[0]
+                raise ValueError(
+                    f"Model returned no complete {kind} prediction for {bad_pep}/{','.join(alleles)}"
+                )
+
+        dup_cols = ["peptide", "allele"]
+        if kind in MULTI_METHOD_OCCURRENCE_KINDS and has_method_col:
+            dup_cols.append("prediction_method_name")
+        if k_rows.duplicated(subset=dup_cols).any():
+            dup_pep = k_rows.loc[k_rows.duplicated(subset=dup_cols, keep=False), "peptide"].iloc[0]
+            raise ValueError(f"Conflicting or ambiguous {kind} predictions for {dup_pep}")
+
+        if dependence == "single_allele":
+            if kind in MULTI_METHOD_OCCURRENCE_KINDS and has_method_col:
+                n_pairs = len(k_rows.drop_duplicates(subset=["peptide", "allele"]))
+            else:
+                n_pairs = len(k_rows)
+            if n_pairs != n_peptides * n_alleles:
+                counts_by_pep = k_rows.groupby("peptide", sort=False)["allele"].nunique()
+                missing_pep = next(
+                    p for p in peptides if int(counts_by_pep.get(p, 0)) != n_alleles
+                )
+                raise ValueError(
+                    f"Model returned no complete {kind} prediction for {missing_pep}/{','.join(alleles)}"
+                )
+
     for side_idx, column in enumerate(("n_flank", "c_flank")):
         if column not in predicted:
             continue
@@ -417,6 +462,149 @@ def _assemble_occurrence_output(
     return output
 
 
+def _validate_and_prepare_occurrence_frame(
+    occurrences,
+    *,
+    use_flanks: bool,
+    predict_wt: bool,
+    any_flank_dependent: bool,
+):
+    """Validate and normalize occurrence input columns once per call (shared across Panel steps, #982)."""
+    frame = pd.DataFrame(occurrences).copy().reset_index(drop=True)
+    if not frame.columns.is_unique:
+        raise ValueError("Occurrence columns must be unique")
+    if frame.empty:
+        return frame, [], False, [], pd.Series([], dtype=bool), pd.Series([], dtype=object)
+    for column in ("prediction_id", "peptide"):
+        if column not in frame or not frame[column].map(lambda value: isinstance(value, str) and bool(value.strip())).all():
+            raise ValueError(f"Occurrences require nonempty string {column}")
+    reserved = _RESERVED_OCCURRENCE_COLUMNS & set(frame)
+    if reserved:
+        raise ValueError(f"Occurrence input contains prediction columns: {sorted(reserved)}")
+
+    frame = _prepare_occurrence_context(frame)
+    frame, parsed_peptide_inputs, has_peptide_input = _normalize_occurrence_peptide_inputs(frame)
+
+    identity_columns = ["prediction_id", "peptide", "peptide_offset"] + [
+        column for column in ("sample_name", "candidate_sample") if column in frame
+    ]
+    if has_peptide_input:
+        identity_columns.append("peptide_inference_identity")
+    if frame.duplicated(identity_columns).any():
+        raise ValueError("Occurrence identity must be unique by prediction_id, peptide, peptide_offset and sample")
+    if "peptide_length" in frame and not frame.peptide_length.eq(frame.peptide.str.len()).all():
+        raise ValueError("peptide_length disagrees with peptide")
+
+    has_flanks = (
+        frame.n_flank.map(lambda value: isinstance(value, str))
+        & frame.c_flank.map(lambda value: isinstance(value, str))
+    )
+    if use_flanks and any_flank_dependent and not has_flanks.all():
+        raise ValueError("Flank-dependent prediction requires both flanks; set use_flanks=False explicitly")
+    if predict_wt and "wt_peptide" in frame:
+        frame = _prepare_wt_comparators(
+            frame, use_flanks=use_flanks, flank_dependent=any_flank_dependent,
+        )
+
+    if "allele_set" in frame.columns:
+        uniq_asets = pd.unique(frame["allele_set"].to_numpy(copy=False))
+        aset_map = {
+            value: (
+                "" if pd.isna(value) else format_allele_set(
+                    canonical_allele_name(name) for name in split_allele_set(value)
+                )
+            )
+            for value in uniq_asets
+        }
+        genotypes = frame["allele_set"].map(aset_map).fillna("")
+    else:
+        genotypes = pd.Series("", index=frame.index, dtype=object)
+
+    return frame, parsed_peptide_inputs, has_peptide_input, identity_columns, has_flanks, genotypes
+
+
+def _predict_validated_occurrences(
+    frame,
+    model_spec: _OccurrenceModelSpec,
+    *,
+    parsed_peptide_inputs,
+    has_peptide_input: bool,
+    identity_columns: list[str],
+    has_flanks: pd.Series,
+    genotypes: pd.Series,
+    use_flanks: bool,
+    predict_wt: bool,
+    on_miss=None,
+):
+    """Execute one leaf model over an already-validated occurrence frame."""
+    model = model_spec.model
+    if any(spec["mhc_dependence"] == "haplotype" for spec in model_spec.support.values()):
+        expected_aset = format_allele_set(model_spec.alleles)
+        if any(genotype and genotype != expected_aset for genotype in pd.unique(genotypes.to_numpy(copy=False))):
+            raise ValueError("Haplotype occurrence allele_set must match the configured model")
+
+    if on_miss is not None:
+        def report_miss(report):
+            row = frame.iloc[int(report["source_sequence_name"])]
+            identity = {column: None if pd.isna(row[column]) else row[column] for column in identity_columns}
+            on_miss(dict(report, **identity, source_sequence_name=row.prediction_id))
+
+        reported = predict_with_cache_miss_report(
+            lambda inputs: _predict_validated_occurrences(
+                frame.iloc[[int(index) for index in inputs]].reset_index(drop=True),
+                model_spec,
+                parsed_peptide_inputs=[parsed_peptide_inputs[int(index)] for index in inputs],
+                has_peptide_input=has_peptide_input,
+                identity_columns=identity_columns,
+                has_flanks=has_flanks.iloc[[int(index) for index in inputs]].reset_index(drop=True),
+                genotypes=genotypes.iloc[[int(index) for index in inputs]].reset_index(drop=True),
+                use_flanks=use_flanks,
+                predict_wt=predict_wt,
+            ),
+            {str(index): peptide for index, peptide in frame.peptide.items()},
+            on_miss=report_miss,
+            context=dict(
+                stage="occurrence",
+                prediction_method_name=str(
+                    getattr(model, "prediction_method_name", getattr(model, "predictor_name", type(model).__name__))
+                ),
+                predictor_version=str(getattr(model, "predictor_version", "")),
+                configured_alleles=model_spec.alleles,
+                use_flanks=use_flanks,
+            ),
+        )
+        return reported if not reported.empty else from_predictions([], extra_columns={column: [] for column in frame})
+
+    batches = _partition_occurrence_batches(
+        frame,
+        use_flanks=use_flanks,
+        has_flanks=has_flanks,
+        genotypes=genotypes,
+        has_peptide_input=has_peptide_input,
+        model_spec=model_spec,
+    )
+    expanded = [
+        _predict_occurrence_partition(
+            frame.iloc[all_indices],
+            unique_rows=frame.iloc[unique_indices],
+            model_spec=model_spec,
+            parsed_peptide_inputs=parsed_peptide_inputs,
+            has_flank_flag=has_flank_flag,
+            genotype=genotype,
+            frame_columns=frame.columns,
+        )
+        for has_flank_flag, genotype, unique_indices, all_indices in batches
+    ]
+    return _assemble_occurrence_output(
+        expanded,
+        frame,
+        identity_columns,
+        model=model,
+        use_flanks=use_flanks,
+        predict_wt=predict_wt,
+    )
+
+
 def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_wt=False, on_miss=None):
     """Score exact peptide occurrences with one configured mhctools model.
 
@@ -481,153 +669,83 @@ def predict_peptide_occurrences(occurrences, model, *, use_flanks=True, predict_
         raise TypeError("on_miss must be callable or None")
     if isinstance(model, Panel):
         leaf_steps = list(_iter_panel_leaf_steps(model))
-        # Validate every leaf step upfront before running any predictor (#826).
+        # Validate every leaf step once upfront before preparing the frame (#826, #982).
+        step_specs: list[_OccurrenceModelSpec] = []
         for step in leaf_steps:
             if isinstance(step, HistoricalPredictor):
                 raise TypeError("HistoricalPredictor is a sparse source; use lookup_occurrences or rescore_candidates")
-            _validate_occurrence_model(step)
-        frame = pd.DataFrame(occurrences).copy().reset_index(drop=True)
-        if not frame.columns.is_unique:
-            raise ValueError("Occurrence columns must be unique")
+            step_specs.append(_validate_occurrence_model(step))
+        (
+            frame,
+            parsed_peptide_inputs,
+            has_peptide_input,
+            identity_columns,
+            has_flanks,
+            genotypes,
+        ) = _validate_and_prepare_occurrence_frame(
+            occurrences,
+            use_flanks=use_flanks,
+            predict_wt=predict_wt,
+            any_flank_dependent=any(spec.flank_dependent for spec in step_specs),
+        )
         if frame.empty:
             return from_predictions([], extra_columns={column: [] for column in frame})
-        # Validate flank requirements across all leaf steps before invoking any step.
-        step_specs = [_validate_occurrence_model(step) for step in leaf_steps]
-        checked = _prepare_occurrence_context(frame)
-        checked, _, has_peptide_input = _normalize_occurrence_peptide_inputs(checked)
-        has_flanks_all = (
-            checked.n_flank.map(lambda value: isinstance(value, str))
-            & checked.c_flank.map(lambda value: isinstance(value, str))
-        )
-        if use_flanks and any(spec.flank_dependent for spec in step_specs) and not has_flanks_all.all():
-            raise ValueError("Flank-dependent prediction requires both flanks; set use_flanks=False explicitly")
         step_frames = [
-            predict_peptide_occurrences(
+            _predict_validated_occurrences(
                 frame,
-                step,
+                spec,
+                parsed_peptide_inputs=parsed_peptide_inputs,
+                has_peptide_input=has_peptide_input,
+                identity_columns=identity_columns,
+                has_flanks=has_flanks,
+                genotypes=genotypes,
                 use_flanks=use_flanks,
                 predict_wt=predict_wt,
                 on_miss=on_miss,
             )
-            for step in leaf_steps
+            for spec in step_specs
         ]
         non_empty = [sf for sf in step_frames if not sf.empty]
         if not non_empty:
             return step_frames[0]
         combined = concat_frames(non_empty)
-        id_cols = ["prediction_id", "peptide", "peptide_offset"] + [
-            column for column in ("sample_name", "candidate_sample") if column in checked
-        ]
-        if has_peptide_input and "peptide_inference_identity" in combined:
-            id_cols.append("peptide_inference_identity")
         # Restore stable occurrence order across panel steps.
-        if all(col in checked and col in combined for col in id_cols):
-            positions = pd.MultiIndex.from_frame(checked[id_cols]).get_indexer(
-                pd.MultiIndex.from_frame(combined[id_cols])
+        if all(col in frame and col in combined for col in identity_columns):
+            positions = pd.MultiIndex.from_frame(frame[identity_columns]).get_indexer(
+                pd.MultiIndex.from_frame(combined[identity_columns])
             )
             if (positions >= 0).all():
                 order = np.argsort(positions, kind="stable")
                 combined = combined.iloc[order].reset_index(drop=True)
         return combined
 
-    frame = pd.DataFrame(occurrences).copy().reset_index(drop=True)
-    if not frame.columns.is_unique:
-        raise ValueError("Occurrence columns must be unique")
-    if frame.empty:
-        return from_predictions([], extra_columns={column: [] for column in frame})
-    for column in ("prediction_id", "peptide"):
-        if column not in frame or not frame[column].map(lambda value: isinstance(value, str) and bool(value.strip())).all():
-            raise ValueError(f"Occurrences require nonempty string {column}")
-    reserved = _RESERVED_OCCURRENCE_COLUMNS & set(frame)
-    if reserved:
-        raise ValueError(f"Occurrence input contains prediction columns: {sorted(reserved)}")
-
     model_spec = _validate_occurrence_model(model)
-    frame = _prepare_occurrence_context(frame)
-    frame, parsed_peptide_inputs, has_peptide_input = _normalize_occurrence_peptide_inputs(frame)
-
-    identity_columns = ["prediction_id", "peptide", "peptide_offset"] + [
-        column for column in ("sample_name", "candidate_sample") if column in frame
-    ]
-    if has_peptide_input:
-        identity_columns.append("peptide_inference_identity")
-    if frame.duplicated(identity_columns).any():
-        raise ValueError("Occurrence identity must be unique by prediction_id, peptide, peptide_offset and sample")
-    if "peptide_length" in frame and not frame.peptide_length.eq(frame.peptide.str.len()).all():
-        raise ValueError("peptide_length disagrees with peptide")
-
-    has_flanks = (
-        frame.n_flank.map(lambda value: isinstance(value, str))
-        & frame.c_flank.map(lambda value: isinstance(value, str))
-    )
-    if use_flanks and model_spec.flank_dependent and not has_flanks.all():
-        raise ValueError("Flank-dependent prediction requires both flanks; set use_flanks=False explicitly")
-    if predict_wt and "wt_peptide" in frame:
-        frame = _prepare_wt_comparators(
-            frame, use_flanks=use_flanks, flank_dependent=model_spec.flank_dependent,
-        )
-
-    genotypes = frame.get("allele_set", pd.Series(None, index=frame.index, dtype=object)).map(
-        lambda value: "" if pd.isna(value) else format_allele_set(
-            canonical_allele_name(name) for name in split_allele_set(value)
-        )
-    )
-    if any(spec["mhc_dependence"] == "haplotype" for spec in model_spec.support.values()):
-        if any(genotype and genotype != format_allele_set(model_spec.alleles) for genotype in genotypes):
-            raise ValueError("Haplotype occurrence allele_set must match the configured model")
-
-    if on_miss is not None:
-        def report_miss(report):
-            row = frame.iloc[int(report["source_sequence_name"])]
-            identity = {column: None if pd.isna(row[column]) else row[column] for column in identity_columns}
-            on_miss(dict(report, **identity, source_sequence_name=row.prediction_id))
-
-        reported = predict_with_cache_miss_report(
-            lambda inputs: predict_peptide_occurrences(
-                frame.iloc[[int(index) for index in inputs]], model,
-                use_flanks=use_flanks, predict_wt=predict_wt,
-            ),
-            {str(index): peptide for index, peptide in frame.peptide.items()},
-            on_miss=report_miss,
-            context=dict(
-                stage="occurrence",
-                prediction_method_name=str(
-                    getattr(model, "prediction_method_name", getattr(model, "predictor_name", type(model).__name__))
-                ),
-                predictor_version=str(getattr(model, "predictor_version", "")),
-                configured_alleles=model_spec.alleles,
-                use_flanks=use_flanks,
-            ),
-        )
-        return reported if not reported.empty else predict_peptide_occurrences(frame.iloc[:0], model)
-
-    batches = _partition_occurrence_batches(
+    (
         frame,
-        use_flanks=use_flanks,
-        has_flanks=has_flanks,
-        genotypes=genotypes,
-        has_peptide_input=has_peptide_input,
-        model=model,
-    )
-    expanded = [
-        _predict_occurrence_partition(
-            frame.iloc[all_indices],
-            unique_rows=frame.iloc[unique_indices],
-            model_spec=model_spec,
-            parsed_peptide_inputs=parsed_peptide_inputs,
-            has_flank_flag=has_flank_flag,
-            genotype=genotype,
-            frame_columns=frame.columns,
-        )
-        for has_flank_flag, genotype, unique_indices, all_indices in batches
-    ]
-    return _assemble_occurrence_output(
-        expanded,
-        frame,
+        parsed_peptide_inputs,
+        has_peptide_input,
         identity_columns,
-        model=model,
+        has_flanks,
+        genotypes,
+    ) = _validate_and_prepare_occurrence_frame(
+        occurrences,
         use_flanks=use_flanks,
         predict_wt=predict_wt,
+        any_flank_dependent=model_spec.flank_dependent,
+    )
+    if frame.empty:
+        return from_predictions([], extra_columns={column: [] for column in frame})
+    return _predict_validated_occurrences(
+        frame,
+        model_spec,
+        parsed_peptide_inputs=parsed_peptide_inputs,
+        has_peptide_input=has_peptide_input,
+        identity_columns=identity_columns,
+        has_flanks=has_flanks,
+        genotypes=genotypes,
+        use_flanks=use_flanks,
+        predict_wt=predict_wt,
+        on_miss=on_miss,
     )
 
 
@@ -695,23 +813,39 @@ def _prepare_occurrence_context(frame, prefix=""):
     if not frame[source_column].map(lambda value: isinstance(value, str) or
                                     (pd.api.types.is_scalar(value) and pd.isna(value))).all():
         raise ValueError(f"{source_column} must contain strings or missing values")
-    for index, row in frame.iterrows():
-        source = row[source_column]
-        offset = row[offset_column]
+    sources_col = frame[source_column].tolist()
+    offsets_col = frame[offset_column].tolist()
+    peptides_col = frame[peptide_column].tolist()
+    n_flanks_col = frame[flank_columns[0]].tolist()
+    c_flanks_col = frame[flank_columns[1]].tolist()
+    changed_n = False
+    changed_c = False
+    for idx, (source, offset, pep) in enumerate(zip(sources_col, offsets_col, peptides_col, strict=True)):
         if not isinstance(source, str) or not source or pd.isna(offset):
             continue
         try:
-            derived = peptide_occurrence_flanks(source, row[peptide_column], int(offset))
+            actual_n, actual_c = peptide_occurrence_flanks(source, pep, int(offset))
         except (TypeError, ValueError) as error:
             raise ValueError(
                 f"{prefix or 'primary '}peptide does not match its source sequence and offset") from error
-        for side, column, actual in zip(("N", "C"), flank_columns, derived):
-            stated = row[column]
-            if pd.isna(stated):
-                frame.at[index, column] = actual
-                continue
-            agrees = actual == "" if stated == "" else (
-                actual.endswith(stated) if side == "N" else actual.startswith(stated))
-            if not agrees:
-                raise ValueError(f"{column} disagrees with {source_column} at {offset_column}")
+        stated_n = n_flanks_col[idx]
+        if pd.isna(stated_n):
+            n_flanks_col[idx] = actual_n
+            changed_n = True
+        else:
+            agrees_n = actual_n == "" if stated_n == "" else actual_n.endswith(stated_n)
+            if not agrees_n:
+                raise ValueError(f"{flank_columns[0]} disagrees with {source_column} at {offset_column}")
+        stated_c = c_flanks_col[idx]
+        if pd.isna(stated_c):
+            c_flanks_col[idx] = actual_c
+            changed_c = True
+        else:
+            agrees_c = actual_c == "" if stated_c == "" else actual_c.startswith(stated_c)
+            if not agrees_c:
+                raise ValueError(f"{flank_columns[1]} disagrees with {source_column} at {offset_column}")
+    if changed_n:
+        frame[flank_columns[0]] = n_flanks_col
+    if changed_c:
+        frame[flank_columns[1]] = c_flanks_col
     return frame
