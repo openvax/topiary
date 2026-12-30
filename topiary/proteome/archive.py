@@ -53,6 +53,7 @@ from ..protein_synthesis import (
     TRANSLATION_RATE_COLUMN,
     normalize_transcript_id,
 )
+from ..ranking.kinds import stated_values
 from ..serialization import normalize_python_types
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 
@@ -1430,7 +1431,7 @@ def _attach_sample_bulk_proteomics(
     pct = pd.Series(np.nan, index=out.index, dtype="float64")
 
     if g_id_col is not None and "gene_id" in prot_df.columns:
-        by_id = prot_df.loc[prot_df["gene_id"].fillna("").astype(str).str.strip() != ""]
+        by_id = prot_df.loc[stated_values(prot_df["gene_id"])]
         if not by_id.empty:
             id_ab = dict(zip(by_id["gene_id"].astype(str), pd.to_numeric(by_id["protein_abundance"], errors="coerce"), strict=True))
             abundance = out[g_id_col].fillna("").astype(str).map(id_ab).astype("float64")
@@ -1439,7 +1440,7 @@ def _attach_sample_bulk_proteomics(
                 pct = out[g_id_col].fillna("").astype(str).map(id_pct).astype("float64")
 
     if g_sym_col is not None and "gene_symbol" in prot_df.columns:
-        by_sym = prot_df.loc[prot_df["gene_symbol"].fillna("").astype(str).str.strip() != ""]
+        by_sym = prot_df.loc[stated_values(prot_df["gene_symbol"])]
         if not by_sym.empty:
             sym_ab = dict(zip(by_sym["gene_symbol"].astype(str), pd.to_numeric(by_sym["protein_abundance"], errors="coerce"), strict=True))
             abundance = abundance.combine_first(out[g_sym_col].fillna("").astype(str).map(sym_ab).astype("float64"))

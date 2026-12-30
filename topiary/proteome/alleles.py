@@ -56,6 +56,7 @@ from ..alleles import (
     derive_mhc_class,
     parse_allele,
 )
+from ..ranking.kinds import stated_values
 
 logger = logging.getLogger(__name__)
 
@@ -814,7 +815,7 @@ def load_cell_line_expression(
                             le_df.assign(_tpm=pd.to_numeric(le_df["tpm"], errors="coerce"))
                             .dropna(subset=[id_col, "_tpm"])
                         )
-                        tpm_series = tpm_series.loc[tpm_series[id_col].astype(str).str.strip() != ""]
+                        tpm_series = tpm_series.loc[stated_values(tpm_series[id_col])]
                         grouped = tpm_series.groupby(id_col, sort=False)["_tpm"].median()
                         if not grouped.empty:
                             count_key = "n_transcripts" if granularity == "transcript" else "n_genes"
@@ -971,7 +972,7 @@ def load_cell_line_bulk_proteomics(
         "protein_abundance_percentile": pd.to_numeric(df[pct_col], errors="coerce"),
     })
     work = work.dropna(subset=["protein_abundance_percentile"])
-    work = work.loc[(work["gene_id"].str.strip() != "") | (work["gene_symbol"].str.strip() != "")]
+    work = work.loc[stated_values(work["gene_id"]) | stated_values(work["gene_symbol"])]
     if work.empty:
         return None, {
             "source": None,

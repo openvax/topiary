@@ -438,3 +438,40 @@ def test_public_exports_for_667():
     assert callable(topiary.load_cell_line_multi_omic_expression)
     assert callable(topiary.sample_expression_parquet_path)
     assert materialize_sample_table is topiary.materialize_sample_table
+
+    # Container waves requiring git also include ca-certificates for slim Debian images
+    spec = topiary.build_wave_container_spec(
+        "torch_pmhc_gpu",
+        ["bigmhc-el", "caphla-el"],
+        accept_noncommercial=True,
+    )
+    if "git" in spec["system_packages"]:
+        assert "ca-certificates" in spec["system_packages"]
+
+
+def test_predict_proteome_cli_accepts_comma_separated_predictors(tmp_path, capsys):
+    """CLI --predictors splits comma-separated predictor names cleanly."""
+    from topiary.cli.script import main as topiary_cli_main
+
+    fasta = tmp_path / "mini.fa"
+    fasta.write_text(">P1\nAAAAASIINFEKLACCCCC\n")
+    rc = topiary_cli_main([
+        "predict-proteome",
+        "--proteome-fasta",
+        str(fasta),
+        "--alleles",
+        "HLA-A*02:01",
+        "--predictors",
+        "mhcflurry,mhcflurry-flank5,mhcflurry-no-flank",
+        "--lengths",
+        "9",
+        "--translation-model",
+        "none",
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--dry-run-json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    names = [c["name"] for c in payload["predictors"]]
+    assert names == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
