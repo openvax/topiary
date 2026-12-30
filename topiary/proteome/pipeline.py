@@ -154,66 +154,9 @@ from .storage import (
     sync_file_to_cloud,
 )
 
+from ..defaults import RANKING_PRESETS, VALID_TRANSLATION_MODELS
+
 logger = logging.getLogger(__name__)
-
-VALID_TRANSLATION_MODELS: tuple[str, ...] = (
-    "auto",
-    "simple",
-    "joint",
-    "table",
-    "ribonn",
-    "none",
-)
-
-_PEPSICKLE_FACTOR_EXPR = (
-    "peptide_view(processing['pepsickle'].score).fillna(1.0).clip(0.05, 1.0) ** 0.15"
-)
-_OPEN_SOURCE_CORE_EXPR = (
-    "where(mhc_gene == 'C', 0.50, 1.0) * "
-    "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
-    "floor=0.01, weights=[0.50, 0.50]) * "
-    + _PEPSICKLE_FACTOR_EXPR
-)
-
-RANKING_PRESETS: dict[str, str] = {
-    "open-source-default": (
-        _OPEN_SOURCE_CORE_EXPR + " * (1 + relative_protein_synthesis_rate).log2()"
-    ),
-    "open-source-3model": (
-        "where(mhc_gene == 'C', 0.50, 1.0) * "
-        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
-        "presentation['bigmhc'].rank, floor=0.01, weights=[0.43, 0.43, 0.14]) * "
-        + _PEPSICKLE_FACTOR_EXPR
-        + " * (1 + relative_protein_synthesis_rate).log2()"
-    ),
-    "explicit-cysteine-rescue": (
-        "where(count('C') > 0, "
-        "0.50 * "
-        + _OPEN_SOURCE_CORE_EXPR
-        + " + 0.50 * where(mhc_gene == 'C', 0.50, 1.0) * affinity['netmhcpan'].rank.inv_rank(0.01), "
-        + _OPEN_SOURCE_CORE_EXPR
-        + ") * (1 + relative_protein_synthesis_rate).log2()"
-    ),
-    "three-model-equal": (
-        "where(mhc_gene == 'C', 0.50, 1.0) * "
-        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['mhcprime'].rank, "
-        "presentation['hlapollo'].rank, floor=0.01) * "
-        + _PEPSICKLE_FACTOR_EXPR
-        + " * (1 + relative_protein_synthesis_rate).log2()"
-    ),
-    "pan-mammalian": (
-        "where(mhc_gene == 'C', 0.50, 1.0) * "
-        "inv_rank_geomean(presentation['mhcflurry'].rank, presentation['netmhcpan'].rank, "
-        "floor=0.01, weights=[0.50, 0.50]) * "
-        + _PEPSICKLE_FACTOR_EXPR
-        + " * (1 + relative_protein_synthesis_rate).log2()"
-    ),
-    "mhcflurry-synthesis": (
-        "where(mhc_gene == 'C', 0.50, 1.0) * "
-        "presentation['mhcflurry'].rank.inv_rank(0.01) * "
-        "(1 + relative_protein_synthesis_rate).log2()"
-    ),
-}
 
 
 def _resolve_translation_model_choice(translation_model: str, norm_species: str) -> str:

@@ -35,6 +35,11 @@ from .cached_predictor import (
     cached_predictor_from_args,
     cached_predictor_in_use,
 )
+from .commands import (
+    format_subcommand_help_hint,
+    format_subcommand_section,
+    format_subcommand_usage,
+)
 from .filtering import add_filter_args
 from .help import HelpArgumentParser
 from .rna import (
@@ -700,24 +705,19 @@ def create_arg_parser(
 ):
     arg_parser = HelpArgumentParser(
         prog="topiary",
-        usage=(
-            "%(prog)s [OPTIONS]\n"
-            "       %(prog)s {predict-proteome,list-predictors,list-columns} [OPTIONS]"
-        ),
+        usage=format_subcommand_usage("%(prog)s"),
         description=(
             "Predict, filter, and rank MHC-presented peptides from variants, RNA, fusions, or sequences.\n\n"
-            "Subcommands:\n"
-            "  topiary predict-proteome ...  Whole-proteome / cell-line / multi-species scans (Parquet + runplz cloud DAG)\n"
-            "  topiary list-predictors       List all available MHC and antigen-processing predictors\n"
-            "  topiary list-columns          List available output columns"
+            f"{format_subcommand_section('topiary')}"
         ),
         epilog=(
             "Examples:\n"
             "  topiary --predictor random --mhc-alleles HLA-A*02:01 --peptide-csv peptides.csv --output predictions.tsv\n"
             "  topiary --vcf tumor.vcf --bam tumor.bam --predictor mhcflurry --mhc-alleles HLA-A*02:01 --output neoantigens.tsv\n"
             "  topiary --mhc-cache-file predictions.tsv --peptide-csv peptides.csv\n"
-            "  topiary predict-proteome --species human --ensembl-release 115 --allele-panels broad-human --output-dir ./archive\n\n"
-            "Run 'topiary predict-proteome --help', 'topiary list-predictors', or 'topiary list-columns' for subcommand details."
+            "  topiary predict-proteome --species human --ensembl-release 115 --allele-panels broad-human --output-dir ./archive\n"
+            "  topiary proteome-report ./archive --output-dir ./archive/report\n\n"
+            f"{format_subcommand_help_hint('topiary')}"
         ),
     )
     arg_parser.add_argument(

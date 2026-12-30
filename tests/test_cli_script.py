@@ -26,9 +26,23 @@ def _error_line(stderr):
     )
 
 
-def test_main_without_args_reports_cli_error(capsys):
+def test_main_without_args_prints_command_index_and_exits_zero(capsys):
+    from topiary.cli.commands import CLI_COMMANDS
+
+    rc = main([])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "usage: topiary" in captured.out
+    assert "topiary --help" in captured.out
+    for spec in CLI_COMMANDS:
+        assert spec.name in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_main_with_flag_but_no_input_still_reports_cli_error(capsys):
     with pytest.raises(SystemExit) as exc_info:
-        main([])
+        main(["--ic50-cutoff", "500"])
 
     assert exc_info.value.code == 2
     captured = capsys.readouterr()

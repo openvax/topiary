@@ -6,31 +6,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import argcomplete
 
-from ..path_safety import PlannedOutput, validate_output_paths
-from ..proteome import (
+from ..defaults import (
     MODEL_PRESETS,
     RANKING_PRESETS,
     VALID_BACKENDS,
     VALID_FLOAT_PRECISIONS,
     VALID_TRANSLATION_MODELS,
-    PilotCalibrationReport,
-    ProteomeExecutionPlan,
-    describe_cell_line,
-    format_pilot_report,
-    format_proteome_status,
-    inspect_proteome_status,
-    is_cloud_storage_uri,
-    list_allele_panels,
-    list_cell_lines,
-    load_proteome_run_spec,
-    parse_backend_options,
-    predict_proteome,
 )
+from ..path_safety import PlannedOutput, validate_output_paths
 from .help import HelpArgumentParser
+
+if TYPE_CHECKING:
+    from ..proteome import PilotCalibrationReport
 
 
 def parse_lengths_spec(spec: str) -> tuple[int, ...]:
@@ -800,6 +791,8 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
 
 def _collect_proteome_cli_inputs(args) -> list[tuple[str, Path, bool]]:
     pairs: list[tuple[str, Path, bool]] = []
+    from ..proteome import is_cloud_storage_uri
+
     for attr in (
         "proteome_fasta",
         "transcriptome_gtf",
@@ -840,6 +833,20 @@ def main(args_list: list[str] | None = None) -> int:
         args_list = sys.argv[1:]
     argcomplete.autocomplete(parser)
     args = parser.parse_args(args_list)
+
+    from ..proteome import (
+        ProteomeExecutionPlan,
+        describe_cell_line,
+        format_pilot_report,
+        format_proteome_status,
+        inspect_proteome_status,
+        is_cloud_storage_uri,
+        list_allele_panels,
+        list_cell_lines,
+        load_proteome_run_spec,
+        parse_backend_options,
+        predict_proteome,
+    )
 
     if args.list_allele_panels:
         for panel_name, desc in sorted(list_allele_panels().items()):
