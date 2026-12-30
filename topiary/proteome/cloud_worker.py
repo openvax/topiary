@@ -16,6 +16,7 @@ file avoids:
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 
@@ -78,7 +79,7 @@ def run_wave_shard(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 try:
-    import runplz as _runplz
+    _runplz = importlib.import_module("runplz")
 
     _default_app = _runplz.App(name="topiary-predict-proteome")
     _default_image = _runplz.Image.from_registry("python:3.12-slim")
