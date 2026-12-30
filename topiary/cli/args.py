@@ -1222,21 +1222,9 @@ def _build_self_proteome(args, models, genomes):
         return SelfProteome.from_oncoref_bundle(bundle, peptide_lengths=peptide_lengths)
 
     if nearest_fasta:
-        if len(nearest_fasta) == 1:
-            return SelfProteome.from_fasta(
-                nearest_fasta[0], peptide_lengths=peptide_lengths,
-            )
-        read_fasta = resolve_runtime_symbol("read_fasta")
-        combined = {}
-        for idx, path in enumerate(nearest_fasta):
-            for name, seq in read_fasta(path).items():
-                key = name if name not in combined else f"{Path(path).stem}_{idx}:{name}"
-                combined[key] = seq
-        version = "fasta:" + ",".join(Path(p).name for p in nearest_fasta)
-        return SelfProteome.from_sequences(
-            combined,
+        return SelfProteome.from_fasta(
+            nearest_fasta[0] if len(nearest_fasta) == 1 else nearest_fasta,
             peptide_lengths=peptide_lengths,
-            reference_version=version,
         )
 
     opts = source_options(args)
