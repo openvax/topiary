@@ -326,7 +326,7 @@ def test_cli_normal_cram_uses_its_own_reference_and_preserves_tumor(
     assert main([
         "--variant", "1", "158", "G", "A", "--bam", str(tumor),
         "--normal-bam", str(control), "--normal-cram-reference", str(reference),
-        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--peptide-lengths", "9",
         "--output-csv", str(table), "--output-fragments", str(fragments),
     ]) == 0
     fragment, = read_fragments(fragments)

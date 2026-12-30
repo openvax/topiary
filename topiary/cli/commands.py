@@ -60,7 +60,7 @@ CLI_COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         name="list-predictors",
-        description="List all available MHC and antigen-processing predictors",
+        description="List predictor names and aliases offline",
         handler_module="topiary.cli.script",
         handler_attr="run_list_predictors",
         parser_module="topiary.cli.script",
@@ -118,7 +118,7 @@ def format_command_index(prog: str = "topiary") -> str:
         "Predict, filter, and rank MHC-presented peptides from variants, RNA, fusions, or sequences.\n\n"
         f"{format_subcommand_section(prog=prog)}\n\n"
         "Examples:\n"
-        f"  {prog} --predictor mhcflurry --mhc-alleles HLA-A*02:01 --vcf tumor.vcf --output-csv neoantigens.tsv\n"
+        f"  {prog} --predictor mhcflurry --alleles 'HLA-A*02:01' --vcf tumor.vcf --output-csv neoantigens.tsv\n"
         f"  {prog} predict-proteome --species human --ensembl-release 115 --allele-panels broad-human --output-dir ./archive\n"
         f"  {prog} proteome-report ./archive --output-dir ./archive/report\n\n"
         f"Run '{prog} --help' for all variant, RNA, sequence, filtering, and ranking options.\n"

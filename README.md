@@ -102,8 +102,8 @@ the binders (Ensembl data for `--genome grch38` must be installed as above):
 topiary \
   --variant 12 25245350 C T \
   --genome grch38 \
-  --mhc-predictor mhcflurry \
-  --mhc-alleles 'HLA-A*11:01,HLA-C*08:02' \
+  --predictor mhcflurry \
+  --alleles 'HLA-A*11:01,HLA-C*08:02' \
   --filter-by "affinity <= 500" \
   --only-novel-epitopes
 ```

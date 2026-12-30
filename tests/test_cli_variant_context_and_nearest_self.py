@@ -87,7 +87,7 @@ def test_cli_nearest_self_fasta_and_predict_self_nearest(tmp_path):
         [
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--peptide-fasta", str(peptides),
             "--nearest-self-fasta", str(ref_fa),
             "--predict-self-nearest",
@@ -121,7 +121,7 @@ def test_cli_nearest_self_fasta_accepts_multiple_files_and_duplicate_ids(tmp_pat
         [
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--peptide-fasta", str(peptides),
             "--nearest-self-fasta", str(ref_fa_1), str(ref_fa_2),
             "--output-csv", str(out_csv),
@@ -171,7 +171,7 @@ def test_cli_nearest_self_oncoref_bundle(tmp_path, monkeypatch):
         [
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--peptide-fasta", str(peptides),
             "--nearest-self-oncoref", str(bundle_dir),
         ]
@@ -215,7 +215,7 @@ def test_cli_phase_sample_and_germline_vcf_end_to_end(tmp_path, monkeypatch):
         base_cli = [
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--vcf", str(somatic_vcf),
         ]
         df_unphased = predict_epitopes_from_args(arg_parser.parse_args(base_cli))
@@ -284,7 +284,7 @@ def test_cli_annotate_noncanonical_coding_flag(tmp_path, monkeypatch):
         base_cli = [
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--vcf", str(somatic_vcf),
         ]
         assert predict_epitopes_from_args(arg_parser.parse_args(base_cli)).empty

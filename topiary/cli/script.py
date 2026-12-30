@@ -17,8 +17,8 @@ and (optionally) tumor RNA-seq data.
 
 Example usage:
     topiary \
-        --mhc-predictor netmhcpan \
-        --mhc-alleles-file HLA.txt \
+        --predictor netmhcpan \
+        --alleles-file HLA.txt \
         --vcf somatic.vcf \
         --gene-expression genes.fpkm_tracking \
         --transcript-expression isoforms.fpkm_tracking \
@@ -41,8 +41,7 @@ from .args import (
     CommandLineError,
     _has_prediction_input,
     arg_parser,
-    available_cli_predictors,
-    format_predictor_catalog,
+    TOPIARY_CLI_PREDICTORS,
     predict_epitopes_from_args,
 )
 from .cached_predictor import cached_predictor_in_use
@@ -69,18 +68,20 @@ def create_list_predictors_parser():
     """Build the ``topiary list-predictors`` argument parser."""
     return HelpArgumentParser(
         prog="topiary list-predictors",
-        description="List all available MHC and antigen-processing predictors.",
+        description="List predictor names and aliases offline.",
     )
 
 
 def run_list_predictors(args_list=None):
     """Entry point for ``topiary list-predictors``."""
+    from mhctools.cli.integrations import format_predictor_catalog
+
     parser = create_list_predictors_parser()
     if args_list is None:
         args_list = sys.argv[1:]
     argcomplete.autocomplete(parser)
     parser.parse_args(args_list)
-    print(format_predictor_catalog(available_cli_predictors(arg_parser)))
+    print(format_predictor_catalog(extra_predictors=TOPIARY_CLI_PREDICTORS))
     return 0
 
 

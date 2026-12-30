@@ -187,17 +187,13 @@ def cached_predictor_from_args(args) -> CachedPredictor:
     genotype or peptide lengths the command asked for.
     """
     cache = _restrict_to_requested_alleles(_build_cached_predictor(args), args)
-    # Match mhctools' live-predictor precedence for the legacy length flag.
-    requested = (
-        getattr(args, "mhc_peptide_lengths", None)
-        or getattr(args, "mhc_epitope_lengths", None)
-    )
+    requested = getattr(args, "mhc_peptide_lengths", None)
     if requested:
         try:
             cache.default_peptide_lengths = requested
         except ValueError as error:
             raise ValueError(
-                f"--mhc-peptide-lengths / --mhc-epitope-lengths: {error}"
+                f"--peptide-lengths: {error}"
             ) from error
     return cache
 
