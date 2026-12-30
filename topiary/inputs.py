@@ -37,6 +37,7 @@ import logging
 from collections.abc import Iterator
 from os import PathLike, fspath
 
+import numpy as np
 import pandas as pd
 
 
@@ -235,6 +236,137 @@ def slice_regions(sequences, regions):
 # ---------------------------------------------------------------------------
 
 
+_EXCLUDE_SCAN_CHUNK = 2_000_000
+
+
+def _match_kmers_against_reference_numpy(
+    candidates: set[str],
+    reference_sequences,
+) -> set[str]:
+    """Find which strings in *candidates* occur as contiguous windows inside *reference_sequences*.
+
+    Packs all reference sequences into one null-separated ``uint8`` buffer and
+    streams fixed-width ``sliding_window_view`` chunks (~16 MB working RAM)
+    against sorted query keys (``uint64`` for ``k == 8`` and as a prefix filter
+    for ``k > 8``, exact ``V{k}`` byte keys otherwise). Because no candidate
+    contains ``0x00``, windows crossing a protein boundary can never match.
+    Falls back to Python set intersection for non-ASCII inputs or empty keys.
+    """
+    if not candidates:
+        return set()
+
+    raw_seqs = [s for s in reference_sequences.values() if isinstance(s, str) and s]
+    if not raw_seqs:
+        return set()
+
+    by_len: dict[int, list[str]] = {}
+    can_use_numpy = True
+    for cand in candidates:
+        if not isinstance(cand, str) or len(cand) < 1 or not cand.isascii() or "\x00" in cand:
+            can_use_numpy = False
+            break
+        by_len.setdefault(len(cand), []).append(cand)
+
+    if can_use_numpy and not all(s.isascii() for s in raw_seqs):
+        can_use_numpy = False
+
+    if not can_use_numpy:
+        lengths = sorted({len(c) for c in candidates})
+        return candidates.intersection(
+            seq[i:i + k]
+            for seq in raw_seqs
+            for k in lengths
+            for i in range(len(seq) - k + 1)
+        )
+
+    joined = "\x00".join(raw_seqs).encode("ascii")
+    flat = np.frombuffer(joined, dtype=np.uint8)
+    n_bytes = len(flat)
+    u64_view = (
+        np.lib.stride_tricks.sliding_window_view(flat, 8).view(np.uint64).ravel()
+        if n_bytes >= 8
+        else None
+    )
+
+    matches: set[str] = set()
+    for k, cands_k in by_len.items():
+        n_win = n_bytes - k + 1
+        if n_win <= 0:
+            continue
+        q_bytes = np.frombuffer("".join(cands_k).encode("ascii"), dtype=np.uint8).reshape(
+            len(cands_k), k
+        )
+        if k == 8:
+            assert u64_view is not None
+            q_u64 = q_bytes.view(np.uint64).ravel()
+            order = np.argsort(q_u64)
+            q_sorted = q_u64[order]
+            hit_sorted_pos: set[int] = set()
+            for start in range(0, n_win, _EXCLUDE_SCAN_CHUNK):
+                chunk = u64_view[start : start + _EXCLUDE_SCAN_CHUNK]
+                pos = np.searchsorted(q_sorted, chunk)
+                in_bounds = pos < len(q_sorted)
+                if not in_bounds.any():
+                    continue
+                ib_pos = pos[in_bounds]
+                eq_mask = q_sorted[ib_pos] == chunk[in_bounds]
+                if eq_mask.any():
+                    hit_sorted_pos.update(np.unique(ib_pos[eq_mask]).tolist())
+            for sp in hit_sorted_pos:
+                matches.add(cands_k[int(order[sp])])
+        elif k > 8:
+            assert u64_view is not None
+            q_keys = q_bytes.view(f"V{k}").ravel()
+            order = np.argsort(q_keys)
+            q_sorted = q_keys[order]
+            q_prefix = np.unique(np.ascontiguousarray(q_bytes[:, :8]).view(np.uint64).ravel())
+            full_view = np.lib.stride_tricks.sliding_window_view(flat, k)
+            hit_sorted_pos = set()
+            for start in range(0, n_win, _EXCLUDE_SCAN_CHUNK):
+                end = min(n_win, start + _EXCLUDE_SCAN_CHUNK)
+                chunk_p = u64_view[start:end]
+                p_pos = np.searchsorted(q_prefix, chunk_p)
+                in_b = p_pos < len(q_prefix)
+                if not in_b.any():
+                    continue
+                ib_idx = np.flatnonzero(in_b)
+                p_hit = ib_idx[q_prefix[p_pos[ib_idx]] == chunk_p[ib_idx]]
+                if len(p_hit) == 0:
+                    continue
+                cand_starts = start + p_hit
+                full_block = np.ascontiguousarray(full_view[cand_starts]).view(f"V{k}").ravel()
+                f_pos = np.searchsorted(q_sorted, full_block)
+                f_in = f_pos < len(q_sorted)
+                if f_in.any():
+                    f_ib = f_pos[f_in]
+                    eq_mask = q_sorted[f_ib] == full_block[f_in]
+                    if eq_mask.any():
+                        hit_sorted_pos.update(np.unique(f_ib[eq_mask]).tolist())
+            for sp in hit_sorted_pos:
+                matches.add(cands_k[int(order[sp])])
+        else:
+            q_keys = q_bytes.view(f"V{k}").ravel()
+            order = np.argsort(q_keys)
+            q_sorted = q_keys[order]
+            full_view = np.lib.stride_tricks.sliding_window_view(flat, k)
+            hit_sorted_pos = set()
+            for start in range(0, n_win, _EXCLUDE_SCAN_CHUNK):
+                end = min(n_win, start + _EXCLUDE_SCAN_CHUNK)
+                chunk_k = np.ascontiguousarray(full_view[start:end]).view(f"V{k}").ravel()
+                pos = np.searchsorted(q_sorted, chunk_k)
+                in_b = pos < len(q_sorted)
+                if not in_b.any():
+                    continue
+                ib_pos = pos[in_b]
+                eq_mask = q_sorted[ib_pos] == chunk_k[in_b]
+                if eq_mask.any():
+                    hit_sorted_pos.update(np.unique(ib_pos[eq_mask]).tolist())
+            for sp in hit_sorted_pos:
+                matches.add(cands_k[int(order[sp])])
+
+    return matches
+
+
 def exclude_by(df, reference_sequences, mode="substring", min_kmer=8):
     """Remove predicted peptides found in reference protein sequences.
 
@@ -275,9 +407,7 @@ def exclude_by(df, reference_sequences, mode="substring", min_kmer=8):
     peptides = df["peptide"]
     if mode == "exact":
         candidates = set(peptides)
-        lengths = sorted({len(p) for p in candidates})
     elif mode == "substring":
-        lengths = [min_kmer]
         candidates = {
             p[i:i + min_kmer]
             for p in peptides.unique()
@@ -286,14 +416,9 @@ def exclude_by(df, reference_sequences, mode="substring", min_kmer=8):
     else:
         raise ValueError(f"mode must be 'substring' or 'exact', got {mode!r}")
 
-    # A tissue proteome can have millions of distinct windows. Stream them
-    # through the query set, retaining only hits and respecting protein boundaries.
-    matches = candidates.intersection(
-        seq[i:i + k]
-        for seq in reference_sequences.values()
-        for k in lengths
-        for i in range(len(seq) - k + 1)
-    )
+    # A tissue proteome can have millions of distinct windows. Scan reference
+    # sequences in bounded pure-NumPy uint8/uint64 chunks respecting protein boundaries.
+    matches = _match_kmers_against_reference_numpy(candidates, reference_sequences)
     if mode == "exact":
         mask = peptides.isin(matches)
     else:

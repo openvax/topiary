@@ -44,6 +44,7 @@ from ..alleles import (
     derive_mhc_species,
 )
 from .archive import ProteomeArchive, write_json_atomic
+from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 from .qc import (
     AlleleDepletionRecord,
     TrypticQcSummary,
@@ -341,7 +342,6 @@ def compute_auroc(y_true: Any, scores: Any) -> float:
     s_ord = s[order]
     y_ord = y[order]
     n = len(s_ord)
-    ranks = np.arange(1, n + 1, dtype=np.float64)
     diff = np.empty(n, dtype=bool)
     diff[0] = True
     diff[1:] = s_ord[1:] != s_ord[:-1]
@@ -349,10 +349,7 @@ def compute_auroc(y_true: Any, scores: Any) -> float:
     ends = np.empty_like(starts)
     ends[:-1] = starts[1:]
     ends[-1] = n
-    for idx in np.flatnonzero((ends - starts) > 1):
-        s0 = int(starts[idx])
-        e0 = int(ends[idx])
-        ranks[s0:e0] = 0.5 * (s0 + 1 + e0)
+    ranks = np.repeat(0.5 * (starts + 1 + ends), ends - starts)
     rank_sum_pos = float(ranks[y_ord == 1].sum())
     u_stat = rank_sum_pos - n_pos * (n_pos + 1) / 2.0
     return float(u_stat / (n_pos * n_neg))
@@ -740,6 +737,8 @@ def _load_archive_as_best_allele_wide(
             "peptide",
             "n_flank",
             "c_flank",
+            "primary_seq_id",
+            "primary_start_pos",
             "peptide_length",
             "primary_gene_symbol",
             "gene_symbol",
@@ -762,6 +761,11 @@ def _load_archive_as_best_allele_wide(
     base = pd.read_parquet(ctx_path, columns=want_ctx_cols)
     if base.empty:
         return base, archive.root.name
+
+    if contexts_need_flank_reconstruction(base) and (archive.root / "proteins.parquet").is_file():
+        m_data = archive._manifest_or_none()
+        f_len = int(m_data.get("flank_length", 15)) if isinstance(m_data, Mapping) else 15
+        base = reconstruct_context_flanks(base, archive.proteins(), flank_length=f_len)
 
     # Optionally join allele-independent Pepsickle cleavage score
     if "pepsickle" in archive.processing_predictors():

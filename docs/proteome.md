@@ -16,8 +16,8 @@ Parquet files with one immutable file per allele (`pmhc/<model>/<ALLELE>.parquet
   manifest.json                            # versions, species/release, allele compatibility, audit counts
   proteins.parquet                         # protein -> transcript -> gene provenance (deduped by seq_id)
   transcripts.parquet                      # transcript TPM + translation efficiency
-  peptide_occurrences.parquet              # (peptide, seq_id, start_pos, n_flank, c_flank)
-  contexts.parquet                         # distinct (peptide, n_flank, c_flank) + context_id + abundance + context_source / is_mutant
+  peptide_occurrences.parquet              # compact (context_id, seq_id, start_pos) coordinates (~2 B/row ZSTD; auto-restored by archive.occurrences())
+  contexts.parquet                         # distinct (peptide, [n_flank, c_flank], primary_seq_id, primary_start_pos) + context_id + abundance + context_source / is_mutant
   alleles.parquet                          # canonical alleles, species, MHC class, gene, global frequency, panel source
   samples.parquet                          # optional sample / cell-line genotypes & expression provenance
   processing/<predictor>.parquet           # HLA-independent processing: scored ONCE regardless of allele count
@@ -35,6 +35,19 @@ through `ProteomeArchive` and `materialize_sample_table()`.
   stream one allele at a time. Adding new alleles with `--resume` (the default)
   writes only the new `<SAFE_ALLELE>.parquet` files and leaves every existing
   allele file untouched on disk.
+- **Streaming extraction & bounded memory:** Corpus extraction packs unique
+  protein sequences into a single null-padded `uint8` buffer (~35 MB for the
+  human proteome) and streams one `(length, first_aa)` bucket at a time directly
+  to ZSTD Parquet (`stream_peptide_contexts_to_parquet()`), enriching per-bucket
+  mRNA TPM and protein synthesis rates in place (`prepare_transcript_abundance()`).
+  By default, `peptide_occurrences.parquet` stores coordinate-only
+  `(context_id, seq_id, start_pos)` rows (`--occurrences-storage compact | full
+  | none`), which `ProteomeArchive.occurrences()` transparently restores to full
+  `(peptide, seq_id, start_pos, n_flank, c_flank)` columns on read. Adding
+  `--no-store-flanks` (`store_flanks=False`) also omits 30-aa flanking strings
+  from `contexts.parquet` (~3x smaller disk and RAM); flank-aware predictors
+  and `ProteomeArchive` methods reconstruct exact flanks of any radius on demand
+  from `proteins.parquet` via `reconstruct_context_flanks()`.
 - **Compact ZSTD storage:** Score and rank tables default to ZSTD compression
   with `BYTE_STREAM_SPLIT` encoding and `float32` precision (`--float-precision
   float32 | float16 | float64`). With `--float-precision float16`, bounded

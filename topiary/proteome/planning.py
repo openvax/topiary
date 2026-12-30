@@ -23,6 +23,7 @@ from pyensembl import normalize_species_name
 
 from ..alleles import canonical_allele_name
 from .alleles import AlleleClassification, classify_alleles_for_planning
+from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 
 DEFAULT_CLASS1_LENGTHS: tuple[int, ...] = (8, 9, 10, 11, 12)
 DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
@@ -1828,6 +1829,7 @@ def filter_contexts_for_capability(
     capability: PredictorCapability,
     *,
     allowed_lengths: Sequence[int] | None = None,
+    proteins_df: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Restrict and deduplicate contexts to one predictor's exact capability envelope.
 
@@ -1837,6 +1839,11 @@ def filter_contexts_for_capability(
     flank-blind models or ``(peptide, n_flank_trimmed, c_flank_trimmed)`` at
     the predictor's exact flank radii so models never run redundant calls or
     crash on out-of-range lengths.
+
+    When *contexts_df* was generated with ``store_flanks=False`` (omitting
+    30-aa flank strings) and *capability* requires flanking sequences or a
+    minimum C-flank length, pass *proteins_df* so flanks are reconstructed on
+    demand at the predictor's exact radii ONLY for length-eligible rows.
     """
     if contexts_df.empty:
         cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
@@ -1862,13 +1869,43 @@ def filter_contexts_for_capability(
         len_mask &= lengths <= capability.max_peptide_length
     n_skipped_length = int((~len_mask).sum())
 
-    c_mask = pd.Series(True, index=contexts_df.index)
-    if capability.min_c_flank_length > 0:
-        c_lens = contexts_df["c_flank"].fillna("").astype(str).str.len()
-        c_mask = c_lens >= capability.min_c_flank_length
-    n_skipped_c_flank = int((len_mask & (~c_mask)).sum())
+    len_eligible = contexts_df.loc[len_mask]
+    if len_eligible.empty:
+        cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
+        return pd.DataFrame(columns=cols), {
+            "n_input_contexts": int(len(contexts_df)),
+            "n_eligible_contexts": 0,
+            "n_unique_inputs": 0,
+            "n_skipped_length": n_skipped_length,
+            "n_skipped_c_flank": 0,
+        }
 
-    eligible = contexts_df.loc[len_mask & c_mask]
+    needs_flanks = capability.uses_flanking_sequences or capability.min_c_flank_length > 0
+    if needs_flanks and contexts_need_flank_reconstruction(len_eligible):
+        if proteins_df is None:
+            raise ValueError(
+                f"contexts_df omits stored flanking sequences required by {capability.name!r}; "
+                "pass proteins_df (from proteins.parquet) so flanks can be reconstructed on demand."
+            )
+        need_rn = capability.flank_radius_n if capability.uses_flanking_sequences else 0
+        need_rc = max(
+            capability.flank_radius_c if capability.uses_flanking_sequences else 0,
+            capability.min_c_flank_length,
+        )
+        len_eligible = reconstruct_context_flanks(
+            len_eligible,
+            proteins_df,
+            flank_radius_n=need_rn,
+            flank_radius_c=need_rc,
+        )
+
+    c_mask = pd.Series(True, index=len_eligible.index)
+    if capability.min_c_flank_length > 0:
+        c_lens = len_eligible["c_flank"].fillna("").astype(str).str.len()
+        c_mask = c_lens >= capability.min_c_flank_length
+    n_skipped_c_flank = int((~c_mask).sum())
+
+    eligible = len_eligible.loc[c_mask]
     if eligible.empty:
         cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
         return pd.DataFrame(columns=cols), {

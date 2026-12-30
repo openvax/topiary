@@ -58,7 +58,11 @@ from .archive import (
     write_json_atomic,
     write_parquet_atomic,
 )
-from .corpus import sample_reference_peptides
+from .corpus import (
+    contexts_need_flank_reconstruction,
+    reconstruct_context_flanks,
+    sample_reference_peptides,
+)
 from .dashboard import ProteomeProgressTracker, load_proteome_ledger, load_proteome_progress
 from .scheduling import build_runplz_workload
 from .planning import (
@@ -252,6 +256,36 @@ def build_runplz_wave_specs(
     return specs
 
 
+def _resolve_proteins_for_contexts(
+    archive_dir: str | Path | None,
+    contexts_df: pd.DataFrame,
+    proteins_df: pd.DataFrame | None = None,
+) -> pd.DataFrame | None:
+    """Load ``proteins.parquet`` lazily only when *contexts_df* omits stored flanking sequences."""
+    if proteins_df is not None:
+        return proteins_df
+    if archive_dir is not None and contexts_need_flank_reconstruction(contexts_df):
+        p = Path(archive_dir).expanduser().resolve() / "proteins.parquet"
+        if p.is_file():
+            return pd.read_parquet(p)
+    return None
+
+
+def _resolve_archive_flank_length(archive_dir: str | Path | None, flank_length: int | None = None) -> int:
+    if flank_length is not None:
+        return int(flank_length)
+    if archive_dir is not None:
+        manifest_p = Path(archive_dir).expanduser().resolve() / "manifest.json"
+        if manifest_p.is_file():
+            try:
+                data = read_manifest(archive_dir)
+                if data.get("flank_length") is not None:
+                    return int(data["flank_length"])
+            except Exception:
+                pass
+    return 15
+
+
 def write_context_shards(
     contexts_df: pd.DataFrame,
     archive_dir: str | Path,
@@ -266,6 +300,13 @@ def write_context_shards(
     """
     ctx_work_dir = work_dir_path(archive_dir) / "contexts"
     ctx_work_dir.mkdir(parents=True, exist_ok=True)
+    # When contexts omit flanks (store_flanks=False), stage proteins.parquet alongside
+    # shards so remote containers can reconstruct predictor flanks on demand.
+    if contexts_need_flank_reconstruction(contexts_df):
+        src_prots = Path(archive_dir) / "proteins.parquet"
+        dst_prots = ctx_work_dir / "proteins.parquet"
+        if src_prots.is_file() and not dst_prots.is_file():
+            shutil.copy2(src_prots, dst_prots)
     if contexts_df.empty:
         out_path = ctx_work_dir / "shard=0000.parquet"
         write_parquet_atomic(contexts_df, out_path)
@@ -871,6 +912,7 @@ def calibrate_predictor_on_proteome(
     archive_dir: str | Path | None = None,
     n_peptides: int = 10_000,
     seed: int = 42,
+    proteins_df: pd.DataFrame | None = None,
 ) -> tuple[Any | None, pd.DataFrame | None]:
     """Fit an on-the-fly per-allele ``RankCalibrator`` on *n_peptides* sampled from the target proteome.
 
@@ -881,7 +923,8 @@ def calibrate_predictor_on_proteome(
     if not capability.is_allele_dependent or not alleles or contexts_df.empty:
         return None, None
 
-    eligible_df, _ = filter_contexts_for_capability(contexts_df, capability)
+    prots = _resolve_proteins_for_contexts(archive_dir, contexts_df, proteins_df)
+    eligible_df, _ = filter_contexts_for_capability(contexts_df, capability, proteins_df=prots)
     if eligible_df.empty:
         return None, None
     ref_input = eligible_df.copy()
@@ -1230,12 +1273,17 @@ def build_adaptive_prefilter(
 def _can_store_compact_context_id(
     capability: PredictorCapability,
     contexts_df: pd.DataFrame,
+    *,
+    flank_length: int | None = None,
 ) -> bool:
     """Return True when replacing string keys with ``context_id: uint32`` is 100% lossless."""
     if "context_id" not in contexts_df.columns or contexts_df.empty:
         return False
     if not capability.uses_flanking_sequences:
         return True
+    if contexts_need_flank_reconstruction(contexts_df):
+        req = int(flank_length) if flank_length is not None else 15
+        return capability.flank_radius_n >= req and capability.flank_radius_c >= req
     # Only lossless for flanked models if predictor flank radii do not trim contexts narrower
     # than contexts_df's stored flanks (otherwise distinct 15-aa contexts share one 10-aa row).
     max_n = int(contexts_df["n_flank"].fillna("").astype(str).str.len().max() or 0) if "n_flank" in contexts_df.columns else 0
@@ -1247,13 +1295,27 @@ def _compact_table_to_context_ids(
     df: pd.DataFrame,
     contexts_df: pd.DataFrame,
     capability: PredictorCapability,
+    *,
+    proteins_df: pd.DataFrame | None = None,
+    flank_length: int | None = None,
 ) -> pd.DataFrame:
     """Replace ``peptide``/flank string columns with ``context_id: uint32`` when lossless."""
-    if df.empty or not _can_store_compact_context_id(capability, contexts_df):
+    if df.empty or not _can_store_compact_context_id(capability, contexts_df, flank_length=flank_length):
         return df
     if capability.uses_flanking_sequences:
         key_cols = ["peptide", "n_flank", "c_flank"]
-        lookup = contexts_df[["context_id", *key_cols]].drop_duplicates(subset=key_cols, keep="first")
+        if contexts_need_flank_reconstruction(contexts_df):
+            if proteins_df is None:
+                return df
+            sub_ctx = contexts_df.loc[contexts_df["peptide"].isin(set(df["peptide"].tolist()))]
+            sub_ctx = reconstruct_context_flanks(
+                sub_ctx,
+                proteins_df,
+                flank_length=int(flank_length) if flank_length is not None else 15,
+            )
+            lookup = sub_ctx[["context_id", *key_cols]].drop_duplicates(subset=key_cols, keep="first")
+        else:
+            lookup = contexts_df[["context_id", *key_cols]].drop_duplicates(subset=key_cols, keep="first")
     else:
         key_cols = ["peptide"]
         lookup = contexts_df[["context_id", "peptide"]].drop_duplicates(subset=["peptide"], keep="first")
@@ -1270,6 +1332,9 @@ def _existing_allele_keys(
     path: Path,
     base_key_cols: list[str],
     contexts_df: pd.DataFrame,
+    *,
+    proteins_df: pd.DataFrame | None = None,
+    flank_length: int | None = None,
 ) -> pd.DataFrame | None:
     """Read only key columns from one per-allele Parquet file (supporting compact ``context_id``)."""
     if not path.is_file():
@@ -1279,7 +1344,22 @@ def _existing_allele_keys(
         return pd.read_parquet(path, columns=base_key_cols).drop_duplicates().reset_index(drop=True)
     if "context_id" in schema_cols and "context_id" in contexts_df.columns:
         ids_df = pd.read_parquet(path, columns=["context_id"]).drop_duplicates()
-        lookup = contexts_df[["context_id", *base_key_cols]].drop_duplicates(subset=["context_id"])
+        need_flank_restore = (
+            ("n_flank" in base_key_cols or "c_flank" in base_key_cols)
+            and contexts_need_flank_reconstruction(contexts_df)
+        )
+        if need_flank_restore:
+            if proteins_df is None:
+                return None
+            matched_ctx = contexts_df.loc[contexts_df["context_id"].isin(set(ids_df["context_id"].tolist()))]
+            matched_ctx = reconstruct_context_flanks(
+                matched_ctx,
+                proteins_df,
+                flank_length=int(flank_length) if flank_length is not None else 15,
+            )
+            lookup = matched_ctx[["context_id", *base_key_cols]].drop_duplicates(subset=["context_id"])
+        else:
+            lookup = contexts_df[["context_id", *base_key_cols]].drop_duplicates(subset=["context_id"])
         restored = ids_df.merge(lookup, on="context_id", how="inner")[base_key_cols]
         return restored.drop_duplicates().reset_index(drop=True)
     return None
@@ -1476,6 +1556,8 @@ def run_predictor_local(
     return_frame: bool = True,
     dtu_cache: str | Path | None = None,
     netmhcpan_tarball: str | Path | None = None,
+    proteins_df: pd.DataFrame | None = None,
+    flank_length: int | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Execute one predictor locally with per-allele streaming Parquet writes and O(1) allele reuse.
 
@@ -1493,10 +1575,14 @@ def run_predictor_local(
             if p != archive_root and p.is_dir() and p not in reuse_roots:
                 reuse_roots.append(p)
 
+    prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
+    resolved_flank_len = _resolve_archive_flank_length(archive_root, flank_length)
+
     eligible_inputs, cap_stats = filter_contexts_for_capability(
         contexts_df,
         capability,
         allowed_lengths=allowed_lengths,
+        proteins_df=prots,
     )
 
     if not capability.is_allele_dependent:
@@ -1644,7 +1730,13 @@ def run_predictor_local(
 
         existing_al: pd.DataFrame | None = None
         if resume:
-            existing_al = _existing_allele_keys(al_path, base_key_cols, contexts_df)
+            existing_al = _existing_allele_keys(
+                al_path,
+                base_key_cols,
+                contexts_df,
+                proteins_df=prots,
+                flank_length=resolved_flank_len,
+            )
             if existing_al is None and legacy_v1_path.is_file():
                 existing_al = _existing_legacy_v1_allele_keys(legacy_v1_path, al_str, base_key_cols)
 
@@ -1657,7 +1749,13 @@ def run_predictor_local(
             )
             if reused_al_df is not None and not reused_al_df.empty:
                 to_save = (
-                    _compact_table_to_context_ids(reused_al_df, contexts_df, capability)
+                    _compact_table_to_context_ids(
+                        reused_al_df,
+                        contexts_df,
+                        capability,
+                        proteins_df=prots,
+                        flank_length=resolved_flank_len,
+                    )
                     if compact_ids
                     else reused_al_df
                 )
@@ -1678,7 +1776,13 @@ def run_predictor_local(
                     write_parquet_atomic(to_save, al_path, float_precision=float_precision)
                 if src_archives:
                     reused_alleles_from_archives[al_str] = src_archives
-                existing_al = _existing_allele_keys(al_path, base_key_cols, contexts_df)
+                existing_al = _existing_allele_keys(
+                    al_path,
+                    base_key_cols,
+                    contexts_df,
+                    proteins_df=prots,
+                    flank_length=resolved_flank_len,
+                )
                 delta_al = compute_missing_keys(al_inputs, existing_al, base_key_cols)
 
         reused_here = int(len(al_inputs) - len(delta_al))
@@ -1763,6 +1867,7 @@ def run_predictor_local(
             archive_dir=archive_dir,
             n_peptides=calibration_n_peptides,
             seed=calibration_seed,
+            proteins_df=prots,
         )
         if ref_df is not None:
             calibrated_n = int(len(ref_df))
@@ -1813,7 +1918,13 @@ def run_predictor_local(
             else pd.DataFrame(columns=key_cols)
         )
         to_write = (
-            _compact_table_to_context_ids(new_al_df, contexts_df, capability)
+            _compact_table_to_context_ids(
+                new_al_df,
+                contexts_df,
+                capability,
+                proteins_df=prots,
+                flank_length=resolved_flank_len,
+            )
             if compact_ids
             else new_al_df
         )
@@ -1945,6 +2056,7 @@ def run_haplotype_predictor_local(
     chunk_size: int = 250_000,
     dtu_cache: str | Path | None = None,
     netmhcpan_tarball: str | Path | None = None,
+    proteins_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Run one haplotype-capable predictor over each sample's joint allele set.
 
@@ -1967,10 +2079,12 @@ def run_haplotype_predictor_local(
             if p.is_dir() and p not in search_archives:
                 search_archives.append(p)
 
+    prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
     eligible_inputs, cap_stats = filter_contexts_for_capability(
         contexts_df,
         capability,
         allowed_lengths=allowed_lengths,
+        proteins_df=prots,
     )
     pred_dir = haplotype_predictor_dir(archive_dir, capability.name)
     base_key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
@@ -3050,6 +3164,22 @@ def _resolve_worker_contexts_df(payload: Mapping[str, Any]) -> pd.DataFrame:
     )
 
 
+def _resolve_worker_proteins_df(payload: Mapping[str, Any]) -> pd.DataFrame | None:
+    """Locate ``proteins.parquet`` inside mounted ``/inputs/contexts`` or archive staging when flanks are unstored."""
+    shard_path_str = payload.get("shard_contexts_path")
+    candidates: list[Path] = []
+    if shard_path_str:
+        candidates.append(Path(str(shard_path_str)).parent / "proteins.parquet")
+    candidates.append(Path("/inputs/contexts/proteins.parquet"))
+    archive_dir = payload.get("archive_dir")
+    if archive_dir:
+        candidates.append(Path(str(archive_dir)) / "proteins.parquet")
+    for cand in candidates:
+        if cand.is_file():
+            return pd.read_parquet(cand)
+    return None
+
+
 def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 1a worker executing 10k reference calibration inside a ``runplz`` container."""
     from .planning import resolve_predictor_capability
@@ -3059,6 +3189,11 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     out_dir = Path(payload.get("shard_output_dir") or archive_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     contexts_df = _resolve_worker_contexts_df(payload)
+    proteins_df = (
+        _resolve_worker_proteins_df(payload)
+        if contexts_need_flank_reconstruction(contexts_df)
+        else None
+    )
     pred_name = str(payload["predictor"])
     alleles = tuple(payload.get("alleles", ()))
     species = str(payload.get("species", "human"))
@@ -3077,6 +3212,7 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
         archive_dir=out_dir,
         n_peptides=int(payload.get("n_peptides", 10_000)),
         seed=int(payload.get("seed", 42)),
+        proteins_df=proteins_df,
     )
     return {
         "predictor": pred_name,
@@ -3099,6 +3235,11 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
     out_dir = Path(payload.get("shard_output_dir") or archive_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     contexts_df = _resolve_worker_contexts_df(payload)
+    proteins_df = (
+        _resolve_worker_proteins_df(payload)
+        if contexts_need_flank_reconstruction(contexts_df)
+        else None
+    )
     default_alleles = tuple(payload.get("alleles", ()))
     al_by_pred = payload.get("alleles_by_predictor") or {}
     lens_by_pred = payload.get("allowed_lengths_by_predictor") or {}
@@ -3127,6 +3268,7 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
             float_precision=float_precision,
             compact_ids=compact_ids,
             return_frame=False,
+            proteins_df=proteins_df,
         )
         stats[pred_name] = pred_stats
     return {
