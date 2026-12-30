@@ -134,7 +134,7 @@ def test_cli_input_isovar_kinds_fragments_and_prediction(tmp_path):
             "--output-fragments", str(out_frags),
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-A*02:01",
-            "--mhc-epitope-lengths", "9",
+            "--peptide-lengths", "9",
             "--output-csv", str(out_csv),
         ]
     )
@@ -300,7 +300,7 @@ def test_cli_hybrid_expression_bulk_and_cancer_type_fallback(tmp_path):
         "--cancer-type", "SKCM",
         "--mhc-predictor", "random",
         "--mhc-alleles", "HLA-A*02:01",
-        "--mhc-epitope-lengths", "9",
+        "--peptide-lengths", "9",
     ]
     assert main(common + ["--output-fragments", str(out_frags), "--output-csv", str(out_all)]) == 0
     assert (

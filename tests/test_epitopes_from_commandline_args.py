@@ -13,7 +13,7 @@ def test_cancer_epitopes_from_args(cancer_test_variants):
     args_list = [
         "--mhc-predictor",
         "netmhc",
-        "--mhc-epitope-lengths",
+        "--peptide-lengths",
         ",".join(str(x) for x in epitope_lengths),
         "--mhc-alleles",
         ",".join(alleles),

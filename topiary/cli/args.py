@@ -472,70 +472,7 @@ INPUT_SOURCE_ERROR = (
 )
 
 
-_TOPIARY_EXTRA_CLI_PREDICTORS = frozenset({"mouse-class1-processing"})
-
-
-def _extend_topiary_predictor_action(arg_parser):
-    """Register Topiary composite predictors, condense the --predictor help wall, and hide deprecated upstream shims (#973)."""
-    from argparse import ArgumentTypeError
-
-    for action in arg_parser._actions:
-        if any(opt in action.option_strings for opt in ("--mhc-epitope-lengths", "--mixmhcpred-python")):
-            action.help = argparse.SUPPRESS
-            continue
-        if action.dest != "mhc_predictor":
-            continue
-        base_type = action.type
-        base_completer = getattr(action, "completer", None)
-
-        def _parse_with_topiary_predictors(value, _base=base_type):
-            tokens = [s.strip().lower() for s in str(value).split(",") if s.strip()]
-            if not tokens:
-                return _base(value) if callable(_base) else []
-            out = []
-            for tok in tokens:
-                if tok in _TOPIARY_EXTRA_CLI_PREDICTORS:
-                    out.append(tok)
-                elif callable(_base):
-                    try:
-                        out.extend(_base(tok))
-                    except ArgumentTypeError as err:
-                        raise ArgumentTypeError(
-                            f"{err}, {', '.join(sorted(_TOPIARY_EXTRA_CLI_PREDICTORS))}"
-                        ) from err
-                else:
-                    out.append(tok)
-            return out
-
-        action.type = _parse_with_topiary_predictors
-        all_names: list[str] = []
-        if isinstance(action.help, str) and "Available:" in action.help:
-            prefix, avail = action.help.rsplit("Available:", 1)
-            all_names = sorted(
-                {s.strip() for s in avail.split(",") if s.strip()} | set(_TOPIARY_EXTRA_CLI_PREDICTORS)
-            )
-            common_candidates = (
-                "mhcflurry", "mhcprime", "netmhcpan42", "bigmhc", "caphla",
-                "hlapollo", "mixmhcpred", "netmhciipan43", "hlaiipred",
-                "class1-presentation", "class1-processing", "pepsickle",
-                "deeptap", "eramer", "weirdo", "random",
-            )
-            common_names = [name for name in common_candidates if name in all_names]
-            action.help = (
-                f"{prefix.strip()} Common: {', '.join(common_names)}. "
-                f"Run 'topiary list-predictors' for all {len(all_names)} predictors."
-            )
-        setattr(action, "_all_predictors", tuple(all_names))
-        if callable(base_completer):
-            def _complete_with_topiary_predictors(prefix="", _base_c=base_completer, **kwargs):
-                base_hits = list(_base_c(prefix=prefix, **kwargs))
-                extra_hits = [
-                    name for name in sorted(_TOPIARY_EXTRA_CLI_PREDICTORS)
-                    if name.startswith(prefix)
-                ]
-                return sorted(set(base_hits) | set(extra_hits))
-
-            setattr(action, "completer", _complete_with_topiary_predictors)
+TOPIARY_CLI_PREDICTORS = frozenset({"mouse-class1-processing"})
 
 
 def _suppress_duplicate_varcode_flags(arg_parser):
@@ -543,66 +480,6 @@ def _suppress_duplicate_varcode_flags(arg_parser):
     for action in arg_parser._actions:
         if "--skip-errors" in action.option_strings:
             action.help = argparse.SUPPRESS
-
-
-def available_cli_predictors(parser=None) -> tuple[str, ...]:
-    """Return every predictor name accepted by ``--predictor`` without importing heavy ML libraries."""
-    p = parser if parser is not None else arg_parser
-    for action in p._actions:
-        if action.dest == "mhc_predictor":
-            cached = getattr(action, "_all_predictors", None)
-            if cached:
-                return tuple(cached)
-    return ()
-
-
-def format_predictor_catalog(names: tuple[str, ...] | list[str]) -> str:
-    """Format available predictors into biologist-readable categories for ``topiary list-predictors``."""
-    groups: dict[str, list[str]] = {
-        "MHC Class I": [],
-        "MHC Class II": [],
-        "Antigen Processing & Composites": [],
-        "Immunogenicity, Foreignness & PK": [],
-        "Legacy & Version Aliases": [],
-    }
-    processing_set = {
-        "class1-processing", "mouse-class1-processing", "mhcflurry-processing",
-        "pepsickle", "deeptap", "eramer", "tap-smm", "tap-smm-human", "tap-smm-mouse",
-        "netcleave", "netcleave-i", "netcleave-ii", "netchop",
-    }
-    immuno_pk_set = {
-        "bigmhc-im", "calis", "cavaco", "deepimmuno", "prime", "tlimmuno2",
-        "weirdo", "peptiverse", "peptiverse-cpp", "plifepred2", "random",
-    }
-    class2_active = {
-        "netmhciipan43", "netmhciipan43-ba", "netmhciipan43-el",
-        "hlaiipred", "mixmhc2pred", "prepibind", "prepibind-ms",
-        "prepibind-ic50-500", "prepibind-ic50-1000",
-    }
-    class1_active = {
-        "mhcflurry", "mhcflurry-affinity", "mhcprime", "class1-presentation",
-        "netmhcpan42", "netmhcpan42-ba", "netmhcpan42-el", "netmhcstabpan",
-        "bigmhc", "bigmhc-el", "caphla", "caphla-ba", "caphla-el",
-        "hlapollo", "mixmhcpred",
-    }
-    for name in sorted(set(names)):
-        if name in processing_set:
-            groups["Antigen Processing & Composites"].append(name)
-        elif name in immuno_pk_set:
-            groups["Immunogenicity, Foreignness & PK"].append(name)
-        elif name in class2_active:
-            groups["MHC Class II"].append(name)
-        elif name in class1_active:
-            groups["MHC Class I"].append(name)
-        else:
-            groups["Legacy & Version Aliases"].append(name)
-
-    lines = [f"Available Topiary predictors ({len(set(names))} total):"]
-    for heading, items in groups.items():
-        if items:
-            lines.append(f"\n{heading} ({len(items)}):")
-            lines.append("  " + ", ".join(items))
-    return "\n".join(lines)
 
 
 def _parse_proteasome_regime_or_weight(raw: str) -> tuple[str | None, float | None]:
@@ -712,8 +589,8 @@ def create_arg_parser(
         ),
         epilog=(
             "Examples:\n"
-            "  topiary --predictor random --mhc-alleles HLA-A*02:01 --peptide-csv peptides.csv --output predictions.tsv\n"
-            "  topiary --vcf tumor.vcf --bam tumor.bam --predictor mhcflurry --mhc-alleles HLA-A*02:01 --output neoantigens.tsv\n"
+            "  topiary --predictor random --alleles 'HLA-A*02:01' --peptide-csv peptides.csv --output predictions.tsv\n"
+            "  topiary --vcf tumor.vcf --bam tumor.bam --predictor mhcflurry --alleles 'HLA-A*02:01' --output neoantigens.tsv\n"
             "  topiary --mhc-cache-file predictions.tsv --peptide-csv peptides.csv\n"
             "  topiary predict-proteome --species human --ensembl-release 115 --allele-panels broad-human --output-dir ./archive\n"
             "  topiary proteome-report ./archive --output-dir ./archive/report\n\n"
@@ -745,8 +622,10 @@ def create_arg_parser(
         _add_direct_input_args(arg_parser)
     # 3. MHC predictors, Class I processing composite & cached predictions
     if mhc:
-        add_mhc_args(arg_parser, predictor_required=False)
-        _extend_topiary_predictor_action(arg_parser)
+        add_mhc_args(
+            arg_parser, predictor_required=False, extra_predictors=TOPIARY_CLI_PREDICTORS,
+            predictor_list_command="topiary list-predictors",
+        )
         _add_class1_processing_args(arg_parser)
         add_cached_predictor_args(arg_parser)
     # 4. Expression, self-proteome exclusion/nearest-self, filtering & ranking
@@ -1546,7 +1425,7 @@ def predictors_from_args(args):
                ("mhc_predictor_path", "mhc_predictor_models_path", "mixmhcpred_python")):
             raise ValueError("Selected class I predictors do not accept the supplied model or executable path")
         others = iter(())
-    lengths = args.mhc_peptide_lengths or args.mhc_epitope_lengths or DEFAULT_CLASS1_EPITOPE_LENGTHS
+    lengths = args.mhc_peptide_lengths or DEFAULT_CLASS1_EPITOPE_LENGTHS
     models = []
     for name in names:
         if name == "class1-processing":
@@ -1684,8 +1563,7 @@ def predict_epitopes_from_args(args):
             unified_mode = True
             # Standalone comparisons have no predictor to supply lengths.
             # Keep the fragment padding independent of this report option.
-            variant_report.peptide_lengths = (getattr(args, "mhc_peptide_lengths", None)
-                                              or getattr(args, "mhc_epitope_lengths", None))
+            variant_report.peptide_lengths = getattr(args, "mhc_peptide_lengths", None)
     direct_input, is_peptides = (
         (None, None)
         if (getattr(args, "input_isovar", None) or getattr(args, "external_input", None)

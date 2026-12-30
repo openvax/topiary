@@ -6,11 +6,18 @@ or a [cache](cached.md) and any alleles the model requires. You can also
 [audit variants](#audit-variant-outcomes) and export protein fragments
 without scoring peptides.
 
+Run `topiary list-predictors` to see names and aliases offline, including
+`mouse-class1-processing`. Choose models with `--predictor` and pass
+`--alleles` or `--alleles-file` and optional `--peptide-lengths`. The older
+`--mhc-alleles`, `--mhc-alleles-file` and `--mhc-peptide-lengths` spellings
+remain available. Replace `--mhc-epitope-lengths` with `--peptide-lengths`.
+`predict-proteome` also accepts `--peptide-lengths` alongside `--lengths`.
+
 ```bash
 topiary \
   --fasta proteins.fasta \
   --predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01,HLA-B*07:02' \
+  --alleles 'HLA-A*02:01,HLA-B*07:02' \
   --ic50-cutoff 500 \
   --output results.csv
 ```
@@ -27,11 +34,11 @@ topiary proteome-report -h    # scientific PDF + 300-DPI PNG diagnostic report C
 
 ## Predictors and alleles
 
-Name one or more predictors with `--predictor` (or `--mhc-predictor`) and alleles with
-`--mhc-alleles`:
+Name one or more predictors with `--predictor` (or `--predictor`) and alleles with
+`--alleles`:
 
 ```bash
---predictor netmhcpan mhcflurry --mhc-alleles 'HLA-A*02:01,HLA-B*07:02'
+--predictor netmhcpan mhcflurry --alleles 'HLA-A*02:01,HLA-B*07:02'
 ```
 
 Run `topiary list-predictors` to list every available predictor grouped by biological role.
@@ -58,12 +65,12 @@ and bash under `failglob`) reject the command before topiary sees it.
 The historical `*-iedb` names run installed tools locally and have no HTTP
 fallback. See [MHCTools' compatibility-wrapper requirements](https://openvax.github.io/mhctools/predictors/binding/#compatibility-names-for-the-old-iedb-predictors).
 
-Alternatively, use `--mhc-alleles-file alleles.txt` with one allele per line.
+Alternatively, use `--alleles-file alleles.txt` with one allele per line.
 
 Peptide lengths for sliding-window scans come from the predictor.
 [MHCflurry](https://github.com/openvax/mhcflurry) scans 8 through 12 residues
-by default. Use `--mhc-peptide-lengths 8-12` to request that range explicitly
-or `--mhc-peptide-lengths 8-11` to exclude 12-mers. Choose lengths supported
+by default. Use `--peptide-lengths 8-12` to request that range explicitly
+or `--peptide-lengths 8-11` to exclude 12-mers. Choose lengths supported
 by the selected models.
 
 ## Input modes
@@ -73,8 +80,8 @@ by the selected models.
 ```bash
 topiary \
   --peptide-csv peptides.csv \
-  --mhc-predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan \
+  --alleles 'HLA-A*02:01' \
   --output-csv results.csv
 ```
 
@@ -86,8 +93,8 @@ window is applied.
 ```bash
 topiary \
   --fasta proteins.fasta \
-  --mhc-predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01,HLA-B*07:02' \
+  --predictor netmhcpan \
+  --alleles 'HLA-A*02:01,HLA-B*07:02' \
   --output-csv results.csv
 ```
 
@@ -106,8 +113,8 @@ Restrict the scan to parts of each sequence with `--regions NAME:START-END`
 ```bash
 topiary \
   --vcf somatic.vcf \
-  --mhc-predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01,HLA-B*07:02' \
+  --predictor netmhcpan \
+  --alleles 'HLA-A*02:01,HLA-B*07:02' \
   --filter-by "ba <= 500 | el.rank <= 2" \
   --sort-by "0.6 * affinity.descending_cdf(500, 200) + 0.4 * presentation.score" \
   --only-novel-epitopes \
@@ -134,8 +141,8 @@ position matches the reference amino acid, and tiles peptides over it:
 topiary \
   --protein-change EGFR T790M \
   --genome grch37 \
-  --mhc-predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan \
+  --alleles 'HLA-A*02:01' \
   --output-csv hotspot.csv
 ```
 
@@ -172,11 +179,11 @@ land on a different transcript as the annotation release changes; pass
 ### Genes, transcripts and proteome-scale sources
 
 ```bash
-topiary --gene-names BRAF TP53 EGFR --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
-topiary --gene-ids ENSG00000157764 --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
-topiary --transcript-ids ENST00000288602 --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
-topiary --ensembl-proteome --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
-topiary --cta --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'  # cancer-testis antigens
+topiary --gene-names BRAF TP53 EGFR --predictor netmhcpan --alleles 'HLA-A*02:01'
+topiary --gene-ids ENSG00000157764 --predictor netmhcpan --alleles 'HLA-A*02:01'
+topiary --transcript-ids ENST00000288602 --predictor netmhcpan --alleles 'HLA-A*02:01'
+topiary --ensembl-proteome --predictor netmhcpan --alleles 'HLA-A*02:01'
+topiary --cta --predictor netmhcpan --alleles 'HLA-A*02:01'  # cancer-testis antigens
 ```
 
 `--cta` uses the [OncoRef](https://github.com/pirl-unc/oncoref) antigen catalog
@@ -186,7 +193,7 @@ filtering options:
 
 ```bash
 topiary --cta --cta-group CTA-G --cta-sex female --cta-ectopic-only \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
+  --predictor netmhcpan --alleles 'HLA-A*02:01'
 ```
 
 Available antigen filter flags are `--cta-group` (`CTA`, `CA`, `RA`, `CA|RA`,
@@ -203,22 +210,22 @@ are available in Python through `topiary.sources` (see the
 `--species` selects the antigen sequence source. Human is the default for direct
 inputs; a non-human built-in source requires `--ensembl-release`. Species names
 and aliases follow PyEnsembl (`mouse` and `Mus musculus` select the same species).
-`--mhc-alleles` is independent: using mouse proteins with a human HLA allele is
+`--alleles` is independent: using mouse proteins with a human HLA allele is
 valid, including HLA-transgenic models ([Pascolo et al., PMID 9182675](https://pubmed.ncbi.nlm.nih.gov/9182675/)).
 
 ```bash
 # Mouse proteins presented by mouse MHC
 topiary --gene-names Trp53 --species mouse --ensembl-release 102 \
-  --mhc-predictor netmhcpan --mhc-alleles 'H2-Kb'
+  --predictor netmhcpan --alleles 'H2-Kb'
 
 # The same source with human HLA, for an HLA-transgenic model
 topiary --gene-names Trp53 --species mouse --ensembl-release 102 \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
+  --predictor netmhcpan --alleles 'HLA-A*02:01'
 
 # Human antigens with an explicitly selected mouse comparison background
 topiary --gene-names TP53 --species human \
   --exclude-ensembl --exclude-species mouse --exclude-ensembl-release 102 \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01'
+  --predictor netmhcpan --alleles 'HLA-A*02:01'
 ```
 
 Built-in exclusions normally inherit the source species and release. For variant
@@ -304,7 +311,7 @@ topiary \
   --isovar-kinds variant sv viral \
   --sample-name PT01 \
   --output-fragments targets.tsv \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --output-csv predictions.csv
 
 # Reconstruct RNA-backed ORFs from somatic + SV VCFs + tumor RNA BAM/CRAM + RNA fusions
@@ -314,15 +321,15 @@ topiary \
   --fusions arriba_fusions.tsv --min-fusion-reads 3 \
   --min-flank-aa 14 --reference-fallback rna_alt \
   --nc-orf-catalog ncorfs.tsv.gz \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
-  --mhc-epitope-lengths 8,9,10,11,12 \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
+  --peptide-lengths 8,9,10,11,12 \
   --output-csv rna_predictions.csv
 
 # Score standalone RNA fusions (Arriba, STAR-Fusion, generic/pVACfuse/INTEGRATE, or Isovar JSON; repeatable)
 topiary \
   --fusions star-fusion.coding_effect.tsv \
   --output-fragments fusions.tsv \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --output-csv fusion_predictions.csv
 
 # DNA-only variants or CTAs with patient bulk TPM and human OncoRef cohort surrogate fallback
@@ -333,7 +340,7 @@ topiary \
   --gene-expression salmon.quant.sf \
   --cancer-type SKCM \
   --filter-by "gene_expression >= 1.0" \
-  --mhc-predictor netmhcpan --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --output-csv hybrid_predictions.csv
 ```
 
@@ -346,18 +353,18 @@ External reports cohabit with `ProteinFragment` via repeatable `--external-input
 (format is auto-detected from headers across `lens`, `pvacseq`, `exacto`, and `topiary` TSV):
 
 ```bash
-# Keep carried historical scores in normalized long form (no --mhc-predictor needed)
+# Keep carried historical scores in normalized long form (no --predictor needed)
 topiary --external-input report.tsv --output-fragments fragments.tsv --output-csv carried.csv
 
 # Augment carried scores with an additional predictor, or rescore reported occurrences freshly
 topiary \
   --external-input report.tsv \
   --external-policy augment \
-  --mhc-predictor mhcflurry --mhc-alleles 'HLA-A*02:01' \
+  --predictor mhcflurry --alleles 'HLA-A*02:01' \
   --output-csv augmented.csv
 ```
 
-Passing `--output-fragments PATH` without `--mhc-predictor` runs fragment construction and
+Passing `--output-fragments PATH` without `--predictor` runs fragment construction and
 writes the TSV cleanly without invoking an MHC predictor.
 
 ## Audit variant outcomes
@@ -383,14 +390,14 @@ and Varcode 14.7+ annotator options directly from the CLI:
 ```bash
 # Cis-phased somatic VCF against a patient germline baseline
 topiary \
-  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --vcf somatic.phased.vcf --phase-sample TUMOR \
   --germline-vcf germline.vcf \
   --output-csv phased_predictions.csv
 
 # Enable complete-CDS noncanonical coding annotation and SpliceAI cryptic splicing
 topiary \
-  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --vcf somatic.spliceai.vcf \
   --annotate-noncanonical-coding \
   --cryptic-splice --cryptic-splice-min-delta 0.2
@@ -538,7 +545,7 @@ Sparse coverage or a match limited to some phase assignments gives
 the listed copies. Check `ambiguity_reasons` for the limitation.
 
 The [peptide records](api.md#compare-transcript-products) use the predictor's
-scan lengths. For a standalone report, set `--mhc-peptide-lengths 8,9,10`
+scan lengths. For a standalone report, set `--peptide-lengths 8,9,10`
 to override the default 8 through 12. Each comparison has its own
 `normals` list and peptide matches. These records describe sequences
 independently of MHC binding.
@@ -562,7 +569,7 @@ The normal DNA VCF and the normal RNA library are independent inputs.
 ```bash
 topiary --vcf somatic.vcf --germline-vcf normal.vcf \
   --bam tumor.bam --normal-bam normal.cram --normal-cram-reference GRCh38.fa \
-  --mhc-predictor mhcflurry --mhc-alleles 'HLA-A*02:01' \
+  --predictor mhcflurry --alleles 'HLA-A*02:01' \
   --output-fragments fragments.tsv --output-csv predictions.tsv.gz
 ```
 
@@ -577,7 +584,7 @@ instead of dropping matching rows as `--exclude-*` does):
 ```bash
 # Annotate nearest-self against the verified oncoref bundle and score self peptides
 topiary \
-  --mhc-predictor netmhcpan --mhc-alleles HLA-A*02:01 \
+  --predictor netmhcpan --alleles 'HLA-A*02:01' \
   --vcf somatic.vcf \
   --nearest-self-oncoref --predict-self-nearest \
   --filter-by "self_nearest_edit_distance >= 1" \
@@ -595,16 +602,16 @@ and `--nearest-self-ensembl`.
 # Keep a peptide if affinity or presentation passes
 topiary \
   --fasta proteins.fasta \
-  --mhc-predictor netmhcpan \
-  --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan \
+  --alleles 'HLA-A*02:01' \
   --filter-by "ba <= 500 | el.rank <= 2" \
   --output-csv results.csv
 
 # Rank by a composite score from two models
 topiary \
   --fasta antigens.fasta \
-  --mhc-predictor netmhcpan mhcflurry \
-  --mhc-alleles 'HLA-A*02:01' \
+  --predictor netmhcpan mhcflurry \
+  --alleles 'HLA-A*02:01' \
   --filter-by "ba <= 500" \
   --sort-by "mean(netmhcpan:affinity.logistic(350, 150), mhcflurry:affinity.logistic(350, 150))" \
   --output-csv results.csv
@@ -658,8 +665,8 @@ candidates that pass the affinity filter.
 
 ```bash
 topiary --fasta proteins.fasta --predictor mhcflurry \
-  --mhc-alleles 'HLA-A*01:01' 'HLA-B*40:02' \
-  --mhc-peptide-lengths 8-12 --ic50-cutoff 500 \
+  --alleles 'HLA-A*01:01' 'HLA-B*40:02' \
+  --peptide-lengths 8-12 --ic50-cutoff 500 \
   --output-csv epitopes.tsv.gz
 ```
 
@@ -675,7 +682,7 @@ delimiter):
 
 ```bash
 topiary --peptide-csv peptides.csv --predictor netmhcpan42 \
-  --mhc-alleles 'HLA-A*02:01' --output - > results.csv
+  --alleles 'HLA-A*02:01' --output - > results.csv
 ```
 
 ### Columns
@@ -734,7 +741,7 @@ its type.
 | 2 | The command line is malformed: an unknown flag, a bad value, required flags missing or in conflict. The error follows the usage text. |
 | 3 | Partial result under `--cache-miss-report` (see [cached predictions](cached.md)). |
 
-Output paths, `--mhc-predictor-path` and the inputs are checked before any
+Output paths, `--predictor-path` and the inputs are checked before any
 predictor is loaded, so these fail in the first second rather than after the
 run.
 
@@ -747,7 +754,7 @@ Topiary also accepts options from
 - `--genome-fasta PATH` supplies the reference genome FASTA for variant inputs.
 - `--include-filtered` includes VCF records marked as filtered.
 - `--download-reference-genome-data` permits downloading missing reference data.
-- `--mhc-predictor-models-path PATH` selects the predictor model directory.
+- `--predictor-models-path PATH` selects the predictor model directory.
 - `--mixmhcpred-python PATH` selects the Python interpreter for MixMHCpred.
 
 Run `topiary --help` for defaults and the complete list of accepted options,

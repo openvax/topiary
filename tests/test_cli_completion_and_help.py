@@ -167,6 +167,11 @@ def test_argcomplete_completes_mhc_flags(tmp_path):
     assert "--mhc-cache-format" in completions
 
 
+def test_argcomplete_includes_host_predictors_after_a_comma(tmp_path):
+    completions = _run_argcomplete(tmp_path, "topiary --predictor random,mouse")
+    assert [item.rstrip() for item in completions] == ["random,mouse-class1-processing"]
+
+
 def test_argcomplete_completes_output_and_filter_flags(tmp_path):
     output_completions = _run_argcomplete(tmp_path, "topiary --output-")
     assert "--output-csv" in output_completions
@@ -735,9 +740,14 @@ def test_cli_overhaul_help_structure_and_discovery_subcommands(capsys):
     pred_out = capsys.readouterr().out
     assert "MHC Class I" in pred_out
     assert "MHC Class II" in pred_out
-    assert "Antigen Processing & Composites" in pred_out
+    assert "Allele-independent" in pred_out
+    assert "Aliases for default configurations" in pred_out
     assert "mhcflurry" in pred_out
     assert "mouse-class1-processing" in pred_out
+    with pytest.raises(SystemExit) as exc:
+        main(["list-predictors", "--check"])
+    assert exc.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
     assert main(["list-columns"]) == 0
     list_cols_out = capsys.readouterr().out
@@ -752,12 +762,13 @@ def test_cli_overhaul_help_structure_and_discovery_subcommands(capsys):
     assert parsed.output_csv_sep == ","
 
     # Suppressed compatibility aliases still parse without error when invoked.
-    compat = arg_parser.parse_args(["--mhc-epitope-lengths", "9", "--skip-errors"])
-    assert compat.mhc_epitope_lengths == [9]
+    compat = arg_parser.parse_args(["--peptide-lengths", "9", "--skip-errors"])
+    assert compat.mhc_peptide_lengths == [9]
     assert compat.skip_errors is True
 
     # Retired flags are cleanly rejected by the parser.
     for bad_argv in (
+        ["--mhc-epitope-lengths", "9"],
         ["--compare-normal-dna"],
         ["--assess-initiation"],
         ["--titer"],

@@ -1806,7 +1806,7 @@ def cached_length_request(tmp_path, request):
     ([], {"SIINFEKL", "IINFEKLA", "SIINFEKLA"}),
     (["--mhc-peptide-lengths", "8"], {"SIINFEKL", "IINFEKLA"}),
     (["--mhc-peptide-lengths", "9"], {"SIINFEKLA"}),
-    (["--mhc-epitope-lengths", "9"], {"SIINFEKLA"}),
+    (["--peptide-lengths", "9"], {"SIINFEKLA"}),
     (["--mhc-peptide-lengths", "9,8"], {"SIINFEKLA", "SIINFEKL", "IINFEKLA"}),
 ])
 def test_cached_scan_selects_lengths_without_changing_stored_values(
@@ -1830,19 +1830,19 @@ def test_cached_scan_selects_lengths_without_changing_stored_values(
 
 
 @pytest.mark.parametrize("first,second", [
-    ("--mhc-peptide-lengths", "--mhc-epitope-lengths"),
-    ("--mhc-epitope-lengths", "--mhc-peptide-lengths"),
+    ("--mhc-peptide-lengths", "--peptide-lengths"),
+    ("--peptide-lengths", "--mhc-peptide-lengths"),
 ])
-def test_cached_scan_rejects_conflicting_length_flags(cached_length_request, first, second, tmp_path, capsys):
+def test_cached_scan_rejects_duplicate_lengths_across_spellings(cached_length_request, first, second, tmp_path, capsys):
     from topiary.cli.script import main
 
     args, _ = cached_length_request
     before = {path: path.read_bytes() for path in tmp_path.rglob("*.csv")}
     with pytest.raises(SystemExit) as error:
-        main(args + [first, "9", second, "8", "--mhc-alleles", "HLA-A*02:01", "--output-csv", "-"])
+        main(args + [first, "9", second, "9", "--mhc-alleles", "HLA-A*02:01", "--output-csv", "-"])
     captured = capsys.readouterr()
     assert error.value.code == 2
-    assert first in captured.err and second in captured.err
+    assert "Repeated peptide lengths" in captured.err
     assert not captured.out
     assert {path: path.read_bytes() for path in tmp_path.rglob("*.csv")} == before
 
@@ -1869,7 +1869,7 @@ def test_cached_scan_does_not_look_up_unrequested_windows(tmp_path):
     assert list(result.value) == [33.0]
 
 
-@pytest.mark.parametrize("flag", ["--mhc-peptide-lengths", "--mhc-epitope-lengths"])
+@pytest.mark.parametrize("flag", ["--mhc-peptide-lengths", "--peptide-lengths"])
 def test_cached_scan_refuses_missing_requested_lengths(cached_length_request, flag):
     from topiary.cli.args import arg_parser, predict_epitopes_from_args
 
@@ -6701,7 +6701,7 @@ def test_split_vcf_translation_requires_shared_phase_evidence(tmp_path, second, 
         assert set(predictions.fragment_id) == {p.fragment_id for p in products}
         args = arg_parser.parse_args([
             "--vcf", str(a), "--vcf", str(b), "--phase-sample", "TUMOR",
-            "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+            "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--peptide-lengths", "9",
             *(["--phase-vcf", str(phase_file)] if phase_file else []),
         ])
         args.genome = genome
@@ -6991,7 +6991,7 @@ def test_normal_dna_cli_keeps_shifted_and_dropped_exact_calls(tmp_path, monkeypa
     argv = [
         "--vcf", str(tumor), "--germline-vcf", str(normal), "--germline-overlap", "drop",
         "--germline-window-bp", "all",
-        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9",
+        "--mhc-predictor", "random", "--mhc-alleles", "HLA-A*02:01", "--peptide-lengths", "9",
         "--output-csv", str(peptides),
     ]
     with pytest.warns(UserWarning, match="Dropping"):
@@ -8760,3 +8760,23 @@ def test_four_quantity_protein_synthesis_and_consensus_dsl_end_to_end(tmp_path):
     assert np.isnan(ms_scores[("CANINE_BIND15AA", "DLA-88*508:01")])
     # Verify Soft-AND vs Soft-OR helper composition works cleanly
     assert isinstance(inv_rank_geomean(Presentation["mhcflurry"].rank), object)
+
+
+@pytest.mark.parametrize("model,weights", [
+    ("class1-processing", "mhcflurry_processing=1"),
+    ("mouse-class1-processing", "tap_smm_mouse=1"),
+])
+def test_composite_cli_uses_default_or_repeated_lengths_without_legacy_destination(model, weights):
+    from topiary.cli.args import DEFAULT_CLASS1_EPITOPE_LENGTHS, arg_parser, predictors_from_args
+
+    # Only length selection is under test. Avoid the optional DeepTAP snapshot.
+    options = ["--predictor", model, "--class1-processing-weights", weights]
+    args = arg_parser.parse_args(options)
+    # Exercise a caller that only provides the current length field.
+    vars(args).pop("mhc_epitope_lengths", None)
+    default, = predictors_from_args(args)
+    selected, = predictors_from_args(arg_parser.parse_args([
+        *options, "--peptide-lengths", "8-9", "--mhc-peptide-lengths", "11",
+    ]))
+    assert list(default.default_peptide_lengths) == list(DEFAULT_CLASS1_EPITOPE_LENGTHS)
+    assert list(selected.default_peptide_lengths) == [8, 9, 11]

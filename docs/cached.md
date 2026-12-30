@@ -109,13 +109,12 @@ cache.default_peptide_lengths = None   # restore all available lengths
 
 Requesting an unavailable length raises an error. Individual misses still
 raise or use the configured fallback. Omit the length option to scan all
-available lengths. Use `--mhc-peptide-lengths` once for a single length or a
-comma-separated list. The CLI rejects combining it with the deprecated
-`--mhc-epitope-lengths` spelling.
+available lengths. Use `--peptide-lengths` with a single length, a range or a
+comma-separated list. Repeat the flag to add distinct lengths.
 
 ```bash
 topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \
-    --mhc-peptide-lengths 9 --mhc-alleles 'HLA-A*02:01' \
+    --peptide-lengths 9 --alleles 'HLA-A*02:01' \
     --subset-output-columns peptide allele kind value score percentile_rank \
     --output-csv -
 ```
@@ -123,7 +122,7 @@ topiary --fasta proteins.fasta --mhc-cache-file predictions.csv \
 Select columns (`value`, `score`, `percentile_rank`) and filter/rank on the
 stored rows; to get new predictions, run the live predictor and save a new
 table (`--mhc-cache-predictor-version` is provenance only, and cache flags are
-mutually exclusive with `--mhc-predictor`).
+mutually exclusive with `--predictor`).
 
 ## Loaders
 
@@ -540,7 +539,7 @@ Full flag reference:
 | `--mhc-cache-netmhciipan-version V` | `legacy`, `4`, or `4.3` for NetMHCIIpan. Default `4.3`. |
 | `--mhc-cache-netmhciipan-mode MODE` | `binding_affinity` or `elution_score` (default) for NetMHCIIpan 4+. |
 
-`--mhc-predictor` is mutually exclusive with cache flags. `--mhc-alleles`
+`--predictor` is mutually exclusive with cache flags. `--alleles`
 is optional: omit it to use the cache's allele set, or supply a covered subset.
 
 ## When not to use a cache

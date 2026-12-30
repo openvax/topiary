@@ -607,7 +607,7 @@ def test_runplz_backend_resolution_wave_specs_and_dry_run_cli(monkeypatch, tmp_p
         "--proteome-fasta", str(fasta_path),
         "--alleles", "HLA-A*02:01",
         "--model-preset", "class1-core",
-        "--lengths", "8-10",
+        "--peptide-lengths", "8-10",
         "--backend", "local",
         "--dry-run-json",
         "--output-dir", str(tmp_path / "out_plan"),

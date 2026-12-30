@@ -328,7 +328,7 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Predictor name(s) excluded from --model-preset.",
     )
     models.add_argument(
-        "--lengths",
+        "--peptide-lengths", "--lengths", dest="lengths",
         default=None,
         help="Peptide length range or comma-separated list (default: 8-12 for Class I, plus 12-21 when Class II alleles are present).",
     )

@@ -565,7 +565,7 @@ def test_cli_fusions_end_to_end_and_validation(tmp_path, capsys):
             "--output-fragments", str(out_frags),
             "--mhc-predictor", "random",
             "--mhc-alleles", "HLA-B*40:01",
-            "--mhc-epitope-lengths", "8,9,10,11,12",
+            "--peptide-lengths", "8,9,10,11,12",
             "--output-csv", str(out_csv),
         ]
     )

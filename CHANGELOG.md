@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.69.0
+
+- `topiary list-predictors` shows the shared MHCTools catalog and Topiary composites offline.
+- Use `--predictor`, `--alleles`, `--alleles-file` and `--peptide-lengths`. The `--mhc-` spellings still work. Replace `--mhc-epitope-lengths` with `--peptide-lengths`.
+- `predict-proteome` accepts `--peptide-lengths` and `--lengths`. Set `MIXMHCPRED_PYTHON` for MixMHCpred and PRIME.
+
 ## 6.68.0
 
 - Keep the Topiary CLI command index, help output, dispatch, and `argcomplete` tab completion in sync from a single registry (`topiary/cli/commands.py`, #1015):

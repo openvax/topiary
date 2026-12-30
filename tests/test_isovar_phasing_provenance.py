@@ -122,7 +122,7 @@ def test_cli_germline_scopes_and_exact_overlaps(synthetic_rna_phasing_fixture, t
     monkeypatch.setattr(cli, "variant_collection_from_args", lambda args: calls)
     output, fragments = tmp_path / "pred.tsv.gz", tmp_path / "fragments.tsv"
     base = ["--vcf", str(tumor), "--germline-vcf", str(normal), "--mhc-predictor", "random",
-            "--mhc-alleles", "HLA-A*02:01", "--mhc-epitope-lengths", "9", "--output-csv", str(output)]
+            "--mhc-alleles", "HLA-A*02:01", "--peptide-lengths", "9", "--output-csv", str(output)]
     if rna:
         base += ["--bam", str(fx["bam_path"])]
 
