@@ -85,26 +85,69 @@ def _identity(values):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
-def _row_identities(frame, columns):
-    """Hash each row across *columns* with ``_identity`` without building per-row Series."""
-    if not columns:
-        return [_identity([])] * len(frame)
-    return [_identity(row) for row in zip(*(frame[col].tolist() for col in columns))]
+def _encode_identity_part(value):
+    """Canonical hashable representation matching ``_identity`` without JSON/SHA-256."""
+    t = type(value)
+    if value is None:
+        return None
+    if t is str:
+        return value if is_stated(value) else None
+    if t is int or t is bool:
+        return str(value)
+    if t is float:
+        return None if math.isnan(value) else str(value)
+    if t is list or t is tuple:
+        return tuple(_encode_identity_part(v) for v in value)
+    value = normalize_python_types(value, dataclasses_as_dict=True)
+    if isinstance(value, Mapping):
+        return tuple(
+            (str(type(k)), str(k), _encode_identity_part(v))
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        )
+    if isinstance(value, np.ndarray):
+        return _encode_identity_part(value.tolist())
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_encode_identity_part(v) for v in value), key=str))
+    if isinstance(value, (list, tuple)):
+        return tuple(_encode_identity_part(v) for v in value)
+    return str(value) if is_stated(value) else None
+
+
+def _encoded_column(series: pd.Series) -> list[Any]:
+    """Encode a column with ``_encode_identity_part``, memoizing hashable scalars."""
+    cache: dict[Any, Any] = {}
+    out: list[Any] = []
+    for val in series.tolist():
+        t = type(val)
+        if t is str or t is int or t is bool or val is None:
+            enc = cache.get(val, _UNSET_SENTINEL)
+            if enc is _UNSET_SENTINEL:
+                enc = _encode_identity_part(val)
+                cache[val] = enc
+            out.append(enc)
+        else:
+            out.append(_encode_identity_part(val))
+    return out
+
+
+_UNSET_SENTINEL = object()
 
 
 def _check_conflicting_predictions(frame, axes, value_columns, label):
     """Raise if two rows occupy the same prediction slot with different measurements."""
     if len(frame) < 2 or not value_columns:
         return
-    slots = _row_identities(frame, axes)
-    # Distinct slots cannot conflict; skip hashing measurements on the common path.
+    slot_cols = [_encoded_column(frame[col]) for col in axes]
+    slots = list(zip(*slot_cols))
+    # Distinct slots cannot conflict; skip encoding measurements on the common path.
     if len(set(slots)) == len(slots):
         return
     slot_counts = Counter(slots)
     dup_indices = [i for i, slot in enumerate(slots) if slot_counts[slot] > 1]
-    dup_measurements = _row_identities(frame.iloc[dup_indices], value_columns)
-    seen_by_slot: dict[str, str] = {}
-    for idx, measurement in zip(dup_indices, dup_measurements):
+    dup_frame = frame.iloc[dup_indices]
+    meas_cols = [_encoded_column(dup_frame[col]) for col in value_columns]
+    seen_by_slot: dict[Any, Any] = {}
+    for idx, measurement in zip(dup_indices, zip(*meas_cols)):
         slot = slots[idx]
         previous = seen_by_slot.get(slot)
         if previous is None:
@@ -231,18 +274,44 @@ def combine_sources(sources, *, sample_name=None):
         frame["candidate_sample"] = samples
         frame["candidate_allele"] = canonical_alleles
         frame["candidate_mhc_class"] = derive_mhc_class(frame.candidate_allele)
-        frame["protein_sequence_id"] = [
-            _identity([s]) if is_stated(s) else None for s in proteins.tolist()
-        ]
+        # Deduplicate SHA-256 hashing across repeated proteins, candidates, and
+        # multi-allele/multi-kind observations (#985).
+        protein_id_cache: dict[str, str] = {}
+        protein_ids: list[str | None] = []
+        for s in proteins.tolist():
+            if type(s) is str:
+                if is_stated(s):
+                    pid = protein_id_cache.get(s)
+                    if pid is None:
+                        pid = _identity([s])
+                        protein_id_cache[s] = pid
+                    protein_ids.append(pid)
+                else:
+                    protein_ids.append(None)
+            else:
+                protein_ids.append(_identity([s]) if is_stated(s) else None)
+        frame["protein_sequence_id"] = protein_ids
         for column, source_column in SOURCE_PREDICTION_COLUMNS.items():
             frame[source_column] = frame[column] if column in frame else None
         # Samples are already validated as stated and alleles canonicalized above.
-        frame["candidate_id"] = [
-            _identity([sample, peptide, allele]) if allele and is_stated(peptide) else None
-            for sample, peptide, allele in zip(
-                sample_list, frame["peptide"].tolist(), canonical_alleles,
-            )
-        ]
+        cand_id_cache: dict[tuple[str, str, str], str] = {}
+        candidate_ids: list[str | None] = []
+        for sample, peptide, allele in zip(
+            sample_list, frame["peptide"].tolist(), canonical_alleles,
+        ):
+            if allele and is_stated(peptide):
+                if type(sample) is str and type(peptide) is str:
+                    ckey = (sample, peptide, allele)
+                    cid = cand_id_cache.get(ckey)
+                    if cid is None:
+                        cid = _identity([sample, peptide, allele])
+                        cand_id_cache[ckey] = cid
+                    candidate_ids.append(cid)
+                else:
+                    candidate_ids.append(_identity([sample, peptide, allele]))
+            else:
+                candidate_ids.append(None)
+        frame["candidate_id"] = candidate_ids
         # Differing annotations/abundance are separate source observations,
         # even when sequence identity agrees. Prediction kinds and alleles
         # remain axes within an observation, so peptide_view still composes.
@@ -251,18 +320,46 @@ def combine_sources(sources, *, sample_name=None):
             (idx, name) for idx, name in enumerate(fields) if name in {"n_flank", "c_flank"}
         ]
         if fields:
+            obs_id_cache: dict[Any, str] = {}
             field_rows = zip(*(frame[col].tolist() for col in fields))
-            frame["source_observation_id"] = [
-                _identity([
-                    label, sample, fields, *row_values,
-                    {name: isinstance(row_values[idx], str) for idx, name in flank_indices},
-                ])
-                for sample, row_values in zip(sample_list, field_rows)
-            ]
+            obs_ids: list[str] = []
+            for sample, row_values in zip(sample_list, field_rows):
+                # Include exact runtime types so Python equality (True == 1 == 1.0)
+                # cannot collide distinct _identity encodings.
+                cache_key = (
+                    (type(sample), sample),
+                    tuple((type(v), v) for v in row_values),
+                )
+                try:
+                    oid = obs_id_cache.get(cache_key)
+                except TypeError:
+                    oid = None
+                    cache_key = None
+                if oid is None:
+                    oid = _identity([
+                        label, sample, fields, *row_values,
+                        {name: isinstance(row_values[idx], str) for idx, name in flank_indices},
+                    ])
+                    if cache_key is not None:
+                        obs_id_cache[cache_key] = oid
+                obs_ids.append(oid)
+            frame["source_observation_id"] = obs_ids
         else:
-            frame["source_observation_id"] = [
-                _identity([label, sample, fields, {}]) for sample in sample_list
-            ]
+            obs_sample_cache: dict[Any, str] = {}
+            obs_ids = []
+            for sample in sample_list:
+                skey = (type(sample), sample)
+                try:
+                    oid = obs_sample_cache.get(skey)
+                except TypeError:
+                    oid = None
+                    skey = None
+                if oid is None:
+                    oid = _identity([label, sample, fields, {}])
+                    if skey is not None:
+                        obs_sample_cache[skey] = oid
+                obs_ids.append(oid)
+            frame["source_observation_id"] = obs_ids
         # The ordinary DSL reads one value per observation/model. Refuse
         # contradictory rows in that slot instead of letting its first-row
         # reduction silently choose one. Distinct source labels or run names

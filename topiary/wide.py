@@ -104,7 +104,9 @@ def concat_frames(frames):
                  if column in frame and column not in missing]
         if not typed or not any(values.notna().any() for values in typed):
             continue
-        dtype = pd.concat(typed, ignore_index=True).dtype
+        # Determine common dtype on 0-row slices rather than concatenating full
+        # Series data across sibling frames (#985).
+        dtype = pd.concat([values.iloc[:0] for values in typed], ignore_index=True).dtype
         if dtype == object or (
             dtype.kind in "biu" and not isinstance(dtype, pd.api.extensions.ExtensionDtype)
         ):
@@ -395,73 +397,40 @@ def to_wide(df):
 
     # Determine model keys. Include version only when one method has multiple
     # distinct *stated* versions (blank/null versions are unstated, #981).
+    # Deduplicate (method, version) pairs once instead of mapping every row (#985).
     version_collision = False
-    if "prediction_method_name" in df.columns and "predictor_version" in df.columns:
-        named_df = df.dropna(subset=["prediction_method_name"])
-        if not named_df.empty:
-            normalized_versions = named_df["predictor_version"].map(model_version_str)
-            stated_mask = normalized_versions.astype(bool)
-            if stated_mask.any():
-                version_counts = (
-                    normalized_versions[stated_mask]
-                    .groupby(named_df.loc[stated_mask, "prediction_method_name"])
-                    .nunique()
-                )
-                if (version_counts > 1).any():
-                    version_collision = True
-                    colliding = version_counts[version_counts > 1].index.tolist()
-                    warnings.warn(
-                        f"Multiple predictor versions for {colliding}; "
-                        "including version in wide column names",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-
-    work = df.copy()
-
-    # Build model key per row.
-    if "prediction_method_name" in work.columns:
-        model_col = work["prediction_method_name"].astype(object).fillna("unknown").astype(str)
-    else:
-        model_col = pd.Series("unknown", index=work.index)
-
-    model_key_parts = {}
-    if version_collision and "predictor_version" in work.columns:
-        version_col = work["predictor_version"].map(model_version_str).fillna("")
-        work["_model_key"] = model_col + "_" + version_col
-        for key, method, version in zip(
-            work["_model_key"], model_col, version_col
-        ):
-            model_key_parts[str(key)] = [str(method), str(version) or None]
-    else:
-        work["_model_key"] = model_col
-        for key, method in zip(work["_model_key"], model_col):
-            model_key_parts[str(key)] = [str(method), None]
-
-    work["_kind_short"] = work["kind"].apply(kind_short_name)
-
-    # Build model→version metadata for .attrs.
-    model_versions = {}
-    observed_methods = set()
-    if "prediction_method_name" in df.columns:
-        observed_methods = {
-            str(method).strip()
-            for method in df["prediction_method_name"].dropna().unique()
-            if str(method).strip()
-        }
-    if "prediction_method_name" in df.columns and "predictor_version" in df.columns:
-        for method, rows in (
-            df.dropna(subset=["prediction_method_name"])
-            .groupby("prediction_method_name", sort=False)
-        ):
-            method_str = str(method).strip()
-            if not method_str:
+    has_method = "prediction_method_name" in df.columns
+    has_version = "predictor_version" in df.columns
+    model_versions: dict[str, str] = {}
+    observed_methods: set[str] = set()
+    if has_method:
+        pair_cols = ["prediction_method_name", "predictor_version"] if has_version else ["prediction_method_name"]
+        dedup_pairs = df[pair_cols].drop_duplicates()
+        methods_by_ver: dict[Any, set[str]] = {}
+        method_arr = dedup_pairs["prediction_method_name"].to_numpy(copy=False)
+        ver_arr = dedup_pairs["predictor_version"].to_numpy(copy=False) if has_version else None
+        for idx, raw_method in enumerate(method_arr):
+            if pd.isna(raw_method):
                 continue
-            for version in rows["predictor_version"]:
-                version_str = model_version_str(version)
-                if version_str:
-                    model_versions[method_str] = version_str
-                    break
+            method_str = str(raw_method).strip()
+            if method_str:
+                observed_methods.add(method_str)
+            if ver_arr is not None:
+                v_str = model_version_str(ver_arr[idx])
+                if v_str:
+                    methods_by_ver.setdefault(raw_method, set()).add(v_str)
+                    if method_str and method_str not in model_versions:
+                        model_versions[method_str] = v_str
+        colliding = [m for m, vers in methods_by_ver.items() if len(vers) > 1]
+        if colliding:
+            version_collision = True
+            warnings.warn(
+                f"Multiple predictor versions for {colliding}; "
+                "including version in wide column names",
+                UserWarning,
+                stacklevel=2,
+            )
+
     attr_models = getattr(df, "attrs", {}).get("topiary_models", {})
     if observed_methods and hasattr(attr_models, "items"):
         for method, version in attr_models.items():
@@ -472,96 +441,191 @@ def to_wide(df):
             if version_str and not model_versions.get(method_str):
                 model_versions[method_str] = version_str
 
-    # Group each row before melting, and carry the id through the melt.
-    # Recovering the grouping afterwards by merging the melted frame back
-    # on every group column required each of those columns to be
-    # hashable, which an annotation topiary itself produces need not be:
-    # an RNA-derived fragment carries a list of supporting transcripts
-    # (#287). The id says which rows belong together; the values only
-    # have to survive the trip.
-    group_ids = _group_ids(work, group_cols)
-    work["_topiary_group_id"] = group_ids
-    context_columns = [column for column in MODEL_METADATA_COLUMNS if column in work]
-    if context_columns and work.groupby(
-            ["_topiary_group_id", "_model_key", "_kind_short"], dropna=False
-            )[context_columns].nunique(dropna=False).gt(1).any(axis=None):
-        raise ValueError("Conflicting scanner input policies or model identity for one wide model/kind slot. "
-                         "Retain long form or convert each separately.")
-    if group_cols:
-        group_index = _distinct_group_rows(work, group_cols, ids=group_ids)
-        group_index["_topiary_group_id"] = range(len(group_index))
+    # Build per-row model_key and kind_short via unique-value maps (no full df copy).
+    if has_method:
+        raw_method_col = df["prediction_method_name"]
+        uniq_methods = pd.unique(raw_method_col.to_numpy(copy=False))
+        method_str_map = {
+            m: ("unknown" if pd.isna(m) else str(m)) for m in uniq_methods
+        }
+        model_col = raw_method_col.map(method_str_map)
+        if model_col.isna().any():
+            model_col = model_col.fillna("unknown")
     else:
-        group_index = pd.DataFrame({"_topiary_group_id": [0]})
+        model_col = pd.Series("unknown", index=df.index, dtype="object")
 
-    # Check and drop duplicate (group, model, kind) rows before melting so all
-    # wide fields come from the same first row rather than stitching non-NA
-    # cells across duplicate rows (#981).
-    carried = ["_topiary_group_id", "_model_key", "_kind_short"]
-    dup_mask = work.duplicated(subset=carried, keep="first")
+    model_key_parts: dict[str, list[str | None]] = {}
+    if version_collision and has_version:
+        raw_ver_col = df["predictor_version"]
+        uniq_vers = pd.unique(raw_ver_col.to_numpy(copy=False))
+        ver_str_map = {v: model_version_str(v) for v in uniq_vers}
+        version_col = raw_ver_col.map(ver_str_map).fillna("")
+        model_key_series = model_col.astype(str) + "_" + version_col.astype(str)
+        uniq_mk_pairs = pd.DataFrame(
+            {"_mk": model_key_series, "_m": model_col, "_v": version_col}
+        ).drop_duplicates(subset=["_mk"], keep="last")
+        for key, method, version in zip(
+            uniq_mk_pairs["_mk"].tolist(),
+            uniq_mk_pairs["_m"].tolist(),
+            uniq_mk_pairs["_v"].tolist(),
+        ):
+            model_key_parts[str(key)] = [str(method), str(version) or None]
+    else:
+        model_key_series = model_col.astype(str)
+        for method in pd.unique(model_key_series.to_numpy(copy=False)):
+            method_s = str(method)
+            model_key_parts[method_s] = [method_s, None]
+
+    raw_kind_col = df["kind"]
+    kind_short_map = {k: kind_short_name(k) for k in pd.unique(raw_kind_col.to_numpy(copy=False))}
+    kind_short_series = raw_kind_col.map(kind_short_map)
+
+    # Group each row before scattering, and carry the id rather than merging
+    # on every annotation column (which may hold unhashable lists/dicts, #287).
+    group_ids = _group_ids(df, group_cols)
+    n_groups = int(group_ids.max()) + 1 if len(group_ids) else 0
+    if group_cols:
+        group_index = _distinct_group_rows(df, group_cols, ids=group_ids)
+    else:
+        group_index = pd.DataFrame(index=pd.RangeIndex(1))
+        n_groups = 1
+
+    # Factorize (model_key, kind_short) slots into compact integer IDs so duplicate
+    # detection, conflict checking, and native-dtype scatter avoid object-dtype
+    # melt + pivot_table completely (#985).
+    slot_tuples = list(
+        zip(model_key_series.tolist(), kind_short_series.tolist())
+    )
+    slot_codes, unique_slots_arr = pd.factorize(pd.Series(slot_tuples, dtype=object), sort=False)
+    unique_slots = list(unique_slots_arr)
+    n_slots = len(unique_slots)
+
+    context_columns = [column for column in MODEL_METADATA_COLUMNS if column in df.columns]
+    present_fields = [
+        (long_field, wide_field)
+        for long_field, wide_field in LONG_TO_WIDE_FIELD.items()
+        if long_field in df.columns
+    ]
+
+    if not present_fields and not context_columns:
+        return _distinct_group_rows(df, group_cols, ids=group_ids)
+
+    use_int_pair = n_groups * n_slots < (1 << 62)
+    if use_int_pair:
+        pair_key: Any = group_ids.astype(np.int64) * np.int64(n_slots) + slot_codes.astype(np.int64)
+        dup_mask = pd.Index(pair_key).duplicated(keep="first")
+    else:
+        pair_key = pd.MultiIndex.from_arrays([group_ids, slot_codes])
+        dup_mask = pair_key.duplicated(keep="first")
+
     if dup_mask.any():
-        n_dupes = int(work.loc[dup_mask, carried].drop_duplicates().shape[0])
+        if context_columns:
+            # Only duplicated (group, model, kind) slots can carry conflicting
+            # scanner declarations or model identities.
+            dup_all = (
+                pd.Index(pair_key).duplicated(keep=False)
+                if use_int_pair
+                else pair_key.duplicated(keep=False)
+            )
+            dup_positions = np.flatnonzero(dup_all)
+            dup_keys = pair_key[dup_positions]
+            if (
+                df[context_columns]
+                .iloc[dup_positions]
+                .groupby(dup_keys, sort=False, dropna=False)
+                .nunique(dropna=False)
+                .gt(1)
+                .any(axis=None)
+            ):
+                raise ValueError(
+                    "Conflicting scanner input policies or model identity for one wide model/kind slot. "
+                    "Retain long form or convert each separately."
+                )
+        n_dupes = int(
+            pd.Index(pair_key[dup_mask]).nunique()
+            if use_int_pair
+            else pair_key[dup_mask].nunique()
+        )
         warnings.warn(
             f"{n_dupes} duplicate (group, model, kind) entries found; "
             "keeping first value",
             UserWarning,
             stacklevel=2,
         )
-        work = work.loc[~dup_mask]
+        keep_pos = np.flatnonzero(~dup_mask)
+        keep_gids = group_ids[keep_pos]
+        keep_slots = slot_codes[keep_pos]
+    else:
+        keep_pos = np.arange(len(df), dtype=np.intp)
+        keep_gids = group_ids
+        keep_slots = slot_codes
 
-    # Melt each long field into wide column entries.
-    records = []
-    context_wide_columns = set()
-    for long_field, wide_field in LONG_TO_WIDE_FIELD.items():
-        if long_field not in work.columns:
-            continue
-        temp = work[carried + [long_field]].copy()
-        temp["_wide_col"] = (
-            temp["_model_key"] + "_" + temp["_kind_short"] + "_" + wide_field
-        )
-        if long_field in MODEL_METADATA_COLUMNS:
-            context_wide_columns.update(temp["_wide_col"])
-        temp = temp.rename(columns={long_field: "_wide_val"})
-        records.append(temp[["_topiary_group_id", "_wide_col", "_wide_val"]])
+    # Partition surviving row positions by slot in one O(N) pass.
+    if n_slots == 1:
+        slot_order_slices = [(0, keep_pos, keep_gids)]
+    else:
+        slot_sort = np.argsort(keep_slots, kind="stable")
+        sorted_slots = keep_slots[slot_sort]
+        sorted_pos = keep_pos[slot_sort]
+        sorted_gids = keep_gids[slot_sort]
+        boundaries = np.flatnonzero(np.diff(sorted_slots)) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [len(sorted_slots)]))
+        slot_order_slices = [
+            (int(sorted_slots[s]), sorted_pos[s:e], sorted_gids[s:e])
+            for s, e in zip(starts, ends)
+        ]
 
-    if context_columns:
-        presence = work[carried].copy()
-        presence["_wide_col"] = presence["_model_key"] + "_" + presence["_kind_short"] + "_present"
-        presence["_wide_val"] = True
-        records.append(presence[["_topiary_group_id", "_wide_col", "_wide_val"]])
+    string_wide_fields = frozenset(("wt_method", "wt_version", *MODEL_IDENTITY_COLUMNS))
+    regular_cols: dict[str, Any] = {}
+    all_na_context_cols: dict[str, Any] = {}
 
-    if not records:
-        return _distinct_group_rows(work, group_cols, ids=group_ids)
+    for slot_idx, row_positions, target_gids in slot_order_slices:
+        mk, ks = unique_slots[slot_idx]
+        prefix = f"{mk}_{ks}_"
+        for long_field, wide_field in present_fields:
+            col_name = prefix + wide_field
+            vals = df[long_field].iloc[row_positions]
+            is_meta = long_field in MODEL_METADATA_COLUMNS
+            if vals.isna().all():
+                if not is_meta:
+                    continue
+                if wide_field == "flanks_supplied":
+                    all_na_context_cols[col_name] = pd.array([pd.NA] * n_groups, dtype="boolean")
+                elif wide_field in string_wide_fields:
+                    all_na_context_cols[col_name] = np.full(n_groups, np.nan, dtype=object)
+                else:
+                    all_na_context_cols[col_name] = np.full(n_groups, np.nan, dtype=np.float64)
+                continue
 
-    melted = pd.concat(records, ignore_index=True)
+            if wide_field == "flanks_supplied":
+                arr = pd.array([pd.NA] * n_groups, dtype="boolean")
+                arr[target_gids] = pd.array(vals, dtype="boolean")
+                regular_cols[col_name] = arr
+            elif wide_field in string_wide_fields:
+                arr_obj = np.full(n_groups, np.nan, dtype=object)
+                arr_obj[target_gids] = vals.to_numpy(dtype=object, copy=False)
+                regular_cols[col_name] = arr_obj
+            else:
+                num = pd.to_numeric(vals, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+                arr_f = np.full(n_groups, np.nan, dtype=np.float64)
+                arr_f[target_gids] = num
+                regular_cols[col_name] = arr_f
 
-    wide_values = melted.pivot_table(
-        index="_topiary_group_id",
-        columns="_wide_col",
-        values="_wide_val",
-        aggfunc="first",
-    ).reset_index()
-    wide_values.columns.name = None
-    # Unknown declarations are meaningful schema, even when every value is
-    # missing and pivot_table would otherwise drop the entire column.
-    for column in sorted(context_wide_columns - set(wide_values)):
-        wide_values[column] = np.nan
-    # ``_wide_val`` becomes object-typed when numeric predictions and string
-    # WT metadata share the melt. Restore the declared numeric prediction
-    # fields after pivoting so callers can rank/filter without another cast.
-    for column in wide_values.columns:
-        parsed = _parse_wide_column(column)
-        if parsed is not None and parsed[2] in {"flanks_supplied", "present"}:
-            wide_values[column] = pd.array(wide_values[column], dtype="boolean")
-        elif parsed is not None and parsed[2] not in ("wt_method", "wt_version", *MODEL_IDENTITY_COLUMNS):
-            wide_values[column] = pd.to_numeric(wide_values[column], errors="coerce")
-    # An annotation column carried through from the long frame can be
-    # named exactly like a column about to be generated. pandas would
-    # rename *both* sides to _x / _y, silently: the canonical name would
-    # then not exist at all, from_wide would find no value for it, and
-    # the prediction would be lost with nothing said — the same silent
-    # round-trip loss as #208 and #211, one layer up, at the point where
-    # the names are finally assembled. Refuse it, naming the columns.
-    generated = set(wide_values.columns) - {"_topiary_group_id"}
+        if context_columns:
+            pres_col = prefix + "present"
+            pres_arr = pd.array([pd.NA] * n_groups, dtype="boolean")
+            pres_arr[target_gids] = True
+            regular_cols[pres_col] = pres_arr
+
+    ordered_cols: dict[str, Any] = {}
+    for col_name in sorted(regular_cols):
+        ordered_cols[col_name] = regular_cols[col_name]
+    for col_name in sorted(all_na_context_cols):
+        if col_name not in ordered_cols:
+            ordered_cols[col_name] = all_na_context_cols[col_name]
+
+    generated = set(ordered_cols)
     clash = sorted(set(group_index.columns) & generated)
     if clash:
         raise ValueError(
@@ -571,11 +635,12 @@ def to_wide(df):
             f"converting; keeping both is not possible, since a wide "
             f"frame addresses a prediction by exactly that name."
         )
-    wide = (
-        group_index
-        .merge(wide_values, on="_topiary_group_id", how="left")
-        .drop(columns=["_topiary_group_id"])
-    )
+
+    wide_values = pd.DataFrame(ordered_cols, index=group_index.index)
+    if group_cols:
+        wide = pd.concat([group_index, wide_values], axis=1)
+    else:
+        wide = wide_values.reset_index(drop=True)
 
     if model_versions:
         wide.attrs["topiary_models"] = model_versions

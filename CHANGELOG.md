@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.58.0
+
+- Vectorize policy evaluation, wide conversion, DataFrame fingerprinting, and ranking DSL evaluation (#985):
+  - **Vectorized `select_policy_representatives()` & lean policy metadata (`topiary/policy_evaluation.py`)**: replace per-group Python `groupby`/`sort_values` loops and JSON `_key()` hashing with a single `ngroup()` pass, vectorized `duplicates="error"` conflict check, single stable sort, and exact first-seen group-order tie-break preservation; read criterion decisions column-wise in `_partition_decisions()`; stop duplicating every occurrence row as JSON dicts inside `evidence.extra["policy_evaluation"]` (eliminating multi-GB RAM and header bloat while preserving exact `replay_selection_policy()` behavior).
+  - **Vectorized `evaluate_selection_criteria()` (`topiary/criterion_evaluation.py`)**: compute criterion `status` and `reason` arrays via NumPy masks (`np.select`) and build per-criterion chunks instead of per-row `.iloc[i]` Python loops and repeated `index.to_frame().to_dict("records")` allocations.
+  - **Grouped native-dtype scatter `to_wide()` & empty-slice `concat_frames()` (`topiary/wide.py`)**: replace object-dtype `melt` + `pivot_table` with `(model_key, kind_short)` slot factorization and direct native `float64`/`boolean`/`object` column scatter; deduplicate `(method, version)` pairs before checking collisions; run metadata conflict checks only on duplicated slots; and determine `concat_frames()` common dtypes on 0-row slices.
+  - **Per-column `_dataframe_fingerprint()` & fast `combine_predictions()` (`topiary/result.py`)**: hash each column independently into an order-sensitive `blake2b` digest so a single list/dict column no longer triggers full-frame `df.astype(str)`; skip redundant `.to_long()` copies on already-long inputs; and fast-path duplicate and complete-coverage checks before formatting error diffs.
+  - **Integer-code DSL fast paths & deduplicated `combine_sources()` hashing (`topiary/ranking/context.py`, `fields.py`, `base.py`, `population.py`, `topiary/candidates.py`)**: add `_prediction_field_values_by_codes()` (`np.bincount` single-row scatter + `np.minimum.at`/`np.maximum.at` conflict check), `(kind, method, version)` subset caching with single-method/single-version short-circuits, `ctx.first_row_positions()` / `row_group_codes()` across `Field`/`Column`/`Includes`/`IsIn`/`Len`/`Count`/`OrdinalRank`, cached unique-value `_one_sample()`, and deduplicated SHA-256 / tuple-based conflict checks in `combine_sources()`.
+
 ## 6.57.0
 
 - Accelerate `SelfProteome`, `self_evidence` / `self_binding`, amino-acid encoding, and peptide properties (#983):

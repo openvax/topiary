@@ -11,10 +11,26 @@ import pandas as pd
 from .context import (
     EvalContext,
     _missing_column_error,
-    prediction_field_values,
+    _prediction_field_values_by_codes,
     stated_values,
 )
 from .kinds import split_allele_set
+
+
+def _group_first_series(ctx: EvalContext, col_name: str) -> pd.Series:
+    """First non-null value of *col_name* per group, using integer row codes (#985)."""
+    col = ctx.df[col_name]
+    first_pos = ctx.first_row_positions()
+    if (first_pos >= 0).all() and col.notna().all():
+        return pd.Series(col.to_numpy(copy=False)[first_pos], index=ctx.group_index)
+    codes = ctx.row_group_codes()
+    n_groups = len(ctx.group_index)
+    return (
+        col.groupby(codes, sort=False)
+        .first()
+        .reindex(range(n_groups))
+        .set_axis(ctx.group_index)
+    )
 
 
 def _group_level_series(ctx: EvalContext, col_name: str) -> pd.Series | None:
@@ -373,10 +389,9 @@ class Column(DSLNode):
     def eval(self, ctx: EvalContext) -> pd.Series:
         if ctx.df.empty:
             return ctx.empty_series()
-        vals = prediction_field_values(
-            ctx.df, self.col_name, group_keys=ctx.group_keys, errors="raise",
+        return _prediction_field_values_by_codes(
+            ctx, ctx.df, ctx.row_group_codes(), self.col_name, errors="raise",
         )
-        return vals.reindex(ctx.group_index).astype(float)
 
     def __repr__(self):
         name = self.col_name
@@ -459,22 +474,23 @@ class Includes(DSLNode):
             return ctx.empty_series().astype("boolean")
         if self.col_name not in df.columns:
             raise _missing_column_error(self.col_name, df.columns)
-        member = df[self.col_name].map(
-            lambda cell: self.value in split_allele_set(cell)
-        )
-        vals = member.groupby(
-            [df[k] for k in ctx.group_keys], sort=False, dropna=False
-        ).any()
-        present = vals.reindex(ctx.group_index)
-        has_group = present.notna()
-        result = present.fillna(False).astype("boolean")
-        if self.negate:
-            result = (~result) & has_group
+        col = df[self.col_name]
+        uniq = pd.unique(col.to_numpy(copy=False))
+        member_map = {v: (self.value in split_allele_set(v)) for v in uniq}
+        member = col.map(member_map).fillna(False).to_numpy(dtype=bool)
+        codes = ctx.row_group_codes()
+        n_groups = len(ctx.group_index)
+        has_group = np.zeros(n_groups, dtype=bool)
+        has_group[codes] = True
+        any_member = np.zeros(n_groups, dtype=bool)
+        np.logical_or.at(any_member, codes, member)
+        result_arr = (~any_member & has_group) if self.negate else any_member
+        result = pd.Series(result_arr, index=ctx.group_index, dtype="boolean")
         if ctx.preserve_unknown:
-            known = stated_values(df[self.col_name]).groupby(
-                [df[k] for k in ctx.group_keys], sort=False, dropna=False
-            ).any()
-            result = result.where(known.reindex(ctx.group_index, fill_value=False))
+            known_row = stated_values(col).to_numpy(dtype=bool)
+            any_known = np.zeros(n_groups, dtype=bool)
+            np.logical_or.at(any_known, codes, known_row)
+            result = result.where(any_known)
         return result
 
     def __repr__(self):
@@ -552,10 +568,7 @@ class IsIn(DSLNode):
             if level_vals is not None:
                 vals = level_vals
             else:
-                vals = df.groupby(
-                    ctx.group_keys, sort=False, dropna=False
-                )[self.target].first()
-                vals = vals.reindex(ctx.group_index)
+                vals = _group_first_series(ctx, self.target)
         else:
             vals = self.target.eval(ctx).reindex(ctx.group_index)
         mask = vals.isin(self.values)
@@ -751,10 +764,8 @@ class Len(DSLNode):
         col = self.scope + "peptide_length"
         if ctx.df.empty or col not in ctx.df.columns:
             return ctx.empty_series()
-        vals = ctx.df.groupby(
-            ctx.group_keys, sort=False, dropna=False
-        )[col].first()
-        result = vals.reindex(ctx.group_index).astype(float)
+        vals = _group_first_series(ctx, col)
+        result = vals.astype(float)
         if self.scope == "" and result.isna().any():
             peptides = _group_level_series(ctx, "peptide")
             if peptides is not None:
@@ -787,10 +798,7 @@ class Count(DSLNode):
             return ctx.empty_series()
         peptides = _group_level_series(ctx, peptide_col)
         if peptides is None:
-            peptides = ctx.df.groupby(
-                ctx.group_keys, sort=False, dropna=False
-            )[peptide_col].first()
-            peptides = peptides.reindex(ctx.group_index)
+            peptides = _group_first_series(ctx, peptide_col)
         chars = self.chars
 
         def _count_chars(p):
@@ -834,10 +842,7 @@ class PeptideProperty(DSLNode):
             return ctx.empty_series()
         peptides = _group_level_series(ctx, peptide_col)
         if peptides is None:
-            peptides = ctx.df.groupby(
-                ctx.group_keys, sort=False, dropna=False
-            )[peptide_col].first()
-            peptides = peptides.reindex(ctx.group_index)
+            peptides = _group_first_series(ctx, peptide_col)
         valid = peptides.notna() & peptides.astype(str).str.len().gt(0)
         result = pd.Series(np.nan, index=ctx.group_index, dtype=float)
         if valid.any():
