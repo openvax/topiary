@@ -1,6 +1,15 @@
 # Peptide Properties
 
-Compute amino acid properties on any peptide column and use them in ranking expressions via `Column()`.
+Compute sequence-intrinsic, process-agnostic amino-acid properties on any
+peptide string (`peptide: str -> float | int | bool`) and use them directly
+in ranking expressions or downstream vaccine-selection pipelines such as
+[Vaxrank](https://github.com/openvax/vaxrank).
+
+Topiary covers 158 single-peptide descriptors across ten named groups, backed
+by primary-literature lookup tables and a fused multi-threaded
+[Parakeet](https://github.com/iskandr/parakeet) batch kernel. Whole-antigen
+window selection, SPPS resin/coupling chemistry profiles, and multi-peptide
+pooling remain in downstream libraries (`vaxrank`).
 
 ## Usage
 
@@ -9,139 +18,203 @@ Compute amino acid properties on any peptide column and use them in ranking expr
 ```python
 from topiary import add_peptide_properties
 
-# Add all properties
+# Add all 158 registered properties
 df = add_peptide_properties(df)
 
-# Named group
+# Named groups
+df = add_peptide_properties(df, groups=["core", "charge", "spps_chemistry"])
 df = add_peptide_properties(df, groups=["manufacturability"])
 
 # Specific properties
-df = add_peptide_properties(df, include=["charge", "cysteine_count"])
+df = add_peptide_properties(df, include=["isoelectric_point", "janin_index", "cysteine_count"])
 
 # Properties for a comparison peptide (e.g. wildtype)
 df = add_peptide_properties(df, peptide_column="wt_peptide", prefix="wt_")
+
+# Explicit batch backend selection ("auto", "parakeet", or "numpy")
+df = add_peptide_properties(df, backend="parakeet")
 ```
 
-The function returns a copy — the original DataFrame is not modified.
+`add_peptide_properties` returns a new DataFrame with preserved `df.attrs` and
+does not modify the input. Under `backend="auto"` (default), batches with at
+least 2,048 unique peptides (or 256 once the kernel is warm) run through a
+single fused Parakeet `@par.jit` pass over `parakeet.RaggedArray[uint8]`,
+falling back transparently to the single-pass Python/NumPy engine for smaller
+batches or environments without a native C compiler. Both backends agree within
+`1e-12` across all 158 descriptors.
 
 ### On a single peptide
 
-For per-peptide hot paths (such as vaccine-peptide manufacturability scoring),
-call `peptide_properties` directly without constructing a single-row DataFrame:
+For per-peptide hot paths (for example vaccine-peptide window screening), call
+`peptide_properties` directly without constructing a single-row DataFrame:
 
 ```python
-from topiary import peptide_properties
+from topiary import isoelectric_point, net_charge_at_ph, peptide_properties
 
-props = peptide_properties("QAAAAAC", groups=["manufacturability"])
-# {'charge': 0.0, 'hydrophobicity': ..., 'c_terminal_cysteine': True, ...}
+props = peptide_properties("QAAAAAC", groups=["spps_chemistry"])
+# {'cysteine_count': 1, 'difficult_nterm': True, 'c_terminal_cysteine': True, ...}
 
 wt_props = peptide_properties("AAAAAAA", include=["charge", "hydrophobicity"], prefix="wt_")
+
+# Parameterized Lehninger Henderson-Hasselbalch charge and pI (with optional terminal caps)
+q_ac_nh2 = net_charge_at_ph("SIINFEKL", ph=7.4, n_term_acetylated=True, c_term_amidated=True)
+pi_ac_nh2 = isoelectric_point("SIINFEKL", n_term_acetylated=True, c_term_amidated=True)
 ```
 
 ## Named groups
 
-### `"core"` — basic biophysical properties
+### `"core"` — length, mass, optical absorbance, complexity, and residue classes
 
-| Column | Description |
-|--------|-------------|
-| `charge` | Net charge at pH 7.4 (K,R = +1; D,E = -1; H = +0.1) |
-| `hydrophobicity` | Mean Kyte-Doolittle hydropathy score |
-| `aromaticity` | Count of aromatic residues (F, W, Y) |
-| `molecular_weight` | IUPAC average molecular weight in Daltons |
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `charge` | `float` | Legacy simple pH 7.4 model (`K,R = +1`, `H = +0.1`, `D,E = -1`) |
+| `hydrophobicity` | `float` | Mean Kyte & Doolittle (1982) hydropathy |
+| `aromaticity` | `int` | Count of aromatic residues (`F, W, Y`) |
+| `molecular_weight` | `float` | IUPAC average residue mass (including selenocysteine `U = 168.05 Da`) minus `(n - 1) * 18.015 Da` |
+| `length` | `int` | Peptide length `len(peptide)` |
+| `extinction_coeff_reduced` | `float` | Pace et al. (1995) molar extinction at 280 nm: `5500 * n_W + 1490 * n_Y` |
+| `extinction_coeff_oxidized` | `float` | Pace et al. (1995) with disulfides: `5500 * n_W + 1490 * n_Y + 125 * (n_C // 2)` |
+| `shannon_entropy` | `float` | Residue Shannon entropy in bits (`-sum(f_a * log2(f_a))`) |
+| `unique_aa_count` | `int` | Number of distinct amino acids in the sequence |
+| `max_homopolymer_run` | `int` | Longest contiguous run of identical residues |
+| `aliphatic_index` | `float` | Ikai (1980): `100 * (f_A + 2.9 * f_V + 3.9 * (f_I + f_L))` |
+| `aromatic_fraction` | `float` | Fraction of `{F, W, Y}` |
+| `hydrophobic_fraction` | `float` | Fraction of `{A, V, I, L, M, F, W, P}` |
+| `polar_uncharged_fraction` | `float` | Fraction of `{S, T, N, Q}` |
+| `positive_fraction`, `negative_fraction` | `float` | Fractions of `{K, R, H}` and `{D, E}` |
+| `charged_fraction` | `float` | Fraction of `{K, R, D, E}` (Das & Pappu 2013 `FCR`) |
+| `proline_fraction`, `glycine_fraction`, `proline_glycine_fraction` | `float` | Secondary-structure breaker fractions (`P`, `G`, `P + G`) |
+| `beta_branched_fraction` | `float` | Fraction of `{V, I, T}` |
+| `tiny_fraction`, `bulky_fraction` | `float` | Fractions of `{A, G, S, C}` and `{F, W, Y, R, K, H}` |
 
-### `"manufacturability"` — peptide synthesis feasibility
+### `"composition"` — 20-element amino acid fraction vector
 
-Includes all core properties, plus:
+Contains `aa_fraction_A`, `aa_fraction_C`, …, `aa_fraction_Y` (`float`, length-normalized frequencies across the 20 canonical amino acids).
 
-| Column | Description | Priority |
-|--------|-------------|----------|
-| `cysteine_count` | Number of cysteine residues (disulfide bond risk) | Highest |
-| `instability_index` | Guruprasad et al. (1990) dipeptide instability index (400-entry ProtParam DIWV table; >40 = unstable) | High |
-| `max_7mer_hydrophobicity` | Peak hydropathy in any 7-residue window (aggregation hotspot) | High |
-| `cterm_7mer_hydrophobicity` | Mean hydropathy of C-terminal 7 residues | Medium |
-| `difficult_nterm` | N-terminal Q, E, or C (problematic for synthesis) | Medium |
-| `difficult_cterm` | C-terminal P or C (blocks coupling / aggregation) | Medium |
-| `c_terminal_cysteine` | C-terminal C, retained separately for synthesis policy | Medium |
-| `c_terminal_proline` | C-terminal P, retained separately for synthesis policy | Medium |
-| `n_terminal_asparagine` | N-terminal N | Low |
-| `n_terminal_methionine` | N-terminal M (oxidation risk) | Low |
-| `asp_pro_bonds` | Count of Asp-Pro dipeptides (hydrolysis-prone) | Low |
+### `"charge"` — electrochemistry, pI, and charge patterning
 
-These mirror the per-peptide manufacturability criteria used by
-[Vaxrank](https://github.com/openvax/vaxrank) for vaccine peptide selection.
-Topiary reports the C-terminal cysteine and proline flags both separately and
-as their combined `difficult_cterm` value; Vaxrank retains the separate values
-when applying its scoring policy.
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `charge` | `float` | Legacy simple pH 7.4 model (retained for parity) |
+| `net_charge_ph7`, `net_charge_ph74`, `net_charge_ph55`, `net_charge_ph85` | `float` | Exact Lehninger Henderson-Hasselbalch net charge (`N-term 9.69`, `C-term 2.34`, `K 10.53`, `R 12.48`, `H 6.00`, `D 3.86`, `E 4.25`, `C 8.33`, `Y 10.07`) |
+| `net_charge_per_residue`, `abs_net_charge_per_residue` | `float` | `net_charge_ph7 / length` and `abs(net_charge_ph7) / length` |
+| `isoelectric_point` | `float` | Exact Henderson-Hasselbalch `pI` via 40-step bisection in `[0, 14]` (`7.0` on empty) |
+| `distance_from_neutral_pi` | `float` | `abs(isoelectric_point - 7.0)` |
+| `charge_patterning_kappa` | `float` | Exact Das & Pappu (*PNAS* 2013) charge-segregation parameter in `[0, 1]` over 5- and 6-residue blobs |
+| `max_uncharged_run` | `int` | Longest contiguous stretch lacking `{D, E, K, R}` |
+| `boman_index` | `float` | Boman (2003) mean protein-binding / solvation potential (kcal/mol) |
 
-### `"immunogenicity"` — TCR recognition signals
+### `"hydrophobicity"` — hydropathy windows, burial, amphipathicity, and retention
 
-Includes all core properties, plus:
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `hydrophobicity`, `max_5mer_hydrophobicity`, `max_7mer_hydrophobicity`, `min_7mer_hydrophobicity` | `float` | Kyte & Doolittle (1982) whole-peptide mean and sliding 5-/7-mer extrema |
+| `nterm_7mer_hydrophobicity`, `cterm_5mer_hydrophobicity`, `cterm_7mer_hydrophobicity`, `cterm_10mer_hydrophobicity`, `cterm_15mer_hydrophobicity` | `float` | N-terminal and C-terminal resin-proximal Kyte-Doolittle means |
+| `janin_index`, `janin_sum`, `cterm_15mer_janin` | `float` | Janin (1979) surface-to-interior transfer free energy (kcal/mol) |
+| `hopp_woods_mean`, `max_6mer_hopp_woods` | `float` | Hopp & Woods (1981) hydrophilicity mean and 6-mer peak |
+| `wimley_white_interface`, `wimley_white_octanol` | `float` | Wimley & White (1996) water-to-interface and water-to-octanol transfer free energies (kcal/mol) |
+| `eisenberg_hydrophobicity` | `float` | Eisenberg et al. (1984) normalized consensus hydrophobicity |
+| `hydrophobic_moment_alpha`, `hydrophobic_moment_beta` | `float` | Eisenberg (1982) hydrophobic moment at 100° (alpha-helix) and 160° (beta-strand) |
+| `hplc_retention_index` | `float` | Guo et al. (1986) 0.1% TFA RP-HPLC retention coefficient sum |
+| `mean_residue_volume`, `grantham_polarity` | `float` | Chothia (1984) residue volume (Å³, matching `pepdata`) and Grantham (1974) polarity |
 
-| Column | Description |
-|--------|-------------|
-| `tcr_charge` | Net charge of TCR-facing residues |
-| `tcr_aromaticity` | Count of aromatic residues at TCR-facing positions |
-| `tcr_hydrophobicity` | Mean hydropathy of TCR-facing residues |
+### `"aggregation"` — conformational propensity, steric motifs, WALTZ, solubility, and AGGRESCAN
 
-TCR-facing positions depend on peptide length (MHC-I):
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `alpha_helix_propensity`, `beta_sheet_propensity`, `beta_turn_propensity` | `float` | Chou & Fasman (1978) mean conformational propensities (matching `pepdata`) |
+| `max_7mer_beta_sheet_propensity`, `cterm_15mer_beta_sheet_propensity` | `float` | Sliding 7-mer peak and C-terminal 15-mer beta-sheet propensity |
+| `max_alternating_hp_run` | `int` | Longest alternating hydrophobic (`A,V,I,L,M,F,W,Y`) / polar stretch |
+| `max_beta_branched_run`, `beta_branched_pair_count` | `int` | Contiguous run and adjacent pair count for `{V, I, T}` |
+| `sterically_hindered_pair_count` | `int` | Adjacent pair count for `{V, I, T, R}` |
+| `proline_pair_count`, `max_arginine_run` | `int` | Adjacent `PP` bond count and longest contiguous `R` run |
+| `max_6mer_waltz_score`, `amyloid_apr_count` | `float` / `int` | Peak 6-mer score and distinct contiguous amyloid-prone region count from a 6x20 log2-odds PSSM calibrated on CPAD 2.0 / WALTZ-DB 2.0 |
+| `intrinsic_solubility_score`, `min_7mer_intrinsic_solubility` | `float` | Open CamSol/Zyggregator-inspired intrinsic solubility profile (standardized Wimley-White octanol, neutral charge, Chou-Fasman alpha/beta, alternating H-P penalty, and Gaussian gatekeeper term; uses open standardized scales rather than proprietary CamSol Table S3 weights) |
+| `aggrescan_a3v_mean`, `aggrescan_max_5mer`, `aggrescan_max_7mer`, `aggrescan_a4v_mean`, `aggrescan_hotspot_count` | `float` / `int` | Conchillo-Solé et al. (2007) AGGRESCAN `a3v`, sliding-window `a4v`, and Pro-broken hotspot count (`>= 5` contiguous residues with `a4v > -0.02`) |
 
-| Length | TCR-facing positions (0-indexed) |
-|--------|----------------------------------|
-| 8-mer | 3, 4, 5, 6 |
-| 9-mer | 3, 4, 5, 7 |
-| 10-mer | 3, 4, 5, 6, 8 |
-| 11-mer | 3, 4, 5, 6, 7, 9 |
+### `"spps_chemistry"` and `"manufacturability"` — SPPS side-reaction and terminal counters
 
-For peptides outside 8-11 residues, TCR properties are NaN.
+`"spps_chemistry"` contains pure SPPS terminal flags, DKP cleavage indicators, aspartimide/glutarimide counters, chiral-sensitive counts, and pseudoproline rescue sites:
 
-## Using properties in ranking
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `c_terminal_cysteine`, `c_terminal_proline`, `difficult_cterm` | `bool` | C-terminal `C`, `P`, or `{C, P}` |
+| `c_terminal_histidine`, `c_terminal_glycine`, `c_terminal_beta_branched`, `c_terminal_acidic` | `bool` | C-terminal `H` (epimerization), `G`, `{V, I, T}`, or `{D, E}` |
+| `penultimate_proline`, `c_terminal_gly_gly`, `dkp_prone_cterm` | `bool` | Diketopiperazine cleavage motifs (`*P`, `P*`, `GG`; Behrendt et al. 2016) |
+| `difficult_nterm`, `n_terminal_asparagine`, `n_terminal_methionine`, `n_terminal_glutamine`, `n_terminal_glutamate`, `n_terminal_cysteine`, `n_terminal_tryptophan`, `n_terminal_proline`, `n_terminal_beta_branched` | `bool` | N-terminal pyroglutamate (`Q, E`), oxidation (`C, M, W`), and slow-coupling (`P, V, I, T`) flags |
+| `asp_gly_count`, `asp_ser_count`, `asp_asn_count`, `asp_asp_count`, `asp_ala_count`, `asp_arg_count`, `aspartimide_motif_count` | `int` | Aspartimide-prone `Asp-Xaa` dipeptide counts (Mergler et al. 2003) |
+| `aspartimide_cycle_exposure` | `float` | Position-weighted exposure `sum(w(Xaa) * i)` over `Asp-Xaa` motifs (cycles of subsequent Fmoc piperidine deprotection) |
+| `glutarimide_motif_count` | `int` | Adjacent `EG` and `ES` count |
+| `cysteine_count`, `histidine_count`, `internal_cysteine_count`, `internal_histidine_count` | `int` | Total and non-C-terminal `C` / `H` counts |
+| `arginine_count`, `trp_arg_cooccurrence` | `int` / `bool` | `R` count (`Pbf` cleavage burden) and `W + R` co-occurrence |
+| `pseudoproline_site_count` | `int` | Count of `X-[ST]` (`X != P`) sites in the C-terminal 15-residue zone |
 
-Properties become ranking signals via `Column()`:
+`"manufacturability"` preserves backward compatibility by combining `"spps_chemistry"` with the legacy core, hydrophobicity, and stability descriptors (`charge`, `hydrophobicity`, `aromaticity`, `molecular_weight`, `instability_index`, `max_7mer_hydrophobicity`, `cterm_7mer_hydrophobicity`, `asp_pro_bonds`).
+
+### `"stability"` — chemical, proteolytic, and storage stability
+
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `instability_index` | `float` | Guruprasad et al. (1990) 400-entry `DIWV` instability index (`> 40` = unstable) |
+| `asp_pro_bonds`, `glu_pro_bonds` | `int` | Acid-labile `DP` (Landon 1977) and `EP` dipeptide counts |
+| `min_asn_deamidation_t50_days`, `min_gln_deamidation_t50_days`, `min_deamidation_half_life_days` | `float` | Exact Robinson & Robinson (*PNAS* 2001 / *J. Pept. Res.* 2004) 20x20 Asn and 20x20 Gln pentapeptide deamidation half-lives in days (37 °C, pH 7.4; `inf` when no internal sites exist) |
+| `deamidation_hazard_sum` | `float` | First-order total deamidation hazard `sum(ln(2) / t50)` across internal `N` and `Q` sites (`day^-1`) |
+| `asn_gly_count`, `asn_ser_count`, `asn_thr_count`, `asn_his_count` | `int` | Fast-deamidating `Asn-Xaa` dipeptide counts |
+| `methionine_count`, `tryptophan_count`, `oxidation_prone_count` | `int` | `M`, `W`, and combined `M + C + W + H` oxidation burden |
+| `odd_cysteine_count`, `vicinal_cysteine_count` | `bool` / `int` | Unpaired thiol flag (`n_C % 2 == 1`) and `CC` + `CXC` vicinal cysteine pair count |
+| `dpp4_nterm_motif` | `bool` | N-terminal `X-[PA]` serum DPP4 exopeptidase cleavage motif |
+
+### `"immunogenicity"` — MHC-I TCR-facing signals and Calis (2013)
+
+Includes the four legacy core fields plus:
+
+| Column | Type | Definition / Primary Source |
+|--------|------|-----------------------------|
+| `tcr_charge`, `tcr_aromaticity`, `tcr_hydrophobicity` | `float` | Legacy MHC-I TCR-facing descriptors |
+| `tcr_janin_index`, `tcr_wimley_white`, `tcr_bulky_count`, `tcr_polar_count` | `float` | Mean Janin burial, mean Wimley-White interface energy, bulky (`F,W,Y,R,K,H`) count, and polar uncharged (`S,T,N,Q`) count over MHC-I TCR-facing positions (`NaN` outside 8–11-mers) |
+| `calis_immunogenicity_score` | `float` | Calis et al. (*PLoS Comput. Biol.* 2013) position-weighted MHC-I immunogenicity score matching `mhctools.calis` (`NaN` for length `< 3` or non-standard residues) |
+
+### `"predicted"` — calibrated sequence-intrinsic probability models
+
+Shipped as static pure-NumPy/Parakeet L2-regularized logistic weights in `topiary/peptide_property_models.json` calibrated on open `pepsynth v0.2.0` datasets (inspect provenance, DOIs, SHA-256 digests, and 5-fold CV metrics with `property_model_metadata()`):
+
+| Column | Training source | 5-fold CV AUROC |
+|--------|-----------------|-----------------|
+| `on_resin_aggregation_prob` | AI4Aggregation UZH + MIT Peptimizer (`N = 561`) | `0.7361` |
+| `solution_aggregation_prob` | CPAD 2.0 / WALTZ-DB 2.0 / AmyLoad (`N = 2,031`, leak-free in-fold PSSM CV) | `0.8702` |
+| `protected_insolubility_prob` | PeptSol protected intermediates (`N = 66` parents / 1,213 solvent tests) | `0.6821` |
+
+## Using properties in ranking expressions
+
+Every registered property is available both as a module-level `PeptideProperty`
+singleton in `topiary.properties` and as a bare (or `wt.`-scoped) identifier in
+`parse()` expressions:
 
 ```python
-from topiary.ranking import Affinity, Column
+from topiary import Affinity, parse
+from topiary.properties import CysteineCount, IsoelectricPoint, OnResinAggregationProb
 
-# Simple: penalize cysteines
-score = Affinity.logistic(350, 150) - 0.1 * Column("cysteine_count")
-
-# Complex: combine multiple signals
 score = (
-    0.5 * Affinity.logistic(350, 150)
-    - 0.1 * Column("cysteine_count")
-    - 0.1 * abs(Column("charge"))           # prefer neutral peptides
-    + 0.1 * Column("tcr_aromaticity")       # reward aromatic TCR contacts
-    - 0.05 * Column("instability_index").clip(lo=0, hi=100).ascending_cdf(50, 20)
+    0.6 * Affinity.logistic(350, 150)
+    - 0.2 * OnResinAggregationProb
+    - 0.1 * CysteineCount
+    + 0.05 * abs(IsoelectricPoint - 7.0).clip(0, 3)
 )
-```
 
-On the CLI, filter by property values:
-
-```bash
---filter-by "affinity <= 500 & column(cysteine_count) <= 1"
-```
-
-## Comparing mutant vs wildtype properties
-
-```python
-# Compute properties for both mutant and WT peptides
-df = add_peptide_properties(df, groups=["core"])
-df = add_peptide_properties(df, peptide_column="wt_peptide", prefix="wt_",
-                            groups=["core"])
-
-# Compare: is the mutant more hydrophobic than wildtype?
-Column("hydrophobicity") - Column("wt_hydrophobicity")
+# Equivalent string DSL
+expr = parse("affinity <= 500 & min_deamidation_half_life_days >= 10 & !c_terminal_histidine")
 ```
 
 Null cells in `peptide_column` (such as missing `wt_peptide` on frameshift or
 fusion rows) produce `NaN` for numeric and count properties and `pd.NA`
 (nullable `boolean`) for boolean flags; empty DataFrames return empty columns
-with the matching dtypes.
+with matching dtypes.
 
-## Available properties
+## Inspecting available properties and model metadata
 
 ```python
-from topiary.properties import available_properties
+from topiary import available_properties, property_model_metadata
 
-# Returns dict of property_name -> set of groups it belongs to
-print(available_properties())
+print(len(available_properties()))  # 158
+print(property_model_metadata()["models"]["solution_aggregation_prob"]["cv_auroc"])
 ```

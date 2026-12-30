@@ -223,10 +223,11 @@ class Scope:
         if attr_lower in KIND_ALIASES:
             return KindAccessor(KIND_ALIASES[attr_lower], scope=self.prefix)
         # Lazy import — topiary.properties depends on this module.
-        from ..properties import _PROPERTIES
-        if attr_lower in _PROPERTIES:
-            compute_fn, _ = _PROPERTIES[attr_lower]
-            return PeptideProperty(attr_lower, compute_fn, scope=self.prefix)
+        from ..properties import resolve_property
+        resolved_prop = resolve_property(attr_lower)
+        if resolved_prop is not None:
+            prop_name, compute_fn = resolved_prop
+            return PeptideProperty(prop_name, compute_fn, scope=self.prefix)
         available = sorted(KIND_ALIASES.keys())
         raise AttributeError(
             f"Unknown kind {attr!r} in scope {self.name!r}. "
