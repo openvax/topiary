@@ -576,8 +576,10 @@ def test_cold_import_every_lazy_export_module_has_no_circular_import():
         return code, proc.returncode, proc.stderr or proc.stdout
 
     # Each cold import starts another interpreter, sometimes including torch.
-    # Cap concurrency so parallel xdist workers do not multiply subprocess spikes.
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    # The child spends its time importing, so the parent can lend it its slot.
+    # Only the controller knows how many additional slots are available.
+    workers = min(4, max(1, int(os.environ.get("TOPIARY_IMPORT_WORKERS", "1"))))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         failures = [
             (code, out)
             for code, rc, out in pool.map(_check, cases)

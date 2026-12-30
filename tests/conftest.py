@@ -148,3 +148,24 @@ def cancer_test_variants():
 def cancer_test_effects(cancer_test_variants):
     """Compute real variant effects during fixture setup, never collection."""
     return cancer_test_variants.effects()
+
+
+def pytest_configure(config):
+    """Refresh installed indexes once before collection and xdist worker startup."""
+    import os
+
+    if hasattr(config, "workerinput") or config.option.collectonly or "PYTEST_CURRENT_TEST" in os.environ:
+        return
+
+    from pyensembl import EnsemblRelease, ensembl_grch38
+
+    releases = (("human", 75), ("human", ensembl_grch38.release))
+    for species, release in releases:
+        with EnsemblRelease(release, species=species) as genome:
+            # Missing or read-only installations may be intentional. Never download here.
+            state = genome.inspect_data()
+            if not state["installed"]:
+                continue
+            database = state["files"]["gtf_index"].path
+            if os.access(database, os.W_OK) and os.access(os.path.dirname(database), os.W_OK):
+                genome.upgrade_index()
