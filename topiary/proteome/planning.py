@@ -21,6 +21,7 @@ from typing import Any
 import pandas as pd
 from pyensembl import normalize_species_name
 
+from .. import __version__ as TOPIARY_VERSION
 from ..alleles import canonical_allele_name
 from .alleles import AlleleClassification, classify_alleles_for_planning
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
@@ -270,7 +271,7 @@ def build_wave_container_spec(
             if tok and tok not in target_list:
                 target_list.append(tok)
 
-    _add_unique(pip_pkgs, [topiary_spec or "topiary", "mhctools>=4.53.1", "runplz"])
+    _add_unique(pip_pkgs, [topiary_spec or f"topiary>={TOPIARY_VERSION}", "mhctools>=4.53.1", "runplz"])
 
     rt_fn = None
     try:

@@ -517,7 +517,7 @@ def test_build_wave_container_spec_and_per_model_allele_compatibility():
     )
     assert "tcsh" in dtu_spec["system_packages"]
     assert "gawk" in dtu_spec["system_packages"]
-    assert "topiary" in dtu_spec["pip_packages"]
+    assert any(pkg.startswith("topiary") for pkg in dtu_spec["pip_packages"])
 
     hla_spec = build_wave_container_spec("hlapollo_cpu", ["hlapollo"], accept_noncommercial=True)
     assert hla_spec["base_image"] == "python:3.12-slim"
@@ -541,15 +541,8 @@ def test_build_wave_container_spec_and_per_model_allele_compatibility():
     assert "H2-Kb" not in report.compatible_alleles_by_predictor["hlapollo"]
 
 
-def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys, monkeypatch):
-    """--tools-dir gs://... satisfies DTU staging on cloud runs and GCP CLI flags parse cleanly (#1003)."""
-    import sys
-
-    monkeypatch.setitem(
-        sys.modules,
-        "runplz",
-        SimpleNamespace(resolve_backend=lambda backend="auto", **kw: backend),
-    )
+def test_tools_dir_cloud_uri_resolution_and_local_dry_run_cli(tmp_path, capsys):
+    """--tools-dir gs://... satisfies DTU staging and --dry-run-json handles flank variants cleanly (#1003, #1007)."""
     resolved = resolve_predictor_list(
         ["netmhcpan42-el"],
         species="human",
@@ -559,6 +552,37 @@ def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys, mo
     )
     assert [c.name for c, _ in resolved] == ["netmhcpan42-el"]
 
+    fasta = tmp_path / "prame.fa"
+    fasta.write_text(">PRAME\nMERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPRELFPPLFMAAFDGRHSQTLKAMVQAWPFTCLPLGVLMKGQHLHLETFKAVLDGLDVLLAQEVRPRRWKLQVLDLRKNSHQDFWTVWSGNRASLYSFPEPEAAQPMTKKRKVDGLSTEAEQPFIPVEVLVDLFLKEGACDELFSYLIEKVKRKKNVLRLCCKKLKIFAMPMQDIKMILKMVQLDSIEDLEVTCTWKLPTLAKFSPYLGQMINLRRLLLSHIHASSYISPEKEEQYIAQFTSQFLSLQCLQALYVDSLFFLRGRLDQLLRHVMNPLETLSITNCRLSEGDVMHLSQSPSVSQLSVLSLSGVMLTDVSPEPLQALLERASATLQDLVFDECGITDDQLLALLPSLSHCSQLTTLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTLHLERLAYLHARLRELLCELGRPSMVWLSANPCPHCGDRTFYDPEPILCPCFMPN\n", encoding="utf-8")
+
+    rc = topiary_cli_main([
+        "predict-proteome",
+        "--proteome-fasta", str(fasta),
+        "--alleles", "HLA-A*02:01",
+        "--predictors", "mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank",
+        "--lengths", "9",
+        "--flank-length", "auto",
+        "--translation-model", "none",
+        "--backend", "local",
+        "--tools-dir", "gs://tsamerge-experiments-us-east1/shared/dtu",
+        "--dry-run-json",
+        "--output-dir", "gs://tsamerge-experiments-us-east1/trials/prame-dry",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    pred_names = [p["name"] for p in payload["predictors"]]
+    assert pred_names == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
+    assert payload["flank_length"] == 15
+    assert payload["storage"]["target"]["scheme"] == "gs"
+
+
+def test_real_runplz_gcp_cli_dry_run_and_bootstrap_execution(tmp_path, capsys, monkeypatch):
+    """Real runplz GCP CLI --dry-run-json and real runplz.bootstrap.main() execution against cloud_worker.py (#1001, #1003)."""
+    pytest.importorskip("runplz")
+    from runplz import bootstrap as runplz_bootstrap
+    from topiary.proteome import cloud_worker
+
+    # 1. Real --backend gcp --dry-run-json with GCP flags and --backend-option (zero stubs)
     fasta = tmp_path / "prame.fa"
     fasta.write_text(">PRAME\nMERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPRELFPPLFMAAFDGRHSQTLKAMVQAWPFTCLPLGVLMKGQHLHLETFKAVLDGLDVLLAQEVRPRRWKLQVLDLRKNSHQDFWTVWSGNRASLYSFPEPEAAQPMTKKRKVDGLSTEAEQPFIPVEVLVDLFLKEGACDELFSYLIEKVKRKKNVLRLCCKKLKIFAMPMQDIKMILKMVQLDSIEDLEVTCTWKLPTLAKFSPYLGQMINLRRLLLSHIHASSYISPEKEEQYIAQFTSQFLSLQCLQALYVDSLFFLRGRLDQLLRHVMNPLETLSITNCRLSEGDVMHLSQSPSVSQLSVLSLSGVMLTDVSPEPLQALLERASATLQDLVFDECGITDDQLLALLPSLSHCSQLTTLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTLHLERLAYLHARLRELLCELGRPSMVWLSANPCPHCGDRTFYDPEPILCPCFMPN\n", encoding="utf-8")
 
@@ -582,10 +606,59 @@ def test_tools_dir_cloud_uri_resolution_and_gcp_cli_options(tmp_path, capsys, mo
     ])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    pred_names = [p["name"] for p in payload["predictors"]]
-    assert pred_names == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
-    assert payload["flank_length"] == 15
+    assert payload["backend"]["resolved_backend"] == "gcp"
+    assert [p["name"] for p in payload["predictors"]] == ["mhcflurry", "mhcflurry-flank5", "mhcflurry-no-flank"]
     assert payload["storage"]["target"]["scheme"] == "gs"
+
+    # 2. Real runplz.bootstrap.main() loading cloud_worker.py via RUNPLZ_SCRIPT / RUNPLZ_FUNCTION
+    ctx_dir = tmp_path / "boot_ctx"
+    ctx_dir.mkdir()
+    ctx_path = ctx_dir / "shard=0000.parquet"
+    pd.DataFrame({
+        "context_id": np.array([0], dtype="uint32"),
+        "peptide": ["SIINFEKLA"],
+        "peptide_length": np.array([9], dtype="int16"),
+        "n_flank": ["AAAAA"],
+        "c_flank": ["CCCCC"],
+    }).to_parquet(ctx_path, index=False)
+
+    runplz_out = tmp_path / "boot_out"
+    runplz_out.mkdir()
+    fake_pred = _RecordingFlankPredictor(use_flanks=True, flank_length=15)
+    monkeypatch.setattr(
+        "topiary.proteome.execution.instantiate_mhctools_predictor",
+        lambda cap, **kw: fake_pred,
+    )
+    monkeypatch.setattr(
+        "topiary.proteome.execution._mhctools_filter_supported_alleles",
+        lambda cap, als: (tuple(als), (), ()),
+    )
+
+    worker_payload = {
+        "wave_name": "mhcflurry_gpu",
+        "shard_index": 0,
+        "predictors": ["mhcflurry"],
+        "archive_dir": str(tmp_path / "unused_archive"),
+        "shard_output_dir": str(tmp_path / "unused_shard_out"),
+        "shard_contexts_path": str(ctx_path),
+        "alleles": ["HLA-A*02:01"],
+        "alleles_by_predictor": {"mhcflurry": ["HLA-A*02:01"]},
+        "species": "human",
+        "resume": False,
+        "calibrate_ranks": False,
+    }
+    monkeypatch.setenv("RUNPLZ_SCRIPT", str(Path(cloud_worker.__file__).resolve()))
+    monkeypatch.setenv("RUNPLZ_FUNCTION", "run_mhcflurry_gpu_shard")
+    monkeypatch.setenv("RUNPLZ_OUT", str(runplz_out))
+    monkeypatch.setenv("RUNPLZ_ARGS", json.dumps([worker_payload]))
+    monkeypatch.setenv("RUNPLZ_KWARGS", "{}")
+    monkeypatch.delenv("RUNPLZ_VOLUMES", raising=False)
+    monkeypatch.delenv("RUNPLZ_OUTPUTS", raising=False)
+    monkeypatch.delenv("RUNPLZ_ACCELERATOR_RUNTIME", raising=False)
+
+    runplz_bootstrap.main()
+    assert (runplz_out / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet").is_file()
+    assert (runplz_out / ".runplz" / "result.json").is_file()
 
 
 def test_collect_published_shard_dir_with_real_publication_receipt(tmp_path):

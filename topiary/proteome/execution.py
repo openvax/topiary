@@ -3113,10 +3113,10 @@ def dispatch_runplz_dag(
         uses_gcs=uses_gcs,
     )
 
-    # Extract plain underlying callables from cloud_worker.py so runplz.bootstrap
-    # finds module.<function_name>.local inside the remote container (#1001).
-    cal_worker_fn = getattr(cloud_worker.run_calibration_shard, "fn", cloud_worker.run_calibration_shard)
-    pf_worker_fn = getattr(cloud_worker.run_prefilter_shard, "fn", cloud_worker.run_prefilter_shard)
+    # Module-level plain entrypoints from cloud_worker.py expose .local for
+    # runplz.bootstrap without import-time runplz side effects (#1001).
+    cal_worker_fn = cloud_worker.run_calibration_shard
+    pf_worker_fn = cloud_worker.run_prefilter_shard
 
     # Pre-register module-level workers before App.bind()
     cal_fn: Any | None = None
@@ -3185,8 +3185,7 @@ def dispatch_runplz_dag(
 
     wave_fns: dict[str, Any] = {}
     for spec in wave_specs:
-        raw_wave_obj = getattr(cloud_worker, f"run_{spec.wave_name}_shard", cloud_worker.run_wave_shard)
-        this_wave_fn = getattr(raw_wave_obj, "fn", raw_wave_obj)
+        this_wave_fn = getattr(cloud_worker, f"run_{spec.wave_name}_shard", cloud_worker.run_wave_shard)
         wave_fns[spec.wave_name] = _register_runplz_function(
             app,
             runplz,
