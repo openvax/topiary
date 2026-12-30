@@ -53,13 +53,12 @@ from ..protein_synthesis import (
     TRANSLATION_RATE_COLUMN,
     normalize_transcript_id,
 )
+from ..defaults import VALID_FLOAT_PRECISIONS
 from ..ranking.kinds import stated_values
 from ..serialization import normalize_python_types
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 
 logger = logging.getLogger(__name__)
-
-VALID_FLOAT_PRECISIONS: tuple[str, ...] = ("float32", "float16", "float64", "preserve")
 
 # Columns whose values are bounded probabilities / percentile ranks / cleavage
 # probabilities safe to store in float16 when compact float16 precision is requested.

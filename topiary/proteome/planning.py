@@ -23,133 +23,14 @@ from pyensembl import normalize_species_name
 
 from .. import __version__ as TOPIARY_VERSION
 from ..alleles import canonical_allele_name
+from ..defaults import MODEL_PRESETS, VALID_BACKENDS
 from .alleles import AlleleClassification, classify_alleles_for_planning
 from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
 
 DEFAULT_CLASS1_LENGTHS: tuple[int, ...] = (8, 9, 10, 11, 12)
 DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
 
-VALID_BACKENDS: tuple[str, ...] = (
-    "auto",
-    "local",
-    "docker",
-    "modal",
-    "brev",
-    "ssh",
-    "gcp",
-    "aws",
-    "slurm",
-    "colab",
-    "cloudflare",
-)
-
 NONCOMMERCIAL_LICENSE_TIERS: frozenset[str] = frozenset({"academic", "dtu", "unlicensed"})
-
-#: Multi-model presets covering Class I, Class II, and antigen processing sweeps.
-MODEL_PRESETS: dict[str, tuple[str, ...]] = {
-    "fast": ("mhcflurry",),
-    "class1-core": ("mhcflurry", "mhcprime", "pepsickle"),
-    "class1-open": (
-        "mhcflurry",
-        "mhcflurry-no-flank",
-        "mhcprime",
-        "caphla-el",
-        "caphla-ba",
-        "pepsickle",
-        "deeptap",
-        "eramer",
-        "human-tapsmm",
-    ),
-    "class1-full": (
-        "mhcflurry",
-        "mhcflurry-no-flank",
-        "mhcprime",
-        "netmhcpan42-el",
-        "netmhcpan42-ba",
-        "bigmhc-el",
-        "bigmhc-im",
-        "caphla-el",
-        "caphla-ba",
-        "hlapollo",
-        "pepsickle",
-        "netcleave-i",
-        "deeptap",
-        "eramer",
-        "human-tapsmm",
-        "merops",
-    ),
-    "class2-core": ("netmhciipan43-el", "netmhciipan43-ba"),
-    "class2-open": (
-        "deepmhciipro-el",
-        "deepmhciipro-ba",
-        "caphla-el",
-        "aegis",
-        "hlaiipred",
-        "merops",
-    ),
-    "class2-full": (
-        "netmhciipan43-el",
-        "netmhciipan43-ba",
-        "deepmhciipro-el",
-        "deepmhciipro-ba",
-        "caphla-el",
-        "aegis",
-        "hlaiipred",
-        "mixmhc2pred",
-        "graph-pmhc",
-        "merops",
-    ),
-    "proteome-open": (
-        "mhcflurry",
-        "mhcflurry-no-flank",
-        "mhcprime",
-        "spearmint",
-        "caphla-el",
-        "caphla-ba",
-        "deepmhciipro-el",
-        "deepmhciipro-ba",
-        "aegis",
-        "pepsickle",
-        "deeptap",
-        "eramer",
-        "human-tapsmm",
-        "merops",
-    ),
-    "proteome-full": (
-        "mhcflurry",
-        "mhcflurry-no-flank",
-        "mhcprime",
-        "spearmint",
-        "netmhcpan42-el",
-        "netmhcpan42-ba",
-        "netmhcstabpan",
-        "bigmhc-el",
-        "bigmhc-im",
-        "caphla-el",
-        "caphla-ba",
-        "hlapollo",
-        "netmhciipan43-el",
-        "netmhciipan43-ba",
-        "deepmhciipro-el",
-        "deepmhciipro-ba",
-        "aegis",
-        "mixmhc2pred",
-        "pepsickle",
-        "netcleave-i",
-        "deeptap",
-        "eramer",
-        "human-tapsmm",
-        "merops",
-    ),
-    "processing-full": (
-        "pepsickle",
-        "netcleave-i",
-        "deeptap",
-        "eramer",
-        "human-tapsmm",
-        "merops",
-    ),
-}
 
 #: Conflict-free container wave profiles for heterogeneous runplz cloud execution.
 #: Runtime packages, Debian dependencies, model download commands, and isolated

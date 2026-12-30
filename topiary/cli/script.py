@@ -46,6 +46,14 @@ from .args import (
     predict_epitopes_from_args,
 )
 from .cached_predictor import cached_predictor_in_use
+from .commands import (
+    CLI_COMMANDS_BY_NAME,
+    build_completion_parser,
+    dispatch_command,
+    format_command_index,
+    is_completing,
+)
+from .help import HelpArgumentParser, style_help
 from .outputs import print_default_columns, write_outputs
 from .targets import target_output_requested
 
@@ -53,8 +61,51 @@ from .targets import target_output_requested
 def parse_args(args_list=None):
     if args_list is None:
         args_list = sys.argv[1:]
-    argcomplete.autocomplete(arg_parser)
+    argcomplete.autocomplete(build_completion_parser(arg_parser))
     return arg_parser.parse_args(args_list)
+
+
+def create_list_predictors_parser():
+    """Build the ``topiary list-predictors`` argument parser."""
+    return HelpArgumentParser(
+        prog="topiary list-predictors",
+        description="List all available MHC and antigen-processing predictors.",
+    )
+
+
+def run_list_predictors(args_list=None):
+    """Entry point for ``topiary list-predictors``."""
+    parser = create_list_predictors_parser()
+    if args_list is None:
+        args_list = sys.argv[1:]
+    argcomplete.autocomplete(parser)
+    parser.parse_args(args_list)
+    print(format_predictor_catalog(available_cli_predictors(arg_parser)))
+    return 0
+
+
+def create_list_columns_parser():
+    """Build the ``topiary list-columns`` argument parser."""
+    return HelpArgumentParser(
+        prog="topiary list-columns",
+        description="List available output columns.",
+        add_help=False,
+        parents=[arg_parser],
+    )
+
+
+def run_list_columns(args_list=None):
+    """Entry point for ``topiary list-columns``."""
+    parser = create_list_columns_parser()
+    if args_list is None:
+        args_list = sys.argv[1:]
+    argcomplete.autocomplete(parser)
+    args = parser.parse_args(["--print-columns", *args_list])
+    try:
+        print_default_columns(args)
+    except actionable_error_types() as e:
+        _exit_with_error(format_actionable_error(e))
+    return 0
 
 
 def _exit_with_error(message):
@@ -255,27 +306,18 @@ def _check_paths_before_predicting(args):
 def main(args_list=None):
     """
     Script entry-point to predict neo-epitopes from genomic variants using
-    Topiary, or run ``topiary predict-proteome`` for whole-proteome sweeps.
+    Topiary, or dispatch registered subcommands (``predict-proteome``,
+    ``proteome-report``, ``list-predictors``, ``list-columns``).
     """
+    if args_list is None and is_completing():
+        argcomplete.autocomplete(build_completion_parser(arg_parser))
+
     effective_args = sys.argv[1:] if args_list is None else list(args_list)
-    if effective_args and effective_args[0] == "predict-proteome":
-        from .proteome import main as proteome_main
-
-        return proteome_main(effective_args[1:])
-    if effective_args and effective_args[0] == "proteome-report":
-        from .proteome import report_main as proteome_report_main
-
-        return proteome_report_main(effective_args[1:])
-    if effective_args and effective_args[0] == "list-predictors":
-        print(format_predictor_catalog(available_cli_predictors(arg_parser)))
+    if not effective_args:
+        sys.stdout.write(style_help(format_command_index(prog=arg_parser.prog), sys.stdout))
         return 0
-    if effective_args and effective_args[0] == "list-columns":
-        args = parse_args(["--print-columns", *effective_args[1:]])
-        try:
-            print_default_columns(args)
-        except actionable_error_types() as e:
-            _exit_with_error(format_actionable_error(e))
-        return 0
+    if effective_args[0] in CLI_COMMANDS_BY_NAME:
+        return dispatch_command(effective_args[0], effective_args[1:])
 
     args = parse_args(effective_args)
     if (

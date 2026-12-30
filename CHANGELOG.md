@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.68.0
+
+- Keep the Topiary CLI command index, help output, dispatch, and `argcomplete` tab completion in sync from a single registry (`topiary/cli/commands.py`, #1015):
+  - Centralized `predict-proteome`, `proteome-report`, `list-predictors`, and `list-columns` in `CLI_COMMANDS` so `proteome-report` is advertised in `topiary --help` alongside all other commands and cannot drift from dispatch.
+  - Wired import-light subcommand completion (`build_completion_parser()`), completing command names (`topiary li`, `topiary pred`, `topiary prot`), root flags (`topiary --mhc-`), and subcommand-specific options (`topiary proteome-report --`, `topiary predict-proteome --`) without leaking root options or importing heavy libraries (`pandas`/`numpy`/`pyarrow`).
+  - Made bare `topiary` invocation print a concise command index to stdout and exit `0` (while keeping `topiary --help` full option help and nonzero exits for incomplete or invalid arguments).
+  - Moved pure-Python proteome CLI choice constants into `topiary/defaults.py` so `topiary/cli/proteome.py` stays import-light during tab completion.
+
 ## 6.67.0
 
 - Ship generic `<model>-flank<N>` / `<model>-no-flank` proteome predictor variants, runnable cloud `runplz` execution for GCP/AWS/Modal/Brev (#1001, #1003, #1007, #1008), and multi-cell-line expression, cloud haplotype waves, and engineered cell-line support (#1002):

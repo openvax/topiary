@@ -196,6 +196,109 @@ def test_argcomplete_completes_flag_choices(tmp_path, comp_line, expected):
     assert expected <= completions, f"Missing {expected - completions} from {completions}"
 
 
+@pytest.mark.parametrize(
+    "comp_line,expected",
+    [
+        ("topiary li", {"list-predictors", "list-columns"}),
+        ("topiary pred", {"predict-proteome"}),
+        ("topiary prot", {"proteome-report"}),
+    ],
+)
+def test_argcomplete_completes_subcommand_names(tmp_path, comp_line, expected):
+    """Top-level command prefixes suggest registered subcommands (#1015)."""
+    completions = {item.strip() for item in _run_argcomplete(tmp_path, comp_line)}
+    assert expected <= completions, f"Missing {expected - completions} from {completions}"
+
+
+def test_argcomplete_completes_subcommand_flags_without_root_options(tmp_path):
+    """Subcommand flag completion offers only that subcommand's flags, not root --vcf (#1015)."""
+    report_flags = set(_run_argcomplete(tmp_path, "topiary proteome-report --"))
+    assert {"--output-dir", "--sample-id", "--auto-loh", "--dpi"} <= report_flags
+    assert "--vcf" not in report_flags
+    assert "--mhc-predictor" not in report_flags
+
+    proteome_flags = set(_run_argcomplete(tmp_path, "topiary predict-proteome --"))
+    assert {"--allele-panels", "--backend", "--output-dir", "--gcp-project"} <= proteome_flags
+    assert "--vcf" not in proteome_flags
+
+    backend_choices = set(_run_argcomplete(tmp_path, "topiary predict-proteome --backend "))
+    assert {"auto", "local", "gcp", "modal"} <= backend_choices
+
+
+def test_every_public_command_is_discoverable_in_help_index_and_completion(tmp_path, capsys):
+    """Dispatch, --help, bare invocation index, and argcomplete stay in sync (#1015)."""
+    from topiary.cli.commands import CLI_COMMANDS
+    from topiary.cli.script import main as topiary_cli_main
+
+    # 1. Bare invocation prints the command index to stdout and exits 0
+    assert topiary_cli_main([]) == 0
+    bare_out = capsys.readouterr()
+    assert bare_out.err == ""
+    assert "topiary --help" in bare_out.out
+
+    # 2. Full flag-first help lists every registered command
+    help_text = create_arg_parser().format_help()
+
+    # 3. Root argcomplete suggests every registered command
+    root_completions = {item.strip() for item in _run_argcomplete(tmp_path, "topiary ")}
+
+    for spec in CLI_COMMANDS:
+        assert spec.name in bare_out.out, f"{spec.name} missing from bare topiary index"
+        assert spec.name in help_text, f"{spec.name} missing from topiary --help"
+        assert spec.name in root_completions, f"{spec.name} missing from argcomplete"
+        # Every registered subcommand also supports --help cleanly with exit 0
+        with pytest.raises(SystemExit) as exc_info:
+            topiary_cli_main([spec.name, "--help"])
+        assert exc_info.value.code == 0
+        sub_help = capsys.readouterr().out
+        assert spec.name in sub_help
+
+
+def test_subprocess_subcommand_completion_stays_import_light():
+    """Subcommand parser construction for completion never imports heavy libraries (#1015)."""
+    code = textwrap.dedent(
+        f"""
+        import sys
+        from topiary.cli.args import arg_parser
+        from topiary.cli.commands import CLI_COMMANDS, build_completion_parser
+
+        for line in (
+            "topiary ",
+            "topiary li",
+            "topiary pred",
+            "topiary prot",
+            "topiary proteome-report --",
+            "topiary predict-proteome --",
+            "topiary list-predictors --",
+            "topiary list-columns --",
+        ):
+            env = {{
+                "_ARGCOMPLETE": "1",
+                "COMP_LINE": line,
+                "COMP_POINT": str(len(line)),
+            }}
+            p = build_completion_parser(arg_parser, env)
+            assert p is not None
+
+        assert len(CLI_COMMANDS) >= 4
+        heavy = {HEAVY_MODULES!r}
+        loaded = [
+            name for name in heavy
+            if name in sys.modules or any(k.startswith(name + ".") for k in sys.modules)
+        ]
+        if loaded:
+            raise SystemExit(f"Heavy modules imported during subcommand completion: {{loaded}}")
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 # ---------------------------------------------------------------------------
 # Import-light startup & lazy topiary/__init__.py
 # ---------------------------------------------------------------------------
