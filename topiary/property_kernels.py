@@ -229,6 +229,7 @@ _RAW_SCHEMA: tuple[tuple[str, str, frozenset[str], int], ...] = (
     ("difficult_cterm", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
     ("c_terminal_cysteine", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
     ("c_terminal_proline", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
+    ("c_terminal_pro_pro", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
     ("c_terminal_histidine", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
     ("c_terminal_glycine", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
     ("c_terminal_beta_branched", "bool", frozenset({"spps_chemistry", "manufacturability"}), SEC_SPPS),
@@ -267,6 +268,7 @@ _RAW_SCHEMA: tuple[tuple[str, str, frozenset[str], int], ...] = (
     ("min_gln_deamidation_t50_days", "float", frozenset({"stability"}), SEC_DEAM),
     ("min_deamidation_half_life_days", "float", frozenset({"stability"}), SEC_DEAM),
     ("deamidation_hazard_sum", "float", frozenset({"stability"}), SEC_DEAM),
+    ("fast_deamidation_sites", "int", frozenset({"stability"}), SEC_DEAM),
     ("asn_gly_count", "int", frozenset({"stability"}), SEC_SPPS),
     ("asn_ser_count", "int", frozenset({"stability"}), SEC_SPPS),
     ("asn_thr_count", "int", frozenset({"stability"}), SEC_SPPS),
@@ -290,6 +292,10 @@ _RAW_SCHEMA: tuple[tuple[str, str, frozenset[str], int], ...] = (
     ("on_resin_aggregation_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
     ("solution_aggregation_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
     ("protected_insolubility_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
+    ("ambient_batch_failure_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
+    ("jpt_spot_unrecovered_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
+    ("gmp_purity_risk_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
+    ("aqueous_21d_degradation_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
 )
 
 PROPERTY_ORDER: tuple[str, ...] = tuple(item[0] for item in _RAW_SCHEMA)
@@ -386,6 +392,7 @@ _I_DIFF_N = _IDX["difficult_nterm"]
 _I_DIFF_C = _IDX["difficult_cterm"]
 _I_C_CYS = _IDX["c_terminal_cysteine"]
 _I_C_PRO = _IDX["c_terminal_proline"]
+_I_C_PRO_PRO = _IDX["c_terminal_pro_pro"]
 _I_C_HIS = _IDX["c_terminal_histidine"]
 _I_C_GLY = _IDX["c_terminal_glycine"]
 _I_C_BB = _IDX["c_terminal_beta_branched"]
@@ -424,6 +431,7 @@ _I_MIN_ASN_T50 = _IDX["min_asn_deamidation_t50_days"]
 _I_MIN_GLN_T50 = _IDX["min_gln_deamidation_t50_days"]
 _I_MIN_DEAM_T50 = _IDX["min_deamidation_half_life_days"]
 _I_DEAM_HAZ = _IDX["deamidation_hazard_sum"]
+_I_FAST_DEAM = _IDX["fast_deamidation_sites"]
 _I_NG = _IDX["asn_gly_count"]
 _I_NS = _IDX["asn_ser_count"]
 _I_NT = _IDX["asn_thr_count"]
@@ -447,14 +455,30 @@ _I_CALIS = _IDX["calis_immunogenicity_score"]
 _I_PRED_ON_RESIN = _IDX["on_resin_aggregation_prob"]
 _I_PRED_SOLUTION = _IDX["solution_aggregation_prob"]
 _I_PRED_PROTECTED = _IDX["protected_insolubility_prob"]
+_I_PRED_AMBIENT_BATCH = _IDX["ambient_batch_failure_prob"]
+_I_PRED_JPT_SPOT = _IDX["jpt_spot_unrecovered_prob"]
+_I_PRED_GMP_PURITY = _IDX["gmp_purity_risk_prob"]
+_I_PRED_AQUEOUS_21D = _IDX["aqueous_21d_degradation_prob"]
 
 _PREDICTED_MODEL_NAMES = (
     "on_resin_aggregation_prob",
     "solution_aggregation_prob",
     "protected_insolubility_prob",
+    "ambient_batch_failure_prob",
+    "jpt_spot_unrecovered_prob",
+    "gmp_purity_risk_prob",
+    "aqueous_21d_degradation_prob",
 )
 _PREDICTED_OUTPUT_SLOTS = np.array(
-    [_I_PRED_ON_RESIN, _I_PRED_SOLUTION, _I_PRED_PROTECTED],
+    [
+        _I_PRED_ON_RESIN,
+        _I_PRED_SOLUTION,
+        _I_PRED_PROTECTED,
+        _I_PRED_AMBIENT_BATCH,
+        _I_PRED_JPT_SPOT,
+        _I_PRED_GMP_PURITY,
+        _I_PRED_AQUEOUS_21D,
+    ],
     dtype=np.int64,
 )
 
@@ -511,7 +535,7 @@ def sections_for_names(names: Sequence[str]) -> int:
     for name in names:
         mask |= PROPERTY_SECTIONS[name]
     if mask & SEC_PREDICTED:
-        mask |= SEC_CORE | SEC_CHARGE_PI | SEC_HYDRO_EXT | SEC_AGG | SEC_WALTZ
+        mask |= SEC_CORE | SEC_CHARGE_PI | SEC_HYDRO_EXT | SEC_AGG | SEC_WALTZ | SEC_SPPS
     return mask
 
 
@@ -680,6 +704,10 @@ def _empty_values_array() -> np.ndarray:
     vals[_I_PRED_ON_RESIN] = math.nan
     vals[_I_PRED_SOLUTION] = math.nan
     vals[_I_PRED_PROTECTED] = math.nan
+    vals[_I_PRED_AMBIENT_BATCH] = math.nan
+    vals[_I_PRED_JPT_SPOT] = math.nan
+    vals[_I_PRED_GMP_PURITY] = math.nan
+    vals[_I_PRED_AQUEOUS_21D] = math.nan
     vals.flags.writeable = False
     return vals
 
@@ -1360,6 +1388,7 @@ def compute_properties_scalar_array(
         vals[_I_DIFF_N] = 1.0 if (first == _Q or first == _E or first == _C) else 0.0
         vals[_I_C_CYS] = c_cys
         vals[_I_C_PRO] = c_pro
+        vals[_I_C_PRO_PRO] = 1.0 if (c_pro > 0.0 and pen_pro > 0.0) else 0.0
         vals[_I_DIFF_C] = 1.0 if (last == _C or last == _P) else 0.0
         vals[_I_C_HIS] = c_his
         vals[_I_C_GLY] = 1.0 if last == _G else 0.0
@@ -1481,6 +1510,7 @@ def compute_properties_scalar_array(
         min_asn = math.inf
         min_gln = math.inf
         haz = 0.0
+        fast_deam = 0
         for k in range(n - 1):
             c = codes[k]
             if c == _N:
@@ -1488,6 +1518,8 @@ def compute_properties_scalar_array(
                 t50 = float(asn_lut[left, codes[k + 1]])
                 if t50 < min_asn:
                     min_asn = t50
+                if t50 < 10.0:
+                    fast_deam += 1
                 haz += _LN2 / t50
             elif c == _Q:
                 left = codes[k - 1] if k > 0 else _G
@@ -1499,6 +1531,7 @@ def compute_properties_scalar_array(
         vals[_I_MIN_GLN_T50] = min_gln
         vals[_I_MIN_DEAM_T50] = min_asn if min_asn < min_gln else min_gln
         vals[_I_DEAM_HAZ] = haz
+        vals[_I_FAST_DEAM] = float(fast_deam)
 
     # --- SEC_IMMUNO ---
     if section_mask & SEC_IMMUNO:
@@ -2311,6 +2344,7 @@ def _parakeet_properties_kernel() -> Any:
                 vals[_I_DIFF_N] = 1.0 if (first == _Q or first == _E or first == _C) else 0.0
                 vals[_I_C_CYS] = c_cys
                 vals[_I_C_PRO] = c_pro
+                vals[_I_C_PRO_PRO] = 1.0 if (c_pro > 0.0 and pen_pro > 0.0) else 0.0
                 vals[_I_DIFF_C] = 1.0 if (last == _C or last == _P) else 0.0
                 vals[_I_C_HIS] = c_his
                 vals[_I_C_GLY] = 1.0 if last == _G else 0.0
@@ -2428,6 +2462,7 @@ def _parakeet_properties_kernel() -> Any:
                 min_asn = np.inf
                 min_gln = np.inf
                 haz = 0.0
+                fast_deam = 0
                 for k in range(length - 1):
                     c = int(aa28[raw_bytes[s + k]])
                     if c == _N:
@@ -2436,6 +2471,8 @@ def _parakeet_properties_kernel() -> Any:
                         t50 = asn_lut[left, right]
                         if t50 < min_asn:
                             min_asn = t50
+                        if t50 < 10.0:
+                            fast_deam += 1
                         haz += _LN2 / t50
                     elif c == _Q:
                         left = int(aa28[raw_bytes[s + k - 1]]) if k > 0 else _G
@@ -2448,6 +2485,7 @@ def _parakeet_properties_kernel() -> Any:
                 vals[_I_MIN_GLN_T50] = min_gln
                 vals[_I_MIN_DEAM_T50] = min_asn if min_asn < min_gln else min_gln
                 vals[_I_DEAM_HAZ] = haz
+                vals[_I_FAST_DEAM] = float(fast_deam)
 
             if do_immuno:
                 if length >= 8 and length <= 11:

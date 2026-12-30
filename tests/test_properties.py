@@ -303,12 +303,19 @@ def test_spps_chemistry_and_robinson_deamidation_stability():
     assert spps["trp_arg_cooccurrence"] is True
     assert spps["pseudoproline_site_count"] == 2  # A-S and S-T (P-S excluded)
 
-    # Exact Robinson & Robinson (PNAS 2001 Table 1 & J. Pept. Res. 2004) pentapeptide half-lives
+    # Exact Robinson & Robinson (Molecular Clocks 2004, Tables 6-2 & 6-3) pentapeptide half-lives
     assert peptide_properties("GSNGG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(0.96)
     assert peptide_properties("GGNGG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(1.03)
+    assert peptide_properties("GANGG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(1.05)
+    assert peptide_properties("GWNGG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(1.75)
+    assert peptide_properties("GSNHG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(9.0)
     assert peptide_properties("GPNIG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(455.0)
-    assert peptide_properties("GGNPG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(500.0)
+    assert peptide_properties("GGNPG", include=["min_asn_deamidation_t50_days"])["min_asn_deamidation_t50_days"] == pytest.approx(7170.0)
     assert peptide_properties("GGQGG", include=["min_gln_deamidation_t50_days"])["min_gln_deamidation_t50_days"] == pytest.approx(650.0)
+    assert peptide_properties("GSNGGGSNHG", include=["fast_deamidation_sites"])["fast_deamidation_sites"] == 2
+    assert peptide_properties("GPNIGGGNPG", include=["fast_deamidation_sites"])["fast_deamidation_sites"] == 0
+    assert peptide_properties("AAAAPP", include=["c_terminal_pro_pro"])["c_terminal_pro_pro"] is True
+    assert peptide_properties("AAAAPA", include=["c_terminal_pro_pro"])["c_terminal_pro_pro"] is False
     # C-terminal Asn cannot form cyclic succinimide -> inf half-life, 0 hazard
     c_asn = peptide_properties("AAAAAN", include=["min_deamidation_half_life_days", "deamidation_hazard_sum"])
     assert math.isinf(c_asn["min_deamidation_half_life_days"])
@@ -356,6 +363,54 @@ def test_immunogenicity_calis_matches_mhctools_and_calibrated_models_and_dsl():
     assert pred_amyloid["solution_aggregation_prob"] > 0.7
     assert pred_polar["solution_aggregation_prob"] < 0.2
     assert math.isnan(peptide_properties("", include=["on_resin_aggregation_prob"])["on_resin_aggregation_prob"])
+    assert math.isnan(peptide_properties("", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"])
+
+    # New v0.4.0 pepsynth calibrated models separate canonical hard vs easy peptides
+    hard_batch = peptide_properties("VVVVIIIILLLLFFF", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"]
+    easy_batch = peptide_properties("KDKESRTKDKESRTK", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"]
+    assert hard_batch > easy_batch + 0.3
+
+    hard_jpt = peptide_properties("CNGVVVVLLLLFFFPP", include=["jpt_spot_unrecovered_prob"])["jpt_spot_unrecovered_prob"]
+    easy_jpt = peptide_properties("AKDESRTKAKDESRTK", include=["jpt_spot_unrecovered_prob"])["jpt_spot_unrecovered_prob"]
+    assert hard_jpt > easy_jpt + 0.4
+
+    hard_ox = peptide_properties("AMMMMWWWCCCMMMK", include=["gmp_purity_risk_prob"])["gmp_purity_risk_prob"]
+    easy_ox = peptide_properties("AKDESRTKAKDESRK", include=["gmp_purity_risk_prob"])["gmp_purity_risk_prob"]
+    assert hard_ox > easy_ox + 0.5
+
+    hard_aq = peptide_properties("CLLLFWVVVLLLFWK", include=["aqueous_21d_degradation_prob"])["aqueous_21d_degradation_prob"]
+    easy_aq = peptide_properties("AKDESRTKAK", include=["aqueous_21d_degradation_prob"])["aqueous_21d_degradation_prob"]
+    assert hard_aq > easy_aq + 0.3
+
+    # Regression test for #1006: verify all 18 canonical Asn and Gln column means & SEMs
+    from topiary.property_tables import ROBINSON_ASN_MATRIX, ROBINSON_GLN_MATRIX
+
+    canon_idx = [i for i, aa in enumerate(AMINO_ACIDS) if aa not in ("N", "Q")]
+    asn_cols_order = "GHSADTKCMEFRYWLIVP"
+    # Verify exact Robinson Table 6-2 column means & SEMs (18 canonical N-flanks)
+    expected_asn_means = {
+        "G": 1.19, "H": 10.3, "S": 15.9, "A": 25.0, "D": 32.5, "T": 46.3,
+        "C": 53.2, "K": 58.4, "M": 60.9, "E": 63.3, "R": 65.0, "F": 68.8,
+        "Y": 81.1, "W": 98.0, "L": 126.0, "V": 251.0, "I": 315.0, "P": 8061.67,
+    }
+    for col_aa in asn_cols_order:
+        j = AMINO_ACIDS.index(col_aa)
+        col_vals = ROBINSON_ASN_MATRIX[canon_idx, j]
+        exp_mean = expected_asn_means[col_aa]
+        assert abs(float(col_vals.mean()) - exp_mean) <= max(0.3, 0.02 * exp_mean), col_aa
+    # Column P published SEM is 600 days (exact across 18 canonical N-flanks: ~614 d)
+    p_vals = ROBINSON_ASN_MATRIX[canon_idx, AMINO_ACIDS.index("P")]
+    assert abs(float(p_vals.std(ddof=1) / math.sqrt(len(p_vals))) - 600.0) <= 30.0
+
+    expected_gln_means = {
+        "G": 690.0, "C": 1700.0, "M": 4600.0, "T": 4900.0, "S": 5300.0, "A": 5700.0,
+        "H": 5400.0, "K": 5400.0, "L": 6000.0, "I": 6000.0, "V": 6400.0, "R": 5900.0,
+        "E": 7000.0, "D": 7300.0, "F": 7700.0, "P": 9400.0, "Y": 11200.0, "W": 14300.0,
+    }
+    for col_aa, exp_mean in expected_gln_means.items():
+        j = AMINO_ACIDS.index(col_aa)
+        col_vals = ROBINSON_GLN_MATRIX[canon_idx, j]
+        assert abs(float(col_vals.mean()) - exp_mean) <= max(30.0, 0.02 * exp_mean), col_aa
 
     # DSL parser & wt scope resolve new properties including case-insensitive aa_fraction_A
     df = pd.DataFrame({

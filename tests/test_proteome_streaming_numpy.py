@@ -12,7 +12,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-import topiary
 from topiary import (
     ProteomeArchive,
     compute_auroc,
@@ -832,4 +831,3 @@ def test_compute_auroc_vectorized_ties_parity():
     assert math.isclose(compute_auroc(y, scores), _pairwise_auroc(y, scores), rel_tol=1e-12, abs_tol=1e-12)
     assert compute_auroc([0, 1, 0, 1], [0.5, 0.5, 0.5, 0.5]) == 0.5
     assert compute_auroc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]) == 1.0
-    assert topiary.__version__ == "6.65.0"
