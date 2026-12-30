@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.55.4"
+__version__ = "6.56.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -310,6 +310,7 @@ if TYPE_CHECKING:
         known_kinds as known_kinds,
         mhc_dependence as mhc_dependence,
         prediction_mhc_scope as prediction_mhc_scope,
+        row_mhc_dependence as row_mhc_dependence,
         resolve_kind as resolve_kind,
         resolve_qualified_kind as resolve_qualified_kind,
         resolve_default_methods as resolve_default_methods,
@@ -938,6 +939,7 @@ LAZY_EXPORTS = {
     'known_kinds': ('.ranking', 'known_kinds'),
     'known_kind_short_names': ('.wide', 'known_kind_short_names'),
     'mhc_dependence': ('.ranking', 'mhc_dependence'),
+    'row_mhc_dependence': ('.ranking', 'row_mhc_dependence'),
     'resolve_kind': ('.ranking', 'resolve_kind'),
     'resolve_qualified_kind': ('.ranking', 'resolve_qualified_kind'),
     'resolve_default_methods': ('.ranking', 'resolve_default_methods'),

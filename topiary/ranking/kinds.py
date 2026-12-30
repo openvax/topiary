@@ -498,6 +498,95 @@ def _resolve_mhc_dependence(ctx, kind, sub):
     return _mhc_dependence(kind, getattr(ctx, "kind_support", None), sub)
 
 
+def row_mhc_dependence(
+    kind,
+    *,
+    allele=None,
+    allele_set=None,
+    source_dependence=None,
+    kind_support=None,
+    method=None,
+    has_allele_field: bool = True,
+) -> str:
+    """Resolve MHC dependence for a single prediction row without allocating a DataFrame.
+
+    Scalar counterpart to :func:`mhc_dependence` following the same four-tier
+    precedence order (explicit ``source_dependence``, ``kind_support``,
+    ``allele_set``, :data:`KIND_MHC_DEPENDENCE`, then row ``allele`` presence
+    for unknown kinds).
+
+    Parameters
+    ----------
+    kind : mhctools Kind or str
+        Prediction kind identifier.
+    allele : str or None, optional
+        Row allele value, used only for missing-allele warnings on known
+        allele-scoped kinds and as the fallback signal for unknown kinds.
+    allele_set : str or None, optional
+        Row genotype string; when stated, resolves to ``"haplotype"``.
+    source_dependence : str or None, optional
+        Explicit per-row ``prediction_mhc_dependence`` /
+        ``source_prediction_mhc_dependence`` value, if stated.
+    kind_support : dict, optional
+        ``{model_key: {kind: {"mhc_dependence": ...}}}`` metadata map.
+    method : str or None, optional
+        Row ``prediction_method_name`` used to narrow *kind_support*.
+    has_allele_field : bool, default True
+        Whether the source record carries an ``allele`` field (controls
+        whether a blank allele emits the missing-allele warning).
+
+    Returns
+    -------
+    str
+        One of ``"single_allele"``, ``"haplotype"``, or ``"none"``.
+    """
+    if source_dependence is not None and not (
+        isinstance(source_dependence, float) and math.isnan(source_dependence)
+    ) and source_dependence is not pd.NA:
+        if source_dependence not in _MHC_DEPENDENCE_VALUES:
+            raise ValueError(f"Unknown source MHC dependence: {[source_dependence]}")
+        return str(source_dependence)
+
+    methods = {str(method).lower()} if is_stated(method) else None
+    reported = _reported_dependences(kind_support, kind, methods)
+    for dependence in set(reported.values()):
+        if dependence not in _MHC_DEPENDENCE_VALUES:
+            raise ValueError(
+                f"peptide_view on {kind_short_name(kind)}: unknown "
+                f"mhc_dependence {dependence!r} (known: "
+                f"{sorted(_MHC_DEPENDENCE_VALUES)}). This topiary is older "
+                f"than the mhctools that produced the metadata; upgrade "
+                f"topiary rather than guessing the projection."
+            )
+    found = set(reported.values())
+    if len(found) > 1:
+        raise _dependence_conflict_error(kind, reported)
+    if found:
+        return found.pop()
+
+    if is_stated(allele_set):
+        return "haplotype"
+
+    declared = KIND_MHC_DEPENDENCE.get(kind_value(kind))
+    if declared is not None:
+        if declared != "none" and has_allele_field and _is_blank(allele):
+            import warnings
+            warnings.warn(
+                f"1 {kind_short_name(kind)} row(s) carry no "
+                f"allele, but {kind_value(kind)} describes a peptide-MHC pair. "
+                f"They are kept as per-allele rows with a missing allele rather "
+                f"than read as peptide-level predictions, which would spread one "
+                f"value across alleles no model scored — check the producer of "
+                f"this frame.",
+                UserWarning, stacklevel=5,
+            )
+        return declared
+
+    if not has_allele_field:
+        return "none"
+    return "single_allele" if is_stated(allele) else "none"
+
+
 def mhc_dependence(kind, *, kind_support=None, rows=None):
     """How *kind* relates to alleles: the one resolver.
 

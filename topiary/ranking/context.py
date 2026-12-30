@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from difflib import get_close_matches
+import functools
 
 import numpy as np
 import pandas as pd
@@ -104,6 +105,23 @@ _GROUP_KEYS_VARIANT = ["variant", "peptide", "peptide_offset", "allele"]
 _GROUP_KEYS_FRAGMENT = ["fragment_id", "peptide", "peptide_offset", "allele"]
 
 
+@functools.lru_cache(maxsize=4096)
+def _prediction_mhc_scope_cached(
+    allele: str | None,
+    dependence: str,
+    allele_set_key: str | tuple[str, ...] | None,
+):
+    """Memoized scalar fast path for :func:`prediction_mhc_scope` (#984)."""
+    if dependence == "single_allele":
+        return (dependence, canonical_allele_name(allele)) if is_stated(allele) else None
+    if isinstance(allele_set_key, tuple):
+        names = allele_set_key
+    else:
+        names = split_allele_set(allele_set_key) if is_stated(allele_set_key) else []
+    canonical = sorted({canonical_allele_name(name) for name in names})
+    return (dependence, *canonical) if canonical else None
+
+
 def prediction_mhc_scope(allele, *, dependence, allele_set=None):
     """Return a canonical MHC identity for matching prediction measurements.
 
@@ -133,10 +151,17 @@ def prediction_mhc_scope(allele, *, dependence, allele_set=None):
     if dependence == "none":
         return ("none",)
     if dependence == "single_allele":
+        if isinstance(allele, str):
+            return _prediction_mhc_scope_cached(allele, "single_allele", None)
         return (dependence, canonical_allele_name(allele)) if is_stated(allele) else None
     if dependence != "haplotype":
         raise ValueError(f"Unknown MHC dependence: {dependence!r}")
+    if isinstance(allele_set, str):
+        return _prediction_mhc_scope_cached(None, "haplotype", allele_set)
     if isinstance(allele_set, (list, tuple, set, frozenset)):
+        if all(isinstance(name, str) for name in allele_set):
+            key = tuple(sorted(set(allele_set)))
+            return _prediction_mhc_scope_cached(None, "haplotype", key)
         names = allele_set
     else:
         names = split_allele_set(allele_set) if is_stated(allele_set) else []

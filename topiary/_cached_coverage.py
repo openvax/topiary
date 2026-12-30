@@ -28,7 +28,7 @@ from ._cached_identity import (
     _stored_peptide_inference_identity,
     prediction_flank_limits,
 )
-from .ranking import mhc_dependence, prediction_mhc_scope
+from .ranking import prediction_mhc_scope, row_mhc_dependence
 
 
 #: How many mismatched flank contexts :func:`_raise_on_uncovered_occurrences`
@@ -163,9 +163,17 @@ def prediction_matches_protein_context(
 
 
 def _prediction_dependence(row):
-    # Resolve explicit invocation metadata before annotations or kind defaults.
-    return (_dependence_tag(row.get("prediction_mhc_dependence"))
-            or mhc_dependence(row["kind"], rows=pd.DataFrame([row])))
+    # Resolve explicit invocation metadata before annotations or kind defaults
+    # without constructing a per-row DataFrame (#984).
+    explicit = _dependence_tag(row.get("prediction_mhc_dependence"))
+    if explicit is not None:
+        return explicit
+    return row_mhc_dependence(
+        row["kind"],
+        allele=row.get("allele"),
+        allele_set=row.get("allele_set"),
+        has_allele_field="allele" in row,
+    )
 
 
 def _coverage_key(row, name, offset):

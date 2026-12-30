@@ -152,43 +152,61 @@ def _explode_mhcflurry_kinds(df: pd.DataFrame) -> pd.DataFrame:
         "sample_name": "sample_name",
     }
 
-    rows = []
-    for r in df.to_dict("records"):
-        base = {
-            target: r[source]
-            for source, target in base_col_aliases.items()
-            if source in df.columns
-        }
-        for kind, aff_col, rank_col, score_col in kind_specs:
-            cols = [c for c in (aff_col, rank_col, score_col)
-                    if c and c in df.columns]
-            if not cols or all(pd.isna(r[c]) for c in cols):
-                continue
-            row = dict(base)
-            row["kind"] = kind
-            if kind == "antigen_processing":
-                row["allele"] = ""
-            row["affinity"] = (
-                r[aff_col] if aff_col and aff_col in df.columns else None
-            )
-            row["percentile_rank"] = (
-                r[rank_col] if rank_col and rank_col in df.columns else None
-            )
-            row["score"] = (
-                r[score_col]
-                if score_col and score_col in df.columns else None
-            )
-            # 'value' is the kind's primary metric: nM for affinity,
-            # score for presentation/processing.
-            row["value"] = (
-                row["affinity"] if kind == "pMHC_affinity"
-                else row["score"]
-            )
-            rows.append(row)
+    import numpy as np
 
-    if not rows:
+    if df.empty:
         return df.head(0)
-    return pd.DataFrame(rows)
+
+    present_base = [
+        (source, target)
+        for source, target in base_col_aliases.items()
+        if source in df.columns
+    ]
+    # Keep first source when both 'offset' and 'peptide_offset' exist (matching
+    # dict insertion semantics where later key overwrites earlier key).
+    dedup_base: dict[str, str] = {}
+    for source, target in present_base:
+        dedup_base[target] = source
+
+    n_rows = len(df)
+    row_positions = np.arange(n_rows, dtype=np.int64)
+    parts: list[pd.DataFrame] = []
+    n_kinds = len(kind_specs)
+    for kind_idx, (kind, aff_col, rank_col, score_col) in enumerate(kind_specs):
+        present_cols = [
+            c for c in (aff_col, rank_col, score_col)
+            if c is not None and c in df.columns
+        ]
+        if not present_cols:
+            continue
+        mask = df[present_cols].notna().any(axis=1).to_numpy(copy=False)
+        if not bool(mask.any()):
+            continue
+        idx = row_positions[mask]
+        data: dict[str, Any] = {
+            target: df[source].to_numpy(copy=False)[idx]
+            for target, source in dedup_base.items()
+        }
+        data["kind"] = kind
+        if kind == "antigen_processing":
+            data["allele"] = ""
+        aff_vals = df[aff_col].to_numpy(copy=False)[idx] if aff_col and aff_col in df.columns else None
+        rank_vals = df[rank_col].to_numpy(copy=False)[idx] if rank_col and rank_col in df.columns else None
+        score_vals = df[score_col].to_numpy(copy=False)[idx] if score_col and score_col in df.columns else None
+        data["affinity"] = aff_vals
+        data["percentile_rank"] = rank_vals
+        data["score"] = score_vals
+        data["value"] = aff_vals if kind == "pMHC_affinity" else score_vals
+        data["_explode_order"] = idx * n_kinds + kind_idx
+        parts.append(pd.DataFrame(data))
+
+    if not parts:
+        return df.head(0)
+    combined = pd.concat(parts, ignore_index=True)
+    combined = combined.sort_values("_explode_order", kind="mergesort").drop(
+        columns=["_explode_order"]
+    ).reset_index(drop=True)
+    return combined
 
 
 def mhcflurry_composite_version() -> str:

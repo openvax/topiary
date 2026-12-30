@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .amino_acids import AA21_AMINO_ACIDS, AMINO_ACID_INDEX, AMINO_ACIDS, encode_amino_acids
-from .ranking import is_stated, mhc_dependence
+from .ranking import is_stated, row_mhc_dependence
 from .result import TopiaryResult
 from .serialization import normalize_python_types
 
@@ -618,7 +618,14 @@ def _evidence_records(data, *, observation):
                 metric_val = row.get(metric_key)
                 if isinstance(metric_val, float) and not math.isfinite(metric_val):
                     row[metric_key] = None
-            dependence = row.get("prediction_mhc_dependence") or mhc_dependence(row["kind"], rows=pd.DataFrame([row]))
+            dependence = row.get("prediction_mhc_dependence")
+            if not dependence:
+                dependence = row_mhc_dependence(
+                    row["kind"],
+                    allele=row.get("allele"),
+                    allele_set=row.get("allele_set"),
+                    has_allele_field="allele" in row,
+                )
             if dependence not in {"single_allele", "haplotype", "none"}:
                 raise ValueError("Unknown prediction MHC dependence")
             row["prediction_mhc_dependence"] = dependence
