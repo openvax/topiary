@@ -23,6 +23,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 from pyensembl import normalize_species_name
 
+from ..alleles import canonical_allele_name
 from ..ranking import format_allele_set
 from .archive import (
     ProteomeArchive,
@@ -675,6 +676,7 @@ def calibrate_predictor_on_proteome(
     n_peptides: int = 10_000,
     seed: int = 42,
     proteins_df: pd.DataFrame | None = None,
+    allowed_lengths: Sequence[int] | None = None,
 ) -> tuple[Any | None, pd.DataFrame | None]:
     """Fit an on-the-fly per-allele ``RankCalibrator`` on *n_peptides* sampled from the target proteome.
 
@@ -686,7 +688,12 @@ def calibrate_predictor_on_proteome(
         return None, None
 
     prots = _resolve_proteins_for_contexts(archive_dir, contexts_df, proteins_df)
-    eligible_df, _ = filter_contexts_for_capability(contexts_df, capability, proteins_df=prots)
+    eligible_df, _ = filter_contexts_for_capability(
+        contexts_df,
+        capability,
+        allowed_lengths=allowed_lengths,
+        proteins_df=prots,
+    )
     if eligible_df.empty:
         return None, None
     ref_input = eligible_df.copy()
@@ -728,6 +735,153 @@ def calibrate_predictor_on_proteome(
     if archive_dir is not None:
         write_parquet_atomic(ref_scored, calibration_parquet_path(archive_dir, capability.name))
     return calibrator, ref_scored
+
+
+def _calibration_candidate_paths(
+    predictor_name: str,
+    *,
+    archive_dir: str | Path | None = None,
+    calibration_dirs: Sequence[str | Path] | None = None,
+) -> list[Path]:
+    """Return ordered candidate Parquet paths for a predictor's persisted 10k reference table."""
+    safe = predictor_name.replace("/", "_")
+    fname = f"{safe}_ref10k.parquet"
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for raw_dir in calibration_dirs or ():
+        base = Path(raw_dir)
+        for cand in (base / fname, calibration_parquet_path(base, predictor_name)):
+            if cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+    if archive_dir is not None:
+        cand = calibration_parquet_path(archive_dir, predictor_name)
+        if cand not in seen:
+            seen.add(cand)
+            candidates.append(cand)
+    return candidates
+
+
+def load_calibrator_from_archive(
+    archive_dir: str | Path | None,
+    capability: PredictorCapability,
+    alleles: Sequence[str],
+    *,
+    calibration_dirs: Sequence[str | Path] | None = None,
+    seed: int = 42,
+) -> tuple[Any | None, pd.DataFrame | None]:
+    """Load a persisted ``calibration/<predictor>_ref10k.parquet`` calibrator when it covers *alleles*.
+
+    Enables Stage 2 cloud shards and resumed local runs to apply the exact
+    Stage 1a reference ``%Rank`` calibration table without re-scoring 10,000
+    reference peptides on every shard (#1031).
+    """
+    if not capability.is_allele_dependent or not alleles:
+        return None, None
+
+    cal_path = next(
+        (
+            cand
+            for cand in _calibration_candidate_paths(
+                capability.name,
+                archive_dir=archive_dir,
+                calibration_dirs=calibration_dirs,
+            )
+            if cand.is_file()
+        ),
+        None,
+    )
+    if cal_path is None:
+        return None, None
+
+    ref_df = pd.read_parquet(cal_path)
+    score_col, _ = _primary_score_and_rank_columns(capability, ref_df)
+    if score_col is None or ref_df.empty or "allele" not in ref_df.columns:
+        return None, None
+
+    scores_by_allele: dict[str, np.ndarray] = {}
+    canonical_map: dict[str, np.ndarray] = {}
+    for allele_val, grp in ref_df.groupby("allele", sort=False):
+        vals = pd.to_numeric(grp[score_col], errors="coerce").dropna().to_numpy(dtype="float64")
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            continue
+        raw_al = str(allele_val)
+        scores_by_allele[raw_al] = vals
+        canon_al = canonical_allele_name(raw_al) or raw_al
+        canonical_map[canon_al] = vals
+
+    if not scores_by_allele:
+        return None, None
+
+    # Require coverage for every requested allele; otherwise caller calibrates fresh.
+    for req_al in alleles:
+        req_str = str(req_al)
+        if req_str in scores_by_allele:
+            continue
+        req_canon = canonical_allele_name(req_str) or req_str
+        if req_canon in canonical_map:
+            scores_by_allele[req_str] = canonical_map[req_canon]
+            continue
+        return None, None
+
+    calibrator = _fit_rank_calibrator_from_scores(
+        scores_by_allele,
+        model_name=capability.name,
+        n_peptides=len(ref_df),
+        seed=seed,
+    )
+    return calibrator, ref_df
+
+
+def apply_calibration_to_archive_predictor(
+    archive_dir: str | Path,
+    capability: PredictorCapability,
+    *,
+    calibration_dirs: Sequence[str | Path] | None = None,
+    float_precision: str = "float32",
+    seed: int = 42,
+) -> int:
+    """Populate missing calibrated ``%Rank`` columns on compacted ``pmhc/<predictor>/*.parquet`` files.
+
+    Returns the number of per-allele Parquet files updated.
+    """
+    if not capability.is_allele_dependent or not capability.requires_calibration:
+        return 0
+    pred_dir = pmhc_predictor_dir(archive_dir, capability.name)
+    if not pred_dir.is_dir():
+        return 0
+
+    pq_files = sorted(pred_dir.glob("*.parquet"))
+    if not pq_files:
+        return 0
+
+    updated = 0
+    for pq_path in pq_files:
+        df = pd.read_parquet(pq_path)
+        if df.empty or "allele" not in df.columns:
+            continue
+        score_col, pr_col = _primary_score_and_rank_columns(capability, df)
+        if score_col is None or pr_col is None:
+            continue
+        if pr_col in df.columns and pd.to_numeric(df[pr_col], errors="coerce").notna().any():
+            continue
+        file_alleles = [str(a) for a in df["allele"].dropna().unique().tolist() if str(a).strip()]
+        if not file_alleles:
+            continue
+        calibrator, _ = load_calibrator_from_archive(
+            archive_dir,
+            capability,
+            file_alleles,
+            calibration_dirs=calibration_dirs,
+            seed=seed,
+        )
+        if calibrator is None:
+            continue
+        calibrated_df = _apply_calibrator_to_frame(df, capability, calibrator)
+        write_parquet_atomic(calibrated_df, pq_path, float_precision=float_precision)
+        updated += 1
+    return updated
 
 
 class _EmpiricalRankCalibrator:
@@ -1312,6 +1466,7 @@ def run_predictor_local(
     calibrate_ranks: bool = True,
     calibration_n_peptides: int = 10_000,
     calibration_seed: int = 42,
+    calibration_dirs: Sequence[str | Path] | None = None,
     float_precision: str = "float32",
     compact_ids: bool = False,
     chunk_size: int = 250_000,
@@ -1626,28 +1781,37 @@ def run_predictor_local(
     calibrator = None
     calibrated_n = 0
     if calibrate_ranks and capability.requires_calibration:
-        cal_predictor = (
-            shared_predictor
-            if shared_predictor is not None
-            else instantiate_mhctools_predictor(
-                capability,
-                alleles=pending_alleles,
-                species=species,
-                presentation_allele_mode="per_allele",
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-            )
-        )
-        calibrator, ref_df = calibrate_predictor_on_proteome(
-            cal_predictor,
+        calibrator, ref_df = load_calibrator_from_archive(
+            archive_root,
             capability,
-            contexts_df,
             pending_alleles,
-            archive_dir=archive_dir,
-            n_peptides=calibration_n_peptides,
+            calibration_dirs=calibration_dirs,
             seed=calibration_seed,
-            proteins_df=prots,
         )
+        if calibrator is None:
+            cal_predictor = (
+                shared_predictor
+                if shared_predictor is not None
+                else instantiate_mhctools_predictor(
+                    capability,
+                    alleles=pending_alleles,
+                    species=species,
+                    presentation_allele_mode="per_allele",
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
+                )
+            )
+            calibrator, ref_df = calibrate_predictor_on_proteome(
+                cal_predictor,
+                capability,
+                contexts_df,
+                pending_alleles,
+                archive_dir=archive_dir,
+                n_peptides=calibration_n_peptides,
+                seed=calibration_seed,
+                proteins_df=prots,
+                allowed_lengths=allowed_lengths,
+            )
         if ref_df is not None:
             calibrated_n = int(len(ref_df))
 
