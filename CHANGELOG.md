@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.71.2
+
+- Fix two `topiary predict-proteome` bugs hit during concurrent multi-wave sweeps (#1027):
+  - Use process- and thread-unique temporary filenames (`pid + thread_ident + uuid`) via `unique_atomic_temp_path()` across all atomic JSON, text, and Parquet writers in `topiary/proteome/{archive,dashboard,corpus}.py`, and guard `ProteomeProgressTracker` state updates and `flush()` with a re-entrant lock (`threading.RLock`) so parallel wave/shard threads never race on `.progress.json.<pid>.tmp`.
+  - Gate `_resolve_length_configuration()` in both `plan_proteome_run()` and `predict_proteome()` on the MHC classes of the requested predictors / single-class model presets, and scope dual-class predictors (`caphla-el`, `caphla-ba`) inside single-class presets (`class1-*` -> `"I"`, `class2-*` -> `"II"`), so Class I-only sweeps (e.g. `--cell-lines HCC1395 --model-preset class1-full --class1-lengths 8-12`) never extract Class II 12–21-mers or score Class II alleles on Class I lengths.
+
 ## 6.71.1
 
 - Fix CPython `id()` memory-reuse flake in `tests/test_varcode_evidence.py::test_dna_initiation_assessments_handles_regenerated_candidates_on_sv_and_haplotype` by keeping both `sv.candidates` lists alive simultaneously before asserting distinct wrapper identities.

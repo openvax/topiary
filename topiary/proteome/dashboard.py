@@ -28,10 +28,11 @@ import logging
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any
 
-from .archive import write_json_atomic
+from .archive import unique_atomic_temp_path, write_json_atomic
 from .corpus import sha256_file
 from .scheduling import ProteomeCostAndScheduleEstimate
 from .storage import ProteomeStorageTarget, sync_file_to_cloud
@@ -79,7 +80,7 @@ def _directory_parquet_bytes(root: Path) -> int:
 
 def _write_text_atomic(text: str, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path = unique_atomic_temp_path(path)
     try:
         tmp_path.write_text(text, encoding="utf-8")
         os.replace(tmp_path, path)
@@ -138,6 +139,7 @@ class ProteomeProgressTracker:
         self.runplz_group_id = runplz_group_id
         self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
         self.live_progress = bool(live_progress)
+        self._lock = threading.RLock()
         self._start_mono = time.monotonic()
         self._started_at_utc = _utc_now_iso()
         self._schedule = schedule_estimate
@@ -207,15 +209,16 @@ class ProteomeProgressTracker:
         self.flush()
 
     def _append_event(self, event_type: str, payload: Mapping[str, Any]) -> None:
-        record = {
-            "timestamp_utc": _utc_now_iso(),
-            "run_id": self.run_id,
-            "event": event_type,
-            **dict(payload),
-        }
-        journal_path = self.root / "progress.jsonl"
-        with journal_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        with self._lock:
+            record = {
+                "timestamp_utc": _utc_now_iso(),
+                "run_id": self.run_id,
+                "event": event_type,
+                **dict(payload),
+            }
+            journal_path = self.root / "progress.jsonl"
+            with journal_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
 
     def record_shard_receipt(
         self,
@@ -243,48 +246,50 @@ class ProteomeProgressTracker:
                 resolved_sha = sha256_file(p)
         resolved_bytes = int(resolved_bytes or 0)
 
-        entry = self.state["predictors"].get(predictor)
-        if est_usd is None:
-            rate = float((entry or {}).get("hourly_rate_usd_per_worker") or 0.0)
-            est_usd = (max(0.0, float(wall_seconds)) / 3600.0) * rate
+        with self._lock:
+            entry = self.state["predictors"].get(predictor)
+            if est_usd is None:
+                rate = float((entry or {}).get("hourly_rate_usd_per_worker") or 0.0)
+                est_usd = (max(0.0, float(wall_seconds)) / 3600.0) * rate
 
-        receipt = {
-            "wave": str(wave),
-            "predictor": str(predictor),
-            "allele": str(allele) if allele is not None else None,
-            "shard": int(shard),
-            "n_rows": int(n_rows),
-            "wall_seconds": round(float(wall_seconds), 4),
-            "est_usd": round(float(est_usd), 6),
-            "hw": str(hw),
-            "bytes_written": resolved_bytes,
-            "sha256": resolved_sha,
-        }
-        self._shard_receipt_count += 1
-        self.state["shard_receipts_logged"] = self._shard_receipt_count
-        self._append_event("shard_receipt", receipt)
+            receipt = {
+                "wave": str(wave),
+                "predictor": str(predictor),
+                "allele": str(allele) if allele is not None else None,
+                "shard": int(shard),
+                "n_rows": int(n_rows),
+                "wall_seconds": round(float(wall_seconds), 4),
+                "est_usd": round(float(est_usd), 6),
+                "hw": str(hw),
+                "bytes_written": resolved_bytes,
+                "sha256": resolved_sha,
+            }
+            self._shard_receipt_count += 1
+            self.state["shard_receipts_logged"] = self._shard_receipt_count
+            self._append_event("shard_receipt", receipt)
 
-        if entry is not None:
-            entry["shards_completed"] = int(entry.get("shards_completed") or 0) + 1
-            entry["observed_cost_usd"] = round(
-                float(entry.get("observed_cost_usd") or 0.0) + float(est_usd), 6
-            )
-            entry["output_bytes"] = int(entry.get("output_bytes") or 0) + resolved_bytes
-        return receipt
+            if entry is not None:
+                entry["shards_completed"] = int(entry.get("shards_completed") or 0) + 1
+                entry["observed_cost_usd"] = round(
+                    float(entry.get("observed_cost_usd") or 0.0) + float(est_usd), 6
+                )
+                entry["output_bytes"] = int(entry.get("output_bytes") or 0) + resolved_bytes
+            return receipt
 
     def check_budget_cap(self) -> None:
         """Raise ``ValueError`` if accrued ``observed_cost_usd`` has reached ``max_cost_usd``."""
-        if self.max_cost_usd is None:
-            return
-        self._recompute_summary()
-        observed = float(self.state.get("observed_cost_usd") or 0.0)
-        if observed > self.max_cost_usd:
-            msg = (
-                f"Accrued proteome run spend (${observed:,.2f} USD) exceeded "
-                f"--max-cost-usd=${self.max_cost_usd:,.2f}; halting before launching additional waves."
-            )
-            self.finish(status="budget_halted", error=msg)
-            raise ValueError(msg)
+        with self._lock:
+            if self.max_cost_usd is None:
+                return
+            self._recompute_summary()
+            observed = float(self.state.get("observed_cost_usd") or 0.0)
+            if observed > self.max_cost_usd:
+                msg = (
+                    f"Accrued proteome run spend (${observed:,.2f} USD) exceeded "
+                    f"--max-cost-usd=${self.max_cost_usd:,.2f}; halting before launching additional waves."
+                )
+                self.finish(status="budget_halted", error=msg)
+                raise ValueError(msg)
 
     def update_stage(
         self,
@@ -295,21 +300,22 @@ class ProteomeProgressTracker:
         metrics: Mapping[str, Any] | None = None,
     ) -> None:
         """Record a lifecycle transition for a pipeline stage."""
-        now = _utc_now_iso()
-        entry = self.state["stages"].setdefault(
-            stage_name,
-            {"stage": stage_name, "started_at_utc": now, "status": status, "detail": "", "metrics": {}},
-        )
-        entry["status"] = status
-        entry["updated_at_utc"] = now
-        if detail:
-            entry["detail"] = detail
-        if metrics:
-            entry["metrics"] = {**entry.get("metrics", {}), **dict(metrics)}
-        if status in ("succeeded", "failed", "skipped"):
-            entry["finished_at_utc"] = now
-        self._append_event("stage_update", {"stage": stage_name, "status": status, "detail": detail})
-        self.flush()
+        with self._lock:
+            now = _utc_now_iso()
+            entry = self.state["stages"].setdefault(
+                stage_name,
+                {"stage": stage_name, "started_at_utc": now, "status": status, "detail": "", "metrics": {}},
+            )
+            entry["status"] = status
+            entry["updated_at_utc"] = now
+            if detail:
+                entry["detail"] = detail
+            if metrics:
+                entry["metrics"] = {**entry.get("metrics", {}), **dict(metrics)}
+            if status in ("succeeded", "failed", "skipped"):
+                entry["finished_at_utc"] = now
+            self._append_event("stage_update", {"stage": stage_name, "status": status, "detail": detail})
+            self.flush()
 
     def start_predictor(
         self,
@@ -322,40 +328,41 @@ class ProteomeProgressTracker:
         shards_total: int | None = None,
     ) -> None:
         """Mark one predictor wave as actively running."""
-        entry = self.state["predictors"].setdefault(
-            predictor,
-            {
-                "predictor": predictor,
-                "wave": wave,
-                "mhc_class": mhc_class,
-                "is_allele_dependent": is_allele_dependent,
-                "status": "running",
-                "items_total": int(items_total or 0),
-                "items_completed": 0,
-                "items_reused": 0,
-                "shards_total": int(shards_total or 1),
-                "shards_completed": 0,
-                "machine": "local",
-                "hourly_rate_usd_per_worker": 0.0,
-                "estimated_cost_usd": 0.0,
-                "observed_cost_usd": 0.0,
-                "estimated_wall_seconds": 0.0,
-                "elapsed_seconds": 0.0,
-                "items_per_sec": None,
-                "output_bytes": 0,
-                "error": None,
-            },
-        )
-        entry["status"] = "running"
-        entry["_started_mono"] = time.monotonic()
-        if items_total is not None:
-            entry["items_total"] = int(items_total)
-        if shards_total is not None:
-            entry["shards_total"] = int(shards_total)
-        self._append_event(
-            "predictor_started", {"predictor": predictor, "items_total": entry["items_total"]}
-        )
-        self.flush()
+        with self._lock:
+            entry = self.state["predictors"].setdefault(
+                predictor,
+                {
+                    "predictor": predictor,
+                    "wave": wave,
+                    "mhc_class": mhc_class,
+                    "is_allele_dependent": is_allele_dependent,
+                    "status": "running",
+                    "items_total": int(items_total or 0),
+                    "items_completed": 0,
+                    "items_reused": 0,
+                    "shards_total": int(shards_total or 1),
+                    "shards_completed": 0,
+                    "machine": "local",
+                    "hourly_rate_usd_per_worker": 0.0,
+                    "estimated_cost_usd": 0.0,
+                    "observed_cost_usd": 0.0,
+                    "estimated_wall_seconds": 0.0,
+                    "elapsed_seconds": 0.0,
+                    "items_per_sec": None,
+                    "output_bytes": 0,
+                    "error": None,
+                },
+            )
+            entry["status"] = "running"
+            entry["_started_mono"] = time.monotonic()
+            if items_total is not None:
+                entry["items_total"] = int(items_total)
+            if shards_total is not None:
+                entry["shards_total"] = int(shards_total)
+            self._append_event(
+                "predictor_started", {"predictor": predictor, "items_total": entry["items_total"]}
+            )
+            self.flush()
 
     def complete_predictor(
         self,
@@ -369,155 +376,159 @@ class ProteomeProgressTracker:
         wave: str | None = None,
     ) -> None:
         """Mark one predictor wave finished (or reused/failed) and update throughput & cost."""
-        entry = self.state["predictors"].setdefault(
-            predictor,
-            {
-                "predictor": predictor,
-                "wave": wave or "",
-                "mhc_class": "I",
-                "is_allele_dependent": True,
-                "status": "running",
-                "items_total": n_scored + n_reused,
-                "items_completed": 0,
-                "items_reused": 0,
-                "shards_total": 1,
-                "shards_completed": 0,
-                "machine": "local",
-                "hourly_rate_usd_per_worker": 0.0,
-                "estimated_cost_usd": 0.0,
-                "observed_cost_usd": 0.0,
-                "estimated_wall_seconds": 0.0,
-                "elapsed_seconds": 0.0,
-                "items_per_sec": None,
-                "output_bytes": 0,
-                "error": None,
-            },
-        )
-        started = entry.pop("_started_mono", None)
-        elapsed = max(0.001, time.monotonic() - started) if started is not None else 0.0
-        entry["elapsed_seconds"] = round(elapsed, 3)
-        entry["items_completed"] = int(n_scored)
-        entry["items_reused"] = int(n_reused)
-        if entry["items_total"] < n_scored + n_reused:
-            entry["items_total"] = int(n_scored + n_reused)
-        entry["shards_completed"] = int(
-            shards_completed if shards_completed is not None else max(1, int(entry["shards_total"] or 1))
-        )
-        if n_scored > 0 and elapsed > 0:
-            entry["items_per_sec"] = round(float(n_scored) / elapsed, 1)
+        with self._lock:
+            entry = self.state["predictors"].setdefault(
+                predictor,
+                {
+                    "predictor": predictor,
+                    "wave": wave or "",
+                    "mhc_class": "I",
+                    "is_allele_dependent": True,
+                    "status": "running",
+                    "items_total": n_scored + n_reused,
+                    "items_completed": 0,
+                    "items_reused": 0,
+                    "shards_total": 1,
+                    "shards_completed": 0,
+                    "machine": "local",
+                    "hourly_rate_usd_per_worker": 0.0,
+                    "estimated_cost_usd": 0.0,
+                    "observed_cost_usd": 0.0,
+                    "estimated_wall_seconds": 0.0,
+                    "elapsed_seconds": 0.0,
+                    "items_per_sec": None,
+                    "output_bytes": 0,
+                    "error": None,
+                },
+            )
+            started = entry.pop("_started_mono", None)
+            elapsed = max(0.001, time.monotonic() - started) if started is not None else 0.0
+            entry["elapsed_seconds"] = round(elapsed, 3)
+            entry["items_completed"] = int(n_scored)
+            entry["items_reused"] = int(n_reused)
+            if entry["items_total"] < n_scored + n_reused:
+                entry["items_total"] = int(n_scored + n_reused)
+            entry["shards_completed"] = int(
+                shards_completed if shards_completed is not None else max(1, int(entry["shards_total"] or 1))
+            )
+            if n_scored > 0 and elapsed > 0:
+                entry["items_per_sec"] = round(float(n_scored) / elapsed, 1)
 
-        rate = float(entry.get("hourly_rate_usd_per_worker") or 0.0)
-        computed_usd = (elapsed / 3600.0) * rate
-        entry["observed_cost_usd"] = round(
-            max(float(entry.get("observed_cost_usd") or 0.0), computed_usd), 4
-        )
-
-        out_bytes = 0
-        if output_path is not None:
-            p = Path(output_path)
-            if p.is_file():
-                out_bytes = int(p.stat().st_size)
-            elif p.is_dir():
-                out_bytes = sum(f.stat().st_size for f in p.rglob("*.parquet") if f.is_file())
-            entry["output_bytes"] = out_bytes
-
-        if error is not None:
-            entry["status"] = "failed"
-            entry["error"] = error
-        elif n_scored == 0 and n_reused > 0:
-            entry["status"] = "reused"
-        else:
-            entry["status"] = "succeeded"
-
-        # Log a summary shard receipt for local completions if no individual shards were logged
-        if error is None and n_scored > 0:
-            self.record_shard_receipt(
-                wave=wave or str(entry.get("wave") or "local"),
-                predictor=predictor,
-                allele=None,
-                shard=0,
-                n_rows=int(n_scored),
-                wall_seconds=elapsed,
-                est_usd=computed_usd,
-                hw=str(entry.get("machine") or "local"),
-                bytes_written=out_bytes,
-                output_path=output_path if (output_path and Path(output_path).is_file()) else None,
+            rate = float(entry.get("hourly_rate_usd_per_worker") or 0.0)
+            computed_usd = (elapsed / 3600.0) * rate
+            entry["observed_cost_usd"] = round(
+                max(float(entry.get("observed_cost_usd") or 0.0), computed_usd), 4
             )
 
-        self._append_event(
-            "predictor_completed",
-            {
-                "predictor": predictor,
-                "status": entry["status"],
-                "n_scored": n_scored,
-                "n_reused": n_reused,
-                "elapsed_seconds": entry["elapsed_seconds"],
-                "error": error,
-            },
-        )
-        self.flush()
+            out_bytes = 0
+            if output_path is not None:
+                p = Path(output_path)
+                if p.is_file():
+                    out_bytes = int(p.stat().st_size)
+                elif p.is_dir():
+                    out_bytes = sum(f.stat().st_size for f in p.rglob("*.parquet") if f.is_file())
+                entry["output_bytes"] = out_bytes
+
+            if error is not None:
+                entry["status"] = "failed"
+                entry["error"] = error
+            elif n_scored == 0 and n_reused > 0:
+                entry["status"] = "reused"
+            else:
+                entry["status"] = "succeeded"
+
+            # Log a summary shard receipt for local completions if no individual shards were logged
+            if error is None and n_scored > 0:
+                self.record_shard_receipt(
+                    wave=wave or str(entry.get("wave") or "local"),
+                    predictor=predictor,
+                    allele=None,
+                    shard=0,
+                    n_rows=int(n_scored),
+                    wall_seconds=elapsed,
+                    est_usd=computed_usd,
+                    hw=str(entry.get("machine") or "local"),
+                    bytes_written=out_bytes,
+                    output_path=output_path if (output_path and Path(output_path).is_file()) else None,
+                )
+
+            self._append_event(
+                "predictor_completed",
+                {
+                    "predictor": predictor,
+                    "status": entry["status"],
+                    "n_scored": n_scored,
+                    "n_reused": n_reused,
+                    "elapsed_seconds": entry["elapsed_seconds"],
+                    "error": error,
+                },
+            )
+            self.flush()
 
     def finish(self, *, status: str = "succeeded", error: str | None = None) -> None:
         """Finalize the run and write the permanent post-run HTML dashboard."""
-        self.state["status"] = status
-        self.state["finished_at_utc"] = _utc_now_iso()
-        self.state["estimated_remaining_seconds"] = 0.0
-        if error is not None:
-            self.state["error"] = error
-        self._append_event("run_finished", {"status": status, "error": error})
-        self.flush()
+        with self._lock:
+            self.state["status"] = status
+            self.state["finished_at_utc"] = _utc_now_iso()
+            self.state["estimated_remaining_seconds"] = 0.0
+            if error is not None:
+                self.state["error"] = error
+            self._append_event("run_finished", {"status": status, "error": error})
+            self.flush()
 
     def _recompute_summary(self) -> None:
-        self.state["updated_at_utc"] = _utc_now_iso()
-        self.state["elapsed_seconds"] = round(time.monotonic() - self._start_mono, 2)
-        self.state["parquet_bytes"] = _directory_parquet_bytes(self.root)
-        preds = list(self.state["predictors"].values())
-        self.state["observed_cost_usd"] = round(
-            sum(float(p.get("observed_cost_usd") or 0.0) for p in preds), 4
-        )
-        if self.state["status"] == "running":
-            rem = sum(
-                float(p.get("estimated_wall_seconds") or 0.0)
-                for p in preds
-                if p.get("status") in ("queued", "running")
+        with self._lock:
+            self.state["updated_at_utc"] = _utc_now_iso()
+            self.state["elapsed_seconds"] = round(time.monotonic() - self._start_mono, 2)
+            self.state["parquet_bytes"] = _directory_parquet_bytes(self.root)
+            preds = list(self.state["predictors"].values())
+            self.state["observed_cost_usd"] = round(
+                sum(float(p.get("observed_cost_usd") or 0.0) for p in preds), 4
             )
-            self.state["estimated_remaining_seconds"] = round(rem, 1)
+            if self.state["status"] == "running":
+                rem = sum(
+                    float(p.get("estimated_wall_seconds") or 0.0)
+                    for p in preds
+                    if p.get("status") in ("queued", "running")
+                )
+                self.state["estimated_remaining_seconds"] = round(rem, 1)
 
-        if self.runplz_group_id:
-            try:
-                mon = importlib.import_module("runplz.monitor")
-                report = mon.group_status(self.runplz_group_id)
-                self.state["runplz_status"] = report
-                if isinstance(report, Mapping) and report.get("jobs"):
-                    dash_mod = importlib.import_module("runplz.dashboard")
-                    render_fn = getattr(dash_mod, "render", None)
-                    if callable(render_fn):
-                        refresh = 10 if self.state.get("status") == "running" else None
-                        timeline_html = render_fn(report, refresh=refresh)
-                        timeline_path = _write_text_atomic(
-                            timeline_html, self.root / "runplz_timeline.html"
-                        )
-                        self.state["runplz_timeline_html"] = timeline_path.name
-            except Exception:
-                pass
+            if self.runplz_group_id:
+                try:
+                    mon = importlib.import_module("runplz.monitor")
+                    report = mon.group_status(self.runplz_group_id)
+                    self.state["runplz_status"] = report
+                    if isinstance(report, Mapping) and report.get("jobs"):
+                        dash_mod = importlib.import_module("runplz.dashboard")
+                        render_fn = getattr(dash_mod, "render", None)
+                        if callable(render_fn):
+                            refresh = 10 if self.state.get("status") == "running" else None
+                            timeline_html = render_fn(report, refresh=refresh)
+                            timeline_path = _write_text_atomic(
+                                timeline_html, self.root / "runplz_timeline.html"
+                            )
+                            self.state["runplz_timeline_html"] = timeline_path.name
+                except Exception:
+                    pass
 
     def format_terminal_status(self) -> str:
         """Render a concise single-line progress summary for live terminal/log reporting."""
-        preds = list(self.state["predictors"].values())
-        done = sum(1 for p in preds if p.get("status") in ("succeeded", "reused", "skipped"))
-        total = len(preds)
-        elapsed = _format_duration(self.state.get("elapsed_seconds"))
-        eta = _format_duration(self.state.get("estimated_remaining_seconds"))
-        obs_usd = float(self.state.get("observed_cost_usd") or 0.0)
-        est_usd = float(self.state.get("estimated_cost_usd") or 0.0)
-        pq_str = _format_bytes(self.state.get("parquet_bytes"))
-        active = [p["predictor"] for p in preds if p.get("status") == "running"]
-        active_note = f" | running: {', '.join(active)}" if active else ""
-        return (
-            f"[topiary proteome] {self.state['status']} {done}/{total} predictors | "
-            f"elapsed {elapsed} | ETA {eta} | spend ${obs_usd:.2f}/${est_usd:.2f} | "
-            f"Parquet {pq_str}{active_note}"
-        )
+        with self._lock:
+            preds = list(self.state["predictors"].values())
+            done = sum(1 for p in preds if p.get("status") in ("succeeded", "reused", "skipped"))
+            total = len(preds)
+            elapsed = _format_duration(self.state.get("elapsed_seconds"))
+            eta = _format_duration(self.state.get("estimated_remaining_seconds"))
+            obs_usd = float(self.state.get("observed_cost_usd") or 0.0)
+            est_usd = float(self.state.get("estimated_cost_usd") or 0.0)
+            pq_str = _format_bytes(self.state.get("parquet_bytes"))
+            active = [p["predictor"] for p in preds if p.get("status") == "running"]
+            active_note = f" | running: {', '.join(active)}" if active else ""
+            return (
+                f"[topiary proteome] {self.state['status']} {done}/{total} predictors | "
+                f"elapsed {elapsed} | ETA {eta} | spend ${obs_usd:.2f}/${est_usd:.2f} | "
+                f"Parquet {pq_str}{active_note}"
+            )
 
     def _emit_live_progress(self) -> None:
         if not self.live_progress:
@@ -535,34 +546,35 @@ class ProteomeProgressTracker:
 
     def flush(self) -> None:
         """Persist ``progress.json`` and ``dashboard.html`` atomically (and sync to cloud)."""
-        self._recompute_summary()
-        clean_state = {
-            **self.state,
-            "predictors": {
-                k: {pk: pv for pk, pv in v.items() if not pk.startswith("_")}
-                for k, v in self.state["predictors"].items()
-            },
-        }
-        prog_path = write_json_atomic(clean_state, self.root / "progress.json")
-        html = render_proteome_dashboard(
-            clean_state,
-            refresh_seconds=15 if clean_state.get("status") == "running" else None,
-        )
-        dash_path = _write_text_atomic(html, self.root / "dashboard.html")
-        self._emit_live_progress()
+        with self._lock:
+            self._recompute_summary()
+            clean_state = {
+                **self.state,
+                "predictors": {
+                    k: {pk: pv for pk, pv in v.items() if not pk.startswith("_")}
+                    for k, v in self.state["predictors"].items()
+                },
+            }
+            prog_path = write_json_atomic(clean_state, self.root / "progress.json")
+            html = render_proteome_dashboard(
+                clean_state,
+                refresh_seconds=15 if clean_state.get("status") == "running" else None,
+            )
+            dash_path = _write_text_atomic(html, self.root / "dashboard.html")
+            self._emit_live_progress()
 
-        if self.storage_target is not None and self.storage_target.is_cloud:
-            try:
-                sync_file_to_cloud(prog_path, self.storage_target)
-                sync_file_to_cloud(dash_path, self.storage_target)
-                journal_path = self.root / "progress.jsonl"
-                if journal_path.is_file():
-                    sync_file_to_cloud(journal_path, self.storage_target)
-                timeline_path = self.root / "runplz_timeline.html"
-                if timeline_path.is_file():
-                    sync_file_to_cloud(timeline_path, self.storage_target)
-            except Exception as exc:
-                self.state["cloud_dashboard_sync_warning"] = str(exc)
+            if self.storage_target is not None and self.storage_target.is_cloud:
+                try:
+                    sync_file_to_cloud(prog_path, self.storage_target)
+                    sync_file_to_cloud(dash_path, self.storage_target)
+                    journal_path = self.root / "progress.jsonl"
+                    if journal_path.is_file():
+                        sync_file_to_cloud(journal_path, self.storage_target)
+                    timeline_path = self.root / "runplz_timeline.html"
+                    if timeline_path.is_file():
+                        sync_file_to_cloud(timeline_path, self.storage_target)
+                except Exception as exc:
+                    self.state["cloud_dashboard_sync_warning"] = str(exc)
 
 
 def render_proteome_dashboard(

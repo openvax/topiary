@@ -26,7 +26,9 @@ from operator import itemgetter
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Literal
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -2811,9 +2813,10 @@ def stream_peptide_contexts_to_parquet(
         "full" if occurrences_storage == "full" else "compact"
     )
 
-    tmp_ctx = ctx_path.with_name(f".{ctx_path.name}.{os.getpid()}.tmp")
+    tmp_suffix = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_ctx = ctx_path.with_name(f".{ctx_path.name}.{tmp_suffix}")
     tmp_occ = (
-        occ_path.with_name(f".{occ_path.name}.{os.getpid()}.tmp")
+        occ_path.with_name(f".{occ_path.name}.{tmp_suffix}")
         if occ_path is not None
         else None
     )
@@ -3087,10 +3090,17 @@ def stream_peptide_contexts_to_parquet(
 
 
 def _write_df_parquet_atomic(df: pd.DataFrame, path: Path, *, compression: str = "zstd") -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, tmp, compression=compression)
-    os.replace(tmp, path)
+    try:
+        pq.write_table(table, tmp, compression=compression)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def _align_table_to_schema(table: pa.Table, schema: pa.Schema) -> pa.Table:

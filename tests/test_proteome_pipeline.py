@@ -2947,3 +2947,194 @@ def test_sync_file_to_cloud_modal_validates_volume_name_975(tmp_path):
         with pytest.raises(ValueError, match="non-empty volume name"):
             sync_file_to_cloud(artifact, target)
 
+
+def test_atomic_writers_and_progress_tracker_thread_safe_1027(tmp_path):
+    """Concurrent threads flushing write_json_atomic and ProteomeProgressTracker never race on temp files (#1027)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from topiary.proteome.archive import (
+        unique_atomic_temp_path,
+        write_json_atomic,
+        write_parquet_atomic,
+    )
+    from topiary.proteome.dashboard import (
+        ProteomeProgressTracker,
+        load_proteome_ledger,
+        load_proteome_progress,
+    )
+
+    target = tmp_path / "progress.json"
+    p1 = unique_atomic_temp_path(target)
+    p2 = unique_atomic_temp_path(target)
+    assert p1 != p2
+    assert p1.parent == target.parent
+
+    # 1. Hammer write_json_atomic & write_parquet_atomic from 8 threads concurrently
+    pq_target = tmp_path / "table.parquet"
+    sample_df = pd.DataFrame({"peptide": ["SIINFEKL"], "score": [0.9]})
+
+    def _hammer_atomic(worker_id: int) -> None:
+        for step in range(30):
+            write_json_atomic({"worker": worker_id, "step": step}, target)
+            if step % 5 == 0:
+                write_parquet_atomic(sample_df, pq_target)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_hammer_atomic, wid) for wid in range(8)]
+        for fut in futures:
+            fut.result()
+
+    final_doc = json.loads(target.read_text(encoding="utf-8"))
+    assert "worker" in final_doc and "step" in final_doc
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    # 2. Hammer ProteomeProgressTracker concurrently across parallel wave threads
+    arch_dir = tmp_path / "tracker_arch"
+    tracker = ProteomeProgressTracker(
+        arch_dir,
+        run_id="race-test-1027",
+        species="homo_sapiens",
+        backend="gcp",
+    )
+
+    def _wave_thread(idx: int) -> None:
+        pred_name = f"pred_{idx}"
+        tracker.start_predictor(pred_name, wave=f"wave_{idx % 3}", items_total=100, shards_total=5)
+        for shard in range(5):
+            tracker.record_shard_receipt(
+                wave=f"wave_{idx % 3}",
+                predictor=pred_name,
+                allele="HLA-A*02:01",
+                shard=shard,
+                n_rows=20,
+                wall_seconds=0.1,
+                est_usd=0.001,
+            )
+            tracker.flush()
+        tracker.complete_predictor(pred_name, n_scored=100, shards_completed=5, wave=f"wave_{idx % 3}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_wave_thread, idx) for idx in range(8)]
+        for fut in futures:
+            fut.result()
+
+    tracker.finish(status="succeeded")
+    progress = load_proteome_progress(arch_dir)
+    assert progress["status"] == "succeeded"
+    assert len(progress["predictors"]) == 8
+    assert all(p["status"] == "succeeded" for p in progress["predictors"].values())
+    ledger = load_proteome_ledger(arch_dir)
+    assert len(ledger) >= 8 * 5
+    assert (arch_dir / "dashboard.html").is_file()
+    assert not list(arch_dir.glob(".*.tmp"))
+
+
+def test_class1_only_predictors_and_presets_do_not_extract_class2_lengths_1027(tmp_path):
+    """Class I-only runs never extract Class II 12-21-mers even when cell-line alleles include Class II (#1027)."""
+    from topiary.proteome.planning import DEFAULT_CLASS1_LENGTHS, DEFAULT_CLASS2_LENGTHS
+
+    seqs = {"P1": "MASIINFEKLAAAAGILGFVFTLPPPPRRRSTUVWXYZ".replace("U", "A").replace("X", "G").replace("Z", "E")}
+    mixed_alleles = ["HLA-A*29:02", "HLA-B*08:01", "HLA-DRB1*04:01", "HLA-DRB1*07:01"]
+
+    # 1. --model-preset class1-full --class1-lengths 8-12 with mixed alleles (exact #1027 repro)
+    plan_c1_full = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors="class1-full",
+        class1_lengths=(8, 9, 10, 11, 12),
+        accept_noncommercial=True,
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_c1_full.lengths == (8, 9, 10, 11, 12)
+    assert plan_c1_full.class1_lengths == (8, 9, 10, 11, 12)
+    assert plan_c1_full.class2_lengths == ()
+    assert plan_c1_full.extraction_stats["lengths"] == [8, 9, 10, 11, 12]
+    # CapHLA inside class1-full is scoped to Class I alleles (does not score Class II on 8-12mers)
+    caphla_alleles = plan_c1_full.allele_compatibility["compatible_alleles_by_predictor"]["caphla-el"]
+    assert all("DRB1" not in a for a in caphla_alleles)
+    assert "HLA-A*29:02" in caphla_alleles
+
+    # 2. class1-open with default lengths (no explicit --class1-lengths) also omits Class II lengths
+    plan_c1_open = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors="class1-open",
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_c1_open.lengths == DEFAULT_CLASS1_LENGTHS
+    assert plan_c1_open.class2_lengths == ()
+
+    # 3. Explicit Class I-only predictor list also omits Class II lengths
+    plan_explicit_c1 = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors=["mhcflurry", "pepsickle"],
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_explicit_c1.lengths == DEFAULT_CLASS1_LENGTHS
+    assert plan_explicit_c1.class2_lengths == ()
+
+    # 4. Class II-only preset omits Class I lengths and scopes CapHLA to Class II alleles
+    plan_c2_open = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors="class2-open",
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_c2_open.lengths == DEFAULT_CLASS2_LENGTHS
+    assert plan_c2_open.class1_lengths == ()
+    assert plan_c2_open.class2_lengths == DEFAULT_CLASS2_LENGTHS
+    caphla_c2_alleles = plan_c2_open.allele_compatibility["compatible_alleles_by_predictor"]["caphla-el"]
+    assert all("DRB1" in a for a in caphla_c2_alleles)
+
+    # 5. Combined proteome-open preset with mixed alleles still extracts BOTH Class I and Class II
+    plan_both = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors="proteome-open",
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_both.class1_lengths == DEFAULT_CLASS1_LENGTHS
+    assert plan_both.class2_lengths == DEFAULT_CLASS2_LENGTHS
+    assert plan_both.lengths == tuple(sorted(set(DEFAULT_CLASS1_LENGTHS) | set(DEFAULT_CLASS2_LENGTHS)))
+
+    # 6. Class I preset + explicit Class II --add-predictors extracts BOTH Class I and Class II
+    plan_c1_plus_c2 = plan_proteome_run(
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors="class1-open",
+        add_predictors=["aegis"],
+        class1_lengths=(8, 9, 10, 11, 12),
+        translation_model="none",
+        backend="local",
+    )
+    assert plan_c1_plus_c2.class1_lengths == (8, 9, 10, 11, 12)
+    assert plan_c1_plus_c2.class2_lengths == DEFAULT_CLASS2_LENGTHS
+
+    # 7. End-to-end predict_proteome with Class I predictor + mixed alleles only extracts Class I lengths
+    arch = predict_proteome(
+        output_dir=tmp_path / "c1_only_arch",
+        species="human",
+        sequences=seqs,
+        alleles=mixed_alleles,
+        predictors=[_StubMHCflurryPredictor()],
+        class1_lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert isinstance(arch, ProteomeArchive)
+    ctx = arch.contexts()
+    assert set(ctx["peptide"].str.len().unique().tolist()) == {9}
+
+
