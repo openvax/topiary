@@ -1460,10 +1460,12 @@ def _load_ensembl_protein_rows(
                     gid = str(getattr(tx, "gene_id", "") or "")
                     gsym = str(getattr(tx, "gene_name", "") or "")
                     biotype = str(getattr(tx, "biotype", "") or "")
-                except Exception:
+                except (KeyError, ValueError, TypeError, AttributeError, OSError) as exc:
+                    logger.debug("Transcript metadata lookup fell back to gene_id_of_protein_id(%r): %s", pid, exc)
                     try:
                         gid = str(genome.gene_id_of_protein_id(pid) or "")
-                    except Exception:
+                    except (KeyError, ValueError, TypeError, AttributeError, OSError) as exc2:
+                        logger.debug("gene_id_of_protein_id(%r) lookup missed: %s", pid, exc2)
                         gid = ""
                 pids.append(str(pid))
                 tids.append(tid)
@@ -1521,7 +1523,8 @@ def _load_ensembl_protein_rows(
                         "cds_size": cds_size,
                         "utr3_size": len(cdna) - cds_end,
                     })
-                except Exception:
+                except (KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+                    logger.debug("Skipping incomplete transcript %r during UTR/CDS extraction: %s", tid, exc)
                     continue
             if tx_rows:
                 transcripts_df = pd.DataFrame(tx_rows)

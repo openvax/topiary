@@ -69,22 +69,24 @@ from .dashboard import (
     load_proteome_progress,
     render_proteome_dashboard,
 )
-from .execution import (
+from .cloud_dag import (
     WaveExecutionSpec,
-    apply_prefilter,
-    build_adaptive_prefilter,
-    build_candidate_allele_mask,
     build_runplz_wave_specs,
-    calibrate_predictor_on_proteome,
     dispatch_runplz_dag,
     dispatch_runplz_waves,
     format_proteome_status,
     inspect_proteome_status,
     make_runplz_group_id,
     parse_backend_options,
+    write_context_shards,
+)
+from .local_execution import (
+    apply_prefilter,
+    build_adaptive_prefilter,
+    build_candidate_allele_mask,
+    calibrate_predictor_on_proteome,
     run_haplotype_predictor_local,
     run_predictor_local,
-    write_context_shards,
 )
 from .pipeline import (
     RANKING_PRESETS,

@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 import importlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -35,6 +36,7 @@ from .corpus import (
 )
 
 DEFAULT_CLASS1_LENGTHS: tuple[int, ...] = (8, 9, 10, 11, 12)
+logger = logging.getLogger(__name__)
 DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
 
 NONCOMMERCIAL_LICENSE_TIERS: frozenset[str] = frozenset({"academic", "dtu", "unlicensed"})
@@ -228,7 +230,8 @@ def build_wave_container_spec(
         candidate = getattr(meta_mod, "runtime_requirements", None)
         if callable(candidate):
             rt_fn = candidate
-    except Exception:
+    except (ImportError, AttributeError) as exc:
+        logger.debug("mhctools.metadata.runtime_requirements unavailable: %s", exc)
         rt_fn = None
 
     worker_venvs: dict[str, list[str]] = {}
@@ -237,7 +240,8 @@ def build_wave_container_spec(
         try:
             cap = resolve_predictor_capability(raw_pred)
             lookup_name = cap.program_name or cap.mhctools_name
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            logger.debug("Falling back to raw predictor name %r for runtime lookup: %s", raw_pred, exc)
             lookup_name = str(raw_pred).strip()
         if rt_fn is None:
             continue
@@ -246,7 +250,8 @@ def build_wave_container_spec(
             try:
                 rt = rt_fn(cand_name)
                 break
-            except Exception:
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                logger.debug("runtime_requirements(%r) lookup missed: %s", cand_name, exc)
                 continue
         if rt is None:
             continue
@@ -549,8 +554,8 @@ def _mhctools_pan_release(name: str) -> tuple[str, str | None]:
         if callable(fn):
             key, launcher = fn(name)
             return str(key), (str(launcher) if launcher is not None else None)
-    except Exception:
-        pass
+    except (ImportError, AttributeError, ValueError, TypeError) as exc:
+        logger.debug("mhctools pan_spec lookup fell back to regex parser for %r: %s", name, exc)
     token = re.sub(
         r"^(netmhcpan|netmhciipan)_?4_?([0-9])(?=[a-z])",
         r"\1-4.\2",
@@ -1498,7 +1503,8 @@ def _capability_from_pan_spec(spec: PanReleaseSpec) -> PredictorCapability:
         license_tier = meta.license_tier
         flank_n = int(meta.flank_radius_n or 0)
         flank_c = int(meta.flank_radius_c or 0)
-    except Exception:
+    except (ImportError, AttributeError, KeyError, ValueError, TypeError) as exc:
+        logger.debug("mhctools metadata lookup missed for %r; using static defaults: %s", spec.mhctools_name, exc)
         static_base = _STATIC_CAPABILITIES.get(spec.mhctools_name)
         if static_base is not None:
             min_len = static_base.min_peptide_length
@@ -1574,8 +1580,8 @@ def _resolve_base_string_capability(key: str, *, original_name: str) -> Predicto
                 use_flanks=meta.uses_flanking_sequences,
             )
         )
-    except Exception:
-        pass
+    except (ImportError, AttributeError, KeyError, ValueError, TypeError) as exc:
+        logger.debug("mhctools.metadata.predictor_metadata(%r) missed; checking static table: %s", meta_key, exc)
     if norm_key in _STATIC_CAPABILITIES:
         return _decorate_capability(_STATIC_CAPABILITIES[norm_key])
     raise ValueError(
@@ -1636,8 +1642,8 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
                     for v in ks.values()
                 ):
                     return True, getattr(obj, "max_haplotype_alleles", 6)
-            except Exception:
-                pass
+            except (ImportError, AttributeError, ValueError, TypeError) as exc:
+                logger.debug("Haplotype-mode detection skipped for %r: %s", obj, exc)
         return False, None
 
     live_hap, live_max_hap = _detect_live_haplotype(predictor_or_name)
@@ -1650,7 +1656,8 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
         default_meta = None
         try:
             default_meta = meta_mod.predictor_metadata(meta.name)
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            logger.debug("Default metadata lookup missed for %r: %s", meta.name, exc)
             default_meta = None
 
         cap_name = _normalize_predictor_alias(meta.name)
@@ -1766,8 +1773,8 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
                 max_haplotype_alleles=live_max_hap,
             )
         )
-    except Exception:
-        pass
+    except (ImportError, AttributeError, KeyError, ValueError, TypeError) as exc:
+        logger.debug("Live predictor metadata resolution fell back to class inspection: %s", exc)
 
     cls = predictor_or_name if isinstance(predictor_or_name, type) else type(predictor_or_name)
     raw_name = str(
@@ -2022,7 +2029,8 @@ def detect_local_hardware_summary() -> dict[str, Any]:
     try:
         hw_mod = importlib.import_module("mhctools.hardware")
         return hw_mod.detect_hardware().to_dict()
-    except Exception:
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
+        logger.debug("mhctools.hardware.detect_hardware() unavailable; using CPU fallback: %s", exc)
         return {
             "cpu_count": os.cpu_count() or 1,
             "cuda_devices": [],
@@ -2763,13 +2771,15 @@ def _mhctools_filter_supported_alleles(
         filter_fn = getattr(meta_mod, "filter_supported_alleles", None)
         if not callable(filter_fn):
             return list(alleles), [], []
-    except Exception:
+    except (ImportError, AttributeError) as exc:
+        logger.debug("mhctools.metadata.filter_supported_alleles unavailable: %s", exc)
         return list(alleles), [], []
 
     lookup_name = cap.program_name or cap.mhctools_name
     try:
         supported, rejected = filter_fn(lookup_name, list(alleles))
-    except Exception:
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
+        logger.debug("filter_supported_alleles(%r) failed; deferring check to worker: %s", lookup_name, exc)
         return list(alleles), [], []
 
     definitive: list[tuple[str, str]] = []

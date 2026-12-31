@@ -109,12 +109,14 @@ from .corpus import (
     stream_peptide_contexts_to_parquet,
 )
 from .dashboard import ProteomeProgressTracker
-from .execution import (
-    build_adaptive_prefilter,
-    build_candidate_allele_mask,
+from .cloud_dag import (
     build_runplz_wave_specs,
     dispatch_runplz_dag,
     make_runplz_group_id,
+)
+from .local_execution import (
+    build_adaptive_prefilter,
+    build_candidate_allele_mask,
     run_haplotype_predictor_local,
     run_predictor_local,
 )
@@ -153,6 +155,7 @@ from .scheduling import (
     format_pilot_report,
 )
 from .storage import (
+    ProteomeStorageTarget,
     check_storage_transfer_warnings,
     parse_storage_target,
     sync_directory_to_cloud,
@@ -2093,6 +2096,983 @@ def _run_pilot_calibration(
     )
 
 
+def _hydrate_cell_line_expression_and_catalogs(
+    *,
+    out_root: Path,
+    resolved_cell_lines: Sequence[str],
+    cell_profiles: Mapping[str, CellLineProfile],
+    sample_sets: Mapping[str, tuple[str, ...]],
+    use_cell_line_expression: bool,
+    gene_tpm: str | Path | Mapping[str, float] | None,
+    transcript_tpm: Mapping[str, Any] | pd.DataFrame | str | Path | None,
+    cancer_type: str | None,
+) -> tuple[
+    str | Path | Mapping[str, float] | None,
+    Mapping[str, Any] | pd.DataFrame | str | Path | None,
+    dict[str, Any],
+    dict[str, dict[str, Any]],
+    pd.DataFrame | None,
+    dict[str, dict[str, Any]],
+]:
+    """Stage 1b: Hydrate cell-line reference expression and write ``sample_expression.parquet`` / ``samples.parquet`` (#1013)."""
+    resolved_gene_tpm = gene_tpm
+    resolved_transcript_tpm: Mapping[str, Any] | pd.DataFrame | str | Path | None = transcript_tpm
+    cell_line_expr_meta: dict[str, Any] = {}
+    cell_line_expr_by_sample: dict[str, dict[str, Any]] = {}
+    sample_expr_sources: dict[str, str] = {}
+    sample_expr_details: dict[str, str] = {}
+    sample_expr_frames: list[pd.DataFrame] = []
+    single_line_bulk_prot: pd.DataFrame | None = None
+    hitlist_ms_summaries: dict[str, dict[str, Any]] = {
+        line_name: lookup_hitlist_cell_line_ms_studies(line_name)
+        for line_name in resolved_cell_lines
+    }
+
+    if (
+        use_cell_line_expression
+        and resolved_cell_lines
+        and resolved_transcript_tpm is None
+        and resolved_gene_tpm is None
+        and cancer_type is None
+    ):
+        for target_line in resolved_cell_lines:
+            bundle = load_cell_line_multi_omic_expression(target_line)
+            g_map = bundle["gene_tpm"]
+            g_meta = bundle["gene_meta"]
+            tx_map = bundle["transcript_tpm"]
+            tx_meta = bundle["transcript_meta"]
+            bp_df = bundle["bulk_proteomics"]
+            bp_meta = bundle["bulk_proteomics_meta"]
+            cell_line_expr_by_sample[target_line] = {
+                "gene": g_meta,
+                "transcript": tx_meta,
+                "bulk_proteomics": bp_meta,
+            }
+
+            if g_map is not None:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(g_map),
+                        "gene_id": list(g_map.keys()),
+                        "gene_symbol": [""] * len(g_map),
+                        "transcript_id": [""] * len(g_map),
+                        "granularity": ["gene"] * len(g_map),
+                        "tpm": np.array(list(g_map.values()), dtype="float32"),
+                        "protein_abundance": np.full(len(g_map), np.nan, dtype="float32"),
+                        "protein_abundance_percentile": np.full(len(g_map), np.nan, dtype="float32"),
+                        "source": [str(g_meta.get("source") or "")] * len(g_map),
+                        "provenance": [str(g_meta.get("provenance") or "cell_line_reference")] * len(g_map),
+                    })
+                )
+            if tx_map is not None:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(tx_map),
+                        "gene_id": [""] * len(tx_map),
+                        "gene_symbol": [""] * len(tx_map),
+                        "transcript_id": list(tx_map.keys()),
+                        "granularity": ["transcript"] * len(tx_map),
+                        "tpm": np.array(list(tx_map.values()), dtype="float32"),
+                        "protein_abundance": np.full(len(tx_map), np.nan, dtype="float32"),
+                        "protein_abundance_percentile": np.full(len(tx_map), np.nan, dtype="float32"),
+                        "source": [str(tx_meta.get("source") or "")] * len(tx_map),
+                        "provenance": [str(tx_meta.get("provenance") or "cell_line_reference")] * len(tx_map),
+                    })
+                )
+            if bp_df is not None and not bp_df.empty:
+                sample_expr_frames.append(
+                    pd.DataFrame({
+                        "sample_name": [target_line] * len(bp_df),
+                        "gene_id": bp_df["gene_id"].astype(str).tolist(),
+                        "gene_symbol": bp_df["gene_symbol"].astype(str).tolist(),
+                        "transcript_id": [""] * len(bp_df),
+                        "granularity": ["protein"] * len(bp_df),
+                        "tpm": np.full(len(bp_df), np.nan, dtype="float32"),
+                        "protein_abundance": pd.to_numeric(bp_df["protein_abundance"], errors="coerce").to_numpy(dtype="float32"),
+                        "protein_abundance_percentile": pd.to_numeric(bp_df["protein_abundance_percentile"], errors="coerce").to_numpy(dtype="float32"),
+                        "source": bp_df["source"].astype(str).tolist(),
+                        "provenance": ["cell_line_bulk_proteomics"] * len(bp_df),
+                    })
+                )
+
+            src_parts = [
+                s for s in (g_meta.get("source"), tx_meta.get("source"), bp_meta.get("source")) if s
+            ]
+            if src_parts:
+                sample_expr_sources[target_line] = ",".join(dict.fromkeys(str(s) for s in src_parts))
+                detail_bits = []
+                if g_map is not None:
+                    detail_bits.append(f"gene:{len(g_map)}")
+                if tx_map is not None:
+                    detail_bits.append(f"transcript:{len(tx_map)}")
+                if bp_df is not None and not bp_df.empty:
+                    detail_bits.append(f"protein:{len(bp_df)}")
+                sample_expr_details[target_line] = "; ".join(detail_bits)
+
+            if len(resolved_cell_lines) == 1:
+                cell_line_expr_meta = g_meta
+                if g_map is not None:
+                    resolved_gene_tpm = g_map
+                if tx_map is not None:
+                    resolved_transcript_tpm = tx_map
+                if bp_df is not None and not bp_df.empty:
+                    single_line_bulk_prot = bp_df
+
+        if sample_expr_frames:
+            sample_expr_table = (
+                sample_expr_frames[0]
+                if len(sample_expr_frames) == 1
+                else pd.concat(sample_expr_frames, ignore_index=True)
+            )
+            write_parquet_atomic(sample_expr_table, sample_expression_parquet_path(out_root))
+
+    if sample_sets:
+        samples_df = build_sample_catalog_frame(
+            sample_sets,
+            cell_line_profiles=cell_profiles,
+            expression_sources=sample_expr_sources,
+            expression_details=sample_expr_details,
+            hitlist_ms_summaries=hitlist_ms_summaries,
+        )
+        write_parquet_atomic(samples_df, samples_parquet_path(out_root))
+
+    return (
+        resolved_gene_tpm,
+        resolved_transcript_tpm,
+        cell_line_expr_meta,
+        cell_line_expr_by_sample,
+        single_line_bulk_prot,
+        hitlist_ms_summaries,
+    )
+
+
+def _extract_and_enrich_proteome_contexts(
+    *,
+    corpus: ProteomeCorpus,
+    out_root: Path,
+    all_lengths: tuple[int, ...],
+    resolved_flank_length: int,
+    always_include_peptides: Iterable[str] | None,
+    occurrences_storage: Literal["full", "compact", "none"],
+    store_flanks: bool,
+    resolved_tmodel: str,
+    norm_species: str,
+    resolved_assembly: str | None,
+    resolved_release: int | None,
+    translation_panel: str | None,
+    translation_weight_alpha: float,
+    transcript_translation: Mapping[str, float] | pd.DataFrame | str | Path | None,
+    translation_units: str | None,
+    translation_download: bool,
+    translation_cache_root: str | Path | None,
+    translation_model_obj: Any | None,
+    resolved_transcript_tpm: Mapping[str, Any] | pd.DataFrame | str | Path | None,
+    resolved_gene_tpm: str | Path | Mapping[str, float] | None,
+    cancer_type: str | None,
+    cell_line_expr_meta: Mapping[str, Any],
+    single_line_bulk_prot: pd.DataFrame | None,
+    resolved_cell_lines: Sequence[str],
+    attach_hitlist_ligands: bool,
+    hitlist_bundle: Any | None,
+    hitlist_acquisition_modes: Sequence[str] | None,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, Any], dict[str, Any], Path | None]:
+    """Stage 2: Score translation weights, stream contexts to Parquet, and attach bulk proteomics / Hitlist MS ligands (#1013)."""
+    tpm_obj, tpm_digests = _load_transcript_tpm_input(resolved_transcript_tpm)
+    translation_obj, resolved_tr_units, translation_meta = _resolve_stage2_translation(
+        corpus=corpus,
+        resolved_model=resolved_tmodel,
+        species=norm_species,
+        assembly=resolved_assembly,
+        ensembl_release=resolved_release,
+        translation_panel=translation_panel,
+        translation_weight_alpha=translation_weight_alpha,
+        transcript_translation=transcript_translation,
+        translation_units=translation_units,
+        translation_download=translation_download,
+        translation_cache_root=translation_cache_root,
+        translation_model_obj=translation_model_obj,
+    )
+    enrich_batch_fn, transcripts_summary = _prepare_abundance_enricher(
+        corpus=corpus,
+        transcript_tpm_obj=tpm_obj,
+        translation_obj=translation_obj,
+        translation_units=resolved_tr_units,
+        translation_weight_alpha=translation_weight_alpha,
+        gene_tpm=resolved_gene_tpm,
+        cancer_type=cancer_type,
+        species=norm_species,
+        ensembl_release=resolved_release,
+        assembly=resolved_assembly,
+        cell_line_expr_meta=cell_line_expr_meta,
+    )
+    ctx_parquet_path, _, extraction_stats = stream_peptide_contexts_to_parquet(
+        corpus,
+        out_root,
+        lengths=all_lengths,
+        flank_length=resolved_flank_length,
+        always_include_peptides=always_include_peptides,
+        occurrences_storage=occurrences_storage,
+        store_flanks=store_flanks,
+        batch_enrich_fn=enrich_batch_fn,
+    )
+    write_parquet_atomic(transcripts_summary, out_root / "transcripts.parquet")
+    enriched_contexts = pd.read_parquet(ctx_parquet_path)
+    if single_line_bulk_prot is not None and not enriched_contexts.empty:
+        enriched_contexts = _attach_sample_bulk_proteomics(enriched_contexts, single_line_bulk_prot)
+        write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
+
+    hitlist_ligands_provenance: dict[str, Any] = {}
+    hitlist_ligands_path: Path | None = None
+    want_hitlist_ligands = bool(attach_hitlist_ligands or (hitlist_bundle is not None and resolved_cell_lines))
+    hitlist_attached_to_contexts = False
+    if want_hitlist_ligands and resolved_cell_lines:
+        loaded_ligand_frames: list[pd.DataFrame] = []
+        for line_name in resolved_cell_lines:
+            lig_df, lig_meta = load_hitlist_cell_line_ligands(
+                line_name,
+                bundle=hitlist_bundle,
+                acquisition_modes=hitlist_acquisition_modes,
+            )
+            hitlist_ligands_provenance[line_name] = lig_meta
+            if lig_df is not None:
+                part = lig_df.copy()
+                part.insert(0, "cell_line", line_name)
+                loaded_ligand_frames.append(part)
+                if len(resolved_cell_lines) == 1 and not enriched_contexts.empty:
+                    hitlist_attached_to_contexts = True
+                    if not lig_df.empty:
+                        enriched_contexts = enriched_contexts.merge(
+                            lig_df,
+                            on="peptide",
+                            how="left",
+                        )
+                        for bcol in ("hitlist_ms_observed", "hitlist_dia_observed", "hitlist_dda_observed"):
+                            enriched_contexts[bcol] = enriched_contexts[bcol].fillna(False).astype(bool)
+                        for scol in ("hitlist_acquisition_modes", "hitlist_pmids"):
+                            enriched_contexts[scol] = enriched_contexts[scol].fillna("").astype(str)
+                        enriched_contexts["hitlist_n_observations"] = (
+                            enriched_contexts["hitlist_n_observations"].fillna(0).astype("int32")
+                        )
+                    else:
+                        enriched_contexts["hitlist_ms_observed"] = False
+                        enriched_contexts["hitlist_dia_observed"] = False
+                        enriched_contexts["hitlist_dda_observed"] = False
+                        enriched_contexts["hitlist_acquisition_modes"] = ""
+                        enriched_contexts["hitlist_pmids"] = ""
+                        enriched_contexts["hitlist_n_observations"] = np.int32(0)
+        if loaded_ligand_frames:
+            all_lig_df = (
+                loaded_ligand_frames[0]
+                if len(loaded_ligand_frames) == 1
+                else pd.concat(loaded_ligand_frames, ignore_index=True)
+            )
+            hitlist_ligands_path = out_root / "hitlist_ligands.parquet"
+            write_parquet_atomic(all_lig_df, hitlist_ligands_path)
+    elif want_hitlist_ligands:
+        hitlist_ligands_provenance["_info"] = {
+            "status": "skipped_no_cell_lines",
+            "reason": "Pass cell_lines=[...] or use predict_cell_line(...) to attach Hitlist MS ligands.",
+        }
+
+    if hitlist_attached_to_contexts:
+        write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
+
+    return (
+        enriched_contexts,
+        extraction_stats,
+        tpm_digests,
+        translation_meta,
+        hitlist_ligands_provenance,
+        hitlist_ligands_path,
+    )
+
+
+def _execute_proteome_waves(
+    *,
+    plan: ProteomeExecutionPlan,
+    resolved_preds: Sequence[tuple[PredictorCapability, Any | None]],
+    enriched_contexts: pd.DataFrame,
+    corpus: ProteomeCorpus,
+    out_root: Path,
+    storage_target: ProteomeStorageTarget,
+    tracker: ProteomeProgressTracker,
+    norm_species: str,
+    c1_lengths: tuple[int, ...],
+    c2_lengths: tuple[int, ...],
+    all_lengths: tuple[int, ...],
+    sample_sets: Mapping[str, tuple[str, ...]],
+    compat_by_pred: Mapping[str, tuple[str, ...]],
+    live_by_name: Mapping[str, Any | None],
+    caps_by_name: dict[str, PredictorCapability],
+    normalized_reuse_archives: Sequence[Path],
+    prefilter: tuple[str, float] | None,
+    prefilter_predictors: str | Sequence[str] | None,
+    prefilter_max_rank: float,
+    prefilter_scope: str | None,
+    always_include_peptides: Iterable[str] | None,
+    candidate_alleles_max_rank: float | None,
+    candidate_alleles_top_k: int,
+    strict_alleles: bool,
+    accept_noncommercial: bool,
+    netmhcpan_tarball: str | Path | None,
+    dtu_tarballs: Sequence[str | Path] | None,
+    tools_dir: str | Path | None,
+    dtu_cache: str | Path | None,
+    float_precision: str,
+    compact_ids: bool,
+    calibrate_ranks: bool,
+    calibration_n_peptides: int,
+    calibration_seed: int,
+    resume: bool,
+    corpus_changed: bool,
+    keep_prefilter_scores: bool,
+    max_concurrency: int | None,
+    target_shard_minutes: float,
+    colocate_pepsickle_on_gpu: bool,
+    detach: bool,
+    run_group_id: str,
+    backend_options: Mapping[str, Any] | None,
+) -> tuple[
+    pd.DataFrame,
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, Any] | None,
+    dict[str, Any],
+    dict[str, Any] | None,
+]:
+    """Stage 3: Execute cloud ``runplz`` DAG or local prefilter, scoring, and haplotype waves (#1013)."""
+    scoring_contexts = enriched_contexts
+    prefilter_audit: dict[str, Any] | None = None
+    per_allele_screen: dict[str, set[str]] | None = None
+    candidate_mask: pd.DataFrame | None = None
+    predictor_audit: dict[str, dict[str, Any]] = {}
+    already_scored: set[str] = set()
+
+    pf_spec = _normalize_prefilter_spec(
+        prefilter=prefilter,
+        prefilter_predictors=prefilter_predictors,
+        prefilter_max_rank=prefilter_max_rank,
+        prefilter_scope=prefilter_scope,
+    )
+    wave_receipts: dict[str, Any] = {}
+    dag_receipt: dict[str, Any] | None = None
+    cost_backend = str(
+        plan.backend_resolution.get("runplz_backend")
+        or plan.backend_resolution.get("resolved_backend")
+        or "local"
+    )
+    tracker.update_stage(
+        "scoring",
+        "running",
+        detail=f"{len(resolved_preds)} predictor(s) on {cost_backend}",
+    )
+
+    if plan.backend_resolution["execution_mode"] == "runplz":
+        pf_pred_names: tuple[str, ...] = ()
+        pf_max_rank_val = float(prefilter_max_rank)
+        pf_scope_val = prefilter_scope or "per-allele"
+        if pf_spec is not None:
+            pf_raw, pf_max_rank_val, pf_scope_val = pf_spec
+            pf_res = resolve_predictor_list(
+                list(pf_raw),
+                species=norm_species,
+                accept_noncommercial=accept_noncommercial,
+                netmhcpan_tarball=netmhcpan_tarball,
+                dtu_tarballs=dtu_tarballs,
+                tools_dir=tools_dir,
+                dtu_cache=dtu_cache,
+            )
+            pf_pred_names = tuple(c.name for c, _ in pf_res)
+            for pf_cap, _ in pf_res:
+                caps_by_name.setdefault(pf_cap.name, pf_cap)
+
+        stage2_caps = [cap for cap, _ in resolved_preds if cap.name not in set(pf_pred_names)]
+        cal_pred_names = [
+            cap.name for cap in caps_by_name.values() if calibrate_ranks and cap.requires_calibration
+        ]
+        rem_waves = build_wave_schedule(
+            stage2_caps,
+            colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        )
+        runplz_backend_name = str(plan.backend_resolution["runplz_backend"])
+        wave_specs = build_runplz_wave_specs(
+            rem_waves,
+            n_inputs=len(enriched_contexts),
+            n_alleles=max(1, len(plan.alleles)),
+            target_shard_seconds=float(target_shard_minutes) * 60.0,
+            max_concurrency=max_concurrency,
+            runplz_backend=runplz_backend_name,
+            accept_noncommercial=accept_noncommercial,
+        )
+        allowed_lens_map = {
+            cap.name: allowed_lengths_for_capability(
+                cap,
+                class1_lengths=c1_lengths,
+                class2_lengths=c2_lengths,
+                all_lengths=all_lengths,
+            )
+            for cap in caps_by_name.values()
+        }
+        dag_receipt = dispatch_runplz_dag(
+            wave_specs,
+            runplz_backend=runplz_backend_name,
+            archive_dir=out_root,
+            contexts_df=enriched_contexts,
+            alleles=plan.alleles,
+            alleles_by_predictor=compat_by_pred,
+            allowed_lengths_by_predictor=allowed_lens_map,
+            calibration_predictors=cal_pred_names,
+            prefilter_predictors=pf_pred_names,
+            prefilter_max_rank=pf_max_rank_val,
+            prefilter_scope=pf_scope_val,
+            always_include_peptides=always_include_peptides,
+            keep_prefilter_scores=keep_prefilter_scores,
+            sample_allele_sets=sample_sets or None,
+            haplotype_predictors=plan.haplotype_predictors,
+            storage_target=storage_target,
+            dtu_tarball=netmhcpan_tarball,
+            dtu_tarballs=dtu_tarballs,
+            tools_dir=tools_dir,
+            accept_noncommercial=accept_noncommercial,
+            species=norm_species,
+            float_precision=float_precision,
+            compact_ids=compact_ids,
+            calibrate_ranks=calibrate_ranks,
+            calibration_n_peptides=calibration_n_peptides,
+            calibration_seed=calibration_seed,
+            resume=resume,
+            detach=detach,
+            group_id=run_group_id,
+            backend_options=backend_options,
+            progress_tracker=tracker,
+        )
+        wave_receipts = dict(dag_receipt.get("waves", {}))
+        if dag_receipt.get("stage1_prefilter") is not None:
+            prefilter_audit = dag_receipt["stage1_prefilter"].get("stats")
+        for wave_res in wave_receipts.values():
+            if isinstance(wave_res, Mapping) and isinstance(wave_res.get("predictors"), Mapping):
+                for pname, pstats in wave_res["predictors"].items():
+                    predictor_audit[str(pname)] = dict(pstats)
+    else:
+        if pf_spec is not None:
+            pf_pred_names_raw, pf_max_rank, pf_scope = pf_spec
+            pf_resolved = resolve_predictor_list(
+                list(pf_pred_names_raw),
+                species=norm_species,
+                accept_noncommercial=accept_noncommercial,
+                netmhcpan_tarball=netmhcpan_tarball,
+                dtu_cache=dtu_cache,
+            )
+            pf_compat = build_allele_compatibility_matrix(
+                [c for c, _ in pf_resolved],
+                plan.alleles,
+                strict_alleles=strict_alleles,
+            )
+            screen_names: list[str] = []
+            for pf_cap, _ in pf_resolved:
+                pf_alleles = pf_compat.compatible_alleles_by_predictor.get(pf_cap.name, ())
+                if pf_cap.is_allele_dependent and not pf_alleles:
+                    continue
+                pf_live = live_by_name.get(pf_cap.name)
+                pf_resume = resume and not (corpus_changed and pf_cap.requires_calibration)
+                pf_allowed_lens = allowed_lengths_for_capability(
+                    pf_cap,
+                    class1_lengths=c1_lengths,
+                    class2_lengths=c2_lengths,
+                    all_lengths=all_lengths,
+                )
+                tracker.start_predictor(
+                    pf_cap.name,
+                    wave=pf_cap.wave_profile,
+                    mhc_class=pf_cap.mhc_class,
+                    is_allele_dependent=pf_cap.is_allele_dependent,
+                    items_total=len(enriched_contexts) * max(1, len(pf_alleles)),
+                )
+                _, pf_stats = run_predictor_local(
+                    pf_cap,
+                    enriched_contexts,
+                    pf_alleles,
+                    archive_dir=out_root,
+                    species=norm_species,
+                    live_predictor=pf_live,
+                    resume=pf_resume,
+                    reuse_archives=normalized_reuse_archives,
+                    allowed_lengths=pf_allowed_lens,
+                    calibrate_ranks=calibrate_ranks,
+                    calibration_n_peptides=calibration_n_peptides,
+                    calibration_seed=calibration_seed,
+                    float_precision=float_precision,
+                    compact_ids=compact_ids,
+                    return_frame=False,
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
+                    proteins_df=corpus.proteins_df,
+                    flank_length=plan.flank_length,
+                )
+                tracker.complete_predictor(
+                    pf_cap.name,
+                    n_scored=int(pf_stats.get("n_scored", 0)),
+                    n_reused=int(pf_stats.get("n_reused", 0)),
+                    output_path=pf_stats.get("output_path"),
+                    wave=pf_cap.wave_profile,
+                )
+                tracker.check_budget_cap()
+                predictor_audit[pf_cap.name] = pf_stats
+                caps_by_name.setdefault(pf_cap.name, pf_cap)
+                already_scored.add(pf_cap.name)
+                screen_names.append(pf_cap.name)
+
+            if screen_names:
+                scoring_contexts, per_allele_screen, prefilter_audit = build_adaptive_prefilter(
+                    out_root,
+                    screen_names,
+                    enriched_contexts,
+                    plan.alleles,
+                    max_rank=pf_max_rank,
+                    scope=pf_scope,
+                    always_include_peptides=always_include_peptides,
+                )
+                passing_ctx_ids = set(scoring_contexts["context_id"].tolist()) if "context_id" in scoring_contexts.columns else set()
+                enriched_contexts = enriched_contexts.copy()
+                enriched_contexts["passed_prefilter"] = enriched_contexts["context_id"].isin(passing_ctx_ids)
+                write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
+
+                if candidate_alleles_max_rank is not None:
+                    first_screen_df = ProteomeArchive(out_root).pmhc(screen_names[0], alleles=plan.alleles)
+                    candidate_mask = build_candidate_allele_mask(
+                        first_screen_df,
+                        max_rank=float(candidate_alleles_max_rank),
+                        top_k=candidate_alleles_top_k,
+                    )
+
+        remaining_caps = [cap for cap, _ in resolved_preds if cap.name not in already_scored]
+        for cap in remaining_caps:
+            cap_alleles = compat_by_pred.get(cap.name, ()) if cap.is_allele_dependent else ()
+            if cap.is_allele_dependent and not cap_alleles:
+                predictor_audit[cap.name] = {
+                    "n_alleles": 0,
+                    "alleles_scored": 0,
+                    "alleles_reused": 0,
+                    "n_scored": 0,
+                    "n_reused": 0,
+                    "skipped_reason": "no_compatible_alleles",
+                }
+                continue
+            use_mask = (
+                candidate_mask
+                if (candidate_mask is not None and cap.name == "hlapollo")
+                else None
+            )
+            cap_resume = resume and not (corpus_changed and cap.requires_calibration)
+            cap_allowed_lens = allowed_lengths_for_capability(
+                cap,
+                class1_lengths=c1_lengths,
+                class2_lengths=c2_lengths,
+                all_lengths=all_lengths,
+            )
+            if cap.is_allele_dependent and per_allele_screen is not None:
+                cap_contexts = enriched_contexts
+                cap_per_allele = per_allele_screen
+            else:
+                cap_contexts = scoring_contexts
+                cap_per_allele = None
+
+            tracker.start_predictor(
+                cap.name,
+                wave=cap.wave_profile,
+                mhc_class=cap.mhc_class,
+                is_allele_dependent=cap.is_allele_dependent,
+                items_total=(
+                    len(cap_contexts) * max(1, len(cap_alleles))
+                    if cap.is_allele_dependent
+                    else len(cap_contexts)
+                ),
+            )
+            _, pstats = run_predictor_local(
+                cap,
+                cap_contexts,
+                cap_alleles,
+                archive_dir=out_root,
+                species=norm_species,
+                live_predictor=live_by_name.get(cap.name),
+                resume=cap_resume,
+                reuse_archives=normalized_reuse_archives,
+                allowed_lengths=cap_allowed_lens,
+                per_allele_peptides=cap_per_allele,
+                candidate_allele_mask=use_mask,
+                calibrate_ranks=calibrate_ranks,
+                calibration_n_peptides=calibration_n_peptides,
+                calibration_seed=calibration_seed,
+                float_precision=float_precision,
+                compact_ids=compact_ids,
+                return_frame=False,
+                dtu_cache=dtu_cache,
+                netmhcpan_tarball=netmhcpan_tarball,
+                proteins_df=corpus.proteins_df,
+                flank_length=plan.flank_length,
+            )
+            tracker.complete_predictor(
+                cap.name,
+                n_scored=int(pstats.get("n_scored", 0)),
+                n_reused=int(pstats.get("n_reused", 0)),
+                output_path=pstats.get("output_path"),
+                wave=cap.wave_profile,
+            )
+            tracker.check_budget_cap()
+            predictor_audit[cap.name] = pstats
+
+    haplotype_audit: dict[str, dict[str, Any]] = {}
+    if plan.backend_resolution["execution_mode"] == "runplz":
+        if dag_receipt is not None and isinstance(dag_receipt.get("stage3b_haplotype"), Mapping):
+            haplotype_audit = {
+                str(k): dict(v) for k, v in dag_receipt["stage3b_haplotype"].items()
+            }
+    elif sample_sets:
+        for cap, _ in resolved_preds:
+            if not cap.supports_haplotype_mode:
+                continue
+            cap_allowed_lens = allowed_lengths_for_capability(
+                cap,
+                class1_lengths=c1_lengths,
+                class2_lengths=c2_lengths,
+                all_lengths=all_lengths,
+            )
+            hstats = run_haplotype_predictor_local(
+                cap,
+                enriched_contexts,
+                sample_sets,
+                archive_dir=out_root,
+                species=norm_species,
+                live_predictor=live_by_name.get(cap.name),
+                resume=resume,
+                reuse_archives=normalized_reuse_archives,
+                allowed_lengths=cap_allowed_lens,
+                float_precision=float_precision,
+                dtu_cache=dtu_cache,
+                netmhcpan_tarball=netmhcpan_tarball,
+                proteins_df=corpus.proteins_df,
+            )
+            haplotype_audit[cap.name] = hstats
+
+    return (
+        enriched_contexts,
+        predictor_audit,
+        haplotype_audit,
+        prefilter_audit,
+        wave_receipts,
+        dag_receipt,
+    )
+
+
+def _finalize_proteome_archive(
+    *,
+    out_root: Path,
+    plan: ProteomeExecutionPlan,
+    corpus: ProteomeCorpus,
+    enriched_contexts: pd.DataFrame,
+    storage_target: ProteomeStorageTarget,
+    tracker: ProteomeProgressTracker,
+    run_group_id: str,
+    corpus_fingerprint: str,
+    tpm_digests: Mapping[str, str],
+    extraction_stats: Mapping[str, Any],
+    translation_meta: Mapping[str, Any],
+    prefilter_audit: Mapping[str, Any] | None,
+    wave_receipts: Mapping[str, Any],
+    dag_receipt: Mapping[str, Any] | None,
+    schedule_estimate: ProteomeCostAndScheduleEstimate,
+    pilot_report: PilotCalibrationReport | None,
+    caps_by_name: Mapping[str, PredictorCapability],
+    predictor_audit: Mapping[str, dict[str, Any]],
+    haplotype_audit: Mapping[str, dict[str, Any]],
+    prior_manifest: Mapping[str, Any] | None,
+    resume: bool,
+    corpus_changed: bool,
+    excluded_canon: Sequence[str],
+    parsed_allele_weights: Mapping[str, float],
+    cell_profiles: Mapping[str, CellLineProfile],
+    resolved_cell_lines: Sequence[str],
+    cell_line_expr_meta: Mapping[str, Any],
+    cell_line_expr_by_sample: Mapping[str, Any],
+    transcript_tpm: Any,
+    gene_tpm: Any,
+    cancer_type: str | None,
+    hitlist_ms_summaries: Mapping[str, Any],
+    hitlist_ligands_provenance: Mapping[str, Any],
+    hitlist_ligands_path: Path | None,
+    normalized_reuse_archives: Sequence[Path],
+    float_precision: str,
+    compact_ids: bool,
+    occurrences_storage: str,
+    store_flanks: bool,
+    keep_prefilter_scores: bool,
+    rank_expr: Any,
+    detach: bool,
+    materialize_output: str | Path | None,
+    report: bool,
+    report_dir: str | Path | None,
+) -> ProteomeArchive:
+    """Stage 4: Assemble ``manifest.json``, run rankings/MS QC, sync cloud artifacts, and render optional report (#1013)."""
+    import mhctools
+    import mhcgnomes
+    import pyensembl
+
+    try:
+        import orfdata
+
+        orfdata_ver: str | None = getattr(orfdata, "__version__", None)
+    except ImportError:
+        orfdata_ver = None
+
+    manifest_predictors: dict[str, Any] = {}
+    if (
+        resume
+        and not corpus_changed
+        and isinstance(prior_manifest, Mapping)
+        and isinstance(prior_manifest.get("predictors"), Mapping)
+    ):
+        for prior_name, prior_entry in prior_manifest["predictors"].items():
+            if prior_name in caps_by_name:
+                continue
+            p_dir = pmhc_predictor_dir(out_root, str(prior_name))
+            has_v2 = p_dir.is_dir() and any(p_dir.rglob("*.parquet"))
+            if (
+                has_v2
+                or pmhc_parquet_path(out_root, str(prior_name)).is_file()
+                or processing_parquet_path(out_root, str(prior_name)).is_file()
+            ):
+                manifest_predictors[str(prior_name)] = dict(prior_entry)
+    for name in caps_by_name:
+        manifest_predictors[name] = {
+            **caps_by_name[name].to_dict(),
+            **predictor_audit.get(name, {}),
+        }
+
+    if rank_expr is None:
+        (out_root / "rankings.parquet").unlink(missing_ok=True)
+
+    manifest = {
+        "schema": "topiary.proteome_archive.v2",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "versions": {
+            "topiary": TOPIARY_VERSION,
+            "mhctools": getattr(mhctools, "__version__", None),
+            "mhcgnomes": getattr(mhcgnomes, "__version__", None),
+            "pyensembl": getattr(pyensembl, "__version__", None),
+            "orfdata": orfdata_ver,
+        },
+        "species": plan.species,
+        "assembly": plan.assembly,
+        "ensembl_release": plan.ensembl_release,
+        "alleles": list(plan.alleles),
+        "excluded_alleles": list(excluded_canon),
+        "allele_weights": dict(parsed_allele_weights),
+        "allele_panels": list(plan.allele_panels),
+        "cell_lines": list(plan.cell_lines),
+        "sample_allele_sets": {k: list(v) for k, v in plan.sample_allele_sets.items()},
+        "haplotype_predictors": dict(haplotype_audit),
+        "cell_line_expression": dict(cell_line_expr_meta) or None,
+        "provenance": {
+            "alleles": {
+                "panels": list(plan.allele_panels),
+                "cell_lines": {
+                    name: {
+                        "species": prof.species,
+                        "genotype_source": prof.genotype_source,
+                        "evidence_reference": prof.evidence_reference,
+                        "mhc_null_class_i": prof.mhc_null_class_i,
+                        "low_endogenous_class_i": prof.low_endogenous_class_i,
+                        "engineered_host": prof.engineered_host or None,
+                        "transfected_alleles": list(prof.transfected_alleles),
+                        "n_class1_alleles": len(prof.class1_alleles),
+                        "n_class2_alleles": len(prof.class2_alleles),
+                    }
+                    for name, prof in cell_profiles.items()
+                },
+            },
+            "expression": {
+                "transcript_tpm_provided": transcript_tpm is not None,
+                "gene_tpm_provided": gene_tpm is not None,
+                "cancer_type_proxy": cancer_type,
+                "cell_line_reference": dict(cell_line_expr_meta) or None,
+                "cell_lines": dict(cell_line_expr_by_sample) or None,
+                "sample_expression_path": (
+                    str(sample_expression_parquet_path(out_root))
+                    if sample_expression_parquet_path(out_root).is_file()
+                    else None
+                ),
+            },
+            "hitlist_ms_studies": dict(hitlist_ms_summaries),
+            "hitlist_ligands": dict(hitlist_ligands_provenance) or None,
+            "hitlist_ligands_path": str(hitlist_ligands_path) if hitlist_ligands_path is not None else None,
+            "reuse_archives": [str(p) for p in normalized_reuse_archives],
+        },
+        "allele_compatibility": plan.allele_compatibility,
+        "lengths": list(plan.lengths),
+        "class1_lengths": list(plan.class1_lengths),
+        "class2_lengths": list(plan.class2_lengths),
+        "flank_length": plan.flank_length,
+        "storage": {
+            "compression": "zstd",
+            "float_precision": float_precision,
+            "compact_ids": bool(compact_ids),
+            "occurrences_storage": occurrences_storage,
+            "store_flanks": bool(store_flanks),
+            "pmhc_layout": "per_allele",
+            "target": storage_target.to_dict(),
+            "transfer_warnings": list(plan.transfer_warnings),
+            "keep_prefilter_scores": bool(keep_prefilter_scores),
+        },
+        "group_id": run_group_id,
+        "backend": plan.backend_resolution,
+        "local_fast_path_applied": plan.local_fast_path_applied,
+        "detached": (dag_receipt or {}).get("detached"),
+        "dag": {
+            "group_id": run_group_id,
+            "storage_mode": (dag_receipt or {}).get("storage_mode"),
+            "vm_worker_pool_used": (dag_receipt or {}).get("vm_worker_pool_used", False),
+            "stage1_calibration": (dag_receipt or {}).get("stage1_calibration", {}),
+            "stage1_prefilter": (dag_receipt or {}).get("stage1_prefilter"),
+            "failed_shards": (dag_receipt or {}).get("failed_shards", []),
+        } if dag_receipt is not None else None,
+        "corpus": {
+            **corpus.provenance,
+            "fingerprint": corpus_fingerprint,
+            "input_digests": {**corpus.provenance.get("input_digests", {}), **dict(tpm_digests)},
+        },
+        "extraction": dict(extraction_stats),
+        "translation": dict(translation_meta),
+        "prefilter": dict(prefilter_audit) if prefilter_audit is not None else None,
+        "waves": {k: list(v) for k, v in plan.waves.items()},
+        "wave_receipts": dict(wave_receipts),
+        "cost_and_schedule": schedule_estimate.to_dict(),
+        "pilot_calibration": pilot_report.to_dict() if pilot_report is not None else None,
+        "progress_files": {
+            "plan_json": "plan.json",
+            "progress_json": "progress.json",
+            "progress_jsonl": "progress.jsonl",
+            "dashboard_html": "dashboard.html",
+            "pilot_report": "pilot_report.json" if pilot_report is not None else None,
+        },
+        "predictors": manifest_predictors,
+        "rank_expr": None,
+        "rankings_path": None,
+    }
+    write_json_atomic(manifest, out_root / "manifest.json")
+
+    if rank_expr is not None and not detach:
+        rankings_df = _evaluate_archive_rankings(
+            out_root,
+            alleles=plan.alleles,
+            rank_expr=rank_expr,
+            exclude_alleles=excluded_canon or None,
+            allele_weights=parsed_allele_weights or None,
+        )
+        write_parquet_atomic(rankings_df, out_root / "rankings.parquet")
+        manifest["rank_expr"] = rank_expr if isinstance(rank_expr, str) else repr(rank_expr)
+        manifest["rankings_path"] = str(out_root / "rankings.parquet")
+        write_json_atomic(manifest, out_root / "manifest.json")
+        tracker.update_stage("rankings", "succeeded", detail=f"{len(rankings_df):,} ranked rows")
+
+    if (
+        not detach
+        and "hitlist_ms_observed" in enriched_contexts.columns
+        and bool(enriched_contexts["hitlist_ms_observed"].fillna(False).astype(bool).any())
+        and plan.alleles
+    ):
+        try:
+            from dataclasses import asdict
+
+            qc_flat = materialize_sample_table(
+                out_root,
+                alleles=plan.alleles,
+                include_processing=False,
+                include_pmhc=True,
+                include_haplotype=False,
+                include_rankings=False,
+            )
+            loh_records = audit_allele_depletion(qc_flat, ms_col="hitlist_ms_observed")
+            tryptic_summary = audit_tryptic_contamination(qc_flat, ms_col="hitlist_ms_observed")
+            flagged_loh = [r.allele for r in loh_records if r.flagged_loh]
+            if flagged_loh:
+                logger.warning(
+                    "Functional MHC allele depletion / LOH suspected in MS audit: %s "
+                    "(re-run or materialize with --exclude-alleles to mask depleted alleles).",
+                    ", ".join(flagged_loh),
+                )
+            if tryptic_summary.flagged_tryptic_carryover:
+                logger.warning(
+                    "Tryptic carryover suspected in MS ligands: %.1f%% non-binders (>%.1f%% rank), "
+                    "%.1f%% full-tryptic.",
+                    tryptic_summary.nonbinder_pct,
+                    tryptic_summary.nonbinder_rank_cutoff,
+                    tryptic_summary.full_tryptic_pct,
+                )
+            manifest["qc"] = {
+                "flagged_loh_alleles": flagged_loh,
+                "allele_depletion": [asdict(r) for r in loh_records],
+                "tryptic_contamination": asdict(tryptic_summary),
+            }
+            write_json_atomic(manifest, out_root / "manifest.json")
+        except ValueError as exc:
+            logger.debug("Skipped automated MS QC audit: %s", exc)
+
+    failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
+    final_status = (
+        "detached"
+        if detach
+        else ("partial_failure" if failed_shards_list else "succeeded")
+    )
+    tracker.update_stage(
+        "scoring",
+        "succeeded" if final_status in ("succeeded", "detached") else "failed",
+        detail=f"{len(predictor_audit)} predictor(s) completed",
+    )
+    tracker.finish(status=final_status)
+
+    if storage_target.is_cloud:
+        sync_directory_to_cloud(storage_target, include_work=bool(detach))
+
+    if materialize_output is not None and not detach:
+        materialize_sample_table(
+            out_root,
+            alleles=plan.alleles if plan.alleles else None,
+            exclude_alleles=excluded_canon or None,
+            allele_weights=parsed_allele_weights or None,
+            output_path=materialize_output,
+        )
+
+    if report and not detach:
+        from .report import generate_proteome_report
+
+        target_report_dir = (
+            Path(report_dir).expanduser() if report_dir is not None else (out_root / "report")
+        )
+        sample_label = (
+            resolved_cell_lines[0]
+            if len(resolved_cell_lines) == 1
+            else out_root.name
+        )
+        report_res = generate_proteome_report(
+            out_root,
+            target_report_dir,
+            sample_id=sample_label,
+            exclude_alleles=excluded_canon or None,
+        )
+        manifest["report"] = {
+            "mode": report_res.mode,
+            "output_dir": str(report_res.output_dir),
+            "pdf_path": str(report_res.pdf_path),
+            "summary_json_path": str(report_res.summary_json_path),
+            "figure_paths": {k: str(v) for k, v in report_res.figure_paths.items()},
+        }
+        write_json_atomic(manifest, out_root / "manifest.json")
+        if storage_target.is_cloud:
+            sync_directory_to_cloud(storage_target, include_work=False)
+
+    return ProteomeArchive(out_root)
+
+
 def predict_proteome(
     *,
     output_dir: str | Path,
@@ -2429,7 +3409,8 @@ def predict_proteome(
     if resume and (out_root / "manifest.json").is_file():
         try:
             prior_manifest = read_manifest(out_root)
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("Could not read prior manifest.json on resume: %s", exc)
             prior_manifest = None
 
     if not resume:
@@ -2455,138 +3436,43 @@ def predict_proteome(
     alleles_df = build_allele_catalog_frame(allele_resolution)
     write_parquet_atomic(alleles_df, alleles_parquet_path(out_root))
 
-    # Optional automatic reference expression (gene TPM, transcript TPM, and bulk proteomics)
-    # for EVERY targeted cell line (single-line AND multi-cell-line sweeps, #1002).
-    resolved_gene_tpm = gene_tpm
-    resolved_transcript_tpm: Mapping[str, Any] | pd.DataFrame | str | Path | None = transcript_tpm
-    cell_line_expr_meta: dict[str, Any] = {}
-    cell_line_expr_by_sample: dict[str, dict[str, Any]] = {}
-    sample_expr_sources: dict[str, str] = {}
-    sample_expr_details: dict[str, str] = {}
-    sample_expr_frames: list[pd.DataFrame] = []
-    single_line_bulk_prot: pd.DataFrame | None = None
-    hitlist_ms_summaries: dict[str, dict[str, Any]] = {}
+    (
+        resolved_gene_tpm,
+        resolved_transcript_tpm,
+        cell_line_expr_meta,
+        cell_line_expr_by_sample,
+        single_line_bulk_prot,
+        hitlist_ms_summaries,
+    ) = _hydrate_cell_line_expression_and_catalogs(
+        out_root=out_root,
+        resolved_cell_lines=resolved_cell_lines,
+        cell_profiles=cell_profiles,
+        sample_sets=sample_sets,
+        use_cell_line_expression=use_cell_line_expression,
+        gene_tpm=gene_tpm,
+        transcript_tpm=transcript_tpm,
+        cancer_type=cancer_type,
+    )
 
-    for line_name in resolved_cell_lines:
-        hitlist_ms_summaries[line_name] = lookup_hitlist_cell_line_ms_studies(line_name)
-
-    if (
-        use_cell_line_expression
-        and resolved_cell_lines
-        and resolved_transcript_tpm is None
-        and resolved_gene_tpm is None
-        and cancer_type is None
-    ):
-        for target_line in resolved_cell_lines:
-            bundle = load_cell_line_multi_omic_expression(target_line)
-            g_map = bundle["gene_tpm"]
-            g_meta = bundle["gene_meta"]
-            tx_map = bundle["transcript_tpm"]
-            tx_meta = bundle["transcript_meta"]
-            bp_df = bundle["bulk_proteomics"]
-            bp_meta = bundle["bulk_proteomics_meta"]
-            cell_line_expr_by_sample[target_line] = {
-                "gene": g_meta,
-                "transcript": tx_meta,
-                "bulk_proteomics": bp_meta,
-            }
-
-            if g_map is not None:
-                sample_expr_frames.append(
-                    pd.DataFrame({
-                        "sample_name": [target_line] * len(g_map),
-                        "gene_id": list(g_map.keys()),
-                        "gene_symbol": [""] * len(g_map),
-                        "transcript_id": [""] * len(g_map),
-                        "granularity": ["gene"] * len(g_map),
-                        "tpm": np.array(list(g_map.values()), dtype="float32"),
-                        "protein_abundance": np.full(len(g_map), np.nan, dtype="float32"),
-                        "protein_abundance_percentile": np.full(len(g_map), np.nan, dtype="float32"),
-                        "source": [str(g_meta.get("source") or "")] * len(g_map),
-                        "provenance": [str(g_meta.get("provenance") or "cell_line_reference")] * len(g_map),
-                    })
-                )
-            if tx_map is not None:
-                sample_expr_frames.append(
-                    pd.DataFrame({
-                        "sample_name": [target_line] * len(tx_map),
-                        "gene_id": [""] * len(tx_map),
-                        "gene_symbol": [""] * len(tx_map),
-                        "transcript_id": list(tx_map.keys()),
-                        "granularity": ["transcript"] * len(tx_map),
-                        "tpm": np.array(list(tx_map.values()), dtype="float32"),
-                        "protein_abundance": np.full(len(tx_map), np.nan, dtype="float32"),
-                        "protein_abundance_percentile": np.full(len(tx_map), np.nan, dtype="float32"),
-                        "source": [str(tx_meta.get("source") or "")] * len(tx_map),
-                        "provenance": [str(tx_meta.get("provenance") or "cell_line_reference")] * len(tx_map),
-                    })
-                )
-            if bp_df is not None and not bp_df.empty:
-                sample_expr_frames.append(
-                    pd.DataFrame({
-                        "sample_name": [target_line] * len(bp_df),
-                        "gene_id": bp_df["gene_id"].astype(str).tolist(),
-                        "gene_symbol": bp_df["gene_symbol"].astype(str).tolist(),
-                        "transcript_id": [""] * len(bp_df),
-                        "granularity": ["protein"] * len(bp_df),
-                        "tpm": np.full(len(bp_df), np.nan, dtype="float32"),
-                        "protein_abundance": pd.to_numeric(bp_df["protein_abundance"], errors="coerce").to_numpy(dtype="float32"),
-                        "protein_abundance_percentile": pd.to_numeric(bp_df["protein_abundance_percentile"], errors="coerce").to_numpy(dtype="float32"),
-                        "source": bp_df["source"].astype(str).tolist(),
-                        "provenance": ["cell_line_bulk_proteomics"] * len(bp_df),
-                    })
-                )
-
-            src_parts = [
-                s for s in (g_meta.get("source"), tx_meta.get("source"), bp_meta.get("source")) if s
-            ]
-            if src_parts:
-                sample_expr_sources[target_line] = ",".join(dict.fromkeys(str(s) for s in src_parts))
-                detail_bits = []
-                if g_map is not None:
-                    detail_bits.append(f"gene:{len(g_map)}")
-                if tx_map is not None:
-                    detail_bits.append(f"transcript:{len(tx_map)}")
-                if bp_df is not None and not bp_df.empty:
-                    detail_bits.append(f"protein:{len(bp_df)}")
-                sample_expr_details[target_line] = "; ".join(detail_bits)
-
-            if len(resolved_cell_lines) == 1:
-                cell_line_expr_meta = g_meta
-                if g_map is not None:
-                    resolved_gene_tpm = g_map
-                if tx_map is not None:
-                    resolved_transcript_tpm = tx_map
-                if bp_df is not None and not bp_df.empty:
-                    single_line_bulk_prot = bp_df
-
-        if sample_expr_frames:
-            sample_expr_table = (
-                sample_expr_frames[0]
-                if len(sample_expr_frames) == 1
-                else pd.concat(sample_expr_frames, ignore_index=True)
-            )
-            write_parquet_atomic(sample_expr_table, sample_expression_parquet_path(out_root))
-
-    if sample_sets:
-        samples_df = build_sample_catalog_frame(
-            sample_sets,
-            cell_line_profiles=cell_profiles,
-            expression_sources=sample_expr_sources,
-            expression_details=sample_expr_details,
-            hitlist_ms_summaries=hitlist_ms_summaries,
-        )
-        write_parquet_atomic(samples_df, samples_parquet_path(out_root))
-
-    # Stage 2: Resolve transcript translation efficiency & RNA expression ONCE, then stream
-    # extracted contexts + optional occurrences + per-bucket abundance rollup directly to Parquet.
-    tpm_obj, tpm_digests = _load_transcript_tpm_input(resolved_transcript_tpm)
-    translation_obj, resolved_tr_units, translation_meta = _resolve_stage2_translation(
+    (
+        enriched_contexts,
+        extraction_stats,
+        tpm_digests,
+        translation_meta,
+        hitlist_ligands_provenance,
+        hitlist_ligands_path,
+    ) = _extract_and_enrich_proteome_contexts(
         corpus=corpus,
-        resolved_model=resolved_tmodel,
-        species=norm_species,
-        assembly=resolved_assembly,
-        ensembl_release=resolved_release,
+        out_root=out_root,
+        all_lengths=all_lengths,
+        resolved_flank_length=resolved_flank_length,
+        always_include_peptides=always_include_peptides,
+        occurrences_storage=occurrences_storage,
+        store_flanks=store_flanks,
+        resolved_tmodel=resolved_tmodel,
+        norm_species=norm_species,
+        resolved_assembly=resolved_assembly,
+        resolved_release=resolved_release,
         translation_panel=translation_panel,
         translation_weight_alpha=translation_weight_alpha,
         transcript_translation=transcript_translation,
@@ -2594,92 +3480,16 @@ def predict_proteome(
         translation_download=translation_download,
         translation_cache_root=translation_cache_root,
         translation_model_obj=translation_model_obj,
-    )
-    enrich_batch_fn, transcripts_summary = _prepare_abundance_enricher(
-        corpus=corpus,
-        transcript_tpm_obj=tpm_obj,
-        translation_obj=translation_obj,
-        translation_units=resolved_tr_units,
-        translation_weight_alpha=translation_weight_alpha,
-        gene_tpm=resolved_gene_tpm,
+        resolved_transcript_tpm=resolved_transcript_tpm,
+        resolved_gene_tpm=resolved_gene_tpm,
         cancer_type=cancer_type,
-        species=norm_species,
-        ensembl_release=resolved_release,
-        assembly=resolved_assembly,
         cell_line_expr_meta=cell_line_expr_meta,
+        single_line_bulk_prot=single_line_bulk_prot,
+        resolved_cell_lines=resolved_cell_lines,
+        attach_hitlist_ligands=attach_hitlist_ligands,
+        hitlist_bundle=hitlist_bundle,
+        hitlist_acquisition_modes=hitlist_acquisition_modes,
     )
-    ctx_parquet_path, _, extraction_stats = stream_peptide_contexts_to_parquet(
-        corpus,
-        out_root,
-        lengths=all_lengths,
-        flank_length=resolved_flank_length,
-        always_include_peptides=always_include_peptides,
-        occurrences_storage=occurrences_storage,
-        store_flanks=store_flanks,
-        batch_enrich_fn=enrich_batch_fn,
-    )
-    write_parquet_atomic(transcripts_summary, out_root / "transcripts.parquet")
-    enriched_contexts = pd.read_parquet(ctx_parquet_path)
-    if single_line_bulk_prot is not None and not enriched_contexts.empty:
-        enriched_contexts = _attach_sample_bulk_proteomics(enriched_contexts, single_line_bulk_prot)
-        write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
-
-    # Optional Hitlist observed MS MHC ligands (including DIA immunopeptidomics)
-    hitlist_ligands_provenance: dict[str, Any] = {}
-    hitlist_ligands_path: Path | None = None
-    want_hitlist_ligands = bool(attach_hitlist_ligands or (hitlist_bundle is not None and resolved_cell_lines))
-    hitlist_attached_to_contexts = False
-    if want_hitlist_ligands and resolved_cell_lines:
-        loaded_ligand_frames: list[pd.DataFrame] = []
-        for line_name in resolved_cell_lines:
-            lig_df, lig_meta = load_hitlist_cell_line_ligands(
-                line_name,
-                bundle=hitlist_bundle,
-                acquisition_modes=hitlist_acquisition_modes,
-            )
-            hitlist_ligands_provenance[line_name] = lig_meta
-            if lig_df is not None:
-                part = lig_df.copy()
-                part.insert(0, "cell_line", line_name)
-                loaded_ligand_frames.append(part)
-                if len(resolved_cell_lines) == 1 and not enriched_contexts.empty:
-                    hitlist_attached_to_contexts = True
-                    if not lig_df.empty:
-                        enriched_contexts = enriched_contexts.merge(
-                            lig_df,
-                            on="peptide",
-                            how="left",
-                        )
-                        for bcol in ("hitlist_ms_observed", "hitlist_dia_observed", "hitlist_dda_observed"):
-                            enriched_contexts[bcol] = enriched_contexts[bcol].fillna(False).astype(bool)
-                        for scol in ("hitlist_acquisition_modes", "hitlist_pmids"):
-                            enriched_contexts[scol] = enriched_contexts[scol].fillna("").astype(str)
-                        enriched_contexts["hitlist_n_observations"] = (
-                            enriched_contexts["hitlist_n_observations"].fillna(0).astype("int32")
-                        )
-                    else:
-                        enriched_contexts["hitlist_ms_observed"] = False
-                        enriched_contexts["hitlist_dia_observed"] = False
-                        enriched_contexts["hitlist_dda_observed"] = False
-                        enriched_contexts["hitlist_acquisition_modes"] = ""
-                        enriched_contexts["hitlist_pmids"] = ""
-                        enriched_contexts["hitlist_n_observations"] = np.int32(0)
-        if loaded_ligand_frames:
-            all_lig_df = (
-                loaded_ligand_frames[0]
-                if len(loaded_ligand_frames) == 1
-                else pd.concat(loaded_ligand_frames, ignore_index=True)
-            )
-            hitlist_ligands_path = out_root / "hitlist_ligands.parquet"
-            write_parquet_atomic(all_lig_df, hitlist_ligands_path)
-    elif want_hitlist_ligands:
-        hitlist_ligands_provenance["_info"] = {
-            "status": "skipped_no_cell_lines",
-            "reason": "Pass cell_lines=[...] or use predict_cell_line(...) to attach Hitlist MS ligands.",
-        }
-
-    if hitlist_attached_to_contexts:
-        write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
 
     plan = (
         preflight_plan
@@ -2877,586 +3687,108 @@ def predict_proteome(
 
         schedule_estimate = pilot_report.calibrated_estimate
 
-    # Stage 3: Execute predictor waves (exhaustive by default; optional adaptive screen first)
-    scoring_contexts = enriched_contexts
-    prefilter_audit: dict[str, Any] | None = None
-    per_allele_screen: dict[str, set[str]] | None = None
-    candidate_mask: pd.DataFrame | None = None
-    predictor_audit: dict[str, dict[str, Any]] = {}
-    already_scored: set[str] = set()
-
-    pf_spec = _normalize_prefilter_spec(
+    # Stage 3: Execute predictor waves (cloud DAG or local prefilter + scoring + haplotype)
+    (
+        enriched_contexts,
+        predictor_audit,
+        haplotype_audit,
+        prefilter_audit,
+        wave_receipts,
+        dag_receipt,
+    ) = _execute_proteome_waves(
+        plan=plan,
+        resolved_preds=resolved_preds,
+        enriched_contexts=enriched_contexts,
+        corpus=corpus,
+        out_root=out_root,
+        storage_target=storage_target,
+        tracker=tracker,
+        norm_species=norm_species,
+        c1_lengths=c1_lengths,
+        c2_lengths=c2_lengths,
+        all_lengths=all_lengths,
+        sample_sets=sample_sets,
+        compat_by_pred=compat_by_pred,
+        live_by_name=live_by_name,
+        caps_by_name=caps_by_name,
+        normalized_reuse_archives=normalized_reuse_archives,
         prefilter=prefilter,
         prefilter_predictors=prefilter_predictors,
         prefilter_max_rank=prefilter_max_rank,
         prefilter_scope=prefilter_scope,
+        always_include_peptides=always_include_peptides,
+        candidate_alleles_max_rank=candidate_alleles_max_rank,
+        candidate_alleles_top_k=candidate_alleles_top_k,
+        strict_alleles=strict_alleles,
+        accept_noncommercial=accept_noncommercial,
+        netmhcpan_tarball=netmhcpan_tarball,
+        dtu_tarballs=dtu_tarballs,
+        tools_dir=tools_dir,
+        dtu_cache=dtu_cache,
+        float_precision=float_precision,
+        compact_ids=compact_ids,
+        calibrate_ranks=calibrate_ranks,
+        calibration_n_peptides=calibration_n_peptides,
+        calibration_seed=calibration_seed,
+        resume=resume,
+        corpus_changed=corpus_changed,
+        keep_prefilter_scores=keep_prefilter_scores,
+        max_concurrency=max_concurrency,
+        target_shard_minutes=target_shard_minutes,
+        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        detach=detach,
+        run_group_id=run_group_id,
+        backend_options=backend_options,
     )
-    wave_receipts: dict[str, Any] = {}
-    dag_receipt: dict[str, Any] | None = None
-    tracker.update_stage(
-        "scoring",
-        "running",
-        detail=f"{len(resolved_preds)} predictor(s) on {cost_backend}",
+
+    # Stage 4: Finalize manifest, rankings, MS QC, cloud sync, materialization, and report
+    return _finalize_proteome_archive(
+        out_root=out_root,
+        plan=plan,
+        corpus=corpus,
+        enriched_contexts=enriched_contexts,
+        storage_target=storage_target,
+        tracker=tracker,
+        run_group_id=run_group_id,
+        corpus_fingerprint=corpus_fingerprint,
+        tpm_digests=tpm_digests,
+        extraction_stats=extraction_stats,
+        translation_meta=translation_meta,
+        prefilter_audit=prefilter_audit,
+        wave_receipts=wave_receipts,
+        dag_receipt=dag_receipt,
+        schedule_estimate=schedule_estimate,
+        pilot_report=pilot_report,
+        caps_by_name=caps_by_name,
+        predictor_audit=predictor_audit,
+        haplotype_audit=haplotype_audit,
+        prior_manifest=prior_manifest,
+        resume=resume,
+        corpus_changed=corpus_changed,
+        excluded_canon=excluded_canon,
+        parsed_allele_weights=parsed_allele_weights,
+        cell_profiles=cell_profiles,
+        resolved_cell_lines=resolved_cell_lines,
+        cell_line_expr_meta=cell_line_expr_meta,
+        cell_line_expr_by_sample=cell_line_expr_by_sample,
+        transcript_tpm=transcript_tpm,
+        gene_tpm=gene_tpm,
+        cancer_type=cancer_type,
+        hitlist_ms_summaries=hitlist_ms_summaries,
+        hitlist_ligands_provenance=hitlist_ligands_provenance,
+        hitlist_ligands_path=hitlist_ligands_path,
+        normalized_reuse_archives=normalized_reuse_archives,
+        float_precision=float_precision,
+        compact_ids=compact_ids,
+        occurrences_storage=occurrences_storage,
+        store_flanks=store_flanks,
+        keep_prefilter_scores=keep_prefilter_scores,
+        rank_expr=rank_expr,
+        detach=detach,
+        materialize_output=materialize_output,
+        report=report,
+        report_dir=report_dir,
     )
-
-    if plan.backend_resolution["execution_mode"] == "runplz":
-        # Full 4-stage cloud DAG: calibration + optional remote prefilter + concurrent waves (#964)
-        pf_pred_names: tuple[str, ...] = ()
-        pf_max_rank_val = float(prefilter_max_rank)
-        pf_scope_val = prefilter_scope or "per-allele"
-        if pf_spec is not None:
-            pf_raw, pf_max_rank_val, pf_scope_val = pf_spec
-            pf_res = resolve_predictor_list(
-                list(pf_raw),
-                species=norm_species,
-                accept_noncommercial=accept_noncommercial,
-                netmhcpan_tarball=netmhcpan_tarball,
-                dtu_tarballs=dtu_tarballs,
-                tools_dir=tools_dir,
-                dtu_cache=dtu_cache,
-            )
-            pf_pred_names = tuple(c.name for c, _ in pf_res)
-            for pf_cap, _ in pf_res:
-                caps_by_name.setdefault(pf_cap.name, pf_cap)
-
-        stage2_caps = [cap for cap, _ in resolved_preds if cap.name not in set(pf_pred_names)]
-        cal_pred_names = [
-            cap.name for cap in caps_by_name.values() if calibrate_ranks and cap.requires_calibration
-        ]
-        rem_waves = build_wave_schedule(
-            stage2_caps,
-            colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
-        )
-        runplz_backend_name = str(plan.backend_resolution["runplz_backend"])
-        wave_specs = build_runplz_wave_specs(
-            rem_waves,
-            n_inputs=len(enriched_contexts),
-            n_alleles=max(1, len(plan.alleles)),
-            target_shard_seconds=float(target_shard_minutes) * 60.0,
-            max_concurrency=max_concurrency,
-            runplz_backend=runplz_backend_name,
-            accept_noncommercial=accept_noncommercial,
-        )
-        allowed_lens_map = {
-            cap.name: allowed_lengths_for_capability(
-                cap,
-                class1_lengths=c1_lengths,
-                class2_lengths=c2_lengths,
-                all_lengths=all_lengths,
-            )
-            for cap in caps_by_name.values()
-        }
-        dag_receipt = dispatch_runplz_dag(
-            wave_specs,
-            runplz_backend=runplz_backend_name,
-            archive_dir=out_root,
-            contexts_df=enriched_contexts,
-            alleles=plan.alleles,
-            alleles_by_predictor=compat_by_pred,
-            allowed_lengths_by_predictor=allowed_lens_map,
-            calibration_predictors=cal_pred_names,
-            prefilter_predictors=pf_pred_names,
-            prefilter_max_rank=pf_max_rank_val,
-            prefilter_scope=pf_scope_val,
-            always_include_peptides=always_include_peptides,
-            keep_prefilter_scores=keep_prefilter_scores,
-            sample_allele_sets=sample_sets or None,
-            haplotype_predictors=plan.haplotype_predictors,
-            storage_target=storage_target,
-            dtu_tarball=netmhcpan_tarball,
-            dtu_tarballs=dtu_tarballs,
-            tools_dir=tools_dir,
-            accept_noncommercial=accept_noncommercial,
-            species=norm_species,
-            float_precision=float_precision,
-            compact_ids=compact_ids,
-            calibrate_ranks=calibrate_ranks,
-            calibration_n_peptides=calibration_n_peptides,
-            calibration_seed=calibration_seed,
-            resume=resume,
-            detach=detach,
-            group_id=run_group_id,
-            backend_options=backend_options,
-            progress_tracker=tracker,
-        )
-        wave_receipts = dict(dag_receipt.get("waves", {}))
-        if dag_receipt.get("stage1_prefilter") is not None:
-            prefilter_audit = dag_receipt["stage1_prefilter"].get("stats")
-        for wave_res in wave_receipts.values():
-            if isinstance(wave_res, Mapping) and isinstance(wave_res.get("predictors"), Mapping):
-                for pname, pstats in wave_res["predictors"].items():
-                    predictor_audit[str(pname)] = dict(pstats)
-    else:
-        if pf_spec is not None:
-            pf_pred_names_raw, pf_max_rank, pf_scope = pf_spec
-            pf_resolved = resolve_predictor_list(
-                list(pf_pred_names_raw),
-                species=norm_species,
-                accept_noncommercial=accept_noncommercial,
-                netmhcpan_tarball=netmhcpan_tarball,
-                dtu_cache=dtu_cache,
-            )
-            pf_compat = build_allele_compatibility_matrix(
-                [c for c, _ in pf_resolved],
-                plan.alleles,
-                strict_alleles=strict_alleles,
-            )
-            screen_names: list[str] = []
-            for pf_cap, _ in pf_resolved:
-                pf_alleles = pf_compat.compatible_alleles_by_predictor.get(pf_cap.name, ())
-                if pf_cap.is_allele_dependent and not pf_alleles:
-                    continue
-                pf_live = live_by_name.get(pf_cap.name)
-                pf_resume = resume and not (corpus_changed and pf_cap.requires_calibration)
-                pf_allowed_lens = allowed_lengths_for_capability(
-                    pf_cap,
-                    class1_lengths=c1_lengths,
-                    class2_lengths=c2_lengths,
-                    all_lengths=all_lengths,
-                )
-                tracker.start_predictor(
-                    pf_cap.name,
-                    wave=pf_cap.wave_profile,
-                    mhc_class=pf_cap.mhc_class,
-                    is_allele_dependent=pf_cap.is_allele_dependent,
-                    items_total=len(enriched_contexts) * max(1, len(pf_alleles)),
-                )
-                _, pf_stats = run_predictor_local(
-                    pf_cap,
-                    enriched_contexts,
-                    pf_alleles,
-                    archive_dir=out_root,
-                    species=norm_species,
-                    live_predictor=pf_live,
-                    resume=pf_resume,
-                    reuse_archives=normalized_reuse_archives,
-                    allowed_lengths=pf_allowed_lens,
-                    calibrate_ranks=calibrate_ranks,
-                    calibration_n_peptides=calibration_n_peptides,
-                    calibration_seed=calibration_seed,
-                    float_precision=float_precision,
-                    compact_ids=compact_ids,
-                    return_frame=False,
-                    dtu_cache=dtu_cache,
-                    netmhcpan_tarball=netmhcpan_tarball,
-                    proteins_df=corpus.proteins_df,
-                    flank_length=plan.flank_length,
-                )
-                tracker.complete_predictor(
-                    pf_cap.name,
-                    n_scored=int(pf_stats.get("n_scored", 0)),
-                    n_reused=int(pf_stats.get("n_reused", 0)),
-                    output_path=pf_stats.get("output_path"),
-                    wave=pf_cap.wave_profile,
-                )
-                tracker.check_budget_cap()
-                predictor_audit[pf_cap.name] = pf_stats
-                caps_by_name.setdefault(pf_cap.name, pf_cap)
-                already_scored.add(pf_cap.name)
-                screen_names.append(pf_cap.name)
-
-            if screen_names:
-                scoring_contexts, per_allele_screen, prefilter_audit = build_adaptive_prefilter(
-                    out_root,
-                    screen_names,
-                    enriched_contexts,
-                    plan.alleles,
-                    max_rank=pf_max_rank,
-                    scope=pf_scope,
-                    always_include_peptides=always_include_peptides,
-                )
-                # Stamp passed_prefilter flag onto contexts.parquet for full interpretability
-                passing_ctx_ids = set(scoring_contexts["context_id"].tolist()) if "context_id" in scoring_contexts.columns else set()
-                enriched_contexts = enriched_contexts.copy()
-                enriched_contexts["passed_prefilter"] = enriched_contexts["context_id"].isin(passing_ctx_ids)
-                write_parquet_atomic(enriched_contexts, out_root / "contexts.parquet")
-
-                if candidate_alleles_max_rank is not None:
-                    first_screen_df = ProteomeArchive(out_root).pmhc(screen_names[0], alleles=plan.alleles)
-                    candidate_mask = build_candidate_allele_mask(
-                        first_screen_df,
-                        max_rank=float(candidate_alleles_max_rank),
-                        top_k=candidate_alleles_top_k,
-                    )
-
-        remaining_caps = [cap for cap, _ in resolved_preds if cap.name not in already_scored]
-        for cap in remaining_caps:
-            cap_alleles = compat_by_pred.get(cap.name, ()) if cap.is_allele_dependent else ()
-            if cap.is_allele_dependent and not cap_alleles:
-                predictor_audit[cap.name] = {
-                    "n_alleles": 0,
-                    "alleles_scored": 0,
-                    "alleles_reused": 0,
-                    "n_scored": 0,
-                    "n_reused": 0,
-                    "skipped_reason": "no_compatible_alleles",
-                }
-                continue
-            use_mask = (
-                candidate_mask
-                if (candidate_mask is not None and cap.name == "hlapollo")
-                else None
-            )
-            cap_resume = resume and not (corpus_changed and cap.requires_calibration)
-            cap_allowed_lens = allowed_lengths_for_capability(
-                cap,
-                class1_lengths=c1_lengths,
-                class2_lengths=c2_lengths,
-                all_lengths=all_lengths,
-            )
-            # When per-allele adaptive screening is active, pass full enriched_contexts
-            # for allele-dependent models (so unscreened alleles stay exhaustive while
-            # screened alleles intersect with per_allele_screen[allele]), and pass
-            # union-screened scoring_contexts for allele-invariant processing models!
-            if cap.is_allele_dependent and per_allele_screen is not None:
-                cap_contexts = enriched_contexts
-                cap_per_allele = per_allele_screen
-            else:
-                cap_contexts = scoring_contexts
-                cap_per_allele = None
-
-            tracker.start_predictor(
-                cap.name,
-                wave=cap.wave_profile,
-                mhc_class=cap.mhc_class,
-                is_allele_dependent=cap.is_allele_dependent,
-                items_total=(
-                    len(cap_contexts) * max(1, len(cap_alleles))
-                    if cap.is_allele_dependent
-                    else len(cap_contexts)
-                ),
-            )
-            _, pstats = run_predictor_local(
-                cap,
-                cap_contexts,
-                cap_alleles,
-                archive_dir=out_root,
-                species=norm_species,
-                live_predictor=live_by_name.get(cap.name),
-                resume=cap_resume,
-                reuse_archives=normalized_reuse_archives,
-                allowed_lengths=cap_allowed_lens,
-                per_allele_peptides=cap_per_allele,
-                candidate_allele_mask=use_mask,
-                calibrate_ranks=calibrate_ranks,
-                calibration_n_peptides=calibration_n_peptides,
-                calibration_seed=calibration_seed,
-                float_precision=float_precision,
-                compact_ids=compact_ids,
-                return_frame=False,
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-                proteins_df=corpus.proteins_df,
-                flank_length=plan.flank_length,
-            )
-            tracker.complete_predictor(
-                cap.name,
-                n_scored=int(pstats.get("n_scored", 0)),
-                n_reused=int(pstats.get("n_reused", 0)),
-                output_path=pstats.get("output_path"),
-                wave=cap.wave_profile,
-            )
-            tracker.check_budget_cap()
-            predictor_audit[cap.name] = pstats
-
-    # Stage 3b: Joint allele-set (haplotype) execution for sample / cell-line genotypes
-    # on predictors that distinguish haplotype presentation from per-allele scoring (e.g. MHCflurry).
-    haplotype_audit: dict[str, dict[str, Any]] = {}
-    if plan.backend_resolution["execution_mode"] == "runplz":
-        if dag_receipt is not None and isinstance(dag_receipt.get("stage3b_haplotype"), Mapping):
-            haplotype_audit = {
-                str(k): dict(v) for k, v in dag_receipt["stage3b_haplotype"].items()
-            }
-    elif sample_sets:
-        for cap, _ in resolved_preds:
-            if not cap.supports_haplotype_mode:
-                continue
-            cap_allowed_lens = allowed_lengths_for_capability(
-                cap,
-                class1_lengths=c1_lengths,
-                class2_lengths=c2_lengths,
-                all_lengths=all_lengths,
-            )
-            hstats = run_haplotype_predictor_local(
-                cap,
-                enriched_contexts,
-                sample_sets,
-                archive_dir=out_root,
-                species=norm_species,
-                live_predictor=live_by_name.get(cap.name),
-                resume=resume,
-                reuse_archives=normalized_reuse_archives,
-                allowed_lengths=cap_allowed_lens,
-                float_precision=float_precision,
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-                proteins_df=corpus.proteins_df,
-            )
-            haplotype_audit[cap.name] = hstats
-
-    # Stage 4b & 5: Build manifest with current run's active predictors before evaluating
-    # rankings so Stage 4b materialization matches the exact manifest and stale rankings
-    # from earlier runs can never leak when rank_expr is None (#960).
-    import mhctools
-    import mhcgnomes
-    import pyensembl
-
-    try:
-        import orfdata
-
-        orfdata_ver: str | None = getattr(orfdata, "__version__", None)
-    except ImportError:
-        orfdata_ver = None
-
-    manifest_predictors: dict[str, Any] = {}
-    if (
-        resume
-        and not corpus_changed
-        and isinstance(prior_manifest, Mapping)
-        and isinstance(prior_manifest.get("predictors"), Mapping)
-    ):
-        for prior_name, prior_entry in prior_manifest["predictors"].items():
-            if prior_name in caps_by_name:
-                continue
-            p_dir = pmhc_predictor_dir(out_root, str(prior_name))
-            has_v2 = p_dir.is_dir() and any(p_dir.rglob("*.parquet"))
-            if (
-                has_v2
-                or pmhc_parquet_path(out_root, str(prior_name)).is_file()
-                or processing_parquet_path(out_root, str(prior_name)).is_file()
-            ):
-                manifest_predictors[str(prior_name)] = dict(prior_entry)
-    for name in caps_by_name:
-        manifest_predictors[name] = {
-            **caps_by_name[name].to_dict(),
-            **predictor_audit.get(name, {}),
-        }
-
-    if rank_expr is None:
-        (out_root / "rankings.parquet").unlink(missing_ok=True)
-
-    manifest = {
-        "schema": "topiary.proteome_archive.v2",
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "versions": {
-            "topiary": TOPIARY_VERSION,
-            "mhctools": getattr(mhctools, "__version__", None),
-            "mhcgnomes": getattr(mhcgnomes, "__version__", None),
-            "pyensembl": getattr(pyensembl, "__version__", None),
-            "orfdata": orfdata_ver,
-        },
-        "species": plan.species,
-        "assembly": plan.assembly,
-        "ensembl_release": plan.ensembl_release,
-        "alleles": list(plan.alleles),
-        "excluded_alleles": list(excluded_canon),
-        "allele_weights": dict(parsed_allele_weights),
-        "allele_panels": list(plan.allele_panels),
-        "cell_lines": list(plan.cell_lines),
-        "sample_allele_sets": {k: list(v) for k, v in plan.sample_allele_sets.items()},
-        "haplotype_predictors": haplotype_audit,
-        "cell_line_expression": cell_line_expr_meta or None,
-        "provenance": {
-            "alleles": {
-                "panels": list(plan.allele_panels),
-                "cell_lines": {
-                    name: {
-                        "species": prof.species,
-                        "genotype_source": prof.genotype_source,
-                        "evidence_reference": prof.evidence_reference,
-                        "mhc_null_class_i": prof.mhc_null_class_i,
-                        "low_endogenous_class_i": prof.low_endogenous_class_i,
-                        "engineered_host": prof.engineered_host or None,
-                        "transfected_alleles": list(prof.transfected_alleles),
-                        "n_class1_alleles": len(prof.class1_alleles),
-                        "n_class2_alleles": len(prof.class2_alleles),
-                    }
-                    for name, prof in cell_profiles.items()
-                },
-            },
-            "expression": {
-                "transcript_tpm_provided": transcript_tpm is not None,
-                "gene_tpm_provided": gene_tpm is not None,
-                "cancer_type_proxy": cancer_type,
-                "cell_line_reference": cell_line_expr_meta or None,
-                "cell_lines": cell_line_expr_by_sample or None,
-                "sample_expression_path": (
-                    str(sample_expression_parquet_path(out_root))
-                    if sample_expression_parquet_path(out_root).is_file()
-                    else None
-                ),
-            },
-            "hitlist_ms_studies": hitlist_ms_summaries,
-            "hitlist_ligands": hitlist_ligands_provenance or None,
-            "hitlist_ligands_path": str(hitlist_ligands_path) if hitlist_ligands_path is not None else None,
-            "reuse_archives": [str(p) for p in normalized_reuse_archives],
-        },
-        "allele_compatibility": plan.allele_compatibility,
-        "lengths": list(plan.lengths),
-        "class1_lengths": list(plan.class1_lengths),
-        "class2_lengths": list(plan.class2_lengths),
-        "flank_length": plan.flank_length,
-        "storage": {
-            "compression": "zstd",
-            "float_precision": float_precision,
-            "compact_ids": bool(compact_ids),
-            "occurrences_storage": occurrences_storage,
-            "store_flanks": bool(store_flanks),
-            "pmhc_layout": "per_allele",
-            "target": storage_target.to_dict(),
-            "transfer_warnings": list(plan.transfer_warnings),
-            "keep_prefilter_scores": bool(keep_prefilter_scores),
-        },
-        "group_id": run_group_id,
-        "backend": plan.backend_resolution,
-        "local_fast_path_applied": plan.local_fast_path_applied,
-        "detached": (dag_receipt or {}).get("detached"),
-        "dag": {
-            "group_id": run_group_id,
-            "storage_mode": (dag_receipt or {}).get("storage_mode"),
-            "vm_worker_pool_used": (dag_receipt or {}).get("vm_worker_pool_used", False),
-            "stage1_calibration": (dag_receipt or {}).get("stage1_calibration", {}),
-            "stage1_prefilter": (dag_receipt or {}).get("stage1_prefilter"),
-            "failed_shards": (dag_receipt or {}).get("failed_shards", []),
-        } if dag_receipt is not None else None,
-        "corpus": {
-            **corpus.provenance,
-            "fingerprint": corpus_fingerprint,
-            "input_digests": {**corpus.provenance.get("input_digests", {}), **tpm_digests},
-        },
-        "extraction": extraction_stats,
-        "translation": translation_meta,
-        "prefilter": prefilter_audit,
-        "waves": {k: list(v) for k, v in plan.waves.items()},
-        "wave_receipts": wave_receipts,
-        "cost_and_schedule": schedule_estimate.to_dict(),
-        "pilot_calibration": pilot_report.to_dict() if pilot_report is not None else None,
-        "progress_files": {
-            "plan_json": "plan.json",
-            "progress_json": "progress.json",
-            "progress_jsonl": "progress.jsonl",
-            "dashboard_html": "dashboard.html",
-            "pilot_report": "pilot_report.json" if pilot_report is not None else None,
-        },
-        "predictors": manifest_predictors,
-        "rank_expr": None,
-        "rankings_path": None,
-    }
-    write_json_atomic(manifest, out_root / "manifest.json")
-
-    if rank_expr is not None and not detach:
-        rankings_df = _evaluate_archive_rankings(
-            out_root,
-            alleles=plan.alleles,
-            rank_expr=rank_expr,
-            exclude_alleles=excluded_canon or None,
-            allele_weights=parsed_allele_weights or None,
-        )
-        write_parquet_atomic(rankings_df, out_root / "rankings.parquet")
-        manifest["rank_expr"] = rank_expr if isinstance(rank_expr, str) else repr(rank_expr)
-        manifest["rankings_path"] = str(out_root / "rankings.parquet")
-        write_json_atomic(manifest, out_root / "manifest.json")
-        tracker.update_stage("rankings", "succeeded", detail=f"{len(rankings_df):,} ranked rows")
-
-    # Optional automated MS QC (allele depletion / LOH audit + tryptic carryover QC)
-    # when Hitlist observed MS ligands are attached on this run (#978).
-    if (
-        not detach
-        and "hitlist_ms_observed" in enriched_contexts.columns
-        and bool(enriched_contexts["hitlist_ms_observed"].fillna(False).astype(bool).any())
-        and plan.alleles
-    ):
-        try:
-            from dataclasses import asdict
-
-            qc_flat = materialize_sample_table(
-                out_root,
-                alleles=plan.alleles,
-                include_processing=False,
-                include_pmhc=True,
-                include_haplotype=False,
-                include_rankings=False,
-            )
-            loh_records = audit_allele_depletion(qc_flat, ms_col="hitlist_ms_observed")
-            tryptic_summary = audit_tryptic_contamination(qc_flat, ms_col="hitlist_ms_observed")
-            flagged_loh = [r.allele for r in loh_records if r.flagged_loh]
-            if flagged_loh:
-                logger.warning(
-                    "Functional MHC allele depletion / LOH suspected in MS audit: %s "
-                    "(re-run or materialize with --exclude-alleles to mask depleted alleles).",
-                    ", ".join(flagged_loh),
-                )
-            if tryptic_summary.flagged_tryptic_carryover:
-                logger.warning(
-                    "Tryptic carryover suspected in MS ligands: %.1f%% non-binders (>%.1f%% rank), "
-                    "%.1f%% full-tryptic.",
-                    tryptic_summary.nonbinder_pct,
-                    tryptic_summary.nonbinder_rank_cutoff,
-                    tryptic_summary.full_tryptic_pct,
-                )
-            manifest["qc"] = {
-                "flagged_loh_alleles": flagged_loh,
-                "allele_depletion": [asdict(r) for r in loh_records],
-                "tryptic_contamination": asdict(tryptic_summary),
-            }
-            write_json_atomic(manifest, out_root / "manifest.json")
-        except ValueError as exc:
-            logger.debug("Skipped automated MS QC audit: %s", exc)
-
-    failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
-    final_status = (
-        "detached"
-        if detach
-        else ("partial_failure" if failed_shards_list else "succeeded")
-    )
-    tracker.update_stage(
-        "scoring",
-        "succeeded" if final_status in ("succeeded", "detached") else "failed",
-        detail=f"{len(predictor_audit)} predictor(s) completed",
-    )
-    tracker.finish(status=final_status)
-
-    if storage_target.is_cloud:
-        sync_directory_to_cloud(storage_target, include_work=bool(detach))
-
-    if materialize_output is not None and not detach:
-        materialize_sample_table(
-            out_root,
-            alleles=plan.alleles if plan.alleles else None,
-            exclude_alleles=excluded_canon or None,
-            allele_weights=parsed_allele_weights or None,
-            output_path=materialize_output,
-        )
-
-    if report and not detach:
-        from .report import generate_proteome_report
-
-        target_report_dir = (
-            Path(report_dir).expanduser() if report_dir is not None else (out_root / "report")
-        )
-        sample_label = (
-            resolved_cell_lines[0]
-            if len(resolved_cell_lines) == 1
-            else out_root.name
-        )
-        report_res = generate_proteome_report(
-            out_root,
-            target_report_dir,
-            sample_id=sample_label,
-            exclude_alleles=excluded_canon or None,
-        )
-        manifest["report"] = {
-            "mode": report_res.mode,
-            "output_dir": str(report_res.output_dir),
-            "pdf_path": str(report_res.pdf_path),
-            "summary_json_path": str(report_res.summary_json_path),
-            "figure_paths": {k: str(v) for k, v in report_res.figure_paths.items()},
-        }
-        write_json_atomic(manifest, out_root / "manifest.json")
-        if storage_target.is_cloud:
-            sync_directory_to_cloud(storage_target, include_work=False)
-
-    return ProteomeArchive(out_root)
 
 
 def predict_cell_line(
