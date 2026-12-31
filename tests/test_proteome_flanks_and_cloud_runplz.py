@@ -1041,3 +1041,306 @@ def test_all_proteome_capabilities_and_proteome_full_resolve_mhctools_metadata_a
         assert rt is not None
         spec = build_wave_container_spec(cap.wave_profile, [pname], accept_noncommercial=True)
         assert spec["wave_name"] == cap.wave_profile
+
+
+def test_resolve_worker_contexts_and_calibration_from_sharded_mount_1031(tmp_path):
+    """Stage 1a calibration locates sharded /inputs/contexts/*.parquet files without monolithic contexts.parquet (#1031)."""
+    from topiary.proteome.cloud_dag import (
+        _resolve_worker_calibration_contexts_df,
+        _resolve_worker_contexts_df,
+    )
+
+    mount_dir = tmp_path / "mounted_contexts"
+    mount_dir.mkdir(parents=True)
+
+    # Simulate Stage 0 length-partitioned shards + proteins.parquet + calibration subdirectory
+    df_len8 = pd.DataFrame({"peptide": ["SIINFEKL", "GILGFVFT"], "n_flank": ["AAA", "CCC"], "c_flank": ["DDD", "EEE"]})
+    df_len9 = pd.DataFrame({"peptide": ["SLLQHLIGL", "ELAGIGILTV"[:9]], "n_flank": ["GGG", "HHH"], "c_flank": ["III", "JJJ"]})
+    df_len15 = pd.DataFrame({"peptide": ["ACDEFGHIKLMNPQR"], "n_flank": ["KKK"], "c_flank": ["LLL"]})
+    df_len8.to_parquet(mount_dir / "len=8_shard=0000.parquet", index=False)
+    df_len9.to_parquet(mount_dir / "len=9_shard=0001.parquet", index=False)
+    df_len15.to_parquet(mount_dir / "len=15_shard=0002.parquet", index=False)
+    # Non-context metadata table in the same mount must be excluded!
+    pd.DataFrame({"seq_id": [0], "sequence": ["MERRRLWGSIQSRYISMSVW"]}).to_parquet(
+        mount_dir / "proteins.parquet", index=False
+    )
+    # Calibration subdirectory must not be scanned by non-recursive shard glob!
+    cal_sub = mount_dir / "calibration"
+    cal_sub.mkdir()
+    pd.DataFrame({"peptide": ["ZZZZZZZZZ"], "allele": ["HLA-A*02:01"], "bigmhc_el": [0.5]}).to_parquet(
+        cal_sub / "bigmhc-el_ref10k.parquet", index=False
+    )
+
+    # Payload has shard_contexts_path=None and an unavailable local driver path (exact cloud container condition)
+    payload = {
+        "archive_dir": str(tmp_path / "nonexistent_driver_dir"),
+        "predictor": "bigmhc-el",
+    }
+
+    # 1. Generic worker resolver concatenates all context shards, ignoring proteins.parquet and calibration/
+    resolved_all = _resolve_worker_contexts_df(payload, contexts_mount=mount_dir)
+    assert set(resolved_all["peptide"]) == {"SIINFEKL", "GILGFVFT", "SLLQHLIGL", "ELAGIGILT", "ACDEFGHIKLMNPQR"}
+    assert "ZZZZZZZZZ" not in set(resolved_all["peptide"])
+
+    # 2. Calibration resolver filters length-bucketed shards by allowed_lengths=(8, 9)
+    cap_bigmhc = resolve_predictor_capability("bigmhc-el")
+    cal_filtered = _resolve_worker_calibration_contexts_df(
+        {**payload, "allowed_lengths": [8, 9]},
+        cap_bigmhc,
+        n_peptides=10,
+        seed=42,
+        contexts_mount=mount_dir,
+    )
+    assert set(cal_filtered["peptide"]) == {"SIINFEKL", "GILGFVFT", "SLLQHLIGL", "ELAGIGILT"}
+
+    # 3. Bounded-memory sampling path triggers when total_rows > max_full_load_rows and stays deterministic
+    big_mount = tmp_path / "big_mount"
+    big_mount.mkdir()
+    for shard_i in range(3):
+        peps = [f"A{shard_i:01d}{k:07d}" for k in range(200)]
+        pd.DataFrame({"peptide": peps, "n_flank": ["AAA"] * 200, "c_flank": ["BBB"] * 200}).to_parquet(
+            big_mount / f"len=9_shard={shard_i:04d}.parquet", index=False
+        )
+    sample_a = _resolve_worker_calibration_contexts_df(
+        payload,
+        cap_bigmhc,
+        n_peptides=20,
+        seed=123,
+        contexts_mount=big_mount,
+        max_full_load_rows=100,
+    )
+    sample_b = _resolve_worker_calibration_contexts_df(
+        payload,
+        cap_bigmhc,
+        n_peptides=20,
+        seed=123,
+        contexts_mount=big_mount,
+        max_full_load_rows=100,
+    )
+    assert sample_a["peptide"].tolist() == sample_b["peptide"].tolist()
+    assert len(sample_a) > 0
+
+
+def test_cloud_dag_stage1a_calibration_reused_by_stage2_and_populates_rank_1031(tmp_path, monkeypatch):
+    """Stage 1a calibration runs on sharded contexts, stages ref10k into .work/contexts/calibration/, and Stage 2 applies it without re-calibrating (#1031)."""
+    import sys
+    from topiary.proteome import cloud_dag, local_execution
+    from topiary.proteome.cloud_dag import dispatch_runplz_dag
+
+    archive_dir = tmp_path / "cloud_cal_archive"
+    archive_dir.mkdir(parents=True)
+    contexts_df = pd.DataFrame({
+        "peptide": [f"SIINFEK{chr(65 + i)}{chr(65 + (i % 5))}" for i in range(12)],
+        "n_flank": ["AAAAA"] * 12,
+        "c_flank": ["CCCCC"] * 12,
+    })
+
+    class _FakeBigMHCPredictor:
+        def predict_peptides(self, peptides, alleles=None, **_kw):
+            rows = []
+            for idx, pep in enumerate(peptides):
+                for al in alleles or ["HLA-A*02:01"]:
+                    rows.append(
+                        SimpleNamespace(
+                            peptide=pep,
+                            allele=al,
+                            score=round(0.1 + 0.07 * (idx % 12), 4),
+                            value=round(0.1 + 0.07 * (idx % 12), 4),
+                            percentile_rank=None,
+                            kind="pMHC_presentation",
+                        )
+                    )
+            return rows
+
+    cal_calls: list[str] = []
+    orig_calibrate = local_execution.calibrate_predictor_on_proteome
+
+    def _spy_calibrate(*args, **kwargs):
+        cal_calls.append(args[1].name)
+        return orig_calibrate(*args, **kwargs)
+
+    monkeypatch.setattr(local_execution, "instantiate_mhctools_predictor", lambda *a, **kw: _FakeBigMHCPredictor())
+    monkeypatch.setattr(cloud_dag, "instantiate_mhctools_predictor", lambda *a, **kw: _FakeBigMHCPredictor())
+    monkeypatch.setattr(local_execution, "calibrate_predictor_on_proteome", _spy_calibrate)
+    monkeypatch.setattr(cloud_dag, "calibrate_predictor_on_proteome", _spy_calibrate)
+
+    # Simulate container isolation: worker sees ONLY .work/contexts mounted at contexts_mount,
+    # never archive_dir/contexts.parquet!
+    work_ctx_dir = archive_dir / ".work" / "contexts"
+    orig_cal_resolve = cloud_dag._resolve_worker_calibration_contexts_df
+    orig_ctx_resolve = cloud_dag._resolve_worker_contexts_df
+
+    monkeypatch.setattr(
+        cloud_dag,
+        "_resolve_worker_calibration_contexts_df",
+        lambda payload, cap, **kw: orig_cal_resolve(
+            {**payload, "archive_dir": str(tmp_path / "container_missing_driver")},
+            cap,
+            contexts_mount=work_ctx_dir,
+            **kw,
+        ),
+    )
+    monkeypatch.setattr(
+        cloud_dag,
+        "_resolve_worker_contexts_df",
+        lambda payload, **kw: orig_ctx_resolve(
+            {**payload, "archive_dir": str(tmp_path / "container_missing_driver")},
+            contexts_mount=work_ctx_dir,
+            **kw,
+        ),
+    )
+
+    class _FakeFuture:
+        def __init__(self, value, outputs_dir):
+            self._value = value
+            self.outputs_dir = Path(outputs_dir)
+
+    class _FakeDecoratedFn:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def spawn(self, payload):
+            out = Path(payload["shard_output_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            val = self.fn(payload)
+            return _FakeFuture(val, out)
+
+        def map(self, payloads, **_kw):
+            out = []
+            for p in payloads:
+                # Stage 2 remote worker runs with /inputs/contexts/calibration mounted from work_ctx_dir/calibration
+                p_out = Path(p["shard_output_dir"])
+                p_out.mkdir(parents=True, exist_ok=True)
+                # Ensure worker checks staged work_ctx_dir/calibration
+                res = self.fn(p)
+                out.append(SimpleNamespace(ok=True, value=res, outputs_dir=p_out, attempts=1, error=None))
+            return out
+
+    class _FakeImage:
+        @classmethod
+        def from_registry(cls, _img):
+            return cls()
+
+        def apt_install(self, *_a):
+            return self
+
+        def pip_install(self, *_a, **_kw):
+            return self
+
+        def run_commands(self, *_a):
+            return self
+
+    class _FakeApp:
+        def __init__(self, **_kw):
+            self.registered = {}
+
+        def function(self, **kw):
+            def _dec(fn):
+                self.registered[kw.get("stage", fn.__name__)] = fn
+                return _FakeDecoratedFn(fn)
+            return _dec
+
+        def bind(self, *_a, **_kw):
+            return self
+
+    fake_runplz = SimpleNamespace(
+        App=_FakeApp,
+        Image=_FakeImage,
+        Retries=lambda **kw: kw,
+        gather=lambda futs, **_kw: [f._value for f in futs],
+    )
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+
+    wave_specs = build_runplz_wave_specs(
+        {"torch_pmhc_gpu": ("bigmhc-el",)},
+        n_inputs=len(contexts_df),
+        n_alleles=1,
+        runplz_backend="modal",
+        accept_noncommercial=True,
+    )
+    dag = dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="modal",
+        archive_dir=archive_dir,
+        contexts_df=contexts_df,
+        alleles=["HLA-A*02:01"],
+        calibration_predictors=["bigmhc-el"],
+        calibrate_ranks=True,
+        calibration_n_peptides=12,
+        calibration_seed=7,
+    )
+
+    assert dag["failed_shards"] == []
+    assert "bigmhc-el" in dag["stage1_calibration"]
+    # Stage 1a ran calibrate_predictor_on_proteome ONCE; Stage 2 reused archive calibration without re-scoring!
+    assert cal_calls == ["bigmhc-el"]
+    assert (archive_dir / "calibration" / "bigmhc-el_ref10k.parquet").is_file()
+    pmhc_file = archive_dir / "pmhc" / "bigmhc-el" / "HLA-A_02_01.parquet"
+    assert pmhc_file.is_file()
+    scored_df = pd.read_parquet(pmhc_file)
+    assert "bigmhc_el" in scored_df.columns
+    assert "bigmhc_el_pr" in scored_df.columns
+    assert scored_df["bigmhc_el_pr"].notna().all()
+    assert ((scored_df["bigmhc_el_pr"] >= 0.0) & (scored_df["bigmhc_el_pr"] <= 100.0)).all()
+
+
+def test_cloud_dag_groups_cross_wave_calibration_by_matching_stage2_wave_1031(tmp_path, monkeypatch):
+    """Cross-wave calibration (bigmhc-el on torch_pmhc_gpu + hlapollo on hlapollo_cpu) registers distinct worker entrypoints sharing each Stage 2 image."""
+    import sys
+    from typing import Any
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.cloud_dag import dispatch_runplz_dag
+
+    captured: dict[str, tuple[str, Any]] = {}
+
+    def _capture_register(_app, _runplz, worker_fn, *, spec, stage_name, **_kw):
+        captured[stage_name] = (worker_fn.__name__, spec)
+        return SimpleNamespace(
+            spawn=lambda p: SimpleNamespace(outputs_dir=Path(p["shard_output_dir"]), _value={"predictor": p["predictor"]}),
+            map=lambda payloads, **_k: [
+                SimpleNamespace(ok=True, value={"wave_name": p["wave_name"], "predictors": {}}, outputs_dir=Path(p["shard_output_dir"]), attempts=1, error=None)
+                for p in payloads
+            ],
+        )
+
+    class _FakeApp:
+        def __init__(self, **_kw):
+            pass
+
+        def bind(self, *_a, **_kw):
+            return self
+
+    fake_runplz = SimpleNamespace(
+        App=_FakeApp,
+        gather=lambda futs, **_kw: [f._value for f in futs],
+    )
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+    monkeypatch.setattr(cloud_dag, "_register_runplz_function", _capture_register)
+
+    wave_specs = build_runplz_wave_specs(
+        {"torch_pmhc_gpu": ("bigmhc-el",), "hlapollo_cpu": ("hlapollo",)},
+        n_inputs=10,
+        n_alleles=1,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    ctx_df = pd.DataFrame({"peptide": ["SIINFEKLA"], "n_flank": ["AAAAA"], "c_flank": ["CCCCC"]})
+    dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="gcp",
+        archive_dir=tmp_path / "cross_wave_cal",
+        contexts_df=ctx_df,
+        alleles=["HLA-A*02:01"],
+        calibration_predictors=["bigmhc-el", "hlapollo"],
+        calibrate_ranks=True,
+    )
+
+    assert "stage1_calibration" in captured
+    assert "stage1_calibration_hlapollo_cpu" in captured
+    fn_gpu, spec_gpu = captured["stage1_calibration"]
+    fn_hla, spec_hla = captured["stage1_calibration_hlapollo_cpu"]
+    assert fn_gpu == "run_calibration_shard"
+    assert fn_hla == "run_hlapollo_calibration_shard"
+    assert spec_gpu.gpu == captured["stage2_torch_pmhc_gpu"][1].gpu
+    assert spec_hla.gpu is None
+    assert spec_hla.pip_packages == captured["stage2_hlapollo_cpu"][1].pip_packages

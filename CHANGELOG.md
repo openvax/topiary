@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.73.1
+
+- Fix cloud Stage 1a calibration context resolution and Stage 1a -> Stage 2 calibrator handoff (#1031):
+  - Updated `_resolve_worker_contexts_df()` and added `_resolve_worker_calibration_contexts_df()` in `topiary/proteome/cloud_dag.py` to locate sharded context Parquets (`len=<L>_shard=NNNN.parquet`, `shard=NNNN.parquet`) under `/inputs/contexts` (and explicit `shard_contexts_paths`) while excluding `proteins.parquet` and other metadata tables, filtering length-bucketed shards to the predictor's peptide length bounds, and deterministically subsampling via Parquet footer metadata on multi-million-peptide proteomes.
+  - Added `load_calibrator_from_archive()` and `apply_calibration_to_archive_predictor()` in `topiary/proteome/local_execution.py` and wired Stage 1a calibration outputs into `.work/contexts/calibration/` (mounted at `/inputs/contexts/calibration/` in Stage 1b/2 containers) so Stage 2 cloud shards and resumed local runs apply the exact Stage 1a 10k reference `%Rank` calibrator (`bigmhc_el_pr`, `caphla_el_pr`, `hlapollo_per_allele_pr`) without redundant 10k re-scoring or missing rank columns.
+  - Grouped Stage 1a calibration predictors by their matching Stage 2 wave profile (with a dedicated `run_hlapollo_calibration_shard` entrypoint in `topiary/proteome/cloud_worker.py`) so cross-wave calibration (`bigmhc-el` / `caphla-el` + `hlapollo`) shares each wave's baked image and runtime dependencies without function-name collisions.
+
 ## 6.73.0
 
 - Consolidate root private sidecar modules and decompose oversized root modules (#1012):

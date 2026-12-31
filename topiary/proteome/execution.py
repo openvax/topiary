@@ -24,17 +24,20 @@ from .cloud_dag import (
     write_context_shards,
 )
 from .local_execution import (
+    apply_calibration_to_archive_predictor,
     apply_prefilter,
     build_adaptive_prefilter,
     build_candidate_allele_mask,
     calibrate_predictor_on_proteome,
     instantiate_mhctools_predictor,
+    load_calibrator_from_archive,
     run_haplotype_predictor_local,
     run_predictor_local,
 )
 
 __all__ = [
     "WaveExecutionSpec",
+    "apply_calibration_to_archive_predictor",
     "apply_prefilter",
     "build_adaptive_prefilter",
     "build_candidate_allele_mask",
@@ -45,6 +48,7 @@ __all__ = [
     "format_proteome_status",
     "inspect_proteome_status",
     "instantiate_mhctools_predictor",
+    "load_calibrator_from_archive",
     "make_runplz_group_id",
     "parse_backend_options",
     "run_haplotype_predictor_local",

@@ -54,6 +54,12 @@ def run_calibration_shard(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @_runplz_entrypoint
+def run_hlapollo_calibration_shard(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute one Stage 1a HLApollo CPU/ONNX calibration shard inside a ``runplz`` worker."""
+    return _calibration_impl(payload)
+
+
+@_runplz_entrypoint
 def run_prefilter_shard(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one Stage 1b prefilter shard inside a ``runplz`` worker."""
     return _prefilter_impl(payload)

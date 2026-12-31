@@ -30,11 +30,14 @@ import time
 from typing import Any
 import zipfile
 
+import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from ..ranking import format_allele_set
 from .archive import (
     ProteomeArchive,
+    calibration_parquet_path,
     haplotype_predictor_dir,
     haplotype_sample_parquet_path,
     merge_parquet_incremental,
@@ -48,6 +51,7 @@ from .archive import (
 from .corpus import contexts_need_flank_reconstruction
 from .dashboard import ProteomeProgressTracker, load_proteome_ledger, load_proteome_progress
 from .local_execution import (
+    apply_calibration_to_archive_predictor,
     build_adaptive_prefilter,
     calibrate_predictor_on_proteome,
     instantiate_mhctools_predictor,
@@ -55,6 +59,7 @@ from .local_execution import (
     run_predictor_local,
 )
 from .planning import (
+    PredictorCapability,
     build_wave_container_spec,
     build_wave_image_install_commands,
 )
@@ -1209,67 +1214,83 @@ def dispatch_runplz_dag(
         return replace(ws, prebuilt_image=prebuilt, package_installer=pkg_inst)
 
     # Pre-register module-level workers before App.bind()
-    cal_fn: Any | None = None
+    cal_groups: list[tuple[str, Any, list[str]]] = []
     if calibrate_ranks and calibration_predictors:
-        shared_cal_wave = _matching_stage2_wave_spec(calibration_predictors, "torch_pmhc_gpu")
-        if shared_cal_wave is not None:
-            cal_spec = _apply_image_overrides(
-                WaveExecutionSpec(
-                    wave_name="calibration",
-                    predictors=tuple(calibration_predictors),
-                    base_image=shared_cal_wave.base_image,
-                    gpu=shared_cal_wave.gpu,
-                    memory_gb=shared_cal_wave.memory_gb,
-                    cpu=shared_cal_wave.cpu,
-                    system_packages=shared_cal_wave.system_packages,
-                    pip_packages=shared_cal_wave.pip_packages,
-                    setup_commands=shared_cal_wave.setup_commands,
-                    manual_assets=shared_cal_wave.manual_assets,
-                    env=dict(shared_cal_wave.env),
-                    torch_wheel_index=shared_cal_wave.torch_wheel_index,
-                    package_installer=shared_cal_wave.package_installer,
-                    prebuilt_image=shared_cal_wave.prebuilt_image,
-                    n_shards=len(calibration_predictors),
-                    max_concurrency=min(8, len(calibration_predictors)),
-                ),
-                source_wave_name=shared_cal_wave.wave_name,
+        grouped_cal_preds: dict[str, tuple[WaveExecutionSpec | None, list[str]]] = {}
+        for pname in calibration_predictors:
+            matched_ws = _matching_stage2_wave_spec([pname], "torch_pmhc_gpu")
+            wkey = matched_ws.wave_name if matched_ws is not None else "torch_pmhc_gpu"
+            if wkey not in grouped_cal_preds:
+                grouped_cal_preds[wkey] = (matched_ws, [])
+            grouped_cal_preds[wkey][1].append(str(pname))
+
+        multi_cal_groups = len(grouped_cal_preds) > 1
+        for g_idx, (wkey, (shared_cal_wave, group_preds)) in enumerate(grouped_cal_preds.items()):
+            if shared_cal_wave is not None:
+                cal_spec = _apply_image_overrides(
+                    WaveExecutionSpec(
+                        wave_name="calibration" if g_idx == 0 else f"calibration_{wkey}",
+                        predictors=tuple(group_preds),
+                        base_image=shared_cal_wave.base_image,
+                        gpu=shared_cal_wave.gpu,
+                        memory_gb=shared_cal_wave.memory_gb,
+                        cpu=shared_cal_wave.cpu,
+                        system_packages=shared_cal_wave.system_packages,
+                        pip_packages=shared_cal_wave.pip_packages,
+                        setup_commands=shared_cal_wave.setup_commands,
+                        manual_assets=shared_cal_wave.manual_assets,
+                        env=dict(shared_cal_wave.env),
+                        torch_wheel_index=shared_cal_wave.torch_wheel_index,
+                        package_installer=shared_cal_wave.package_installer,
+                        prebuilt_image=shared_cal_wave.prebuilt_image,
+                        n_shards=len(group_preds),
+                        max_concurrency=min(8, len(group_preds)),
+                    ),
+                    source_wave_name=shared_cal_wave.wave_name,
+                )
+            else:
+                cal_cfg = build_wave_container_spec(
+                    wkey,
+                    group_preds,
+                    accept_noncommercial=accept_noncommercial,
+                )
+                cal_spec = _apply_image_overrides(
+                    WaveExecutionSpec(
+                        wave_name="calibration" if g_idx == 0 else f"calibration_{wkey}",
+                        predictors=tuple(group_preds),
+                        base_image=str(cal_cfg["base_image"]),
+                        gpu=cal_cfg.get("gpu"),
+                        memory_gb=int(cal_cfg["memory_gb"]),
+                        cpu=int(cal_cfg["cpu"]),
+                        system_packages=tuple(cal_cfg.get("system_packages", ())),
+                        pip_packages=tuple(cal_cfg.get("pip_packages", ())),
+                        setup_commands=tuple(cal_cfg.get("setup_commands", ())),
+                        manual_assets=tuple(cal_cfg.get("manual_assets", ())),
+                        env=dict(cal_cfg.get("env", {})),
+                        torch_wheel_index=cal_cfg.get("torch_wheel_index"),
+                        package_installer=str(cal_cfg.get("package_installer") or "uv"),
+                        n_shards=len(group_preds),
+                        max_concurrency=min(8, len(group_preds)),
+                    ),
+                    source_wave_name=wkey,
+                )
+            group_worker_fn = (
+                cloud_worker.run_hlapollo_calibration_shard
+                if (multi_cal_groups and wkey == "hlapollo_cpu")
+                else cal_worker_fn
             )
-        else:
-            cal_cfg = build_wave_container_spec(
-                "torch_pmhc_gpu",
-                calibration_predictors,
-                accept_noncommercial=accept_noncommercial,
+            stage_label = "stage1_calibration" if g_idx == 0 else f"stage1_calibration_{wkey}"
+            group_fn = _register_runplz_function(
+                app,
+                runplz,
+                group_worker_fn,
+                spec=cal_spec,
+                volumes=volumes,
+                outputs=outputs,
+                stage_name=stage_label,
+                runplz_backend=runplz_backend,
             )
-            cal_spec = _apply_image_overrides(
-                WaveExecutionSpec(
-                    wave_name="calibration",
-                    predictors=tuple(calibration_predictors),
-                    base_image=str(cal_cfg["base_image"]),
-                    gpu=cal_cfg.get("gpu"),
-                    memory_gb=int(cal_cfg["memory_gb"]),
-                    cpu=int(cal_cfg["cpu"]),
-                    system_packages=tuple(cal_cfg.get("system_packages", ())),
-                    pip_packages=tuple(cal_cfg.get("pip_packages", ())),
-                    setup_commands=tuple(cal_cfg.get("setup_commands", ())),
-                    manual_assets=tuple(cal_cfg.get("manual_assets", ())),
-                    env=dict(cal_cfg.get("env", {})),
-                    torch_wheel_index=cal_cfg.get("torch_wheel_index"),
-                    package_installer=str(cal_cfg.get("package_installer") or "uv"),
-                    n_shards=len(calibration_predictors),
-                    max_concurrency=min(8, len(calibration_predictors)),
-                ),
-                source_wave_name="torch_pmhc_gpu",
-            )
-        cal_fn = _register_runplz_function(
-            app,
-            runplz,
-            cal_worker_fn,
-            spec=cal_spec,
-            volumes=volumes,
-            outputs=outputs,
-            stage_name="stage1_calibration",
-            runplz_backend=runplz_backend,
-        )
+            cal_groups.append((wkey, group_fn, group_preds))
 
     pf_fn: Any | None = None
     if prefilter_predictors:
@@ -1441,25 +1462,42 @@ def dispatch_runplz_dag(
 
     with pool_ctx:
         # Stage 1a: Concurrent remote 10k reference calibration via fn.spawn() + gather()
-        if cal_fn is not None and not detach:
-            cal_payloads: list[dict[str, Any]] = [
-                {
-                    "predictor": pname,
-                    "archive_dir": str(archive_root),
-                    "shard_output_dir": str(work_root / "stage1_cal" / pname),
-                    "storage_uri": target.raw_uri,
-                    "alleles": list(al_by_pred.get(pname, alleles)),
-                    "species": species,
-                    "n_peptides": int(calibration_n_peptides),
-                    "seed": int(calibration_seed),
-                }
-                for pname in calibration_predictors
-            ]
-            if hasattr(cal_fn, "spawn") and callable(getattr(runplz, "gather", None)):
-                futs = [cal_fn.spawn(p) for p in cal_payloads]
+        if cal_groups and not detach:
+            cal_shard_paths = [str(cshard["path"]) for cshard in context_shards]
+            cal_dirs_to_compact: list[Path] = []
+            spawn_entries: list[tuple[dict[str, Any], Any]] = []
+            fallback_groups: list[tuple[Any, list[dict[str, Any]]]] = []
+            for _wkey, group_fn, group_preds in cal_groups:
+                group_payloads: list[dict[str, Any]] = [
+                    {
+                        "predictor": pname,
+                        "archive_dir": str(archive_root),
+                        "shard_output_dir": str(work_root / "stage1_cal" / pname),
+                        "storage_uri": target.raw_uri,
+                        "shard_contexts_paths": list(cal_shard_paths),
+                        "alleles": list(al_by_pred.get(pname, alleles)),
+                        **(
+                            {"allowed_lengths": list(allowed_lengths_by_predictor[pname])}
+                            if allowed_lengths_by_predictor and pname in allowed_lengths_by_predictor
+                            else {}
+                        ),
+                        "species": species,
+                        "n_peptides": int(calibration_n_peptides),
+                        "seed": int(calibration_seed),
+                    }
+                    for pname in group_preds
+                ]
+                if hasattr(group_fn, "spawn") and callable(getattr(runplz, "gather", None)):
+                    for p in group_payloads:
+                        spawn_entries.append((p, group_fn.spawn(p)))
+                else:
+                    fallback_groups.append((group_fn, group_payloads))
+
+            if spawn_entries:
+                futs = [fut for _, fut in spawn_entries]
                 gather_kw = _filter_callable_kwargs(runplz.gather, {"return_exceptions": True})
                 cal_results = runplz.gather(futs, **gather_kw)
-                for p, fut, res in zip(cal_payloads, futs, cal_results, strict=True):
+                for (p, fut), res in zip(spawn_entries, cal_results, strict=True):
                     if isinstance(res, BaseException):
                         all_failed_shards.append({
                             "wave_name": "calibration",
@@ -1472,19 +1510,39 @@ def dispatch_runplz_dag(
                         stage1_calibration_receipts[str(p["predictor"])] = res
                         fut_out = getattr(fut, "outputs_dir", None)
                         if fut_out is not None and Path(fut_out).is_dir():
-                            shard_dirs_to_compact.append(_collect_shard_dir(Path(fut_out)))
-                        shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
-            else:
+                            cal_dirs_to_compact.append(_collect_shard_dir(Path(fut_out)))
+                        cal_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
+
+            for group_fn, group_payloads in fallback_groups:
                 succ, fail = _execute_decorated_wave(
-                    cal_fn, cal_payloads, max_concurrency=len(cal_payloads), detach=False
+                    group_fn, group_payloads, max_concurrency=len(group_payloads), detach=False
                 )
                 for item in succ:
                     stage1_calibration_receipts[str(item.get("predictor", "cal"))] = item
                     if item.get("runplz_outputs_dir"):
-                        shard_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
-                for p in cal_payloads:
-                    shard_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
+                        cal_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
+                for p in group_payloads:
+                    cal_dirs_to_compact.append(Path(str(p["shard_output_dir"])))
                 all_failed_shards.extend(fail)
+
+            # Immediately compact Stage 1a calibration tables into archive_root/calibration/
+            # and stage them under .work/contexts/calibration/ so Stage 1b/2 remote workers
+            # apply the exact Stage 1a %Rank calibrator without re-scoring 10k peptides (#1031).
+            if cal_dirs_to_compact:
+                _compact_work_shards_into_archive(
+                    archive_root,
+                    cal_dirs_to_compact,
+                    float_precision=float_precision,
+                )
+                cal_src_dir = archive_root / "calibration"
+                if cal_src_dir.is_dir():
+                    staged_cal_dir = work_root / "contexts" / "calibration"
+                    staged_cal_dir.mkdir(parents=True, exist_ok=True)
+                    for cal_pq in sorted(cal_src_dir.glob("*.parquet")):
+                        dst_staged = staged_cal_dir / cal_pq.name
+                        shutil.copy2(cal_pq, dst_staged)
+                        if target.is_cloud:
+                            sync_file_to_cloud(dst_staged, target)
 
         # Stage 1b: Remote adaptive prefilter wave (fn.map) before Stage 2
         if pf_fn is not None and not detach:
@@ -1578,7 +1636,7 @@ def dispatch_runplz_dag(
                 resume=resume,
                 float_precision=float_precision,
                 compact_ids=compact_ids,
-                calibrate_ranks=calibrate_ranks and not bool(stage1_calibration_receipts),
+                calibrate_ranks=calibrate_ranks,
                 allowed_lengths_by_predictor=allowed_lengths_by_predictor,
                 shard_output_root=w_out_root,
             )
@@ -1780,6 +1838,29 @@ def dispatch_runplz_dag(
             shard_dirs_to_compact,
             float_precision=float_precision,
         )
+        # Ensure Stage 1a calibration tables are applied to any compacted pmhc outputs
+        # that are still missing calibrated %Rank columns (safety net for detached/resumed shards).
+        if calibrate_ranks and (archive_root / "calibration").is_dir():
+            from .planning import resolve_predictor_capability
+
+            cal_candidates = list(
+                dict.fromkeys(
+                    [
+                        *(str(p) for p in calibration_predictors),
+                        *(str(p) for spec in wave_specs for p in spec.predictors),
+                    ]
+                )
+            )
+            for pname in cal_candidates:
+                if calibration_parquet_path(archive_root, pname).is_file():
+                    cap = resolve_predictor_capability(pname)
+                    if cap.requires_calibration:
+                        apply_calibration_to_archive_predictor(
+                            archive_root,
+                            cap,
+                            float_precision=float_precision,
+                            seed=calibration_seed,
+                        )
         # Clone compacted haplotype files onto any sibling samples sharing the identical allele_set
         for target_sname, src_sname in duplicate_haplotype_clones:
             for pname in active_hap_preds:
@@ -1853,27 +1934,180 @@ def dispatch_runplz_waves(
     return out
 
 
-def _resolve_worker_contexts_df(payload: Mapping[str, Any]) -> pd.DataFrame:
-    """Locate the shard's input contexts from mounted ``/inputs/contexts`` or local staging."""
+_NON_CONTEXT_PARQUET_NAMES = frozenset(
+    {
+        "proteins.parquet",
+        "transcripts.parquet",
+        "sample_expression.parquet",
+        "peptide_occurrences.parquet",
+        "rankings.parquet",
+        "hitlist_ligands.parquet",
+    }
+)
+_LENGTH_SHARD_FILENAME_RE = re.compile(r"^len=(\d+)_shard=\d+\.parquet$")
+_CALIBRATION_CONTEXT_COLUMNS = ("peptide", "n_flank", "c_flank", "seq_id", "offset", "length")
+
+
+def _list_context_shard_parquets(search_dir: Path) -> list[Path]:
+    """Return sorted sharded context Parquet files in *search_dir*, excluding metadata tables."""
+    if not search_dir.is_dir():
+        return []
+    return sorted(
+        p
+        for p in search_dir.glob("*.parquet")
+        if p.is_file() and p.name not in _NON_CONTEXT_PARQUET_NAMES
+    )
+
+
+def _resolve_worker_context_shard_paths(
+    payload: Mapping[str, Any],
+    *,
+    contexts_mount: Path = Path("/inputs/contexts"),
+) -> list[Path]:
+    """Resolve one or more input context Parquet paths from mounted ``/inputs/contexts`` or local staging (#1031)."""
     shard_path_str = payload.get("shard_contexts_path")
     if shard_path_str:
         shard_path = Path(str(shard_path_str))
         if shard_path.is_file():
-            return pd.read_parquet(shard_path)
-        mounted_cand = Path("/inputs/contexts") / shard_path.name
+            return [shard_path]
+        mounted_cand = contexts_mount / shard_path.name
         if mounted_cand.is_file():
-            return pd.read_parquet(mounted_cand)
+            return [mounted_cand]
+
+    raw_paths = payload.get("shard_contexts_paths")
+    if isinstance(raw_paths, Sequence) and not isinstance(raw_paths, (str, bytes)):
+        resolved_multi: list[Path] = []
+        for item in raw_paths:
+            if not item:
+                continue
+            cand = Path(str(item))
+            if cand.is_file():
+                resolved_multi.append(cand)
+                continue
+            mounted_cand = contexts_mount / cand.name
+            if mounted_cand.is_file():
+                resolved_multi.append(mounted_cand)
+        if resolved_multi:
+            return resolved_multi
+
     archive_dir = Path(str(payload["archive_dir"]))
     ctx_path = archive_dir / "contexts.parquet"
     if ctx_path.is_file():
-        return pd.read_parquet(ctx_path)
-    mounted_default = Path("/inputs/contexts/contexts.parquet")
+        return [ctx_path]
+    mounted_default = contexts_mount / "contexts.parquet"
     if mounted_default.is_file():
-        return pd.read_parquet(mounted_default)
+        return [mounted_default]
+
+    # Stage 0 mounts sharded context files (e.g. len=8_shard=0000.parquet) at /inputs/contexts (#1031)
+    mounted_shards = _list_context_shard_parquets(contexts_mount)
+    if mounted_shards:
+        return mounted_shards
+
+    local_work_shards = _list_context_shard_parquets(work_dir_path(archive_dir) / "contexts")
+    if local_work_shards:
+        return local_work_shards
+
     raise FileNotFoundError(
-        f"Worker could not locate contexts Parquet from shard_contexts_path={shard_path_str!r} "
-        f"or {ctx_path}."
+        f"Worker could not locate contexts Parquet from shard_contexts_path={shard_path_str!r}, "
+        f"{ctx_path}, or sharded Parquets under {contexts_mount}."
     )
+
+
+def _resolve_worker_contexts_df(
+    payload: Mapping[str, Any],
+    *,
+    contexts_mount: Path = Path("/inputs/contexts"),
+) -> pd.DataFrame:
+    """Locate and load input contexts from mounted ``/inputs/contexts`` (single file or sharded) or local staging."""
+    paths = _resolve_worker_context_shard_paths(payload, contexts_mount=contexts_mount)
+    if len(paths) == 1:
+        return pd.read_parquet(paths[0])
+    parts = [pd.read_parquet(p) for p in paths]
+    non_empty = [df for df in parts if not df.empty]
+    if not non_empty:
+        return parts[0]
+    return pd.concat(non_empty, ignore_index=True)
+
+
+def _resolve_worker_calibration_contexts_df(
+    payload: Mapping[str, Any],
+    capability: PredictorCapability,
+    *,
+    n_peptides: int = 10_000,
+    seed: int = 42,
+    contexts_mount: Path = Path("/inputs/contexts"),
+    max_full_load_rows: int = 500_000,
+) -> pd.DataFrame:
+    """Load calibration contexts for Stage 1a with length filtering and bounded memory on full proteomes (#1031).
+
+    For small/medium corpora (total rows <= *max_full_load_rows*), loads all
+    length-compatible context shards directly for exact equivalence with local
+    calibration. For whole-proteome corpora (e.g. 50M peptides across hundreds
+    of shards), reads only Parquet footer row counts first and deterministically
+    subsamples proportionally across shards so GPU calibration workers stay
+    bounded in memory.
+    """
+    paths = _resolve_worker_context_shard_paths(payload, contexts_mount=contexts_mount)
+
+    raw_allowed = payload.get("allowed_lengths")
+    allowed_set: set[int] | None = (
+        {int(x) for x in raw_allowed}
+        if isinstance(raw_allowed, Sequence) and not isinstance(raw_allowed, (str, bytes)) and raw_allowed
+        else None
+    )
+
+    compatible_paths: list[Path] = []
+    for p in paths:
+        m = _LENGTH_SHARD_FILENAME_RE.match(p.name)
+        if m is not None:
+            shard_len = int(m.group(1))
+            if capability.min_peptide_length is not None and shard_len < capability.min_peptide_length:
+                continue
+            if capability.max_peptide_length is not None and shard_len > capability.max_peptide_length:
+                continue
+            if allowed_set is not None and shard_len not in allowed_set:
+                continue
+        compatible_paths.append(p)
+    if not compatible_paths:
+        compatible_paths = paths
+
+    shard_counts: list[tuple[Path, int]] = []
+    total_rows = 0
+    for p in compatible_paths:
+        pf = pq.ParquetFile(p)
+        nrows = int(pf.metadata.num_rows) if pf.metadata is not None else 0
+        shard_counts.append((p, nrows))
+        total_rows += nrows
+
+    if total_rows <= max(1, int(max_full_load_rows)):
+        if len(compatible_paths) == 1:
+            return pd.read_parquet(compatible_paths[0])
+        parts = [pd.read_parquet(p) for p in compatible_paths]
+        non_empty = [df for df in parts if not df.empty]
+        return pd.concat(non_empty, ignore_index=True) if non_empty else parts[0]
+
+    # Large multi-shard proteome: deterministically subsample across compatible shards
+    # (~4x n_peptides pool before sample_reference_peptides deduplicates & selects n_peptides).
+    pool_target = max(4 * max(1, int(n_peptides)), 50_000)
+    rng = np.random.default_rng(int(seed))
+    sampled_parts: list[pd.DataFrame] = []
+    for p, nrows in shard_counts:
+        if nrows <= 0:
+            continue
+        k = max(1, int(math.ceil(pool_target * (nrows / float(total_rows)))))
+        pf = pq.ParquetFile(p)
+        avail_cols = set(pf.schema_arrow.names)
+        read_cols = [c for c in _CALIBRATION_CONTEXT_COLUMNS if c in avail_cols]
+        df = pd.read_parquet(p, columns=read_cols or None)
+        if len(df) > k:
+            idx = np.sort(rng.choice(len(df), size=k, replace=False))
+            df = df.iloc[idx].reset_index(drop=True)
+        if not df.empty:
+            sampled_parts.append(df)
+
+    if not sampled_parts:
+        return pd.read_parquet(compatible_paths[0])
+    return pd.concat(sampled_parts, ignore_index=True)
 
 
 def _resolve_worker_proteins_df(payload: Mapping[str, Any]) -> pd.DataFrame | None:
@@ -2041,16 +2275,29 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     _prepare_worker_tools_env(payload)
     out_dir = _resolve_worker_output_dir(payload)
-    contexts_df = _resolve_worker_contexts_df(payload)
+    pred_name = str(payload["predictor"])
+    alleles = tuple(payload.get("alleles", ()))
+    species = str(payload.get("species", "human"))
+    n_peptides = int(payload.get("n_peptides", 10_000))
+    seed = int(payload.get("seed", 42))
+    raw_allowed = payload.get("allowed_lengths")
+    allowed_lengths = (
+        tuple(int(x) for x in raw_allowed)
+        if isinstance(raw_allowed, Sequence) and not isinstance(raw_allowed, (str, bytes)) and raw_allowed
+        else None
+    )
+    cap = resolve_predictor_capability(pred_name)
+    contexts_df = _resolve_worker_calibration_contexts_df(
+        payload,
+        cap,
+        n_peptides=n_peptides,
+        seed=seed,
+    )
     proteins_df = (
         _resolve_worker_proteins_df(payload)
         if contexts_need_flank_reconstruction(contexts_df)
         else None
     )
-    pred_name = str(payload["predictor"])
-    alleles = tuple(payload.get("alleles", ()))
-    species = str(payload.get("species", "human"))
-    cap = resolve_predictor_capability(pred_name)
     predictor = instantiate_mhctools_predictor(
         cap,
         alleles=alleles,
@@ -2063,9 +2310,10 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
         contexts_df,
         alleles,
         archive_dir=out_dir,
-        n_peptides=int(payload.get("n_peptides", 10_000)),
-        seed=int(payload.get("seed", 42)),
+        n_peptides=n_peptides,
+        seed=seed,
         proteins_df=proteins_df,
+        allowed_lengths=allowed_lengths,
     )
     return {
         "predictor": pred_name,
@@ -2148,6 +2396,10 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
     compact_ids = bool(payload.get("compact_ids", False))
     calibrate_ranks = bool(payload.get("calibrate_ranks", True))
 
+    calibration_dirs = (
+        Path("/inputs/contexts/calibration"),
+        Path(str(payload["archive_dir"])) / "calibration",
+    )
     stats: dict[str, Any] = {}
     for pred_name in payload["predictors"]:
         cap = resolve_predictor_capability(pred_name)
@@ -2165,6 +2417,7 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
             allowed_lengths=allowed_lens,
             per_allele_peptides=per_allele_passing if cap.is_allele_dependent else None,
             calibrate_ranks=calibrate_ranks,
+            calibration_dirs=calibration_dirs,
             float_precision=float_precision,
             compact_ids=compact_ids,
             return_frame=False,
