@@ -174,19 +174,21 @@ Includes the four legacy core fields plus:
 | `tcr_janin_index`, `tcr_wimley_white`, `tcr_bulky_count`, `tcr_polar_count` | `float` | Mean Janin burial, mean Wimley-White interface energy, bulky (`F,W,Y,R,K,H`) count, and polar uncharged (`S,T,N,Q`) count over MHC-I TCR-facing positions (`NaN` outside 8–11-mers) |
 | `calis_immunogenicity_score` | `float` | Calis et al. (*PLoS Comput. Biol.* 2013) position-weighted MHC-I immunogenicity score matching `mhctools.calis` (`NaN` for length `< 3` or non-standard residues) |
 
-### `"predicted"` — calibrated sequence-intrinsic probability models
+### `"predicted"` — calibrated source-assay sequence probability models
 
-Shipped as static pure-NumPy/Parakeet L2-regularized logistic weights in `topiary/peptide_property_models.json` calibrated on open `pepsynth v0.4.0` datasets (inspect provenance, DOIs, SHA-256 digests, and 5-fold CV metrics with `property_model_metadata()`):
+Shipped as static pure-NumPy/Parakeet L2-regularized logistic weights in `topiary/peptide_property_models.json` (model schema `2.0`, calibrated on `pepsynth v0.5.0` open datasets; inspect full provenance, training/calibration events, conditioning populations, DOIs, SHA-256 digests, and nested-CV metrics with `property_model_metadata()`):
 
-| Column | Training source | 5-fold CV AUROC |
-|--------|-----------------|-----------------|
-| `on_resin_aggregation_prob` | AI4Aggregation UZH + MIT Peptimizer (`N = 561`) | `0.7361` |
-| `solution_aggregation_prob` | CPAD 2.0 / WALTZ-DB 2.0 / AmyLoad (`N = 2,031`, leak-free in-fold PSSM CV) | `0.8702` |
-| `protected_insolubility_prob` | PeptSol protected intermediates (`N = 66` parents / 1,213 solvent tests) | `0.6821` |
-| `ambient_batch_failure_prob` | PepSySco TC Peptide Lab ambient batch Fmoc-SPPS (`N = 1,771`; Truex ~30-mer transfer `0.755`) | `0.7797` |
-| `jpt_spot_unrecovered_prob` | Wilhelm 2021 JPT SPOT HLA Class II (`N = 10,000`, excludes C-terminal His MS confounder) | `0.7783` |
-| `gmp_purity_risk_prob` | CRG 2023 JPT ProteomeTools tryptic (`N = 9,999`, C-term/N-Pro agnostic; Truex `<95%` purity transfer `0.805`) | `0.7330` |
-| `aqueous_21d_degradation_prob` | CRG 2023 21-day aqueous stability at 4 °C in 0.1% FA (`N = 10,000`, Cluster 2 vs. 3) | `0.6708` |
+| Column | Training and calibration event (source population) | CV AUROC | Target calibration |
+|--------|----------------------------------------------------|----------|--------------------|
+| `on_resin_aggregation_prob` | On-resin SPPS aggregation (`AF > 0.20`; AI4Aggregation UZH + MIT Peptimizer, `N = 561`) | `0.7361` | Source assay only |
+| `solution_aggregation_prob` | Amyloid / beta-aggregation positive (CPAD 2.0 / WALTZ-DB 2.0 / AmyLoad, `N = 2,031`) | `0.8702` | Source assay only |
+| `protected_insolubility_prob` | Protected intermediate insoluble in >=50% tested organic solvents (PeptSol, `N = 66` parents) | `0.6821` | Source assay only |
+| `ambient_batch_failure_prob` | PepSySco MS1 abundance ratio did not pass (`N = 1,771`; Truex commercial failure ranking proxy AUROC `0.7549`) | `0.7797` | Unestablished |
+| `jpt_spot_unrecovered_prob` | Wilhelm 2021 HLA Class II sequence missing from identifications, excluding terminal His (`N = 10,000` modeled of `70,970` eligible) | `0.7859` | Unestablished |
+| `crg_filtered_absence_prob` | Eligible CRG ProteomeTools order absent from the filtered stability table (`N = 10,000` modeled of `122,131` eligible; Truex failure/sub-95% ranking proxy AUROC `0.8211`) | `0.7576` | Unestablished |
+| `aqueous_21d_degradation_prob` | CRG ProteomeTools Cluster 2 vs. 3 monotonic aqueous degradation/adsorption over 21 days at 4 C in 0.1% formic acid (`N = 10,000` modeled of `93,208` eligible) | `0.6689` | Unestablished |
+
+Every score is conditioned on its eligible source population; Brier score and ECE measure calibration on the training source event only. External Truex transfer metrics measure ranking discrimination and do not establish clinical or GMP target probability calibration. The earlier `gmp_purity_risk_prob` label was retired in favor of `crg_filtered_absence_prob` (`openvax/pepsynth#7`) and is intentionally not aliased.
 
 ## Using properties in ranking expressions
 

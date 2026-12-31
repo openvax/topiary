@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.70.0
+
+- Migrate calibrated peptide property models to `pepsynth v0.5.0` (model schema `2.0`, `openvax/pepsynth#7`):
+  - Retired the misleading `gmp_purity_risk_prob` property and `GmpPurityRiskProb` singleton (without aliasing the old clinical label) and replaced it with `crg_filtered_absence_prob` / `CrgFilteredAbsenceProb` modeling absence from the filtered CRG ProteomeTools stability table.
+  - Updated `topiary/peptide_property_models.json` with all four `pepsynth v0.5.0` schema `2.0` models (`ambient_batch_failure_prob`, `jpt_spot_unrecovered_prob`, `crg_filtered_absence_prob`, `aqueous_21d_degradation_prob`) plus explicit `training_event`, `calibration_event`, `conditioning_population`, `transfer_proxy`, `target_calibration` (`"unestablished"`), and `retired_models` provenance exposed via `property_model_metadata()`.
+  - Zero-filled missing (`NaN`) numeric descriptors before the logistic dot product in both scalar Python and fused Parakeet kernels to match `pepsynth` schema `2.0`.
+- Harden GCP `runplz` whole-proteome execution (#1017, #1019):
+  - Defaulted `GcpConfig.boot_disk_gb` to `100` when unspecified so Ubuntu CPU worker VMs do not hit 10 GB boot-disk `ENOSPC` during container builds (#1019).
+  - Reused matching Stage 2 container image specs for Stage 1a calibration (`torch_pmhc_gpu`) and Stage 3b haplotype waves (`mhcflurry_gpu`) and passed `("L4", "T4", "A100")` GPU fallback on GCE so regional L4 stockouts fall back cleanly (#1017).
+
 ## 6.69.0
 
 - `topiary list-predictors` shows the shared MHCTools catalog and Topiary composites offline.

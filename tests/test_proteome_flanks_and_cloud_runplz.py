@@ -320,6 +320,78 @@ def test_real_runplz_storage_volumes_outputs_and_gcp_config(tmp_path, monkeypatc
     assert active_cfg.spot is True
     assert active_cfg.boot_disk_gb == 120
 
+    # Default GCP boot_disk_gb is >= 100 GB to avoid 10 GB Ubuntu ENOSPC on CPU waves (#1019)
+    _, _, _, default_disk_cfg = _build_runplz_app_and_bind_kwargs(
+        runplz,
+        "gcp",
+        backend_options={"project": "my-gcp-proj", "zone": "us-east1-b"},
+        archive_root=tmp_path / "arch_default_disk",
+        effective_group_id="proteome-human-disk1019",
+        repo_root=Path(cloud_worker.__file__).resolve().parent,
+        detach=False,
+        uses_gcs=True,
+    )
+    assert isinstance(default_disk_cfg, runplz.GcpConfig)
+    assert default_disk_cfg.boot_disk_gb >= 100
+
+    # Stage 1a calibration reuses Stage 2 torch_pmhc_gpu container spec (#1017)
+    from topiary.proteome.execution import dispatch_runplz_dag
+
+    captured_specs: dict[str, object] = {}
+    orig_reg = _register_runplz_function
+
+    def _capture_reg(app_obj, runplz_mod, worker_fn, *, spec, volumes, outputs, stage_name, runplz_backend=None):
+        captured_specs[stage_name] = spec
+        return orig_reg(
+            app_obj,
+            runplz_mod,
+            worker_fn,
+            spec=spec,
+            volumes=volumes,
+            outputs=outputs,
+            stage_name=stage_name,
+            runplz_backend=runplz_backend,
+        )
+
+    monkeypatch.setattr("topiary.proteome.execution._register_runplz_function", _capture_reg)
+    monkeypatch.setattr(
+        "topiary.proteome.execution._execute_decorated_wave",
+        lambda fn, payloads, **kw: ([{"wave_name": "ok", "shard_index": 0, "predictors": {}} for _ in payloads], []),
+    )
+    torch_wave_specs = build_runplz_wave_specs(
+        {"torch_pmhc_gpu": ("mhcprime", "bigmhc-el", "caphla-el", "deeptap")},
+        n_inputs=2,
+        n_alleles=1,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    mini_ctx = pd.DataFrame({
+        "context_id": [0, 1],
+        "peptide": ["SIINFEKLA", "GILGFVFTL"],
+        "peptide_length": [9, 9],
+        "n_flank": ["AAAAA", "BBBBB"],
+        "c_flank": ["CCCCC", "DDDDD"],
+    })
+    cal_arch = tmp_path / "cal_shared_arch"
+    cal_arch.mkdir()
+    mini_ctx.to_parquet(cal_arch / "contexts.parquet", index=False)
+    dispatch_runplz_dag(
+        torch_wave_specs,
+        runplz_backend="gcp",
+        archive_dir=cal_arch,
+        contexts_df=mini_ctx,
+        alleles=["HLA-A*02:01"],
+        calibration_predictors=["bigmhc-el", "caphla-el"],
+        calibrate_ranks=True,
+        detach=True,
+        accept_noncommercial=True,
+        backend_options={"project": "my-gcp-proj", "zone": "us-east1-b", "dry_run": True},
+    )
+    assert "stage1_calibration" in captured_specs
+    assert "stage2_torch_pmhc_gpu" in captured_specs
+    assert captured_specs["stage1_calibration"].pip_packages == captured_specs["stage2_torch_pmhc_gpu"].pip_packages
+    assert captured_specs["stage1_calibration"].setup_commands == captured_specs["stage2_torch_pmhc_gpu"].setup_commands
+
     # Register two distinct waves on the real runplz.App and call app.bind("gcp", ...)
     wave_specs = build_runplz_wave_specs(
         {"mhcflurry_gpu": ("mhcflurry",), "dtu_cpu": ("netmhcpan42-el",)},
