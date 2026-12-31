@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.71.1
+
+- Fix CPython `id()` memory-reuse flake in `tests/test_varcode_evidence.py::test_dna_initiation_assessments_handles_regenerated_candidates_on_sv_and_haplotype` by keeping both `sv.candidates` lists alive simultaneously before asserting distinct wrapper identities.
+
 ## 6.71.0
 
 - Accelerate whole-proteome Ensembl loading, `--dry-run`, and `--max-cost-usd` preflight planning (#1020):
