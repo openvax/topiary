@@ -508,8 +508,8 @@ class ProteomeProgressTracker:
                                 timeline_html, self.root / "runplz_timeline.html"
                             )
                             self.state["runplz_timeline_html"] = timeline_path.name
-                except Exception:
-                    pass
+                except (ImportError, AttributeError, OSError, ValueError, TypeError, RuntimeError) as exc:
+                    logger.debug("Skipping runplz monitor/dashboard refresh: %s", exc)
 
     def format_terminal_status(self) -> str:
         """Render a concise single-line progress summary for live terminal/log reporting."""
@@ -540,8 +540,8 @@ class ProteomeProgressTracker:
                 console = rich_console.Console(stderr=True)
                 console.print(line, highlight=False)
                 return
-            except Exception:
-                pass
+            except (ImportError, AttributeError, OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Falling back from rich console progress print: %s", exc)
         logger.info("%s", line)
 
     def flush(self) -> None:
@@ -573,7 +573,8 @@ class ProteomeProgressTracker:
                     timeline_path = self.root / "runplz_timeline.html"
                     if timeline_path.is_file():
                         sync_file_to_cloud(timeline_path, self.storage_target)
-                except Exception as exc:
+                except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                    logger.debug("Cloud dashboard sync skipped: %s", exc)
                     self.state["cloud_dashboard_sync_warning"] = str(exc)
 
 

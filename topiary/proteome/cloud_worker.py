@@ -30,19 +30,19 @@ def _runplz_entrypoint(fn: _Fn) -> _Fn:
 
 
 def _calibration_impl(payload: dict[str, Any]) -> dict[str, Any]:
-    from topiary.proteome.execution import _run_remote_calibration_worker
+    from topiary.proteome.cloud_dag import _run_remote_calibration_worker
 
     return _run_remote_calibration_worker(payload)
 
 
 def _prefilter_impl(payload: dict[str, Any]) -> dict[str, Any]:
-    from topiary.proteome.execution import _run_remote_prefilter_worker
+    from topiary.proteome.cloud_dag import _run_remote_prefilter_worker
 
     return _run_remote_prefilter_worker(payload)
 
 
 def _wave_impl(payload: dict[str, Any]) -> dict[str, Any]:
-    from topiary.proteome.execution import _run_remote_wave_worker
+    from topiary.proteome.cloud_dag import _run_remote_wave_worker
 
     return _run_remote_wave_worker(payload)
 
@@ -90,7 +90,7 @@ def run_dtu_cpu_shard(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _haplotype_impl(payload: dict[str, Any]) -> dict[str, Any]:
-    from topiary.proteome.execution import _run_remote_haplotype_worker
+    from topiary.proteome.cloud_dag import _run_remote_haplotype_worker
 
     return _run_remote_haplotype_worker(payload)
 

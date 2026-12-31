@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import importlib
+import logging
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .planning import PredictorCapability
     from .storage import ProteomeStorageTarget
+
+logger = logging.getLogger(__name__)
 
 PRICING_AS_OF = "2026-12-29"
 
@@ -521,15 +524,15 @@ def build_runplz_workload(
         workload_cls = getattr(perf_mod, "Workload", None)
         if workload_cls is not None:
             return workload_cls(key=key, units=safe_units, unit=safe_unit)
-    except Exception:
-        pass
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        logger.debug("runplz.performance.Workload unavailable: %s", exc)
     try:
         runplz_mod = importlib.import_module("runplz")
         workload_cls = getattr(runplz_mod, "Workload", None)
         if workload_cls is not None:
             return workload_cls(key=key, units=safe_units, unit=safe_unit)
-    except Exception:
-        pass
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        logger.debug("runplz.Workload unavailable: %s", exc)
     return None
 
 
@@ -681,8 +684,8 @@ def resolve_worker_hourly_rate_usd(
                     shape = f"n2-standard-{v}"
                     if shape in g_rates:
                         return float(g_rates[shape]), f"runplz.prices:gcp ({as_of})"
-        except Exception:
-            pass
+        except (ImportError, AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            logger.debug("runplz.prices lookup fell back to reference rates: %s", exc)
 
     rates_map = REFERENCE_HOURLY_USD.get(norm_backend, REFERENCE_HOURLY_USD["modal"])
     if gpu:
@@ -749,7 +752,8 @@ def _try_runplz_plan_refinement(
         summarize_plans = getattr(plan_mod, "summarize_plans", None)
         if not callable(plan_call) or not callable(getattr(runplz_mod, "App", None)):
             return estimates, None, None
-    except Exception:
+    except (ImportError, AttributeError) as exc:
+        logger.debug("runplz.planning.plan_call unavailable: %s", exc)
         return estimates, None, None
 
     volumes = None
@@ -761,8 +765,8 @@ def _try_runplz_plan_refinement(
             spec = build_runplz_storage_spec(storage_target)
             volumes = spec.get("volumes") or None
             outputs = spec.get("outputs") or None
-        except Exception:
-            pass
+        except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Could not attach cloud storage spec to runplz plan_call: %s", exc)
 
     app = runplz_mod.App(name="topiary-proteome-plan")
 
@@ -803,7 +807,8 @@ def _try_runplz_plan_refinement(
                 max_concurrency=max(1, int(est.parallel_workers)),
                 preflight=preflight,
             )
-        except Exception:
+        except (ImportError, RuntimeError, ValueError, TypeError, OSError, AttributeError, KeyError) as exc:
+            logger.debug("runplz.planning.plan_call skipped for %s: %s", est.predictor, exc)
             updated.append(est)
             continue
 
@@ -890,7 +895,8 @@ def _try_runplz_plan_refinement(
         if ordered_waves:
             try:
                 plan_summary = dict(summarize_plans(ordered_waves))
-            except Exception:
+            except (ImportError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                logger.debug("runplz.planning.summarize_plans skipped: %s", exc)
                 plan_summary = None
 
     return updated, plan_summary, pricing_src

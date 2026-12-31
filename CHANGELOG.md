@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.72.0
+
+- Refactor `topiary/proteome/` monoliths and narrow remaining silent exception catches (#1013):
+  - Split `topiary/proteome/execution.py` (4,396 lines) into focused domain modules `topiary/proteome/local_execution.py` (predictor instantiation, local per-allele / processing / haplotype scoring, calibration, prefiltering, reuse) and `topiary/proteome/cloud_dag.py` (`WaveExecutionSpec`, context sharding, `runplz` 4-stage cloud DAG dispatch, remote worker entrypoints, shard compaction, status inspection), keeping `topiary/proteome/execution.py` as a thin compatibility re-export layer.
+  - Decomposed `predict_proteome()` in `topiary/proteome/pipeline.py` into four focused stage helpers (`_hydrate_cell_line_expression_and_catalogs`, `_extract_and_enrich_proteome_contexts`, `_execute_proteome_waves`, and `_finalize_proteome_archive`).
+  - Audited and narrowed remaining silent `except Exception: pass` catches across `topiary/proteome/{dashboard,scheduling,planning,corpus,pipeline}.py` to explicit exception types with `logger.debug(...)` diagnostics.
+
 ## 6.71.2
 
 - Fix two `topiary predict-proteome` bugs hit during concurrent multi-wave sweeps (#1027):

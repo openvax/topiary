@@ -333,7 +333,7 @@ def test_cloud_stage3b_haplotype_wave_deduplicates_genotypes_and_runs_via_bootst
 
     fake_pred = _FakeHaplotypePredictor()
     monkeypatch.setattr(
-        "topiary.proteome.execution.instantiate_mhctools_predictor",
+        "topiary.proteome.local_execution.instantiate_mhctools_predictor",
         lambda cap, **kw: fake_pred,
     )
     runplz_out = tmp_path / "hap_boot_out"
@@ -397,7 +397,7 @@ def test_cloud_stage3b_haplotype_wave_deduplicates_genotypes_and_runs_via_bootst
                 succ.append({"wave_name": p["wave_name"], "shard_index": p["shard_index"], "predictors": {}})
         return succ, []
 
-    monkeypatch.setattr("topiary.proteome.execution._execute_decorated_wave", _local_exec_wave)
+    monkeypatch.setattr("topiary.proteome.cloud_dag._execute_decorated_wave", _local_exec_wave)
 
     arch_dir = tmp_path / "cloud_hap_arch"
     arch_dir.mkdir()

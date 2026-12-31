@@ -32,7 +32,7 @@ from topiary.proteome import (
     resolve_predictor_capability,
     resolve_predictor_list,
 )
-from topiary.proteome.execution import (
+from topiary.proteome.cloud_dag import (
     _build_runplz_app_and_bind_kwargs,
     _collect_published_shard_dir,
     _prepare_worker_tools_env,
@@ -353,9 +353,9 @@ def test_real_runplz_storage_volumes_outputs_and_gcp_config(tmp_path, monkeypatc
             runplz_backend=runplz_backend,
         )
 
-    monkeypatch.setattr("topiary.proteome.execution._register_runplz_function", _capture_reg)
+    monkeypatch.setattr("topiary.proteome.cloud_dag._register_runplz_function", _capture_reg)
     monkeypatch.setattr(
-        "topiary.proteome.execution._execute_decorated_wave",
+        "topiary.proteome.cloud_dag._execute_decorated_wave",
         lambda fn, payloads, **kw: ([{"wave_name": "ok", "shard_index": 0, "predictors": {}} for _ in payloads], []),
     )
     torch_wave_specs = build_runplz_wave_specs(
@@ -505,11 +505,11 @@ def test_cloud_worker_standalone_bootstrap_and_runplz_out_with_per_allele_mask(t
 
     fake_pred = _RecordingFlankPredictor(use_flanks=True, flank_length=15)
     monkeypatch.setattr(
-        "topiary.proteome.execution.instantiate_mhctools_predictor",
+        "topiary.proteome.local_execution.instantiate_mhctools_predictor",
         lambda cap, **kw: fake_pred,
     )
     monkeypatch.setattr(
-        "topiary.proteome.execution._mhctools_filter_supported_alleles",
+        "topiary.proteome.local_execution._mhctools_filter_supported_alleles",
         lambda cap, als: (tuple(als), (), ()),
     )
 
@@ -698,11 +698,11 @@ def test_real_runplz_gcp_cli_dry_run_and_bootstrap_execution(tmp_path, capsys, m
     runplz_out.mkdir()
     fake_pred = _RecordingFlankPredictor(use_flanks=True, flank_length=15)
     monkeypatch.setattr(
-        "topiary.proteome.execution.instantiate_mhctools_predictor",
+        "topiary.proteome.local_execution.instantiate_mhctools_predictor",
         lambda cap, **kw: fake_pred,
     )
     monkeypatch.setattr(
-        "topiary.proteome.execution._mhctools_filter_supported_alleles",
+        "topiary.proteome.local_execution._mhctools_filter_supported_alleles",
         lambda cap, als: (tuple(als), (), ()),
     )
 
