@@ -253,7 +253,7 @@ def test_gene_expression_name_is_a_prefix_not_a_column_name():
 
 
 def test_transcript_expression_dict_sums_duplicates_independently_of_row_order():
-    from topiary._predictor_frames import _transcript_expression_dict_from_data
+    from topiary.predictor.frames import _transcript_expression_dict_from_data
 
     expr_df = pd.DataFrame({
         "transcript_id": ["ENST00000288602", "ENST00000288602", "ENST00000269305"],
@@ -312,7 +312,7 @@ def test_attach_expression_rejects_conflicting_non_numeric_duplicate_rows():
 
 def test_attach_expression_preserves_duplicate_all_nan_and_numeric_join_col_926():
     import numpy as np
-    from topiary._predictor_frames import _transcript_expression_dict_from_data
+    from topiary.predictor.frames import _transcript_expression_dict_from_data
 
     # Duplicate all-NaN rows must remain NaN (not 0.0), matching _transcript_expression_dict_from_data.
     tx_df = pd.DataFrame({

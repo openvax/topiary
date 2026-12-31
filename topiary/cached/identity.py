@@ -23,10 +23,10 @@ import pandas as pd
 from mhctools import PeptideInput
 from mhctools.unsupported_residue import UnsupportedResidueError
 
-from .prediction_columns import MODEL_IDENTITY_COLUMNS
-from .ranking import format_allele_set, is_stated, split_allele_set
-from .serialization import normalize_python_types
-from .wide import group_token
+from ..prediction_columns import MODEL_IDENTITY_COLUMNS
+from ..ranking import format_allele_set, is_stated, split_allele_set
+from ..serialization import normalize_python_types
+from ..wide import group_token
 
 
 # Columns a cache row must carry so the core invariant and lookup work.

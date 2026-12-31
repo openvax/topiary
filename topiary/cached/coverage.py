@@ -20,7 +20,7 @@ from typing import Any, Mapping
 import numpy as np
 import pandas as pd
 
-from ._cached_identity import (
+from .identity import (
     _dependence_tag,
     _flank_flag,
     _flank_key,
@@ -28,7 +28,7 @@ from ._cached_identity import (
     _stored_peptide_inference_identity,
     prediction_flank_limits,
 )
-from .ranking import prediction_mhc_scope, row_mhc_dependence
+from ..ranking import prediction_mhc_scope, row_mhc_dependence
 
 
 #: How many mismatched flank contexts :func:`_raise_on_uncovered_occurrences`

@@ -21,9 +21,9 @@ from typing import Any, Callable, Optional
 
 import pandas as pd
 
-from ._cached_coverage import PredictorSetupError
-from ._predictor_frames import from_predictions
-from .alleles import _normalize_native_allele_name_or_raw
+from .coverage import PredictorSetupError
+from ..predictor.frames import from_predictions
+from ..alleles import _normalize_native_allele_name_or_raw
 
 
 def _call_mhctools_parser(

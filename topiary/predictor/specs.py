@@ -23,8 +23,8 @@ import numpy as np
 from mhctools import Panel
 from mhctools.wrapper_base import AlleleFreePredictor
 
-from .io import model_version_str
-from .ranking import is_stated, kind_name
+from ..io import model_version_str
+from ..ranking import is_stated, kind_name
 
 
 def _stated_model_metadata_name(model):
@@ -57,8 +57,8 @@ def model_alleles_for_kind(
     mhc_dependence: str | None = None,
 ) -> list[str]:
     """Return sorted canonical configured alleles for *kind* across a predictor or Panel."""
-    from .alleles import canonical_allele_name
-    from .ranking import kind_value
+    from ..alleles import canonical_allele_name
+    from ..ranking import kind_value
 
     target = kind_value(kind)
     alleles: set[str] = set()
@@ -143,9 +143,9 @@ def _resolve_model_name(name):
 
     key = name.lower().replace("-", "").replace("_", "").replace(" ", "")
     if key in {"class1processing", "class1presentation", "mouseclass1processing"}:
-        from .class1_processing import Class1Processing
-        from .class1_presentation import Class1Presentation
-        from .mouse_class1_processing import MouseClass1Processing
+        from ..class1_processing import Class1Processing
+        from ..class1_presentation import Class1Presentation
+        from ..mouse_class1_processing import MouseClass1Processing
         if key == "mouseclass1processing":
             return MouseClass1Processing
         return Class1Processing if key == "class1processing" else Class1Presentation

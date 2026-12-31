@@ -19,15 +19,15 @@ import numpy as np
 import pandas as pd
 from mhctools.pred import COLUMNS as _PRED_COLUMNS
 
-from .evidence import VARCODE_TRANSLATION
-from .protein_fragment import (
+from ..evidence import VARCODE_TRANSLATION
+from ..protein_fragment import (
     ProteinFragment,
     format_variant_label,
     target_window,
     variant_coordinate_annotations,
 )
-from .ranking import ALLELE_SET_COLUMN, format_allele_set, is_stated, kind_value
-from .sequence_helpers import peptide_mutation_interval
+from ..ranking import ALLELE_SET_COLUMN, format_allele_set, is_stated, kind_value
+from ..sequence_helpers import peptide_mutation_interval
 
 
 _JOIN_COLUMNS = {
@@ -618,7 +618,7 @@ def _normalize_prediction_frame(df):
             df["kind"] == "pMHC_affinity", df["value"], np.nan
         )
     if "peptide_input" in df.columns and df["peptide_input"].notna().any():
-        from .cached import peptide_inference_identity
+        from ..cached import peptide_inference_identity
 
         derived = [
             peptide_inference_identity(val)

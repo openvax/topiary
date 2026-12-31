@@ -403,7 +403,7 @@ def test_legacy_mutation_columns_use_disjoint_target_intervals_not_bounding_span
     """Pure-WT peptides between disjoint phased mutations must not get legacy mutation bounds (#918)."""
     import pandas as pd
     from topiary import ProteinFragment
-    from topiary._predictor_frames import (
+    from topiary.predictor.frames import (
         _MUTATION_END_KEY,
         _MUTATION_START_KEY,
         _SUBSEQ_OFFSET_KEY,
