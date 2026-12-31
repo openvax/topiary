@@ -356,7 +356,10 @@ def test_dna_initiation_assessments_handles_regenerated_candidates_on_sv_and_hap
     sub2 = Substitution(variant=None, transcript=tx, aa_mutation_start_offset=3, aa_ref="I", aa_alt="V")
 
     sv = StructuralVariantEffect(variant=v1, transcript=tx, primary_effects=[sub1, sub2])
-    assert [id(c) for c in sv.candidates] != [id(c) for c in sv.candidates]
+    first_candidates = list(sv.candidates)
+    second_candidates = list(sv.candidates)
+    assert len(first_candidates) == len(second_candidates) == 2
+    assert all(a is not b for a, b in zip(first_candidates, second_candidates, strict=True))
     sv_records = dna_initiation_assessments(sv)
     assert [r["candidate_index"] for r in sv_records] == [0, 1]
     assert [r["path_index"] for r in sv_records] == [0, 1]

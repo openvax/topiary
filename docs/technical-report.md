@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v6.71.0 (Python 3.11+, pandas 3.x), 2026-12-30</span>
+<span><strong>Software:</strong> Topiary v6.71.1 (Python 3.11+, pandas 3.x), 2026-12-30</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -14,7 +14,7 @@
 
 Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It ingests somatic DNA variants (including structural variants via `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables, noncanonical ORFs (`orfdata`), protein sequences, and external pipeline reports (pVACseq, LENS, Exacto, Topiary TSV), normalizes cross-species MHC alleles with `mhcgnomes`, executes one or more predictors through `mhctools`, and returns long or wide pandas DataFrames with replayable ranking expressions.
 
-This living technical report documents Topiary v6.71.0: the unified `ProteinFragment` target space, unit-typed expression and protein synthesis rates, multi-rank and odds-space ranking expressions, streaming whole-proteome `topiary predict-proteome` orchestration, Parakeet-accelerated `SelfProteome` indexing, the `topiary.properties` biophysical catalog, human and murine Class I processing, and a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes.
+This living technical report documents Topiary v6.71.1: the unified `ProteinFragment` target space, unit-typed expression and protein synthesis rates, multi-rank and odds-space ranking expressions, streaming whole-proteome `topiary predict-proteome` orchestration, Parakeet-accelerated `SelfProteome` indexing, the `topiary.properties` biophysical catalog, human and murine Class I processing, and a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes.
 
 ---
 
@@ -75,7 +75,7 @@ Topiary splits epitope prediction into four stages: input normalization (`Protei
 - **External report cohabitation:** `load_external_source()` and `evaluate_external_source()` auto-detect LENS, pVACseq, Exacto, and Topiary TSV reports into aligned `ProteinFragment`s plus normalized long-form carried predictions, evaluating exact reported occurrences under `"keep"`, `"augment"`, or `"rescore"` policies without re-slicing extra windows.
 - **Multi-species OncoRef antigens, AA21 bundles, and fail-closed I/O:** Antigen/CTA membership and role-based filtering query `oncoref.antigens` (`oncoref>=1.67.38`) across human, mouse, and dog with AA21 sequence-bundle support and GENCODE `_PAR_Y` preservation. Fragment TSV, provenance sidecar, and expression-join paths fail closed on literal `NAN`/`NAT` sequences, colliding JSON/expression keys, and conflicting provenance or metadata rows, while `serializable>=2.0.0` and vectorized `topiary/io.py` serialization keep 100k-row TSV/TSV.GZ exports sub-second to ~1.6 s.
 
-**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.71.0 targets `serializable>=2.0.0,<3.0.0`, `varcode>=15.21.9,<16`, `isovar>=2.36.2,<3`, `mhctools>=4.55.0`, `pyensembl>=2.48.2,<3.0.0`, `orfdata>=0.81.1,<1`, `oncoref>=1.67.38`).**
+**Table 1. Software versions recorded in the live benchmark snapshot (`examples/technical-report/benchmark_results.json`; Topiary v6.71.1 targets `serializable>=2.0.0,<3.0.0`, `varcode>=15.21.9,<16`, `isovar>=2.36.2,<3`, `mhctools>=4.55.0`, `pyensembl>=2.48.2,<3.0.0`, `orfdata>=0.81.1,<1`, `oncoref>=1.67.38`).**
 
 | Package | Version | Role |
 |---|---|---|
