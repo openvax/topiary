@@ -1582,3 +1582,333 @@ def test_prepare_worker_tools_env_relocates_dtu_nmhome_from_mounted_archive_1034
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def test_run_predictor_local_batches_multi_allele_without_weight_reload_1036(tmp_path, monkeypatch):
+    """run_predictor_local loads model weights once per identical-delta allele batch for non-for_genotype models (#1036)."""
+    from topiary.proteome import local_execution
+    from topiary.proteome.archive import ProteomeArchive
+    from topiary.proteome.planning import resolve_predictor_capability
+
+    cap = resolve_predictor_capability("bigmhc-el")
+    ctx_df = pd.DataFrame({
+        "peptide": ["SLLQHLIGL", "SIINFEKLA", "GILGFVFTL", "NLVPMVATV"],
+        "n_flank": ["AAA", "CCC", "DDD", "EEE"],
+        "c_flank": ["FFF", "GGG", "HHH", "III"],
+    })
+    alleles = [
+        "HLA-A*02:01",
+        "HLA-A*01:01",
+        "HLA-B*07:02",
+        "HLA-B*08:01",
+        "HLA-C*07:01",
+        "HLA-C*07:02",
+    ]
+    inst_calls: list[tuple[str, ...]] = []
+
+    class _NoForGenotypePredictor:
+        def __init__(self, configured_alleles):
+            self._alleles = tuple(configured_alleles)
+
+        def predict(self, peptides):
+            rows = []
+            for p_idx, pep in enumerate(peptides):
+                for a_idx, al in enumerate(self._alleles):
+                    sc = round(0.1 + 0.15 * p_idx + 0.02 * a_idx, 4)
+                    rows.append(
+                        SimpleNamespace(
+                            peptide=pep,
+                            allele=al,
+                            score=sc,
+                            value=sc,
+                            percentile_rank=None,
+                            kind="pMHC_presentation",
+                        )
+                    )
+            return rows
+
+    monkeypatch.setattr(
+        local_execution,
+        "_mhctools_filter_supported_alleles",
+        lambda _cap, als: (tuple(als), (), ()),
+    )
+    monkeypatch.setattr(
+        local_execution,
+        "instantiate_mhctools_predictor",
+        lambda _cap, alleles, **_kw: (inst_calls.append(tuple(alleles)), _NoForGenotypePredictor(alleles))[1],
+    )
+
+    # Case A: Uniform 6-allele run WITH calibration -> single model load reused for both calibration and scoring
+    arch_a = tmp_path / "batch_uniform"
+    df_a, stats_a = local_execution.run_predictor_local(
+        cap,
+        ctx_df,
+        alleles,
+        archive_dir=arch_a,
+        resume=False,
+        calibrate_ranks=True,
+        calibration_n_peptides=10,
+        chunk_size=12,  # forces multiple chunks (batch_step = max(1, 12 // 6) = 2)
+    )
+    assert inst_calls == [tuple(alleles)]
+    assert stats_a["alleles_scored"] == 6
+    assert stats_a["n_scored"] == 24
+    assert len(df_a) == 24
+    assert "bigmhc_el_pr" in df_a.columns
+    assert df_a["bigmhc_el_pr"].notna().all()
+    for al in alleles:
+        al_df = ProteomeArchive(arch_a).pmhc("bigmhc-el", alleles=[al])
+        assert sorted(al_df["peptide"].tolist()) == sorted(ctx_df["peptide"].tolist())
+        assert set(al_df["allele"].tolist()) == {al}
+
+    # Case B: Heterogeneous per_allele_peptides -> grouped into 2 batches (2 shared alleles + 1 distinct allele)
+    inst_calls.clear()
+    arch_b = tmp_path / "batch_hetero"
+    per_al = {
+        "HLA-A*02:01": {"SLLQHLIGL", "GILGFVFTL"},
+        "HLA-B*07:02": {"SLLQHLIGL", "GILGFVFTL"},
+        "HLA-C*07:01": {"SIINFEKLA"},
+    }
+    df_b, stats_b = local_execution.run_predictor_local(
+        cap,
+        ctx_df,
+        ["HLA-A*02:01", "HLA-B*07:02", "HLA-C*07:01"],
+        archive_dir=arch_b,
+        resume=False,
+        per_allele_peptides=per_al,
+        calibrate_ranks=False,
+    )
+    assert inst_calls == [("HLA-A*02:01", "HLA-B*07:02"), ("HLA-C*07:01",)]
+    assert stats_b["alleles_scored"] == 3
+    assert stats_b["n_scored"] == 5
+    assert sorted(ProteomeArchive(arch_b).pmhc("bigmhc-el", alleles=["HLA-A*02:01"])["peptide"].tolist()) == [
+        "GILGFVFTL",
+        "SLLQHLIGL",
+    ]
+    assert ProteomeArchive(arch_b).pmhc("bigmhc-el", alleles=["HLA-C*07:01"])["peptide"].tolist() == ["SIINFEKLA"]
+
+
+def test_prepare_worker_tools_env_configures_repacked_dtu_tree_1036(tmp_path):
+    """_prepare_worker_tools_env wires NETMHCpan, <plat>/data symlink, TMPDIR, and helper +x bits on repacked DTU tarballs (#1036)."""
+    import io
+    import stat
+    import tarfile
+    from topiary.proteome.cloud_dag import _prepare_worker_tools_env
+
+    # Repacked tarball layout (like netmhcpan42f_linux.tar.gz): no top-level netMHCpan-4.2/ dir, no tcsh wrapper
+    staged_file = tmp_path / "dtu"
+    bin_bytes = b"#!/bin/sh\necho ok\n"
+    helper_bytes = b"#!/bin/sh\necho helper\n"
+    version_bytes = b"NetMHCpan version 4.2f\n"
+    with tarfile.open(staged_file, "w:gz") as tf:
+        for rel, body, mode in (
+            ("Linux_x86_64/bin/netMHCpan-4.2", bin_bytes, 0o644),
+            ("Linux_x86_64/bin/nnalign_gaps_helper", helper_bytes, 0o644),
+            ("data/version", version_bytes, 0o644),
+        ):
+            info = tarfile.TarInfo(rel)
+            info.size = len(body)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(body))
+
+    env_keys = ("NETMHCpan", "NMHOME", "TMPDIR", "NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE", "PATH")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    for k in ("NETMHCpan", "NMHOME", "TMPDIR", "NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE"):
+        os.environ.pop(k, None)
+    try:
+        info_res = _prepare_worker_tools_env({}, dtu_mount=staged_file)
+        netmhcpan_env = os.environ.get("NETMHCpan")
+        assert netmhcpan_env is not None
+        plat_dir = Path(netmhcpan_env)
+        assert plat_dir.name == "Linux_x86_64"
+        assert (plat_dir / "data" / "version").is_file()
+        assert "4.2f" in (plat_dir / "data" / "version").read_text(encoding="utf-8")
+        assert os.environ.get("TMPDIR") and Path(os.environ["TMPDIR"]).is_dir()
+        assert os.environ.get("NMHOME") == str(plat_dir.parent)
+        assert str(plat_dir / "bin") in info_res["path_entries"]
+        helper_path = plat_dir / "bin" / "nnalign_gaps_helper"
+        assert bool(helper_path.stat().st_mode & stat.S_IXUSR)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_dispatch_runplz_dag_parallel_pool_concurrency_and_small_corpus_single_shard_1036(tmp_path, monkeypatch):
+    """dispatch_runplz_dag uses sum(max_concurrency) for VM pools and skips length sharding on small corpora (#1036)."""
+    from contextlib import contextmanager
+    import sys
+    import types
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.cloud_dag import WaveExecutionSpec, dispatch_runplz_dag
+
+    archive_dir = tmp_path / "small_gcp_archive"
+    archive_dir.mkdir(parents=True)
+    ctx_df = pd.DataFrame({
+        "peptide": ["SLLQHLIG", "SLLQHLIGL", "SLLQHLIGLS", "SIINFEKLA"],
+        "n_flank": ["AAA", "BBB", "CCC", "DDD"],
+        "c_flank": ["EEE", "FFF", "GGG", "HHH"],
+    })
+
+    recorded: dict[str, object] = {"reuse_kwargs": None, "shard_counts": {}}
+
+    class _FakeDecoratedFn:
+        def __init__(self, wave_name):
+            self.wave_name = wave_name
+
+        def map(self, payloads, **_kw):
+            recorded["shard_counts"][self.wave_name] = len(payloads)
+            return [{"wave_name": self.wave_name, "shard_index": i, "predictors": {}} for i in range(len(payloads))]
+
+    class _FakeApp:
+        def __init__(self, name, **_kw):
+            self.name = name
+
+        def function(self, **_kw):
+            def _dec(fn):
+                return _FakeDecoratedFn(fn.__name__)
+            return _dec
+
+        def bind(self, *_a, **_kw):
+            return self
+
+        @contextmanager
+        def reuse_workers(self, *, lifetime_seconds=None, idle_seconds=None, max_concurrency=None):
+            recorded["reuse_kwargs"] = {
+                "lifetime_seconds": lifetime_seconds,
+                "idle_seconds": idle_seconds,
+                "max_concurrency": max_concurrency,
+            }
+            yield self
+
+    fake_runplz = types.ModuleType("runplz")
+    fake_runplz.App = _FakeApp  # type: ignore[attr-defined]
+    fake_runplz.Image = SimpleNamespace(from_registry=lambda *a, **kw: SimpleNamespace(apt_install=lambda *x: None, pip_install=lambda *x: None, run_commands=lambda *x: None, env=lambda *x: None))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+    monkeypatch.setattr(cloud_dag, "_register_runplz_function", lambda app, rp, fn, *, spec, **_kw: _FakeDecoratedFn(spec.wave_name))
+    monkeypatch.setattr(cloud_dag, "_build_runplz_app_and_bind_kwargs", lambda rp, backend, **_kw: (_FakeApp("t"), {}, {}, None))
+
+    waves = [
+        WaveExecutionSpec(
+            wave_name="torch_pmhc_gpu",
+            predictors=("mhcprime",),
+            base_image="python:3.12-slim",
+            gpu="L4",
+            memory_gb=16,
+            cpu=4,
+            pip_packages=(),
+            env={},
+            n_shards=1,
+            max_concurrency=2,
+            shard_unit="context_or_allele_batch",
+            shard_items=250_000,
+        ),
+        WaveExecutionSpec(
+            wave_name="dtu_cpu",
+            predictors=("netmhcpan42-el",),
+            base_image="python:3.12-slim",
+            gpu=None,
+            memory_gb=32,
+            cpu=16,
+            pip_packages=(),
+            env={},
+            n_shards=1,
+            max_concurrency=3,
+            shard_unit="allele_length_chunk",
+            shard_items=100_000,
+        ),
+    ]
+
+    dispatch_runplz_dag(
+        waves,
+        runplz_backend="gcp",
+        archive_dir=archive_dir,
+        alleles=["HLA-A*02:01"],
+        contexts_df=ctx_df,
+        calibrate_ranks=False,
+    )
+    assert recorded["reuse_kwargs"] is not None
+    assert recorded["reuse_kwargs"]["max_concurrency"] == 5
+    # 4 peptides across 3 lengths (8, 9, 10) <= 100k shard_items -> single shard, not 3 per-length shards
+    assert recorded["shard_counts"] == {"torch_pmhc_gpu": 1, "dtu_cpu": 1}
+
+
+def test_collect_published_shard_dir_falls_back_to_pull_file_from_cloud_1036(tmp_path, monkeypatch):
+    """_collect_published_shard_dir falls back to pull_file_from_cloud with SHA-256 and path-safety checks (#1036)."""
+    import hashlib
+    pytest.importorskip("runplz")
+    from runplz.storage.publication import (
+        DestinationStatus,
+        PublicationReceipt,
+        PublishedFile,
+        write_publication_receipt,
+    )
+    from topiary.proteome import cloud_dag
+    import runplz.storage.publication as pub_mod
+
+    src_pq = tmp_path / "remote_source.parquet"
+    pd.DataFrame({"peptide": ["SLLQHLIGL"], "allele": ["HLA-A*02:01"], "mhcflurry_pres": [0.91]}).to_parquet(
+        src_pq, index=False
+    )
+    pq_bytes = src_pq.read_bytes()
+    pq_sha = hashlib.sha256(pq_bytes).hexdigest()
+
+    shard_dir = tmp_path / "shard_0000"
+    (shard_dir / ".runplz").mkdir(parents=True)
+    receipt = PublicationReceipt(
+        run_id="run-1036",
+        attempt_id="attempt-1",
+        compute_status="succeeded",
+        compute_exit_code=0,
+        backend="gcp",
+        local_collection_status="skipped",
+        destinations=(
+            DestinationStatus(
+                name="proteome_archive",
+                status="published",
+                required=True,
+                retention="retain",
+                target_uri="gs://demo-bucket/trial/.work/published/run-1036",
+                target_profile=None,
+                files=(
+                    PublishedFile(
+                        path="pmhc/mhcflurry/HLA-A_02_01.parquet",
+                        uri="gs://demo-bucket/trial/.work/published/run-1036/pmhc/mhcflurry/HLA-A_02_01.parquet",
+                        size=len(pq_bytes),
+                        sha256=pq_sha,
+                    ),
+                    PublishedFile(
+                        path="../escape.parquet",
+                        uri="gs://demo-bucket/trial/.work/published/run-1036/escape.parquet",
+                        size=len(pq_bytes),
+                        sha256=pq_sha,
+                    ),
+                ),
+                bytes_uploaded=len(pq_bytes),
+            ),
+        ),
+    )
+    write_publication_receipt(shard_dir / ".runplz" / "publication.json", receipt)
+
+    def _fail_collect(*_a, **_kw):
+        raise RuntimeError("No bearer token found for private GCS gs://demo-bucket")
+
+    def _fake_pull(target, rel, dest):
+        assert target.scheme == "gs"
+        assert target.bucket_or_volume == "demo-bucket"
+        assert str(rel) == "HLA-A_02_01.parquet"
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(pq_bytes)
+        return Path(dest)
+
+    monkeypatch.setattr(pub_mod, "collect_from_receipt", _fail_collect)
+    monkeypatch.setattr(cloud_dag, "pull_file_from_cloud", _fake_pull)
+
+    work_root = tmp_path / ".work"
+    collected = cloud_dag._collect_published_shard_dir(shard_dir, work_root)
+    out_pq = collected / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet"
+    assert out_pq.is_file()
+    assert pd.read_parquet(out_pq)["peptide"].tolist() == ["SLLQHLIGL"]
+    assert not (collected.parent / "escape.parquet").exists()

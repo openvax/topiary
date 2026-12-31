@@ -1473,6 +1473,101 @@ def _find_reusable_haplotype_rows(
     return combined, meta
 
 
+def _group_pending_alleles_by_delta(
+    pending_by_allele: Sequence[tuple[str, Path, pd.DataFrame]],
+    base_key_cols: Sequence[str],
+    *,
+    max_alleles_per_batch: int = 32,
+) -> list[tuple[pd.DataFrame, list[tuple[str, Path]]]]:
+    """Group pending alleles sharing identical missing input contexts into bounded multi-allele batches (#1036).
+
+    Allows predictors that lack ``.for_genotype()`` and ``predict(..., alleles=...)``
+    (e.g. ``MHCPrime``, ``BigMHC_*``, ``CapHLA_*``, ``SPEARMINT``, ``NetMHCpan*``,
+    ``NetMHCIIpan*``, ``HLApollo``) to load model weights once per allele batch
+    instead of reloading once per individual allele.
+    """
+    key_list = list(base_key_cols)
+    groups: list[tuple[pd.DataFrame, list[tuple[str, Path]]]] = []
+    by_len: dict[int, list[int]] = {}
+    for al_str, al_path, delta_al in pending_by_allele:
+        n = len(delta_al)
+        cand_keys = delta_al[key_list].reset_index(drop=True)
+        matched_idx: int | None = None
+        for g_idx in by_len.get(n, ()):
+            rep_df = groups[g_idx][0]
+            if cand_keys.equals(rep_df[key_list].reset_index(drop=True)):
+                matched_idx = g_idx
+                break
+        if matched_idx is not None:
+            groups[matched_idx][1].append((al_str, al_path))
+        else:
+            g_idx = len(groups)
+            groups.append((delta_al, [(al_str, al_path)]))
+            by_len.setdefault(n, []).append(g_idx)
+
+    cap = max(1, int(max_alleles_per_batch))
+    batches: list[tuple[pd.DataFrame, list[tuple[str, Path]]]] = []
+    for delta_df, entries in groups:
+        for start in range(0, len(entries), cap):
+            batches.append((delta_df, entries[start : start + cap]))
+    return batches
+
+
+def _write_scored_allele_parquet(
+    al_str: str,
+    al_path: Path,
+    new_al_df: pd.DataFrame,
+    *,
+    archive_dir: str | Path,
+    capability: PredictorCapability,
+    contexts_df: pd.DataFrame,
+    prots: pd.DataFrame | None,
+    resolved_flank_len: int,
+    key_cols: list[str],
+    compact_ids: bool,
+    resume: bool,
+    float_precision: str,
+) -> None:
+    """Persist one allele's scored rows atomically, merging incrementally on partial resume."""
+    to_write = (
+        _compact_table_to_context_ids(
+            new_al_df,
+            contexts_df,
+            capability,
+            proteins_df=prots,
+            flank_length=resolved_flank_len,
+        )
+        if compact_ids
+        else new_al_df
+    )
+    dedup_cols = (
+        ["context_id", "allele"]
+        if ("context_id" in to_write.columns and "peptide" not in to_write.columns)
+        else key_cols
+    )
+    if resume and al_path.is_file():
+        # Existing allele had partial rows (e.g. newly added overlay peptides): merge only THIS allele
+        old_al = pd.read_parquet(al_path)
+        if not old_al.empty and not to_write.empty:
+            # Reconcile schema if compact_ids setting changed between runs
+            if ("context_id" in old_al.columns) != ("context_id" in to_write.columns):
+                old_al = ProteomeArchive(archive_dir).pmhc(capability.name, alleles=[al_str])
+                to_write = new_al_df
+                dedup_cols = key_cols
+            combined_al = (
+                pd.concat([old_al, to_write], ignore_index=True)
+                .drop_duplicates(subset=dedup_cols, keep="last")
+                .reset_index(drop=True)
+            )
+        elif not old_al.empty:
+            combined_al = old_al
+        else:
+            combined_al = to_write
+        write_parquet_atomic(combined_al, al_path, float_precision=float_precision)
+    else:
+        write_parquet_atomic(to_write, al_path, float_precision=float_precision)
+
+
 def run_predictor_local(
     capability: PredictorCapability,
     contexts_df: pd.DataFrame,
@@ -1773,34 +1868,15 @@ def run_predictor_local(
             "output_dir": str(pred_dir),
         }
 
-    # Stage B: Instantiate predictor once when reusable across alleles (via
-    # .for_genotype() or alleles= kwarg), otherwise instantiate cleanly per
-    # allele so single-allele scoring never re-evaluates all N alleles N times.
+    # Stage B: Group pending alleles with identical missing contexts into
+    # bounded batches (<= 32 alleles) and instantiate model weights once per
+    # reusable instance / batch instead of reloading weights per allele (#1036).
     pending_alleles = [al for al, _, _ in pending_by_allele]
-    shared_predictor: Any | None = None
-    if live_predictor is not None:
-        shared_predictor = live_predictor
-    else:
-        probe = instantiate_mhctools_predictor(
-            capability,
-            alleles=pending_alleles[:1],
-            species=species,
-            presentation_allele_mode="per_allele",
-            dtu_cache=dtu_cache,
-            netmhcpan_tarball=netmhcpan_tarball,
-        )
-        if callable(getattr(probe, "for_genotype", None)):
-            # Share loaded weights across all pending alleles via zero-reload views
-            shared_predictor = instantiate_mhctools_predictor(
-                capability,
-                alleles=pending_alleles,
-                species=species,
-                presentation_allele_mode="per_allele",
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-            )
-        elif len(pending_alleles) == 1 or _predict_fn_accepts_kwarg(probe, "alleles"):
-            shared_predictor = probe
+    allele_batches = _group_pending_alleles_by_delta(
+        pending_by_allele,
+        base_key_cols,
+        max_alleles_per_batch=32,
+    )
 
     calibrator = None
     calibrated_n = 0
@@ -1812,11 +1888,32 @@ def run_predictor_local(
             calibration_dirs=calibration_dirs,
             seed=calibration_seed,
         )
-        if calibrator is None:
-            cal_predictor = (
-                shared_predictor
-                if shared_predictor is not None
-                else instantiate_mhctools_predictor(
+        if ref_df is not None:
+            calibrated_n = int(len(ref_df))
+
+    shared_predictor: Any | None = None
+    initial_predictor: Any | None = None
+    initial_alleles: tuple[str, ...] = ()
+    if live_predictor is not None:
+        shared_predictor = live_predictor
+    else:
+        first_batch_alleles = [al for al, _ in allele_batches[0][1]]
+        initial_predictor = instantiate_mhctools_predictor(
+            capability,
+            alleles=first_batch_alleles,
+            species=species,
+            presentation_allele_mode="per_allele",
+            dtu_cache=dtu_cache,
+            netmhcpan_tarball=netmhcpan_tarball,
+        )
+        initial_alleles = tuple(first_batch_alleles)
+        if callable(getattr(initial_predictor, "for_genotype", None)):
+            # Share loaded weights across all pending alleles via zero-reload views;
+            # MHCflurry.for_genotype requires all requested alleles to be configured.
+            if set(pending_alleles).issubset(set(initial_alleles)):
+                shared_predictor = initial_predictor
+            else:
+                shared_predictor = instantiate_mhctools_predictor(
                     capability,
                     alleles=pending_alleles,
                     species=species,
@@ -1824,106 +1921,165 @@ def run_predictor_local(
                     dtu_cache=dtu_cache,
                     netmhcpan_tarball=netmhcpan_tarball,
                 )
-            )
-            calibrator, ref_df = calibrate_predictor_on_proteome(
-                cal_predictor,
-                capability,
-                contexts_df,
-                pending_alleles,
-                archive_dir=archive_dir,
-                n_peptides=calibration_n_peptides,
-                seed=calibration_seed,
-                proteins_df=prots,
-                allowed_lengths=allowed_lengths,
-            )
-        if ref_df is not None:
-            calibrated_n = int(len(ref_df))
+        elif _predict_fn_accepts_kwarg(initial_predictor, "alleles"):
+            shared_predictor = initial_predictor
 
-    # Stage C: Stream one allele at a time in bounded context chunks -> atomic per-allele Parquet
-    total_scored = 0
-    step = max(1, int(chunk_size))
-    for al_str, al_path, delta_al in pending_by_allele:
+    if calibrate_ranks and capability.requires_calibration and calibrator is None:
         if shared_predictor is not None:
-            al_predictor, pass_al_kwarg = _view_for_allele_subset(
-                shared_predictor,
-                [al_str],
-                presentation_allele_mode="per_allele",
-            )
+            cal_predictor = shared_predictor
+        elif initial_predictor is not None and set(pending_alleles).issubset(set(initial_alleles)):
+            cal_predictor = initial_predictor
         else:
-            al_predictor = instantiate_mhctools_predictor(
+            cal_predictor = instantiate_mhctools_predictor(
                 capability,
-                alleles=[al_str],
+                alleles=pending_alleles,
                 species=species,
                 presentation_allele_mode="per_allele",
                 dtu_cache=dtu_cache,
                 netmhcpan_tarball=netmhcpan_tarball,
             )
-            pass_al_kwarg = _predict_fn_accepts_kwarg(al_predictor, "alleles")
+        calibrator, ref_df = calibrate_predictor_on_proteome(
+            cal_predictor,
+            capability,
+            contexts_df,
+            pending_alleles,
+            archive_dir=archive_dir,
+            n_peptides=calibration_n_peptides,
+            seed=calibration_seed,
+            proteins_df=prots,
+            allowed_lengths=allowed_lengths,
+        )
+        if ref_df is not None:
+            calibrated_n = int(len(ref_df))
 
-        chunk_frames: list[pd.DataFrame] = []
-        for start in range(0, len(delta_al), step):
-            sub_inputs = delta_al.iloc[start : start + step].reset_index(drop=True)
-            raw_res = _call_predictor_batch(
-                al_predictor,
-                sub_inputs["peptide"].tolist(),
-                n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
-                c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
-                alleles=[al_str] if pass_al_kwarg else None,
+    # Stage C: Stream bounded chunks -> atomic per-allele Parquet
+    total_scored = 0
+    step = max(1, int(chunk_size))
+    if shared_predictor is not None:
+        for al_str, al_path, delta_al in pending_by_allele:
+            al_predictor, pass_al_kwarg = _view_for_allele_subset(
+                shared_predictor,
+                [al_str],
                 presentation_allele_mode="per_allele",
             )
-            chunk_df = _results_to_pmhc_dataframe(
-                raw_res, sub_inputs, capability, [al_str], calibrator=calibrator
-            )
-            if not chunk_df.empty and "allele" in chunk_df.columns:
-                chunk_df = chunk_df.loc[chunk_df["allele"] == al_str].reset_index(drop=True)
-            if not chunk_df.empty:
-                chunk_frames.append(chunk_df)
-
-        new_al_df = (
-            pd.concat(chunk_frames, ignore_index=True)
-            if chunk_frames
-            else pd.DataFrame(columns=key_cols)
-        )
-        to_write = (
-            _compact_table_to_context_ids(
-                new_al_df,
-                contexts_df,
-                capability,
-                proteins_df=prots,
-                flank_length=resolved_flank_len,
-            )
-            if compact_ids
-            else new_al_df
-        )
-        dedup_cols = (
-            ["context_id", "allele"]
-            if ("context_id" in to_write.columns and "peptide" not in to_write.columns)
-            else key_cols
-        )
-        if resume and al_path.is_file():
-            # Existing allele had partial rows (e.g. newly added overlay peptides): merge only THIS allele
-            old_al = pd.read_parquet(al_path)
-            if not old_al.empty and not to_write.empty:
-                # Reconcile schema if compact_ids setting changed between runs
-                if ("context_id" in old_al.columns) != ("context_id" in to_write.columns):
-                    old_al = ProteomeArchive(archive_dir).pmhc(capability.name, alleles=[al_str])
-                    to_write = new_al_df
-                    dedup_cols = key_cols
-                combined_al = (
-                    pd.concat([old_al, to_write], ignore_index=True)
-                    .drop_duplicates(subset=dedup_cols, keep="last")
-                    .reset_index(drop=True)
+            chunk_frames: list[pd.DataFrame] = []
+            for start in range(0, len(delta_al), step):
+                sub_inputs = delta_al.iloc[start : start + step].reset_index(drop=True)
+                raw_res = _call_predictor_batch(
+                    al_predictor,
+                    sub_inputs["peptide"].tolist(),
+                    n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
+                    c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
+                    alleles=[al_str] if pass_al_kwarg else None,
+                    presentation_allele_mode="per_allele",
                 )
-            elif not old_al.empty:
-                combined_al = old_al
-            else:
-                combined_al = to_write
-            write_parquet_atomic(combined_al, al_path, float_precision=float_precision)
-        else:
-            write_parquet_atomic(to_write, al_path, float_precision=float_precision)
+                chunk_df = _results_to_pmhc_dataframe(
+                    raw_res, sub_inputs, capability, [al_str], calibrator=calibrator
+                )
+                if not chunk_df.empty and "allele" in chunk_df.columns:
+                    chunk_df = chunk_df.loc[chunk_df["allele"] == al_str].reset_index(drop=True)
+                if not chunk_df.empty:
+                    chunk_frames.append(chunk_df)
 
-        alleles_scored += 1
-        total_scored += int(len(delta_al))
+            new_al_df = (
+                pd.concat(chunk_frames, ignore_index=True)
+                if chunk_frames
+                else pd.DataFrame(columns=key_cols)
+            )
+            _write_scored_allele_parquet(
+                al_str,
+                al_path,
+                new_al_df,
+                archive_dir=archive_dir,
+                capability=capability,
+                contexts_df=contexts_df,
+                prots=prots,
+                resolved_flank_len=resolved_flank_len,
+                key_cols=key_cols,
+                compact_ids=compact_ids,
+                resume=resume,
+                float_precision=float_precision,
+            )
+            alleles_scored += 1
+            total_scored += int(len(delta_al))
+    else:
+        # Multi-allele batched path: instantiate once per identical-delta allele batch
+        # (reusing initial_predictor for batch 0) and split predictions per allele (#1036).
+        for batch_idx, (batch_delta, batch_entries) in enumerate(allele_batches):
+            batch_alleles = [al for al, _ in batch_entries]
+            if batch_idx == 0 and initial_predictor is not None:
+                batch_predictor = initial_predictor
+                initial_predictor = None
+            else:
+                batch_predictor = instantiate_mhctools_predictor(
+                    capability,
+                    alleles=batch_alleles,
+                    species=species,
+                    presentation_allele_mode="per_allele",
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
+                )
+            batch_pass_al_kwarg = _predict_fn_accepts_kwarg(batch_predictor, "alleles")
+            batch_step = max(1, step // max(1, len(batch_alleles)))
+            frames_by_allele: dict[str, list[pd.DataFrame]] = {al: [] for al in batch_alleles}
+            exact_lookup = {al: al for al in batch_alleles}
+            canon_lookup = {(canonical_allele_name(al) or al): al for al in batch_alleles}
+
+            for start in range(0, len(batch_delta), batch_step):
+                sub_inputs = batch_delta.iloc[start : start + batch_step].reset_index(drop=True)
+                raw_res = _call_predictor_batch(
+                    batch_predictor,
+                    sub_inputs["peptide"].tolist(),
+                    n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
+                    c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
+                    alleles=batch_alleles if batch_pass_al_kwarg else None,
+                    presentation_allele_mode="per_allele",
+                )
+                chunk_df = _results_to_pmhc_dataframe(
+                    raw_res, sub_inputs, capability, batch_alleles, calibrator=calibrator
+                )
+                if chunk_df.empty:
+                    continue
+                if "allele" in chunk_df.columns:
+                    for raw_al_val, grp_df in chunk_df.groupby("allele", sort=False):
+                        raw_al_str = str(raw_al_val)
+                        target_al = exact_lookup.get(raw_al_str) or canon_lookup.get(
+                            canonical_allele_name(raw_al_str) or raw_al_str
+                        )
+                        if target_al is None:
+                            continue
+                        part = grp_df.reset_index(drop=True)
+                        if raw_al_str != target_al:
+                            part = part.copy()
+                            part["allele"] = target_al
+                        frames_by_allele[target_al].append(part)
+                elif len(batch_alleles) == 1:
+                    frames_by_allele[batch_alleles[0]].append(chunk_df)
+
+            del batch_predictor
+            for al_str, al_path in batch_entries:
+                al_frames = frames_by_allele[al_str]
+                new_al_df = (
+                    pd.concat(al_frames, ignore_index=True)
+                    if al_frames
+                    else pd.DataFrame(columns=key_cols)
+                )
+                _write_scored_allele_parquet(
+                    al_str,
+                    al_path,
+                    new_al_df,
+                    archive_dir=archive_dir,
+                    capability=capability,
+                    contexts_df=contexts_df,
+                    prots=prots,
+                    resolved_flank_len=resolved_flank_len,
+                    key_cols=key_cols,
+                    compact_ids=compact_ids,
+                    resume=resume,
+                    float_precision=float_precision,
+                )
+                alleles_scored += 1
+                total_scored += int(len(batch_delta))
 
     combined_out = (
         ProteomeArchive(archive_dir).pmhc(capability.name, alleles=alleles)
