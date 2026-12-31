@@ -851,3 +851,134 @@ def test_public_exports_for_666():
     assert callable(topiary.build_wave_container_spec)
     assert callable(topiary.parse_backend_options)
     assert topiary.parse_flank_variant_spec("mhcflurry-flank5") == ("mhcflurry", 5)
+
+
+def test_wave_container_spec_uses_uv_and_cpu_pytorch_index_on_cpu_waves(tmp_path):
+    """CPU waves use PyTorch CPU index + uv, GPU waves use uv CUDA PyPI, and wave_image_* overrides skip cold builds (#1023)."""
+    runplz = pytest.importorskip("runplz")
+    from topiary.proteome import (
+        PYTORCH_CPU_INDEX_URL,
+        build_wave_image_install_commands,
+        cloud_worker,
+    )
+
+    # 1. CPU waves set torch_wheel_index to PyTorch CPU wheel index; GPU waves leave it None
+    dtu_spec = build_wave_container_spec("dtu_cpu", ["netmhcpan42-el"], accept_noncommercial=True)
+    proc_spec = build_wave_container_spec("proc_cpu", ["pepsickle", "eramer"], accept_noncommercial=True)
+    hla_spec = build_wave_container_spec("hlapollo_cpu", ["hlapollo"], accept_noncommercial=True)
+    gpu_spec = build_wave_container_spec("torch_pmhc_gpu", ["mhcprime", "bigmhc-el"], accept_noncommercial=True)
+    flurry_spec = build_wave_container_spec("mhcflurry_gpu", ["mhcflurry"], accept_noncommercial=True)
+
+    for cpu_spec in (dtu_spec, proc_spec, hla_spec):
+        assert cpu_spec["torch_wheel_index"] == PYTORCH_CPU_INDEX_URL
+        assert cpu_spec["package_installer"] == "uv"
+    for gspec in (gpu_spec, flurry_spec):
+        assert gspec["torch_wheel_index"] is None
+        assert gspec["package_installer"] == "uv"
+
+    # Isolated worker venv setup commands prefer uv when on PATH with venv/pip fallback
+    assert any("uv venv" in cmd and "pepsickle_python" in cmd for cmd in proc_spec["setup_commands"])
+
+    # 2. Direct install command helper formats CPU vs GPU uv commands cleanly
+    cpu_cmds = build_wave_image_install_commands(
+        ["topiary>=6.71.0", "mhctools>=4.55.0", "runplz"],
+        torch_wheel_index=PYTORCH_CPU_INDEX_URL,
+    )
+    assert len(cpu_cmds) == 1
+    assert "--index-url https://download.pytorch.org/whl/cpu" in cpu_cmds[0]
+    assert "--extra-index-url https://download.pytorch.org/whl/cpu" in cpu_cmds[0]
+    assert "--index-strategy unsafe-best-match" in cpu_cmds[0]
+
+    gpu_cmds = build_wave_image_install_commands(
+        ["topiary>=6.71.0", "mhctools>=4.55.0", "runplz", "torch>=2"],
+        torch_wheel_index=None,
+    )
+    assert len(gpu_cmds) == 1
+    assert gpu_cmds[0].startswith("uv pip install --system --no-cache ")
+    assert "whl/cpu" not in gpu_cmds[0]
+
+    # 3. Render real runplz.Image Dockerfiles for CPU, GPU, pip-fallback, and prebuilt image overrides
+    wave_specs = build_runplz_wave_specs(
+        {"dtu_cpu": ("netmhcpan42-el",), "torch_pmhc_gpu": ("mhcprime",)},
+        n_inputs=100,
+        n_alleles=2,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    by_wave = {s.wave_name: s for s in wave_specs}
+    app = runplz.App(name="topiary-test-1023")
+
+    fn_cpu = _register_runplz_function(
+        app,
+        runplz,
+        cloud_worker.run_dtu_cpu_shard,
+        spec=by_wave["dtu_cpu"],
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_dtu_cpu",
+        runplz_backend="gcp",
+    )
+    df_cpu = fn_cpu.image.render_dockerfile()
+    assert 'RUN ["pip", "install", "--no-cache-dir", "uv"]' in df_cpu
+    assert "https://download.pytorch.org/whl/cpu" in df_cpu
+    assert "uv pip install --system --no-cache" in df_cpu
+
+    fn_gpu = _register_runplz_function(
+        app,
+        runplz,
+        cloud_worker.run_torch_pmhc_gpu_shard,
+        spec=by_wave["torch_pmhc_gpu"],
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_torch_pmhc_gpu",
+        runplz_backend="gcp",
+    )
+    df_gpu = fn_gpu.image.render_dockerfile()
+    assert 'RUN ["pip", "install", "--no-cache-dir", "uv"]' in df_gpu
+    assert "whl/cpu" not in df_gpu
+    assert "uv pip install --system --no-cache" in df_gpu
+
+    # Pre-built wave image skips cold apt/pip/fetch layers cleanly and does not break GcpConfig
+    prebuilt_opts = {
+        "project": "my-gcp-proj",
+        "zone": "us-east1-b",
+        "wave_image_torch_pmhc_gpu": "us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0",
+        "package_installer": "uv",
+    }
+    _, _, _, gcp_cfg = _build_runplz_app_and_bind_kwargs(
+        runplz,
+        "gcp",
+        backend_options=prebuilt_opts,
+        archive_root=tmp_path / "arch_prebuilt",
+        effective_group_id="proteome-prebuilt-1023",
+        repo_root=Path(cloud_worker.__file__).resolve().parent,
+        detach=False,
+        uses_gcs=False,
+    )
+    assert isinstance(gcp_cfg, runplz.GcpConfig)
+
+    from dataclasses import replace as dc_replace
+
+    prebuilt_spec = dc_replace(
+        by_wave["torch_pmhc_gpu"],
+        prebuilt_image="us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0",
+    )
+    app_pre = runplz.App(name="topiary-test-prebuilt")
+    fn_pre = _register_runplz_function(
+        app_pre,
+        runplz,
+        cloud_worker.run_torch_pmhc_gpu_shard,
+        spec=prebuilt_spec,
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_torch_pmhc_gpu",
+        runplz_backend="gcp",
+    )
+    df_pre = fn_pre.image.render_dockerfile()
+    assert df_pre.startswith("FROM us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0\n")
+    assert "pip" not in df_pre
+    assert "apt-get" not in df_pre
+
+    # Public exports present on topiary and topiary.proteome
+    assert topiary.build_wave_image_install_commands is build_wave_image_install_commands
+    assert callable(topiary.estimate_proteome_context_counts)

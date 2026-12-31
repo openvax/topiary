@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.70.0"
+__version__ = "6.71.0"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -194,6 +194,7 @@ if TYPE_CHECKING:
         build_allele_compatibility_matrix as build_allele_compatibility_matrix,
         build_runplz_workload as build_runplz_workload,
         build_wave_container_spec as build_wave_container_spec,
+        build_wave_image_install_commands as build_wave_image_install_commands,
         calibrate_estimate_from_pilot as calibrate_estimate_from_pilot,
         classify_alleles_for_planning as classify_alleles_for_planning,
         compute_auroc as compute_auroc,
@@ -202,6 +203,7 @@ if TYPE_CHECKING:
         contexts_need_flank_reconstruction as contexts_need_flank_reconstruction,
         describe_cell_line as describe_cell_line,
         dispatch_runplz_dag as dispatch_runplz_dag,
+        estimate_proteome_context_counts as estimate_proteome_context_counts,
         estimate_proteome_cost_and_schedule as estimate_proteome_cost_and_schedule,
         evaluate_proteome_predictors as evaluate_proteome_predictors,
         extract_peptide_contexts as extract_peptide_contexts,
@@ -859,6 +861,7 @@ LAZY_EXPORTS = {
     'build_allele_compatibility_matrix': ('.proteome', 'build_allele_compatibility_matrix'),
     'build_runplz_workload': ('.proteome', 'build_runplz_workload'),
     'build_wave_container_spec': ('.proteome', 'build_wave_container_spec'),
+    'build_wave_image_install_commands': ('.proteome', 'build_wave_image_install_commands'),
     'calibrate_estimate_from_pilot': ('.proteome', 'calibrate_estimate_from_pilot'),
     'classify_alleles_for_planning': ('.proteome', 'classify_alleles_for_planning'),
     'compute_auroc': ('.proteome', 'compute_auroc'),
@@ -867,6 +870,7 @@ LAZY_EXPORTS = {
     'contexts_need_flank_reconstruction': ('.proteome', 'contexts_need_flank_reconstruction'),
     'describe_cell_line': ('.proteome', 'describe_cell_line'),
     'dispatch_runplz_dag': ('.proteome', 'dispatch_runplz_dag'),
+    'estimate_proteome_context_counts': ('.proteome', 'estimate_proteome_context_counts'),
     'estimate_proteome_cost_and_schedule': ('.proteome', 'estimate_proteome_cost_and_schedule'),
     'evaluate_proteome_predictors': ('.proteome', 'evaluate_proteome_predictors'),
     'extract_peptide_contexts': ('.proteome', 'extract_peptide_contexts'),

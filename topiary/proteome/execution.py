@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 import concurrent.futures
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import importlib
@@ -75,6 +75,7 @@ from .planning import (
     PredictorCapability,
     _mhctools_filter_supported_alleles,
     build_wave_container_spec,
+    build_wave_image_install_commands,
     filter_contexts_for_capability,
     parse_flank_variant_spec,
 )
@@ -149,6 +150,9 @@ class WaveExecutionSpec:
     setup_commands: tuple[str, ...] = ()
     manual_assets: tuple[str, ...] = ()
     cwd: str | None = None
+    torch_wheel_index: str | None = None
+    package_installer: str = "uv"
+    prebuilt_image: str | None = None
     n_shards: int = 1
     max_concurrency: int = 32
     target_shard_seconds: float = 300.0
@@ -173,6 +177,9 @@ class WaveExecutionSpec:
             "manual_assets": list(self.manual_assets),
             "env": dict(self.env),
             "cwd": self.cwd,
+            "torch_wheel_index": self.torch_wheel_index,
+            "package_installer": self.package_installer,
+            "prebuilt_image": self.prebuilt_image,
             "n_shards": self.n_shards,
             "max_concurrency": self.max_concurrency,
             "target_shard_seconds": self.target_shard_seconds,
@@ -288,6 +295,8 @@ def build_runplz_wave_specs(
                 manual_assets=tuple(cfg.get("manual_assets", ())),
                 env=dict(cfg.get("env", {})),
                 cwd=cfg.get("cwd"),
+                torch_wheel_index=cfg.get("torch_wheel_index"),
+                package_installer=str(cfg.get("package_installer") or "uv"),
                 n_shards=n_shards,
                 max_concurrency=wave_conc,
                 target_shard_seconds=float(target_shard_seconds),
@@ -2741,6 +2750,36 @@ def parse_backend_options(
     return out
 
 
+def _extract_wave_image_overrides(
+    backend_options: Mapping[str, Any] | None,
+) -> tuple[dict[str, str], str | None]:
+    """Extract Topiary container-image overrides from *backend_options* (#1023).
+
+    Supports ``wave_images={"torch_pmhc_gpu": "us-east1-docker.pkg.dev/..."}``,
+    ``wave_image_<wave_name>=<image_ref>`` (via ``--backend-option``), and
+    ``package_installer="uv"|"pip"``.
+    """
+    opts = parse_backend_options(backend_options)
+    wave_images: dict[str, str] = {}
+    raw_map = opts.get("wave_images")
+    if isinstance(raw_map, Mapping):
+        for k, v in raw_map.items():
+            if str(k).strip() and str(v or "").strip():
+                wave_images[str(k).strip()] = str(v).strip()
+    for k, v in opts.items():
+        if k.startswith("wave_image_") and str(v or "").strip():
+            wave_key = k[len("wave_image_") :].strip()
+            if wave_key:
+                wave_images[wave_key] = str(v).strip()
+    raw_inst = opts.get("package_installer")
+    installer = str(raw_inst).strip().lower() if raw_inst is not None and str(raw_inst).strip() else None
+    if installer is not None and installer not in ("uv", "pip"):
+        raise ValueError(
+            f"Unsupported package_installer={raw_inst!r}; expected 'uv' or 'pip'."
+        )
+    return wave_images, installer
+
+
 def _build_runplz_app_and_bind_kwargs(
     runplz_mod: Any,
     runplz_backend: str,
@@ -2756,9 +2795,17 @@ def _build_runplz_app_and_bind_kwargs(
     opts = parse_backend_options(backend_options)
     bind_only_keys = frozenset({"instance", "host", "outputs_dir", "build", "detach", "worker_lifetime_seconds", "repo_root", "group_id", "stage"})
     pool_keys = frozenset({"worker_lifetime_seconds", "worker_idle_seconds", "worker_max_concurrency"})
+    image_override_keys = frozenset({"wave_images", "package_installer"})
 
     pool_opts = {k: opts[k] for k in pool_keys if k in opts and opts[k] is not None}
-    cfg_opts = {k: v for k, v in opts.items() if k not in bind_only_keys and k not in pool_keys}
+    cfg_opts = {
+        k: v
+        for k, v in opts.items()
+        if k not in bind_only_keys
+        and k not in pool_keys
+        and k not in image_override_keys
+        and not k.startswith("wave_image_")
+    }
 
     app_kwargs: dict[str, Any] = {"name": "topiary-predict-proteome"}
     active_cfg: Any | None = None
@@ -2865,13 +2912,34 @@ def _register_runplz_function(
     runplz_backend: str | None = None,
 ) -> Any:
     """Decorate a module-level worker function with exact ``runplz`` image, env, retry, workload, and storage kwargs."""
-    image = runplz_mod.Image.from_registry(spec.base_image)
-    if spec.system_packages and hasattr(image, "apt_install"):
-        image = image.apt_install(*spec.system_packages)
-    if spec.pip_packages and hasattr(image, "pip_install"):
-        image = image.pip_install(*spec.pip_packages)
-    if spec.setup_commands and hasattr(image, "run_commands"):
-        image = image.run_commands(*spec.setup_commands)
+    if spec.prebuilt_image:
+        # Pre-built wave image (e.g. Artifact Registry / Docker Hub) skips cold apt/pip/fetch builds (#1023).
+        image = runplz_mod.Image.from_registry(spec.prebuilt_image)
+    else:
+        image = runplz_mod.Image.from_registry(spec.base_image)
+        if spec.system_packages and hasattr(image, "apt_install"):
+            image = image.apt_install(*spec.system_packages)
+        if spec.pip_packages:
+            if spec.package_installer == "uv" and hasattr(image, "run_commands"):
+                if hasattr(image, "pip_install"):
+                    image = image.pip_install("uv")
+                install_cmds = build_wave_image_install_commands(
+                    spec.pip_packages,
+                    torch_wheel_index=spec.torch_wheel_index,
+                )
+                if install_cmds:
+                    image = image.run_commands(*install_cmds)
+            elif hasattr(image, "pip_install"):
+                if spec.torch_wheel_index:
+                    pip_kw = _filter_callable_kwargs(
+                        image.pip_install,
+                        {"index_url": spec.torch_wheel_index},
+                    )
+                    if pip_kw:
+                        image = image.pip_install("torch>=2", **pip_kw)
+                image = image.pip_install(*spec.pip_packages)
+        if spec.setup_commands and hasattr(image, "run_commands"):
+            image = image.run_commands(*spec.setup_commands)
 
     retries_obj = _build_runplz_retries(runplz_mod, spec)
     pred_tag = spec.predictors[0] if len(spec.predictors) == 1 else spec.wave_name
@@ -3157,25 +3225,45 @@ def dispatch_runplz_dag(
                 return ws
         return None
 
+    wave_image_overrides, installer_override = _extract_wave_image_overrides(backend_options)
+
+    def _apply_image_overrides(ws: WaveExecutionSpec, source_wave_name: str | None = None) -> WaveExecutionSpec:
+        lookup_keys = (ws.wave_name, source_wave_name) if source_wave_name else (ws.wave_name,)
+        prebuilt = ws.prebuilt_image
+        for key in lookup_keys:
+            if key and key in wave_image_overrides:
+                prebuilt = wave_image_overrides[key]
+                break
+        pkg_inst = installer_override if installer_override is not None else ws.package_installer
+        if prebuilt == ws.prebuilt_image and pkg_inst == ws.package_installer:
+            return ws
+        return replace(ws, prebuilt_image=prebuilt, package_installer=pkg_inst)
+
     # Pre-register module-level workers before App.bind()
     cal_fn: Any | None = None
     if calibrate_ranks and calibration_predictors:
         shared_cal_wave = _matching_stage2_wave_spec(calibration_predictors, "torch_pmhc_gpu")
         if shared_cal_wave is not None:
-            cal_spec = WaveExecutionSpec(
-                wave_name="calibration",
-                predictors=tuple(calibration_predictors),
-                base_image=shared_cal_wave.base_image,
-                gpu=shared_cal_wave.gpu,
-                memory_gb=shared_cal_wave.memory_gb,
-                cpu=shared_cal_wave.cpu,
-                system_packages=shared_cal_wave.system_packages,
-                pip_packages=shared_cal_wave.pip_packages,
-                setup_commands=shared_cal_wave.setup_commands,
-                manual_assets=shared_cal_wave.manual_assets,
-                env=dict(shared_cal_wave.env),
-                n_shards=len(calibration_predictors),
-                max_concurrency=min(8, len(calibration_predictors)),
+            cal_spec = _apply_image_overrides(
+                WaveExecutionSpec(
+                    wave_name="calibration",
+                    predictors=tuple(calibration_predictors),
+                    base_image=shared_cal_wave.base_image,
+                    gpu=shared_cal_wave.gpu,
+                    memory_gb=shared_cal_wave.memory_gb,
+                    cpu=shared_cal_wave.cpu,
+                    system_packages=shared_cal_wave.system_packages,
+                    pip_packages=shared_cal_wave.pip_packages,
+                    setup_commands=shared_cal_wave.setup_commands,
+                    manual_assets=shared_cal_wave.manual_assets,
+                    env=dict(shared_cal_wave.env),
+                    torch_wheel_index=shared_cal_wave.torch_wheel_index,
+                    package_installer=shared_cal_wave.package_installer,
+                    prebuilt_image=shared_cal_wave.prebuilt_image,
+                    n_shards=len(calibration_predictors),
+                    max_concurrency=min(8, len(calibration_predictors)),
+                ),
+                source_wave_name=shared_cal_wave.wave_name,
             )
         else:
             cal_cfg = build_wave_container_spec(
@@ -3183,20 +3271,25 @@ def dispatch_runplz_dag(
                 calibration_predictors,
                 accept_noncommercial=accept_noncommercial,
             )
-            cal_spec = WaveExecutionSpec(
-                wave_name="calibration",
-                predictors=tuple(calibration_predictors),
-                base_image=str(cal_cfg["base_image"]),
-                gpu=cal_cfg.get("gpu"),
-                memory_gb=int(cal_cfg["memory_gb"]),
-                cpu=int(cal_cfg["cpu"]),
-                system_packages=tuple(cal_cfg.get("system_packages", ())),
-                pip_packages=tuple(cal_cfg.get("pip_packages", ())),
-                setup_commands=tuple(cal_cfg.get("setup_commands", ())),
-                manual_assets=tuple(cal_cfg.get("manual_assets", ())),
-                env=dict(cal_cfg.get("env", {})),
-                n_shards=len(calibration_predictors),
-                max_concurrency=min(8, len(calibration_predictors)),
+            cal_spec = _apply_image_overrides(
+                WaveExecutionSpec(
+                    wave_name="calibration",
+                    predictors=tuple(calibration_predictors),
+                    base_image=str(cal_cfg["base_image"]),
+                    gpu=cal_cfg.get("gpu"),
+                    memory_gb=int(cal_cfg["memory_gb"]),
+                    cpu=int(cal_cfg["cpu"]),
+                    system_packages=tuple(cal_cfg.get("system_packages", ())),
+                    pip_packages=tuple(cal_cfg.get("pip_packages", ())),
+                    setup_commands=tuple(cal_cfg.get("setup_commands", ())),
+                    manual_assets=tuple(cal_cfg.get("manual_assets", ())),
+                    env=dict(cal_cfg.get("env", {})),
+                    torch_wheel_index=cal_cfg.get("torch_wheel_index"),
+                    package_installer=str(cal_cfg.get("package_installer") or "uv"),
+                    n_shards=len(calibration_predictors),
+                    max_concurrency=min(8, len(calibration_predictors)),
+                ),
+                source_wave_name="torch_pmhc_gpu",
             )
         cal_fn = _register_runplz_function(
             app,
@@ -3216,20 +3309,25 @@ def dispatch_runplz_dag(
             prefilter_predictors,
             accept_noncommercial=accept_noncommercial,
         )
-        pf_spec = WaveExecutionSpec(
-            wave_name="prefilter",
-            predictors=tuple(prefilter_predictors),
-            base_image=str(pf_cfg["base_image"]),
-            gpu=pf_cfg.get("gpu"),
-            memory_gb=int(pf_cfg["memory_gb"]),
-            cpu=int(pf_cfg["cpu"]),
-            system_packages=tuple(pf_cfg.get("system_packages", ())),
-            pip_packages=tuple(pf_cfg.get("pip_packages", ())),
-            setup_commands=tuple(pf_cfg.get("setup_commands", ())),
-            manual_assets=tuple(pf_cfg.get("manual_assets", ())),
-            env=dict(pf_cfg.get("env", {})),
-            n_shards=max(1, len(context_shards)),
-            max_concurrency=min(24, max(1, len(context_shards))),
+        pf_spec = _apply_image_overrides(
+            WaveExecutionSpec(
+                wave_name="prefilter",
+                predictors=tuple(prefilter_predictors),
+                base_image=str(pf_cfg["base_image"]),
+                gpu=pf_cfg.get("gpu"),
+                memory_gb=int(pf_cfg["memory_gb"]),
+                cpu=int(pf_cfg["cpu"]),
+                system_packages=tuple(pf_cfg.get("system_packages", ())),
+                pip_packages=tuple(pf_cfg.get("pip_packages", ())),
+                setup_commands=tuple(pf_cfg.get("setup_commands", ())),
+                manual_assets=tuple(pf_cfg.get("manual_assets", ())),
+                env=dict(pf_cfg.get("env", {})),
+                torch_wheel_index=pf_cfg.get("torch_wheel_index"),
+                package_installer=str(pf_cfg.get("package_installer") or "uv"),
+                n_shards=max(1, len(context_shards)),
+                max_concurrency=min(24, max(1, len(context_shards))),
+            ),
+            source_wave_name="mhcflurry_gpu",
         )
         pf_fn = _register_runplz_function(
             app,
@@ -3244,15 +3342,16 @@ def dispatch_runplz_dag(
 
     wave_fns: dict[str, Any] = {}
     for spec in wave_specs:
-        this_wave_fn = getattr(cloud_worker, f"run_{spec.wave_name}_shard", cloud_worker.run_wave_shard)
-        wave_fns[spec.wave_name] = _register_runplz_function(
+        effective_spec = _apply_image_overrides(spec)
+        this_wave_fn = getattr(cloud_worker, f"run_{effective_spec.wave_name}_shard", cloud_worker.run_wave_shard)
+        wave_fns[effective_spec.wave_name] = _register_runplz_function(
             app,
             runplz,
             this_wave_fn,
-            spec=spec,
+            spec=effective_spec,
             volumes=volumes,
             outputs=outputs,
-            stage_name=f"stage2_{spec.wave_name}",
+            stage_name=f"stage2_{effective_spec.wave_name}",
             runplz_backend=runplz_backend,
         )
 
@@ -3261,20 +3360,26 @@ def dispatch_runplz_dag(
     if active_hap_preds and sample_allele_sets:
         shared_hap_wave = _matching_stage2_wave_spec(active_hap_preds, "mhcflurry_gpu")
         if shared_hap_wave is not None:
-            hap_spec = WaveExecutionSpec(
-                wave_name="haplotype",
-                predictors=active_hap_preds,
-                base_image=shared_hap_wave.base_image,
-                gpu=shared_hap_wave.gpu,
-                memory_gb=shared_hap_wave.memory_gb,
-                cpu=shared_hap_wave.cpu,
-                system_packages=shared_hap_wave.system_packages,
-                pip_packages=shared_hap_wave.pip_packages,
-                setup_commands=shared_hap_wave.setup_commands,
-                manual_assets=shared_hap_wave.manual_assets,
-                env=dict(shared_hap_wave.env),
-                n_shards=max(1, len(context_shards)),
-                max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+            hap_spec = _apply_image_overrides(
+                WaveExecutionSpec(
+                    wave_name="haplotype",
+                    predictors=active_hap_preds,
+                    base_image=shared_hap_wave.base_image,
+                    gpu=shared_hap_wave.gpu,
+                    memory_gb=shared_hap_wave.memory_gb,
+                    cpu=shared_hap_wave.cpu,
+                    system_packages=shared_hap_wave.system_packages,
+                    pip_packages=shared_hap_wave.pip_packages,
+                    setup_commands=shared_hap_wave.setup_commands,
+                    manual_assets=shared_hap_wave.manual_assets,
+                    env=dict(shared_hap_wave.env),
+                    torch_wheel_index=shared_hap_wave.torch_wheel_index,
+                    package_installer=shared_hap_wave.package_installer,
+                    prebuilt_image=shared_hap_wave.prebuilt_image,
+                    n_shards=max(1, len(context_shards)),
+                    max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+                ),
+                source_wave_name=shared_hap_wave.wave_name,
             )
         else:
             hap_cfg = build_wave_container_spec(
@@ -3282,20 +3387,25 @@ def dispatch_runplz_dag(
                 active_hap_preds,
                 accept_noncommercial=accept_noncommercial,
             )
-            hap_spec = WaveExecutionSpec(
-                wave_name="haplotype",
-                predictors=active_hap_preds,
-                base_image=str(hap_cfg["base_image"]),
-                gpu=hap_cfg.get("gpu"),
-                memory_gb=int(hap_cfg["memory_gb"]),
-                cpu=int(hap_cfg["cpu"]),
-                system_packages=tuple(hap_cfg.get("system_packages", ())),
-                pip_packages=tuple(hap_cfg.get("pip_packages", ())),
-                setup_commands=tuple(hap_cfg.get("setup_commands", ())),
-                manual_assets=tuple(hap_cfg.get("manual_assets", ())),
-                env=dict(hap_cfg.get("env", {})),
-                n_shards=max(1, len(context_shards)),
-                max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+            hap_spec = _apply_image_overrides(
+                WaveExecutionSpec(
+                    wave_name="haplotype",
+                    predictors=active_hap_preds,
+                    base_image=str(hap_cfg["base_image"]),
+                    gpu=hap_cfg.get("gpu"),
+                    memory_gb=int(hap_cfg["memory_gb"]),
+                    cpu=int(hap_cfg["cpu"]),
+                    system_packages=tuple(hap_cfg.get("system_packages", ())),
+                    pip_packages=tuple(hap_cfg.get("pip_packages", ())),
+                    setup_commands=tuple(hap_cfg.get("setup_commands", ())),
+                    manual_assets=tuple(hap_cfg.get("manual_assets", ())),
+                    env=dict(hap_cfg.get("env", {})),
+                    torch_wheel_index=hap_cfg.get("torch_wheel_index"),
+                    package_installer=str(hap_cfg.get("package_installer") or "uv"),
+                    n_shards=max(1, len(context_shards)),
+                    max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+                ),
+                source_wave_name="mhcflurry_gpu",
             )
         hap_fn = _register_runplz_function(
             app,

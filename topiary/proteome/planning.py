@@ -16,8 +16,10 @@ import importlib
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from pyensembl import normalize_species_name
 
@@ -25,12 +27,22 @@ from .. import __version__ as TOPIARY_VERSION
 from ..alleles import canonical_allele_name
 from ..defaults import MODEL_PRESETS, VALID_BACKENDS
 from .alleles import AlleleClassification, classify_alleles_for_planning
-from .corpus import contexts_need_flank_reconstruction, reconstruct_context_flanks
+from .corpus import (
+    ProteomeCorpus,
+    contexts_need_flank_reconstruction,
+    extract_peptide_contexts,
+    reconstruct_context_flanks,
+)
 
 DEFAULT_CLASS1_LENGTHS: tuple[int, ...] = (8, 9, 10, 11, 12)
 DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
 
 NONCOMMERCIAL_LICENSE_TIERS: frozenset[str] = frozenset({"academic", "dtu", "unlicensed"})
+
+#: PyTorch CPU-only wheel index used on CPU-only cloud container waves so
+#: ``mhctools``'s ``torch>=2`` runtime dependency does not download ~2.5 GB
+#: of CUDA/NVIDIA libraries onto CPU VMs (#1023).
+PYTORCH_CPU_INDEX_URL: str = "https://download.pytorch.org/whl/cpu"
 
 #: Conflict-free container wave profiles for heterogeneous runplz cloud execution.
 #: Runtime packages, Debian dependencies, model download commands, and isolated
@@ -44,7 +56,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "memory_gb": 24,
         "cpu": 4,
         "system_packages": [],
-        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz", "mhcflurry"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz", "mhcflurry"],
         "setup_commands": ["mhcflurry-downloads fetch models_class1_presentation"],
         "env": {},
     },
@@ -55,7 +67,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "memory_gb": 24,
         "cpu": 4,
         "system_packages": ["git"],
-        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz", "torch>=2"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz", "torch>=2"],
         "setup_commands": [],
         "env": {},
     },
@@ -66,7 +78,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "memory_gb": 16,
         "cpu": 4,
         "system_packages": ["git"],
-        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz"],
         "setup_commands": [],
         "env": {},
     },
@@ -77,7 +89,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "memory_gb": 4,
         "cpu": 1,
         "system_packages": ["libatlas-base-dev", "libgomp1"],
-        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz"],
         "setup_commands": [],
         "env": {
             "OMP_NUM_THREADS": "1",
@@ -94,11 +106,57 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "memory_gb": 8,
         "cpu": 2,
         "system_packages": ["tcsh", "gawk", "libgomp1"],
-        "pip_packages": ["topiary", "mhctools>=4.53.1", "runplz"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz"],
         "setup_commands": [],
         "env": {},
     },
 }
+
+
+def build_wave_image_install_commands(
+    pip_packages: Sequence[str],
+    *,
+    torch_wheel_index: str | None = None,
+) -> tuple[str, ...]:
+    """Build fast parallel ``uv`` installation shell commands for one cloud wave (#1023).
+
+    When *torch_wheel_index* is supplied (e.g. :data:`PYTORCH_CPU_INDEX_URL` on
+    CPU-only waves), installs CPU-only ``torch>=2`` from that index first and
+    passes ``--extra-index-url <torch_wheel_index> --index-strategy unsafe-best-match``
+    for the remaining packages in a single container layer so ``mhctools``'s
+    ``torch>=2`` dependency resolves to ``torch==2.x+cpu`` (~180 MB) instead of
+    downloading ~2.5 GB of CUDA/NVIDIA libraries.
+
+    Parameters
+    ----------
+    pip_packages : sequence of str
+        PEP 508 package requirement strings to install into the container's
+        system Python environment.
+    torch_wheel_index : str, optional
+        Optional PyTorch wheel index URL (such as :data:`PYTORCH_CPU_INDEX_URL`)
+        for CPU-only waves. ``None`` uses standard PyPI wheels (CUDA on Linux).
+
+    Returns
+    -------
+    tuple of str
+        Shell command(s) intended for ``runplz.Image.run_commands(...)`` after
+        ``uv`` is installed in the image.
+    """
+    cleaned = [str(p).strip() for p in pip_packages if str(p).strip()]
+    if not cleaned:
+        return ()
+    quoted_pkgs = " ".join(shlex.quote(p) for p in cleaned)
+    if torch_wheel_index:
+        idx_q = shlex.quote(str(torch_wheel_index).strip())
+        # Step 1 pins CPU torch in site-packages; Step 2 installs remaining wave
+        # deps from PyPI without upgrading installed torch+cpu (and keeping
+        # unsafe-best-match + extra-index-url so PEP 440 +cpu stays preferred).
+        return (
+            f"uv pip install --system --no-cache --index-url {idx_q} 'torch>=2' "
+            f"&& uv pip install --system --no-cache --extra-index-url {idx_q} "
+            f"--index-strategy unsafe-best-match {quoted_pkgs}",
+        )
+    return (f"uv pip install --system --no-cache {quoted_pkgs}",)
 
 
 def build_wave_container_spec(
@@ -152,7 +210,7 @@ def build_wave_container_spec(
             if tok and tok not in target_list:
                 target_list.append(tok)
 
-    _add_unique(pip_pkgs, [topiary_spec or f"topiary>={TOPIARY_VERSION}", "mhctools>=4.53.1", "runplz"])
+    _add_unique(pip_pkgs, [topiary_spec or f"topiary>={TOPIARY_VERSION}", "mhctools>=4.55.0", "runplz"])
 
     rt_fn = None
     try:
@@ -214,23 +272,27 @@ def build_wave_container_spec(
 
     # Materialize isolated worker virtualenvs inside the container image so
     # pandas<3 / TensorFlow / legacy Pepsickle packages never conflict with
-    # Topiary's numpy>=2 / pandas>=3 host environment.
+    # Topiary's numpy>=2 / pandas>=3 host environment. Prefer uv when available
+    # on PATH for parallel wheel downloads and fast venv creation (#1023).
     for w_env, w_pkgs in sorted(worker_venvs.items()):
         venv_slug = re.sub(r"[^a-z0-9]+", "_", w_env.lower()).strip("_")
         venv_dir = f"/opt/topiary-venvs/{venv_slug}"
-        quoted_pkgs = " ".join(f"'{p}'" for p in w_pkgs)
+        quoted_pkgs = " ".join(shlex.quote(p) for p in w_pkgs)
         _add_unique(
             setup_cmds,
             [
-                f"python3 -m venv {venv_dir} && {venv_dir}/bin/pip install --no-cache-dir {quoted_pkgs}"
+                f"if command -v uv >/dev/null 2>&1; then "
+                f"uv venv {venv_dir} && uv pip install --python {venv_dir}/bin/python --no-cache {quoted_pkgs}; "
+                f"else python3 -m venv {venv_dir} && {venv_dir}/bin/pip install --no-cache-dir {quoted_pkgs}; fi"
             ],
         )
         env_map[w_env] = f"{venv_dir}/bin/python"
 
+    wave_gpu = base_cfg.get("gpu")
     return {
         "wave_name": wave_name,
         "base_image": str(base_cfg["base_image"]),
-        "gpu": base_cfg.get("gpu"),
+        "gpu": wave_gpu,
         "memory_gb": int(base_cfg["memory_gb"]),
         "cpu": int(base_cfg["cpu"]),
         "system_packages": tuple(sys_pkgs),
@@ -239,6 +301,8 @@ def build_wave_container_spec(
         "manual_assets": tuple(manual_assets),
         "env": env_map,
         "cwd": base_cfg.get("cwd"),
+        "torch_wheel_index": PYTORCH_CPU_INDEX_URL if wave_gpu is None else None,
+        "package_installer": "uv",
     }
 
 #: Canonical emitted column mapping per predictor across OpenVax archives.
@@ -2185,6 +2249,424 @@ def filter_contexts_for_capability(
     return dedup, stats
 
 
+def estimate_proteome_context_counts(
+    corpus: ProteomeCorpus,
+    capabilities: Sequence[PredictorCapability],
+    *,
+    lengths: Sequence[int],
+    class1_lengths: Sequence[int],
+    class2_lengths: Sequence[int],
+    flank_length: int = 15,
+    always_include_peptides: Iterable[str] | None = None,
+    sample_genes: int = 80,
+) -> tuple[dict[str, Any], dict[str, dict[str, int]], int, int]:
+    """Estimate proteome peptide, context, and per-predictor input counts without full extraction (#1020).
+
+    Computes exact total raw peptide window counts and exact minimum-C-flank
+    truncation counts across every deduplicated protein length in ``O(N_seqs)``
+    NumPy arithmetic, then draws a deterministic gene-stratified midpoint sample
+    (keeping all splice isoforms of each sampled gene so within-gene alternative
+    splicing redundancy is preserved accurately) and measures exact unique
+    peptide and per-flank-geometry deduplication ratios on up to three anchor
+    lengths (interpolating smoothly across intermediate lengths). Runs in ~0.5 s
+    and <20 MB RAM on full human Ensembl proteomes (~222k proteins, 14–24
+    predictors), avoiding multi-minute full extraction during ``--dry-run`` and
+    ``--max-cost-usd`` checks.
+
+    Parameters
+    ----------
+    corpus : ProteomeCorpus
+        Resolved proteome corpus.
+    capabilities : sequence of PredictorCapability
+        Active predictors in the execution plan.
+    lengths : sequence of int
+        All requested peptide lengths across MHC classes.
+    class1_lengths, class2_lengths : sequence of int
+        Class I and Class II length subsets.
+    flank_length : int, default 15
+        Resolved maximum N/C flank radius.
+    always_include_peptides : iterable of str, optional
+        Extra peptides forced to survive prefiltering.
+    sample_genes : int, default 80
+        Number of genes (all isoforms retained per gene) sampled at midpoint
+        quantiles of total gene amino-acid length. Falls back to length-stratified
+        sequence sampling when ``gene_id`` is absent.
+
+    Returns
+    -------
+    extraction_stats : dict
+        Summary matching :func:`extract_peptide_contexts` with
+        ``estimated=True`` and ``estimation_sample_sequences``.
+    per_pred_counts : dict[str, dict[str, int]]
+        Per-predictor ``n_input_contexts``, ``n_eligible_contexts``,
+        ``n_unique_inputs``, ``n_skipped_length``, and ``n_skipped_c_flank``.
+    n_c1_contexts : int
+        Estimated distinct contexts in *class1_lengths*.
+    n_c2_contexts : int
+        Estimated distinct contexts in *class2_lengths*.
+    """
+    from .corpus import CANONICAL_AMINO_ACID_SET
+
+    all_lens = tuple(sorted({int(x) for x in lengths}))
+    c1_set = {int(x) for x in class1_lengths}
+    c2_set = {int(x) for x in class2_lengths}
+    unique_seqs = corpus.unique_sequences
+
+    if unique_seqs.empty:
+        _, overlay_ctx, overlay_stats = extract_peptide_contexts(
+            corpus,
+            lengths=all_lens,
+            flank_length=flank_length,
+            always_include_peptides=always_include_peptides,
+            include_occurrences=False,
+            include_flanks=False,
+        )
+        per_pred_empty: dict[str, dict[str, int]] = {}
+        for cap in capabilities:
+            cap_lens = allowed_lengths_for_capability(
+                cap,
+                class1_lengths=class1_lengths,
+                class2_lengths=class2_lengths,
+                all_lengths=all_lens,
+            )
+            _, pstats = filter_contexts_for_capability(
+                overlay_ctx,
+                cap,
+                allowed_lengths=cap_lens,
+                proteins_df=corpus.proteins_df,
+            )
+            per_pred_empty[cap.name] = pstats
+        len_s = (
+            overlay_ctx["peptide_length"]
+            if (not overlay_ctx.empty and "peptide_length" in overlay_ctx.columns)
+            else pd.Series(dtype="int64")
+        )
+        n_c1 = int(len_s.isin(c1_set).sum()) if (not len_s.empty and c1_set) else int(len(overlay_ctx))
+        n_c2 = int(len_s.isin(c2_set).sum()) if (not len_s.empty and c2_set) else 0
+        overlay_stats["estimated"] = False
+        return overlay_stats, per_pred_empty, n_c1, n_c2
+
+    # 1. Exact O(N_seqs) raw window counts per length across all unique sequences
+    seq_lens = unique_seqs["protein_length"].to_numpy(dtype="int64")
+    full_windows_by_len: dict[int, int] = {
+        L: int(np.maximum(seq_lens - L + 1, 0).sum()) for L in all_lens
+    }
+    full_total_windows = sum(full_windows_by_len.values())
+
+    # 2. Deterministic gene-stratified midpoint sample (captures all splice
+    # isoforms per sampled gene while avoiding single-gene endpoint outliers like TTN).
+    prots = corpus.proteins_df
+    gene_ids_clean = (
+        prots["gene_id"].fillna("").astype(str).str.strip()
+        if "gene_id" in prots.columns
+        else pd.Series("", index=prots.index)
+    )
+    has_genes = bool((gene_ids_clean != "").any())
+    if has_genes:
+        gene_frame = (
+            pd.DataFrame({
+                "gene_id": gene_ids_clean,
+                "seq_id": prots["seq_id"],
+                "protein_length": prots["protein_length"],
+            })
+            .loc[lambda d: d["gene_id"] != ""]
+            .drop_duplicates(subset=["gene_id", "seq_id"])
+            .groupby("gene_id", sort=False)["protein_length"]
+            .sum()
+            .reset_index()
+            .sort_values(["protein_length", "gene_id"], kind="mergesort")
+            .reset_index(drop=True)
+        )
+        n_genes = len(gene_frame)
+        k_genes = max(1, min(int(sample_genes), n_genes))
+        q_idx = np.unique(((np.arange(k_genes) + 0.5) * n_genes / k_genes).astype("int64"))
+        chosen_genes = set(gene_frame.iloc[q_idx]["gene_id"].tolist())
+        sample_seq_ids = set(
+            prots.loc[gene_ids_clean.isin(chosen_genes), "seq_id"].drop_duplicates().tolist()
+        )
+        sample_u = unique_seqs.loc[unique_seqs["seq_id"].isin(sample_seq_ids)]
+    else:
+        n_seqs = len(unique_seqs)
+        k_seqs = max(1, min(200, n_seqs))
+        sorted_u = unique_seqs.sort_values(["protein_length", "seq_id"], kind="mergesort")
+        q_idx = np.unique(((np.arange(k_seqs) + 0.5) * n_seqs / k_seqs).astype("int64"))
+        sample_u = sorted_u.iloc[q_idx]
+
+    sample_seq_list: list[str] = sample_u["sequence"].tolist()
+    sample_seq_lens = sample_u["protein_length"].to_numpy(dtype="int64")
+    n_sample_seqs = len(sample_seq_list)
+
+    # Measure ratios on up to 3 anchor lengths (min, mid, max) and interpolate smoothly
+    if len(all_lens) <= 3:
+        anchor_lens = all_lens
+    else:
+        anchor_lens = tuple(dict.fromkeys((all_lens[0], all_lens[len(all_lens) // 2], all_lens[-1])))
+
+    # Deduplicate distinct flank geometries across all active predictors (~3-5 total)
+    flank_geoms: set[tuple[int, int]] = {(0, 0), (int(flank_length), int(flank_length))}
+    for cap in capabilities:
+        if cap.uses_flanking_sequences:
+            flank_geoms.add((int(cap.flank_radius_n), int(cap.flank_radius_c)))
+    geom_list = sorted(flank_geoms)
+
+    # Single-pass fast set-based ratio measurement over the ~500 sampled sequences
+    nonstd_frac_anchor: dict[int, float] = {}
+    geom_ratio_anchor: dict[tuple[int, int], dict[int, float]] = {g: {} for g in geom_list}
+
+    for L in anchor_lens:
+        sw = int(np.maximum(sample_seq_lens - L + 1, 0).sum())
+        if sw <= 0:
+            nonstd_frac_anchor[L] = 0.0
+            for g in geom_list:
+                geom_ratio_anchor[g][L] = 0.0
+            continue
+        seen_by_geom: dict[tuple[int, int], set[Any]] = {g: set() for g in geom_list}
+        n_nonstd = 0
+        for seq in sample_seq_list:
+            slen = len(seq)
+            if slen < L:
+                continue
+            # Precompute non-canonical mask once per sequence if any non-standard char exists
+            noncanon_idx = (
+                None
+                if set(seq).issubset(CANONICAL_AMINO_ACID_SET)
+                else [i for i, ch in enumerate(seq) if ch not in CANONICAL_AMINO_ACID_SET]
+            )
+            bad_ptr = 0
+            n_bad = len(noncanon_idx) if noncanon_idx is not None else 0
+            for start in range(slen - L + 1):
+                end = start + L
+                if noncanon_idx is not None:
+                    while bad_ptr < n_bad and noncanon_idx[bad_ptr] < start:
+                        bad_ptr += 1
+                    if bad_ptr < n_bad and noncanon_idx[bad_ptr] < end:
+                        n_nonstd += 1
+                        continue
+                pep = seq[start:end]
+                for rn, rc in geom_list:
+                    if rn == 0 and rc == 0:
+                        seen_by_geom[(0, 0)].add(pep)
+                    else:
+                        nf = seq[max(0, start - rn) : start] if rn > 0 else ""
+                        cf = seq[end : min(slen, end + rc)] if rc > 0 else ""
+                        seen_by_geom[(rn, rc)].add((pep, nf, cf))
+        nonstd_frac_anchor[L] = n_nonstd / float(sw)
+        for g in geom_list:
+            geom_ratio_anchor[g][L] = len(seen_by_geom[g]) / float(sw)
+
+    def _interp_anchor(anchor_map: Mapping[int, float], L: int) -> float:
+        if L in anchor_map:
+            return float(anchor_map[L])
+        xs = np.array(anchor_lens, dtype="float64")
+        ys = np.array([anchor_map[a] for a in anchor_lens], dtype="float64")
+        return float(np.interp(float(L), xs, ys))
+
+    full_flank_geom = (int(flank_length), int(flank_length))
+    est_ctx_by_len: dict[int, int] = {}
+    est_pep_by_len: dict[int, int] = {}
+    est_nonstd_total = 0
+    for L in all_lens:
+        fw = full_windows_by_len[L]
+        if fw <= 0:
+            est_ctx_by_len[L] = 0
+            est_pep_by_len[L] = 0
+            continue
+        est_pep_by_len[L] = int(round(fw * _interp_anchor(geom_ratio_anchor[(0, 0)], L)))
+        est_ctx_by_len[L] = int(round(fw * _interp_anchor(geom_ratio_anchor[full_flank_geom], L)))
+        est_nonstd_total += int(round(fw * _interp_anchor(nonstd_frac_anchor, L)))
+
+    # Additive somatic / custom overlays are typically small -> extract exact counts
+    overlay_ctx_by_len: dict[int, int] = {L: 0 for L in all_lens}
+    overlay_pep_by_len: dict[int, int] = {L: 0 for L in all_lens}
+    n_overlay_occ = 0
+    n_overlay_mut = 0
+    n_overlay_nonstd = 0
+    n_overlay_always = 0
+    if corpus.extra_peptides_df is not None or corpus.extra_fragments:
+        overlay_only = ProteomeCorpus(
+            proteins_df=corpus.proteins_df.iloc[0:0].copy(),
+            extra_peptides_df=corpus.extra_peptides_df,
+            extra_fragments=corpus.extra_fragments,
+            provenance=dict(corpus.provenance),
+        )
+        _, overlay_ctx, ostats = extract_peptide_contexts(
+            overlay_only,
+            lengths=all_lens,
+            flank_length=flank_length,
+            always_include_peptides=always_include_peptides,
+            include_occurrences=False,
+            include_flanks=False,
+        )
+        n_overlay_occ = int(ostats.get("n_occurrences", 0))
+        n_overlay_mut = int(ostats.get("n_mutant_contexts", 0))
+        n_overlay_nonstd = int(ostats.get("n_nonstandard_skipped", 0))
+        n_overlay_always = int(ostats.get("n_always_include_matched", 0))
+        if not overlay_ctx.empty:
+            vc_o = overlay_ctx["peptide_length"].value_counts()
+            vp_o = overlay_ctx.groupby("peptide_length", sort=False)["peptide"].nunique()
+            for L in all_lens:
+                overlay_ctx_by_len[L] = int(vc_o.get(L, 0))
+                overlay_pep_by_len[L] = int(vp_o.get(L, 0))
+
+    total_est_ctx = sum(est_ctx_by_len.values()) + sum(overlay_ctx_by_len.values())
+    total_est_pep = sum(est_pep_by_len.values()) + sum(overlay_pep_by_len.values())
+    est_occ = max(0, full_total_windows - est_nonstd_total) + n_overlay_occ
+
+    # Scale per-predictor stats directly from cached flank-geometry ratios + exact C-flank truncation
+    per_pred_counts: dict[str, dict[str, int]] = {}
+    for cap in capabilities:
+        cap_allowed = allowed_lengths_for_capability(
+            cap,
+            class1_lengths=class1_lengths,
+            class2_lengths=class2_lengths,
+            all_lengths=all_lens,
+        )
+        cap_len_set = {int(x) for x in cap_allowed}
+        if cap.min_peptide_length is not None:
+            cap_len_set = {L for L in cap_len_set if L >= cap.min_peptide_length}
+        if cap.max_peptide_length is not None:
+            cap_len_set = {L for L in cap_len_set if L <= cap.max_peptide_length}
+
+        len_elig_full = sum(est_ctx_by_len[L] + overlay_ctx_by_len[L] for L in cap_len_set)
+        n_skipped_len = max(0, total_est_ctx - len_elig_full)
+
+        if cap.min_c_flank_length > 0 and len_elig_full > 0:
+            c_req = int(cap.min_c_flank_length)
+            raw_elig_win = sum(full_windows_by_len[L] for L in cap_len_set)
+            raw_trunc_win = sum(
+                int(np.minimum(np.maximum(seq_lens - L + 1, 0), c_req).sum())
+                for L in cap_len_set
+            )
+            trunc_frac = raw_trunc_win / float(raw_elig_win) if raw_elig_win > 0 else 0.0
+            n_skipped_c = min(len_elig_full, int(round(len_elig_full * trunc_frac)))
+        else:
+            trunc_frac = 0.0
+            n_skipped_c = 0
+
+        n_elig_full = max(0, len_elig_full - n_skipped_c)
+        cap_geom = (
+            (int(cap.flank_radius_n), int(cap.flank_radius_c))
+            if cap.uses_flanking_sequences
+            else (0, 0)
+        )
+        n_uniq_full = sum(
+            int(round(full_windows_by_len[L] * _interp_anchor(geom_ratio_anchor[cap_geom], L)))
+            + overlay_ctx_by_len[L]
+            for L in cap_len_set
+        )
+        if trunc_frac > 0.0:
+            n_uniq_full = int(round(n_uniq_full * (1.0 - trunc_frac)))
+        n_uniq_full = min(n_elig_full, max(0, n_uniq_full))
+
+        per_pred_counts[cap.name] = {
+            "n_input_contexts": total_est_ctx,
+            "n_eligible_contexts": n_elig_full,
+            "n_unique_inputs": n_uniq_full,
+            "n_skipped_length": n_skipped_len,
+            "n_skipped_c_flank": n_skipped_c,
+        }
+
+    n_c1_ctx = (
+        sum(est_ctx_by_len.get(L, 0) + overlay_ctx_by_len.get(L, 0) for L in c1_set)
+        if c1_set
+        else total_est_ctx
+    )
+    n_c2_ctx = (
+        sum(est_ctx_by_len.get(L, 0) + overlay_ctx_by_len.get(L, 0) for L in c2_set)
+        if c2_set
+        else 0
+    )
+
+    extraction_stats = {
+        "lengths": list(all_lens),
+        "flank_length": int(flank_length),
+        "n_occurrences": est_occ,
+        "n_unique_contexts": total_est_ctx,
+        "n_unique_peptides": total_est_pep,
+        "n_mutant_contexts": n_overlay_mut,
+        "n_nonstandard_skipped": est_nonstd_total + n_overlay_nonstd,
+        "n_always_include_matched": n_overlay_always,
+        "estimated": True,
+        "estimation_sample_sequences": int(n_sample_seqs),
+    }
+    return extraction_stats, per_pred_counts, n_c1_ctx, n_c2_ctx
+
+
+def _estimate_per_predictor_stats_from_large_contexts(
+    contexts_df: pd.DataFrame,
+    capabilities: Sequence[PredictorCapability],
+    *,
+    class1_lengths: Sequence[int],
+    class2_lengths: Sequence[int],
+    all_lengths: Sequence[int],
+    proteins_df: pd.DataFrame | None = None,
+    sample_rows: int = 50_000,
+) -> dict[str, dict[str, int]]:
+    """Compute per-predictor planning counts on large materialized context frames without 24 full-table scans."""
+    n_total = int(len(contexts_df))
+    len_series = (
+        contexts_df["peptide_length"]
+        if "peptide_length" in contexts_df.columns
+        else contexts_df["peptide"].str.len()
+    )
+    vc = len_series.value_counts()
+    len_counts: dict[int, int] = {
+        int(k): int(v)
+        for k, v in zip(
+            vc.index.to_numpy(dtype="int64"),
+            vc.to_numpy(dtype="int64"),
+            strict=True,
+        )
+    }
+
+    k = min(int(sample_rows), n_total)
+    sample_idx = np.linspace(0, n_total - 1, k, dtype="int64")
+    sample_df = contexts_df.iloc[sample_idx].reset_index(drop=True)
+
+    out: dict[str, dict[str, int]] = {}
+    for cap in capabilities:
+        cap_allowed = allowed_lengths_for_capability(
+            cap,
+            class1_lengths=class1_lengths,
+            class2_lengths=class2_lengths,
+            all_lengths=all_lengths,
+        )
+        cap_len_set = {int(x) for x in cap_allowed}
+        if cap.min_peptide_length is not None:
+            cap_len_set = {L for L in cap_len_set if L >= cap.min_peptide_length}
+        if cap.max_peptide_length is not None:
+            cap_len_set = {L for L in cap_len_set if L <= cap.max_peptide_length}
+        n_len_elig = sum(int(cnt) for L, cnt in len_counts.items() if int(L) in cap_len_set)
+        n_skipped_len = max(0, n_total - n_len_elig)
+
+        _, sstats = filter_contexts_for_capability(
+            sample_df,
+            cap,
+            allowed_lengths=cap_allowed,
+            proteins_df=proteins_df,
+        )
+        s_len_elig = int(sstats["n_eligible_contexts"]) + int(sstats["n_skipped_c_flank"])
+        if s_len_elig > 0 and n_len_elig > 0:
+            c_skip_frac = int(sstats["n_skipped_c_flank"]) / float(s_len_elig)
+            n_skipped_c = min(n_len_elig, int(round(n_len_elig * c_skip_frac)))
+        else:
+            n_skipped_c = 0
+        n_elig = max(0, n_len_elig - n_skipped_c)
+        if int(sstats["n_eligible_contexts"]) > 0 and n_elig > 0:
+            uniq_ratio = min(1.0, int(sstats["n_unique_inputs"]) / float(sstats["n_eligible_contexts"]))
+            n_uniq = min(n_elig, max(int(sstats["n_unique_inputs"]), int(round(n_elig * uniq_ratio))))
+        else:
+            n_uniq = 0
+        out[cap.name] = {
+            "n_input_contexts": n_total,
+            "n_eligible_contexts": n_elig,
+            "n_unique_inputs": n_uniq,
+            "n_skipped_length": n_skipped_len,
+            "n_skipped_c_flank": n_skipped_c,
+        }
+    return out
+
+
 def normalize_alleles(alleles: Iterable[str] | None, *, species: str | None = None) -> tuple[str, ...]:
     """Validate and canonicalize MHC alleles via ``mhcgnomes`` / ``canonical_allele_name``."""
     if alleles is None:
@@ -2616,8 +3098,13 @@ class ProteomeExecutionPlan:
             f"{', compact context_id' if self.compact_ids else ''})",
             f"  Proteome corpus: {self.corpus_provenance.get('protein_count', 0):,} proteins, "
             f"{self.corpus_provenance.get('unique_sequence_count', 0):,} unique sequences, "
-            f"{self.extraction_stats.get('n_unique_peptides', 0):,} unique peptides, "
-            f"{self.extraction_stats.get('n_unique_contexts', 0):,} distinct flanking contexts"
+            f"{'~' if self.extraction_stats.get('estimated') else ''}{self.extraction_stats.get('n_unique_peptides', 0):,} unique peptides, "
+            f"{'~' if self.extraction_stats.get('estimated') else ''}{self.extraction_stats.get('n_unique_contexts', 0):,} distinct flanking contexts"
+            + (
+                f" (estimated from {self.extraction_stats.get('estimation_sample_sequences', 0):,} sampled sequences)"
+                if self.extraction_stats.get("estimated")
+                else ""
+            )
             + (
                 f" ({self.extraction_stats.get('n_mutant_contexts', 0):,} mutant/overlay)"
                 if self.extraction_stats.get("n_mutant_contexts", 0) > 0
