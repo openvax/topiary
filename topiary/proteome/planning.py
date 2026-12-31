@@ -1227,10 +1227,10 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
     ),
     "human-tapsmm": PredictorCapability(
         name="human-tapsmm",
-        mhctools_name="human-tapsmm",
+        mhctools_name="tap-smm-human",
         flank_radius_n=4,
         flank_radius_c=0,
-        min_peptide_length=8,
+        min_peptide_length=4,
         max_peptide_length=16,
         max_precursor_length=16,
         is_allele_dependent=False,
@@ -1240,10 +1240,10 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
     ),
     "mouse-tapsmm": PredictorCapability(
         name="mouse-tapsmm",
-        mhctools_name="mouse-tapsmm",
+        mhctools_name="tap-smm-mouse",
         flank_radius_n=4,
         flank_radius_c=0,
-        min_peptide_length=8,
+        min_peptide_length=4,
         max_peptide_length=16,
         max_precursor_length=16,
         is_allele_dependent=False,
@@ -1372,6 +1372,9 @@ def _normalize_predictor_alias(name: str) -> str:
         "mhcflurry-pres": "mhcflurry",
         "netcleave": "netcleave-i",
         "tapsmm": "human-tapsmm",
+        "tap-smm": "human-tapsmm",
+        "tap-smm-human": "human-tapsmm",
+        "tap-smm-mouse": "mouse-tapsmm",
         "merops-ctsl": "merops",
     }
     norm_base = aliases.get(cleaned_base, cleaned_base)
@@ -1524,6 +1527,13 @@ def _capability_from_pan_spec(spec: PanReleaseSpec) -> PredictorCapability:
     )
 
 
+#: Topiary proteome predictor names whose canonical MHCTools registry key differs (#1004).
+_MHCTOOLS_METADATA_KEY_BY_NAME: dict[str, str] = {
+    "human-tapsmm": "tap-smm-human",
+    "mouse-tapsmm": "tap-smm-mouse",
+}
+
+
 def _resolve_base_string_capability(key: str, *, original_name: str) -> PredictorCapability:
     pan_spec = parse_pan_release_spec(key)
     if pan_spec is not None:
@@ -1532,9 +1542,10 @@ def _resolve_base_string_capability(key: str, *, original_name: str) -> Predicto
     norm_key = _normalize_predictor_alias(key)
     if norm_key == "mhcflurry-no-flank":
         return _decorate_capability(_STATIC_CAPABILITIES["mhcflurry-no-flank"])
+    meta_key = _MHCTOOLS_METADATA_KEY_BY_NAME.get(norm_key, norm_key)
     try:
         meta_mod = importlib.import_module("mhctools.metadata")
-        meta = meta_mod.predictor_metadata(norm_key)
+        meta = meta_mod.predictor_metadata(meta_key)
         return _decorate_capability(
             PredictorCapability(
                 name=norm_key,
@@ -1632,7 +1643,7 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
         except Exception:
             default_meta = None
 
-        cap_name = meta.name
+        cap_name = _normalize_predictor_alias(meta.name)
         cap_mhctools_name = meta.name
         cap_program_name: str | None = None
         flank_n = int(meta.flank_radius_n or 0)
@@ -1712,7 +1723,7 @@ def resolve_predictor_capability(predictor_or_name: Any) -> PredictorCapability:
             if default_meta is not None
             else (3 if (live_pan_spec is not None and live_pan_spec.supports_flanks) else 0)
         )
-        if default_supports_flanks and explicit_no_flank and not cap_name.endswith("-no-flank"):
+        if default_supports_flanks and (explicit_no_flank or not use_flanks) and not cap_name.endswith("-no-flank"):
             cap_name = f"{cap_name}-no-flank"
         elif (
             default_supports_flanks

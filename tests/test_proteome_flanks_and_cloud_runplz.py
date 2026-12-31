@@ -982,3 +982,62 @@ def test_wave_container_spec_uses_uv_and_cpu_pytorch_index_on_cpu_waves(tmp_path
     # Public exports present on topiary and topiary.proteome
     assert topiary.build_wave_image_install_commands is build_wave_image_install_commands
     assert callable(topiary.estimate_proteome_context_counts)
+
+
+def test_all_proteome_capabilities_and_proteome_full_resolve_mhctools_metadata_and_runtime_requirements():
+    """Every static capability and every proteome-full predictor resolves canonical MHCTools metadata & runtime_requirements (#1004)."""
+    import mhctools
+    import mhctools.metadata as mhctools_meta
+    from topiary.proteome.planning import (
+        CANONICAL_PREDICTOR_COLUMNS,
+        MODEL_PRESETS,
+        _STATIC_CAPABILITIES,
+    )
+
+    # 1. TAP-SMM capabilities keep Topiary scheduling/output names while using canonical MHCTools keys
+    for topiary_name, canonical_key, live_cls, default_live_name, default_live_flank_n in (
+        ("human-tapsmm", "tap-smm-human", mhctools.HumanTAPSMM, "human-tapsmm-flank1", 1),
+        ("mouse-tapsmm", "tap-smm-mouse", mhctools.MouseTAPSMM, "mouse-tapsmm-no-flank", 0),
+    ):
+        static_cap = _STATIC_CAPABILITIES[topiary_name]
+        assert static_cap.name == topiary_name
+        assert static_cap.mhctools_name == canonical_key
+        assert CANONICAL_PREDICTOR_COLUMNS[topiary_name] == ("tapsmm_k0", "tapsmm_max_k0_4")
+
+        for query in (topiary_name, canonical_key, live_cls(precursor_overhangs=(0, 1, 2, 3, 4))):
+            resolved = resolve_predictor_capability(query)
+            assert resolved.name == topiary_name
+            assert resolved.mhctools_name == canonical_key
+            assert resolved.flank_radius_n == 4
+            assert resolved.wave_profile == "proc_cpu"
+            assert mhctools_meta.predictor_metadata(resolved.mhctools_name).name == canonical_key
+            rt = mhctools_meta.runtime_requirements(resolved.mhctools_name)
+            assert rt.compatibility_group == "builtin"
+
+        # Default live instances use Peters (2003) overhangs=(0, 1) for human and Burgevin (2008) (0,)
+        # for mouse, so #1007 auto-suffixing isolates them from the 0..4 proteome sweep capability.
+        default_live = resolve_predictor_capability(live_cls())
+        assert default_live.name == default_live_name
+        assert default_live.mhctools_name == canonical_key
+        assert default_live.flank_radius_n == default_live_flank_n
+        assert default_live.wave_profile == "proc_cpu"
+
+    # 2. Every static capability (except synthetic test-only 'random') resolves cleanly in MHCTools
+    for name, cap in sorted(_STATIC_CAPABILITIES.items()):
+        if name == "random":
+            continue
+        meta = mhctools_meta.predictor_metadata(cap.mhctools_name)
+        assert meta.name == cap.mhctools_name, f"{name!r} mhctools_name={cap.mhctools_name!r} != {meta.name!r}"
+        rt = mhctools_meta.runtime_requirements(cap.mhctools_name)
+        assert rt is not None
+
+    # 3. Entire proteome-full panel resolves metadata + runtime_requirements + wave container specs
+    full_names = list(MODEL_PRESETS["proteome-full"]) + ["mouse-tapsmm"]
+    for pname in full_names:
+        cap = resolve_predictor_capability(pname)
+        meta = mhctools_meta.predictor_metadata(cap.mhctools_name)
+        assert meta.name == cap.mhctools_name
+        rt = mhctools_meta.runtime_requirements(cap.mhctools_name)
+        assert rt is not None
+        spec = build_wave_container_spec(cap.wave_profile, [pname], accept_noncommercial=True)
+        assert spec["wave_name"] == cap.wave_profile

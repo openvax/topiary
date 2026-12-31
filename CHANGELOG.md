@@ -9,6 +9,8 @@
 - Speed up cold cloud `runplz` container builds (#1023):
   - Added `PYTORCH_CPU_INDEX_URL`, `build_wave_image_install_commands()`, `torch_wheel_index`, and `package_installer="uv"` on `build_wave_container_spec()` / `WaveExecutionSpec` so CPU-only waves (`dtu_cpu`, `proc_cpu`, `hlapollo_cpu`) resolve CPU-only `torch==2.x+cpu` (~180 MB) instead of ~2.5 GB CUDA wheels and all waves install Python dependencies in parallel via `uv` (including isolated worker virtualenvs).
   - Added pre-built wave image overrides (`--backend-option wave_image_<wave>=<ref>` or `backend_options={"wave_images": {...}}`) to skip cold image builds when using pre-pushed registry images.
+- Use canonical MHCTools registry keys (`tap-smm-human`, `tap-smm-mouse`) when consuming planning metadata and runtime requirements for `human-tapsmm` / `mouse-tapsmm` while preserving Topiary scheduling and column names (#1004).
+- Fix Python 3.13/3.14 test compatibility in `--output-sep` help assertions and deterministic SQLite connection closure via `contextlib.closing` (#1024).
 
 ## 6.70.0
 

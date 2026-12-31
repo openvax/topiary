@@ -380,61 +380,61 @@ def test_cta_sources_forward_oncoref_groups_and_filters_consistently(monkeypatch
 
 def test_bulk_protein_sequences_matches_public_api_with_versions_and_multi_gene_rows():
     """Bulk CDS query path in ensembl_proteome / non_cta_sequences matches public pyensembl lookup."""
+    import contextlib
     import sqlite3
     from types import SimpleNamespace
     import topiary.sources as sources
 
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE CDS (protein_id TEXT, protein_version TEXT, gene_id TEXT)"
-    )
-    conn.executemany(
-        "INSERT INTO CDS VALUES (?, ?, ?)",
-        [
-            ("ENSP001", "2", "ENSG_KEEP"),
-            ("ENSP002", "1", "ENSG_CTA"),
-            # Ambiguous protein mapping to two genes must be skipped like gene_id_of_protein_id()
-            ("ENSP_AMBIG", "1", "ENSG_A"),
-            ("ENSP_AMBIG", "1", "ENSG_B"),
-            # Unversioned FASTA fallback
-            ("ENSP_UNVER", "", "ENSG_KEEP"),
-            # Version missing in FASTA dict -> falls back to genome.protein_sequence()
-            ("ENSP_FALLBACK", "9", "ENSG_KEEP"),
-        ],
-    )
-    fasta_dict = {
-        "ENSP001.2": "MAAAA",
-        "ENSP002.1": "MCCCC",
-        "ENSP_AMBIG.1": "MDDDD",
-        "ENSP_UNVER": "MGGGG",
-    }
-    fallback_calls = []
-
-    class SQLiteGenome:
-        db = SimpleNamespace(
-            connection=conn,
-            column_exists=lambda table, col: table == "CDS" and col == "protein_version",
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute(
+            "CREATE TABLE CDS (protein_id TEXT, protein_version TEXT, gene_id TEXT)"
         )
-        protein_sequences = SimpleNamespace(fasta_dictionary=fasta_dict)
+        conn.executemany(
+            "INSERT INTO CDS VALUES (?, ?, ?)",
+            [
+                ("ENSP001", "2", "ENSG_KEEP"),
+                ("ENSP002", "1", "ENSG_CTA"),
+                # Ambiguous protein mapping to two genes must be skipped like gene_id_of_protein_id()
+                ("ENSP_AMBIG", "1", "ENSG_A"),
+                ("ENSP_AMBIG", "1", "ENSG_B"),
+                # Unversioned FASTA fallback
+                ("ENSP_UNVER", "", "ENSG_KEEP"),
+                # Version missing in FASTA dict -> falls back to genome.protein_sequence()
+                ("ENSP_FALLBACK", "9", "ENSG_KEEP"),
+            ],
+        )
+        fasta_dict = {
+            "ENSP001.2": "MAAAA",
+            "ENSP002.1": "MCCCC",
+            "ENSP_AMBIG.1": "MDDDD",
+            "ENSP_UNVER": "MGGGG",
+        }
+        fallback_calls = []
 
-        def protein_sequence(self, protein_id):
-            fallback_calls.append(protein_id)
-            return "MTTTT" if protein_id == "ENSP_FALLBACK" else None
+        class SQLiteGenome:
+            db = SimpleNamespace(
+                connection=conn,
+                column_exists=lambda table, col: table == "CDS" and col == "protein_version",
+            )
+            protein_sequences = SimpleNamespace(fasta_dictionary=fasta_dict)
 
-    genome = SQLiteGenome()
-    all_prots = sources._protein_sequences_from_genome(genome)
-    assert all_prots == {
-        "ENSP001": "MAAAA",
-        "ENSP002": "MCCCC",
-        "ENSP_AMBIG": "MDDDD",
-        "ENSP_UNVER": "MGGGG",
-        "ENSP_FALLBACK": "MTTTT",
-    }
-    non_cta = sources._protein_sequences_from_genome(genome, exclude_gene_ids={"ENSG_CTA"})
-    assert non_cta == {
-        "ENSP001": "MAAAA",
-        "ENSP_UNVER": "MGGGG",
-        "ENSP_FALLBACK": "MTTTT",
-    }
-    assert fallback_calls == ["ENSP_FALLBACK", "ENSP_FALLBACK"]
-    conn.close()
+            def protein_sequence(self, protein_id):
+                fallback_calls.append(protein_id)
+                return "MTTTT" if protein_id == "ENSP_FALLBACK" else None
+
+        genome = SQLiteGenome()
+        all_prots = sources._protein_sequences_from_genome(genome)
+        assert all_prots == {
+            "ENSP001": "MAAAA",
+            "ENSP002": "MCCCC",
+            "ENSP_AMBIG": "MDDDD",
+            "ENSP_UNVER": "MGGGG",
+            "ENSP_FALLBACK": "MTTTT",
+        }
+        non_cta = sources._protein_sequences_from_genome(genome, exclude_gene_ids={"ENSG_CTA"})
+        assert non_cta == {
+            "ENSP001": "MAAAA",
+            "ENSP_UNVER": "MGGGG",
+            "ENSP_FALLBACK": "MTTTT",
+        }
+        assert fallback_calls == ["ENSP_FALLBACK", "ENSP_FALLBACK"]
