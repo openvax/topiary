@@ -15,7 +15,7 @@ import pandas as pd
 from .alleles import _canonical_allele_or_missing, canonical_allele_name, derive_mhc_class
 from mhctools.pred import value_unit
 
-from ._predictor_specs import model_alleles_for_kind
+from .predictor.specs import model_alleles_for_kind
 from .peptide_occurrences import predict_peptide_occurrences
 from .ranking import (
     apply_filter, as_dsl_node, evaluate_scores, format_allele_set, is_stated,

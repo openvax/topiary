@@ -31,8 +31,8 @@ from topiary import (
     read_parquet,
     to_parquet,
 )
-from topiary._predictor_frames import _attach_expression_data, _clip_aligned_window
-from topiary._predictor_specs import model_accepts_peptide_length
+from topiary.predictor.frames import _attach_expression_data, _clip_aligned_window
+from topiary.predictor.specs import model_accepts_peptide_length
 from topiary.evidence import attach_rna_evidence_columns
 from topiary.peptide_occurrences import _validate_occurrence_model, _validate_partition_predictions
 from topiary.predictor import _WT_OFFSET_COLUMN

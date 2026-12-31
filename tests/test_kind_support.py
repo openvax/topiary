@@ -276,7 +276,7 @@ class TestKindSupportReachesTheDSL:
     """
 
     def test_predictor_forwards_kind_support_to_filter_and_sort(self):
-        import topiary.predictor as predictor_module
+        import topiary.predictor.core as predictor_module
 
         captured = {}
 

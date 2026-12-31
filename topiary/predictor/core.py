@@ -27,12 +27,12 @@ import numpy as np
 import pandas as pd
 from varcode import DEFAULT_RAISE_ON_ERROR
 
-from .protein_inputs import (
+from ..protein_inputs import (
     filter_protein_sequences, predict_panel_proteins, predict_protein_batch, predict_protein_windows,
     predict_x_free_proteins, protein_scan_flank_lengths,
 )
 
-from .ranking import (
+from ..ranking import (
     ALLELE_SET_COLUMN,
     kind_value,
     format_allele_set,
@@ -45,13 +45,13 @@ from .ranking import (
     row_mhc_dependence,
     stated_values,
 )
-from .io import model_version_str
-from .wide import concat_frames
-from .protein_fragment import unique_fragments
-from .prediction_batch import predict_with_cache_miss_report
-from .sequence_helpers import check_padding_around_mutation
+from ..io import model_version_str
+from ..wide import concat_frames
+from ..protein_fragment import unique_fragments
+from ..prediction_batch import predict_with_cache_miss_report
+from ..sequence_helpers import check_padding_around_mutation
 
-from ._predictor_specs import (
+from .specs import (
     _build_model_lookup as _build_model_lookup,
     _describe_model_record,
     _model_metadata_name,
@@ -63,7 +63,7 @@ from ._predictor_specs import (
     model_from_spec,
     model_scan_peptide_lengths,
 )
-from ._predictor_frames import (
+from .frames import (
     _MUTATION_END_KEY as _MUTATION_END_KEY,
     _MUTATION_START_KEY as _MUTATION_START_KEY,
     _RECORD_COLUMN,
@@ -286,7 +286,7 @@ class TopiaryPredictor:
             raw_models = [raw_models]
 
         from mhctools import Panel
-        from .historical import HistoricalPredictor
+        from ..historical import HistoricalPredictor
 
         self.models = []
         for m in raw_models:
@@ -355,7 +355,7 @@ class TopiaryPredictor:
 
     def _check_predictor_species(self, *, alleles=None, species=None):
         """Validate species-specific processing, presentation, and TAP models against host alleles/species."""
-        from .class1_processing import _normalize_all_host_species_names, check_predictor_species
+        from ..class1_processing import _normalize_all_host_species_names, check_predictor_species
 
         host_species = _normalize_all_host_species_names(species)
         extra_alleles = (
@@ -505,7 +505,7 @@ class TopiaryPredictor:
             ``predict_wt`` scores only supplied comparators with their supplied
             context; ``cache_miss_handler`` explicitly enables partial results.
         """
-        from .peptide_occurrences import predict_peptide_occurrences
+        from ..peptide_occurrences import predict_peptide_occurrences
         occurrences = pd.DataFrame(occurrences)
         frames = []
         cache_miss_handler = self.cache_miss_handler
@@ -709,7 +709,7 @@ class TopiaryPredictor:
         """Run one model on proteins, preserving source-sequence context."""
         from mhctools import Panel
         from mhctools.base_predictor import BasePredictor
-        from .cached import CachedPredictor
+        from ..cached import CachedPredictor
 
         # An overridden protein scanner can have additional semantics (e.g.
         # a panel). Preserve its dispatch and select its rows afterwards.
@@ -765,7 +765,7 @@ class TopiaryPredictor:
         ):
             formatted = model_df
         else:
-            from .protein_predictions import annotate_protein_prediction_context
+            from ..protein_predictions import annotate_protein_prediction_context
             model_df = annotate_protein_prediction_context(model_df, model)
             formatted = self._format_prediction_df(model_df)
         if windows is not None and not selected and not formatted.empty:
@@ -820,7 +820,7 @@ class TopiaryPredictor:
             return pd.DataFrame()
 
         from mhctools import PeptideInput
-        from .serialization import normalize_python_types
+        from ..serialization import normalize_python_types
 
         has_peptide_inputs = any(
             isinstance(value, PeptideInput) for value in name_to_peptide_dict.values()
@@ -915,7 +915,7 @@ class TopiaryPredictor:
         """
         if df.empty or "kind" not in df.columns:
             return df
-        from ._predictor_specs import iter_panel_leaf_steps, model_alleles_for_kind
+        from .specs import iter_panel_leaf_steps, model_alleles_for_kind
         from mhctools import Panel
 
         def _stamp_step_dependence(frame, step_model, row_mask):
@@ -1068,7 +1068,7 @@ class TopiaryPredictor:
 
         if "_requested_item" in peptide_names_df.columns:
             from mhctools import PeptideInput
-            from .cached import prediction_peptide_input_matches
+            from ..cached import prediction_peptide_input_matches
 
             model_rows = model_df.to_dict("records")
             by_peptide: dict[str, list[dict[str, Any]]] = {}
@@ -1141,7 +1141,7 @@ class TopiaryPredictor:
         """Whether a DSL AST contains a report-wide population transform."""
         if node is None:
             return False
-        from .ranking.population import (
+        from ..ranking.population import (
             DenseRank,
             OrdinalRank,
             PopulationMaximum,
@@ -1467,7 +1467,7 @@ class TopiaryPredictor:
             return _ensure_wt_columns(df)
 
         from mhctools import Panel
-        from .cached import CachedPredictor
+        from ..cached import CachedPredictor
 
         model_by_key = dict(zip(self._model_keys, self.models))
         flank_limits_by_key: dict[Any, tuple[int, int] | None] = {}
@@ -1983,7 +1983,7 @@ class TopiaryPredictor:
         # column says what it holds; attach_rna_evidence_columns then
         # adds the n_rna_* columns a threshold should be written
         # against, preferring fragments where both exist.
-        from .evidence import attach_rna_evidence_columns
+        from ..evidence import attach_rna_evidence_columns
         for attr in (
             "n_rna_overlapping_reads", "n_rna_alt_reads", "n_rna_ref_reads",
             "n_rna_other_reads",
@@ -2167,7 +2167,7 @@ class TopiaryPredictor:
         if effect_species:
             self._check_predictor_species(species=effect_species)
 
-        from .io_isovar import fragments_from_effects
+        from ..io_isovar import fragments_from_effects
 
         fragments = fragments_from_effects(
             effects,
@@ -2272,7 +2272,7 @@ class TopiaryPredictor:
         -------
         pandas.DataFrame
         """
-        from .io_isovar import _effects_for
+        from ..io_isovar import _effects_for
 
         variant_species = [
             genome.species

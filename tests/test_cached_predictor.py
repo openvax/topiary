@@ -1365,7 +1365,7 @@ def test_lookup_record_cache_isolation_and_fallback_invalidation():
 
 
 def test_flank_key_preserves_valid_amino_acid_nan_flank_891():
-    from topiary._cached_identity import _flank_key
+    from topiary.cached.identity import _flank_key
 
     assert _flank_key("NAN") == "NAN"
     assert _flank_key(" nan ") == "NAN"

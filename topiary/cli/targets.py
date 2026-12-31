@@ -524,7 +524,7 @@ def run_unified_target_pipeline(
     """Execute unified fragment-based CLI modes (Isovar, DNA, hybrid expression, external)."""
     import pandas as pd
 
-    from .._predictor_frames import _attach_expression_data, _transcript_expression_dict_from_data
+    from ..predictor.frames import _attach_expression_data, _transcript_expression_dict_from_data
     from ..external_sources import ExternalSource, evaluate_external_source, load_external_source
     from ..io_isovar import (
         DEFAULT_CLASS1_EPITOPE_LENGTHS, fragments_from_effects, fragments_from_isovar,

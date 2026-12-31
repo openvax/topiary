@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._predictor_specs import model_scan_peptide_lengths
+from .predictor.specs import model_scan_peptide_lengths
 
 
 class ProteinInputWarning(UserWarning):
@@ -375,7 +375,7 @@ def predict_panel_proteins(panel, named_sequences, *, windows=None, peptide_leng
     """
     from mhctools import DeepTAP, ERAMER, Panel
     from mhctools.base_predictor import BasePredictor
-    from ._predictor_frames import _normalize_prediction_frame
+    from .predictor.frames import _normalize_prediction_frame
     from .predictor import TopiaryPredictor, from_predictions
     from .protein_predictions import _protein_windows, annotate_protein_prediction_context
     from .wide import concat_frames

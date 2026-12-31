@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.73.0
+
+- Consolidate root private sidecar modules and decompose oversized root modules (#1012):
+  - Replaced root private sidecars `topiary/_cached_{coverage,identity,parsers}.py` and `topiary/cached.py` with the `topiary/cached/` subpackage (`predictor.py`, `identity.py`, `coverage.py`, `parsers.py`, `__init__.py`), preserving all `topiary.cached` public imports identically.
+  - Replaced root private sidecars `topiary/_predictor_{frames,specs}.py` and `topiary/predictor.py` with the `topiary/predictor/` subpackage (`core.py`, `frames.py`, `specs.py`, `__init__.py`), preserving all `topiary.predictor` public imports identically.
+  - Extracted ORFdata translation table loading and RiboNN/SimpleTE prediction out of `topiary/protein_synthesis.py` into `topiary/orfdata_translation.py` (re-exported identically from `topiary.protein_synthesis` and `topiary`).
+  - Extracted Isovar SV/RNA initiation evidence helpers (`topiary/isovar_evidence.py`) and `RNACandidate` / persisted table conversion (`topiary/isovar_candidates.py`) out of `topiary/io_isovar.py` (re-exported identically from `topiary.io_isovar` and `topiary`).
+
 ## 6.72.0
 
 - Refactor `topiary/proteome/` monoliths and narrow remaining silent exception catches (#1013):

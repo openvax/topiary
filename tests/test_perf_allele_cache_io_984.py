@@ -21,7 +21,7 @@ from topiary import (
     to_parquet,
     to_tsv,
 )
-from topiary._cached_parsers import _explode_mhcflurry_kinds
+from topiary.cached.parsers import _explode_mhcflurry_kinds
 from topiary.alleles import AlleleError, log_allele_caveat_once
 from topiary.io import _encode_json_column, _models_from_long_rows
 

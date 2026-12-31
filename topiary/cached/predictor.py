@@ -42,16 +42,16 @@ from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, U
 import pandas as pd
 from mhctools import PeptideInput
 
-from .alleles import canonical_allele_name
-from .io import _float_precision_kwargs
-from .prediction_columns import MODEL_IDENTITY_COLUMNS
-from .serialization import normalize_python_types
-from .wide import group_token
-from .ranking import (
+from ..alleles import canonical_allele_name
+from ..io import _float_precision_kwargs
+from ..prediction_columns import MODEL_IDENTITY_COLUMNS
+from ..serialization import normalize_python_types
+from ..wide import group_token
+from ..ranking import (
     KIND_MHC_DEPENDENCE, is_stated, stated_values, mhc_dependence,
     prediction_mhc_scope, row_mhc_dependence, split_allele_set,
 )
-from ._cached_identity import (
+from .identity import (
     PREDICTION_CONTEXT_COLUMNS,
     PREDICTION_KEY_COLUMNS,
     PREDICTION_VALUE_COLUMNS,
@@ -75,7 +75,7 @@ from ._cached_identity import (
     prediction_flanks_match,
     prediction_peptide_input_matches,
 )
-from ._cached_coverage import (
+from .coverage import (
     CachedPredictorCoverageError,
     PredictorSetupError,
     _MAX_STORED_MISMATCHES_PER_KEY,
@@ -83,7 +83,7 @@ from ._cached_coverage import (
     _raise_on_uncovered_occurrences,
     prediction_matches_protein_context,
 )
-from ._cached_parsers import (
+from .parsers import (
     _bindings_to_dataframe as _bindings_to_dataframe,
     _call_mhctools_parser,
     _explode_mhcflurry_kinds,
@@ -1022,7 +1022,7 @@ class CachedPredictor:
             # Use the public occurrence workflow for output validation, batched
             # execution (#826), and scope stamping, so fresh and fallback
             # inference cannot drift.
-            from .peptide_occurrences import predict_peptide_occurrences
+            from ..peptide_occurrences import predict_peptide_occurrences
 
             records = []
             for index, (peptide, n_flank, c_flank, peptide_input) in enumerate(missing):
@@ -1134,7 +1134,7 @@ class CachedPredictor:
             never establish a missing limit. This declaration is for selection;
             stored rows retain their own inference flags and limits.
         """
-        from .protein_inputs import protein_scan_flank_lengths
+        from ..protein_inputs import protein_scan_flank_lengths
 
         limits = []
         columns = ["prediction_flanks_supplied", "prediction_n_flank_limit",
@@ -1196,7 +1196,7 @@ class CachedPredictor:
         kinds/genotypes; a live fallback must cover its declared kinds and the
         requested alleles. Subsequent queries and file replay need no inference.
         """
-        from .protein_predictions import _protein_windows
+        from ..protein_predictions import _protein_windows
 
         lengths = self.default_peptide_lengths
         selected_windows = _protein_windows(name_to_sequence, lengths, windows)
@@ -1288,7 +1288,7 @@ class CachedPredictor:
             kwargs = {"peptide_lengths": lengths} if "peptide_lengths" in parameters else {}
             raw = self._conform_predictor_output(scanner(affected, **kwargs))
         else:
-            from .protein_inputs import predict_protein_windows
+            from ..protein_inputs import predict_protein_windows
             affected_windows = [window for window in selected_windows if window[0] in affected]
             raw = self._conform_predictor_output(
                 predict_protein_windows(self.fallback, affected, affected_windows))
@@ -1296,7 +1296,7 @@ class CachedPredictor:
         # coverage checks must all succeed before anything becomes a cache hit.
         trial = copy(self)
         trial._verify_fallback_version(raw)
-        from .protein_predictions import validate_protein_predictions
+        from ..protein_predictions import validate_protein_predictions
         fresh = validate_protein_predictions(
             raw, affected, self.fallback, peptide_lengths=lengths, windows=affected_windows)
         normalized = self._normalize(fresh)
@@ -1554,11 +1554,11 @@ class CachedPredictor:
             )
         path_str = str(path)
         if path_str.endswith((".parquet", ".pq")):
-            from .io import to_parquet
+            from ..io import to_parquet
 
             to_parquet(self._df, path)
         else:
-            from .io import to_tsv, to_csv
+            from ..io import to_tsv, to_csv
             writer = to_tsv if path_str.endswith((".tsv", ".tsv.gz")) else to_csv
             writer(self._df, path)
 
@@ -1605,10 +1605,10 @@ class CachedPredictor:
     def _read_topiary_output_frame(path: str | PathLike[str]) -> pd.DataFrame:
         path_str = str(path)
         if path_str.endswith((".parquet", ".pq")):
-            from .io import read_parquet
+            from ..io import read_parquet
 
             return read_parquet(path).df
-        from .io import read_tsv, read_csv
+        from ..io import read_tsv, read_csv
 
         reader = read_tsv if path_str.endswith((".tsv", ".tsv.gz")) else read_csv
         return reader(path).df
@@ -1731,7 +1731,7 @@ class CachedPredictor:
         # Versions are identities, not numbers: 2.10 must not become 2.1.
         # Converters also leave missing-value interpretation to stated_values.
         if not columns and sep in ("\t", ","):
-            from .io import read_tsv, read_csv
+            from ..io import read_tsv, read_csv
             df = (read_tsv if sep == "\t" else read_csv)(path).df
         else:
             # Skip leading Topiary/metadata '#' comment lines before reading (#980).
