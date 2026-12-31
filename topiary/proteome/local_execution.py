@@ -94,14 +94,36 @@ def _base_predictor_name(capability: PredictorCapability) -> str:
     return base.lower()
 
 
+def _unwrap_predictor_ctor(ctor: Any) -> Any:
+    """Resolve ``mhctools`` lazy predictor factories to their underlying class or function (#1034)."""
+    resolve_fn = getattr(ctor, "_resolve", None)
+    if callable(resolve_fn):
+        return resolve_fn()
+    return ctor
+
+
 def _ctor_accepts_kwarg(ctor: Any, kwarg_name: str) -> bool:
+    """Return True only when *ctor* explicitly declares *kwarg_name* (walking MRO, ignoring ``**kwargs`` proxies)."""
+    resolved = _unwrap_predictor_ctor(ctor)
+    if isinstance(resolved, type):
+        for cls in resolved.__mro__:
+            if cls is object:
+                continue
+            init_fn = cls.__dict__.get("__init__")
+            if init_fn is None:
+                continue
+            try:
+                sig = inspect.signature(init_fn)
+            except (TypeError, ValueError):
+                continue
+            if kwarg_name in sig.parameters:
+                return True
+        return False
     try:
-        sig = inspect.signature(ctor)
+        sig = inspect.signature(resolved)
     except (TypeError, ValueError):
         return False
-    return kwarg_name in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    return kwarg_name in sig.parameters
 
 
 def instantiate_mhctools_predictor(
@@ -174,12 +196,12 @@ def instantiate_mhctools_predictor(
 
         return ERAMER()
 
-    if name == "human-tapsmm":
+    if name in ("human-tapsmm", "tap-smm-human"):
         from mhctools import HumanTAPSMM
 
         return HumanTAPSMM()
 
-    if name == "mouse-tapsmm":
+    if name in ("mouse-tapsmm", "tap-smm-mouse"):
         from mhctools import MouseTAPSMM
 
         return MouseTAPSMM()
@@ -195,9 +217,9 @@ def instantiate_mhctools_predictor(
         return NetCleave_II()
 
     if name == "merops":
-        from mhctools import MeropsCtslPWM
+        from mhctools import MEROPSCleavage
 
-        return MeropsCtslPWM()
+        return MEROPSCleavage().as_peptide_predictor()
 
     resolve_predictor_fn = getattr(mhctools_cli_args, "resolve_predictor", None)
     ctor = None
@@ -215,8 +237,9 @@ def instantiate_mhctools_predictor(
         raise ValueError(
             f"Cannot instantiate mhctools predictor {name!r} (not registered in installed mhctools)."
         )
+    ctor = _unwrap_predictor_ctor(ctor)
     extra_kwargs: dict[str, Any] = {}
-    if capability.program_name is not None:
+    if capability.program_name is not None and _ctor_accepts_kwarg(ctor, "program_name"):
         extra_kwargs["program_name"] = capability.program_name
     if not capability.use_flanks:
         if _ctor_accepts_kwarg(ctor, "use_flanks"):
@@ -1742,6 +1765,7 @@ def run_predictor_local(
             "reused_alleles_from_archives": reused_alleles_from_archives,
             "n_scored": 0,
             "n_reused": total_reused,
+            "skipped_unsupported_alleles": skipped_unsupported_alleles,
             "calibrated_reference_rows": 0,
             "float_precision": float_precision,
             "compact_ids": bool(compact_ids),
@@ -1914,6 +1938,7 @@ def run_predictor_local(
         "reused_alleles_from_archives": reused_alleles_from_archives,
         "n_scored": total_scored,
         "n_reused": total_reused,
+        "skipped_unsupported_alleles": skipped_unsupported_alleles,
         "calibrated_reference_rows": calibrated_n,
         "float_precision": float_precision,
         "compact_ids": bool(compact_ids),

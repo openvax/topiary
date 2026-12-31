@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.73.2
+
+- Fix `predict-proteome` predictor instantiation, Stage 1a allele filtering, DTU launcher relocation, and unsupported-allele reporting (#1033, #1034):
+  - Unwrapped `mhctools.cli.args._LazyPredictor` factories via `_resolve()` and inspected explicit MRO `__init__` parameter names in `_ctor_accepts_kwarg()` so `instantiate_mhctools_predictor()` no longer passes `use_flanks=False` to flank-blind lazy predictors (`BigMHC_EL`, `BigMHC_IM`, `CapHLA_EL`, `CapHLA_BA`, `SPEARMINT`, `AEGIS`, `MHCflurry_Affinity`) and passes `use_context=False` (not `use_flanks=False`) for `DeepMHCIIpro_*` (#1034).
+  - Fixed `merops` instantiation in `instantiate_mhctools_predictor()` to return `mhctools.MEROPSCleavage().as_peptide_predictor()` instead of non-existent `MeropsCtslPWM`, and accepted canonical `tap-smm-human` / `tap-smm-mouse` names alongside `human-tapsmm` / `mouse-tapsmm` (#1034).
+  - Filtered unsupported alleles in `_run_remote_calibration_worker()` via `_mhctools_filter_supported_alleles()` so Stage 1a calibration skips catalog-unsupported alleles consistently with Stage 2 (#1034).
+  - Installed staged DTU tarballs in `_prepare_worker_tools_env()` via `mhctools.dtu.install()` (detecting the DTU tool from archive members even when mounted at `/inputs/dtu`) with a `setenv NMHOME` / `NCHOME` relocation fallback (#1034).
+  - Preserved `skipped_unsupported_alleles` in both normal-scoring and fully-reused return statistics from `run_predictor_local()` so partial-panel allele rejections stay visible across fresh and resumed runs (#1033).
+
 ## 6.73.1
 
 - Fix cloud Stage 1a calibration context resolution and Stage 1a -> Stage 2 calibrator handoff (#1031):

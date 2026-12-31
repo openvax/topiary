@@ -1344,3 +1344,241 @@ def test_cloud_dag_groups_cross_wave_calibration_by_matching_stage2_wave_1031(tm
     assert spec_gpu.gpu == captured["stage2_torch_pmhc_gpu"][1].gpu
     assert spec_hla.gpu is None
     assert spec_hla.pip_packages == captured["stage2_hlapollo_cpu"][1].pip_packages
+
+
+def test_ctor_accepts_kwarg_unwraps_lazy_predictors_and_merops_tapsmm_instantiate_1034(tmp_path):
+    """_ctor_accepts_kwarg unwraps _LazyPredictor / MRO __init__, and merops + tap-smm instantiate & score cleanly (#1034)."""
+    from mhctools.cli import args as mhctools_cli_args
+    from topiary.proteome.local_execution import (
+        _ctor_accepts_kwarg,
+        instantiate_mhctools_predictor,
+        run_predictor_local,
+    )
+    from topiary.proteome.planning import _STATIC_CAPABILITIES
+
+    # Flank-blind lazy predictors must NOT look like they accept use_flanks or use_context
+    for pname in ("bigmhc-el", "bigmhc-im", "caphla-el", "caphla-ba", "spearmint", "aegis", "mhcflurry-affinity"):
+        cap = resolve_predictor_capability(pname)
+        ctor = mhctools_cli_args.resolve_predictor(cap.mhctools_name)
+        assert not _ctor_accepts_kwarg(ctor, "use_flanks"), f"{pname} falsely reported use_flanks"
+        assert not _ctor_accepts_kwarg(ctor, "use_context"), f"{pname} falsely reported use_context"
+
+    # DeepMHCIIpro_* delegates **kwargs to DeepMHCIIpro.__init__(..., use_context=None)
+    for pname in ("deepmhciipro-el", "deepmhciipro-ba"):
+        ctor = mhctools_cli_args.resolve_predictor(pname)
+        assert not _ctor_accepts_kwarg(ctor, "use_flanks")
+        assert _ctor_accepts_kwarg(ctor, "use_context")
+
+    # Flank-configurable constructors explicitly declare use_flanks
+    for pname in ("mhcflurry-processing", "netmhcpan42-el", "netmhciipan43-el"):
+        ctor = mhctools_cli_args.resolve_predictor(pname)
+        assert _ctor_accepts_kwarg(ctor, "use_flanks")
+
+    # Every static capability's resolved constructor produces valid extra_kwargs
+    for pname in sorted(_STATIC_CAPABILITIES):
+        if pname in ("random", "merops"):
+            continue
+        cap = resolve_predictor_capability(pname)
+        ctor = mhctools_cli_args.resolve_predictor(cap.mhctools_name)
+        if not cap.use_flanks:
+            if _ctor_accepts_kwarg(ctor, "use_flanks"):
+                assert pname.startswith(("netmhcpan", "netmhciipan", "mhcflurry-processing"))
+
+    # merops and canonical human-tapsmm / mouse-tapsmm instantiate and score real peptides end-to-end
+    ctx_df = pd.DataFrame({
+        "peptide": ["SLLQHLIGL", "SIINFEKLA"],
+        "n_flank": ["AAAAA", "CCCCC"],
+        "c_flank": ["DDDDD", "EEEEE"],
+    })
+    for pname in ("merops", "human-tapsmm", "mouse-tapsmm"):
+        cap = resolve_predictor_capability(pname)
+        pred = instantiate_mhctools_predictor(cap, alleles=())
+        assert pred is not None
+        out_df, stats = run_predictor_local(
+            cap,
+            ctx_df,
+            (),
+            archive_dir=tmp_path / f"arch_{pname}",
+            resume=False,
+        )
+        assert stats["n_scored"] == 2
+        assert len(out_df) == 2
+
+
+def test_run_predictor_local_preserves_skipped_unsupported_alleles_on_mixed_and_resumed_panels_1033(tmp_path, monkeypatch):
+    """run_predictor_local preserves skipped_unsupported_alleles on both initial scoring and resumed runs (#1033)."""
+    from topiary.proteome import local_execution
+
+    cap = resolve_predictor_capability("hlaiipred")
+    supported_allele = "HLA-DRB1*01:01"
+    unsupported = [
+        ("HLA-DRB1*01:07", "not in HLAIIPred pseudosequence catalog"),
+        ("HLA-DRB1*16:16", "not in HLAIIPred pseudosequence catalog"),
+        ("HLA-DRB4*01:04", "not in HLAIIPred pseudosequence catalog"),
+    ]
+    mixed_alleles = [supported_allele, *(a for a, _ in unsupported)]
+
+    def _fake_filter(_cap, alleles):
+        rej = [(a, r) for a, r in unsupported if a in alleles]
+        kept = [a for a in alleles if a == supported_allele]
+        return kept, rej, []
+
+    class _FakeHLAIIPred:
+        def __init__(self, alleles=()):
+            self.alleles = list(alleles)
+
+        def predict(self, peptides):
+            return [
+                SimpleNamespace(
+                    peptide=p,
+                    allele=al,
+                    score=0.42,
+                    value=0.42,
+                    percentile_rank=1.5,
+                    kind="pMHC_presentation",
+                )
+                for p in peptides
+                for al in self.alleles
+            ]
+
+    monkeypatch.setattr(local_execution, "_mhctools_filter_supported_alleles", _fake_filter)
+    monkeypatch.setattr(
+        local_execution,
+        "instantiate_mhctools_predictor",
+        lambda _cap, alleles, **_kw: _FakeHLAIIPred(alleles),
+    )
+
+    archive_dir = tmp_path / "hlaiipred_mixed"
+    ctx_df = pd.DataFrame({
+        "peptide": ["AAAAAAAAAAAAAAA", "CCCCCCCCCCCCCCC"],
+        "n_flank": ["GGG", "HHH"],
+        "c_flank": ["III", "JJJ"],
+    })
+    expected_skips = [{"allele": a, "reason": r} for a, r in unsupported]
+
+    # 1. Initial scoring run on mixed panel
+    df1, stats1 = local_execution.run_predictor_local(
+        cap,
+        ctx_df,
+        mixed_alleles,
+        archive_dir=archive_dir,
+        resume=True,
+        calibrate_ranks=False,
+    )
+    assert len(df1) == 2
+    assert stats1["n_alleles"] == 1
+    assert stats1["alleles_scored"] == 1
+    assert stats1["skipped_unsupported_alleles"] == expected_skips
+
+    # 2. Resumed run against the completed archive scores 0 new rows and preserves skips
+    df2, stats2 = local_execution.run_predictor_local(
+        cap,
+        ctx_df,
+        mixed_alleles,
+        archive_dir=archive_dir,
+        resume=True,
+        calibrate_ranks=False,
+    )
+    assert len(df2) == 2
+    assert stats2["n_alleles"] == 1
+    assert stats2["alleles_scored"] == 0
+    assert stats2["alleles_reused"] == 1
+    assert stats2["n_scored"] == 0
+    assert stats2["skipped_unsupported_alleles"] == expected_skips
+
+
+def test_run_remote_calibration_worker_filters_unsupported_alleles_1034(tmp_path, monkeypatch):
+    """Stage 1a remote calibration skips unsupported alleles cleanly via _mhctools_filter_supported_alleles (#1034)."""
+    from topiary.proteome import cloud_dag, planning
+
+    mount_dir = tmp_path / "ctx_mount"
+    mount_dir.mkdir()
+    pd.DataFrame({"peptide": ["SLLQHLIGL", "SIINFEKLA"], "n_flank": ["AAA", "CCC"], "c_flank": ["DDD", "EEE"]}).to_parquet(
+        mount_dir / "len=9_shard=0000.parquet", index=False
+    )
+
+    seen_alleles: list[tuple[str, ...]] = []
+
+    class _FakeBigMHC:
+        def predict(self, peptides):
+            return [
+                SimpleNamespace(peptide=p, allele="HLA-A*02:01", score=0.75, value=0.75, percentile_rank=None, kind="pMHC_presentation")
+                for p in peptides
+            ]
+
+    monkeypatch.setattr(
+        planning,
+        "_mhctools_filter_supported_alleles",
+        lambda _cap, als: (["HLA-A*02:01"], [("HLA-B*99:99", "unsupported in BigMHC")], []),
+    )
+    monkeypatch.setattr(
+        cloud_dag,
+        "instantiate_mhctools_predictor",
+        lambda _cap, alleles, **_kw: (seen_alleles.append(tuple(alleles)), _FakeBigMHC())[1],
+    )
+    orig_res = cloud_dag._resolve_worker_calibration_contexts_df
+    monkeypatch.setattr(
+        cloud_dag,
+        "_resolve_worker_calibration_contexts_df",
+        lambda payload, cap, **kw: orig_res(payload, cap, contexts_mount=mount_dir, **kw),
+    )
+
+    out_dir = tmp_path / "cal_out"
+    res = cloud_dag._run_remote_calibration_worker({
+        "predictor": "bigmhc-el",
+        "archive_dir": str(tmp_path / "missing_driver"),
+        "shard_output_dir": str(out_dir),
+        "alleles": ["HLA-A*02:01", "HLA-B*99:99"],
+        "species": "human",
+        "n_peptides": 10,
+        "seed": 42,
+    })
+    assert seen_alleles == [("HLA-A*02:01",)]
+    assert res["calibrated_rows"] == 2
+    assert res["skipped_unsupported_alleles"] == [{"allele": "HLA-B*99:99", "reason": "unsupported in BigMHC"}]
+
+
+def test_prepare_worker_tools_env_relocates_dtu_nmhome_from_mounted_archive_1034(tmp_path, monkeypatch):
+    """_prepare_worker_tools_env detects DTU archives mounted at /inputs/dtu and relocates hardcoded NMHOME paths (#1034)."""
+    import io
+    import tarfile
+    from topiary.proteome.cloud_dag import _detect_dtu_tool_from_archive, _prepare_worker_tools_env
+
+    # Build a synthetic netMHCpan-4.2 tarball staged at a filename with NO .tar.gz suffix (like /inputs/dtu)
+    staged_file = tmp_path / "dtu"
+    launcher_body = (
+        "#!/bin/tcsh -f\n"
+        "setenv NMHOME /usr/cbs/bio/src/netMHCpan-4.2\n"
+        "echo $NMHOME\n"
+    ).encode("latin-1")
+    with tarfile.open(staged_file, "w:gz") as tf:
+        info = tarfile.TarInfo("netMHCpan-4.2/netMHCpan")
+        info.size = len(launcher_body)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(launcher_body))
+
+    assert _detect_dtu_tool_from_archive(staged_file) == "netmhcpan"
+
+    saved_env = {k: os.environ.get(k) for k in ("NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE", "HLAPOLLO_HOME", "PATH")}
+    for k in ("NETMHC_BUNDLE_HOME", "MHCTOOLS_DTU_CACHE", "HLAPOLLO_HOME"):
+        os.environ.pop(k, None)
+    try:
+        info_res = _prepare_worker_tools_env({}, dtu_mount=staged_file)
+        assert info_res["path_entries"]
+        extracted_launchers = [
+            p
+            for d in info_res["extracted_dirs"]
+            for p in Path(d).rglob("netMHCpan")
+            if p.is_file()
+        ]
+        assert extracted_launchers
+        launcher_text = extracted_launchers[0].read_text(encoding="latin-1")
+        assert "/usr/cbs/bio/src/netMHCpan-4.2" not in launcher_text
+        assert str(extracted_launchers[0].parent) in launcher_text
+        assert str(extracted_launchers[0].parent) in info_res["path_entries"]
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
