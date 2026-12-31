@@ -294,7 +294,7 @@ _RAW_SCHEMA: tuple[tuple[str, str, frozenset[str], int], ...] = (
     ("protected_insolubility_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
     ("ambient_batch_failure_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
     ("jpt_spot_unrecovered_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
-    ("gmp_purity_risk_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
+    ("crg_filtered_absence_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
     ("aqueous_21d_degradation_prob", "float", frozenset({"predicted"}), SEC_PREDICTED),
 )
 
@@ -457,7 +457,7 @@ _I_PRED_SOLUTION = _IDX["solution_aggregation_prob"]
 _I_PRED_PROTECTED = _IDX["protected_insolubility_prob"]
 _I_PRED_AMBIENT_BATCH = _IDX["ambient_batch_failure_prob"]
 _I_PRED_JPT_SPOT = _IDX["jpt_spot_unrecovered_prob"]
-_I_PRED_GMP_PURITY = _IDX["gmp_purity_risk_prob"]
+_I_PRED_CRG_ABSENCE = _IDX["crg_filtered_absence_prob"]
 _I_PRED_AQUEOUS_21D = _IDX["aqueous_21d_degradation_prob"]
 
 _PREDICTED_MODEL_NAMES = (
@@ -466,7 +466,7 @@ _PREDICTED_MODEL_NAMES = (
     "protected_insolubility_prob",
     "ambient_batch_failure_prob",
     "jpt_spot_unrecovered_prob",
-    "gmp_purity_risk_prob",
+    "crg_filtered_absence_prob",
     "aqueous_21d_degradation_prob",
 )
 _PREDICTED_OUTPUT_SLOTS = np.array(
@@ -476,7 +476,7 @@ _PREDICTED_OUTPUT_SLOTS = np.array(
         _I_PRED_PROTECTED,
         _I_PRED_AMBIENT_BATCH,
         _I_PRED_JPT_SPOT,
-        _I_PRED_GMP_PURITY,
+        _I_PRED_CRG_ABSENCE,
         _I_PRED_AQUEOUS_21D,
     ],
     dtype=np.int64,
@@ -706,7 +706,7 @@ def _empty_values_array() -> np.ndarray:
     vals[_I_PRED_PROTECTED] = math.nan
     vals[_I_PRED_AMBIENT_BATCH] = math.nan
     vals[_I_PRED_JPT_SPOT] = math.nan
-    vals[_I_PRED_GMP_PURITY] = math.nan
+    vals[_I_PRED_CRG_ABSENCE] = math.nan
     vals[_I_PRED_AQUEOUS_21D] = math.nan
     vals.flags.writeable = False
     return vals
@@ -1615,7 +1615,9 @@ def compute_properties_scalar_array(
             z = float(_MODEL_INTERCEPTS[m])
             d = int(_MODEL_LENGTHS[m])
             for j in range(d):
-                z += float(_MODEL_WEIGHTS[m, j]) * float(vals[int(_MODEL_FEAT_IDX[m, j])])
+                fv = float(vals[int(_MODEL_FEAT_IDX[m, j])])
+                if not math.isnan(fv):
+                    z += float(_MODEL_WEIGHTS[m, j]) * fv
             if z > 40.0:
                 z = 40.0
             elif z < -40.0:
@@ -2584,7 +2586,9 @@ def _parakeet_properties_kernel() -> Any:
                     z = model_intercepts[mi]
                     d = model_lengths[mi]
                     for j in range(d):
-                        z += model_weights[mi, j] * vals[model_feat_idx[mi, j]]
+                        fv = vals[model_feat_idx[mi, j]]
+                        if fv == fv:
+                            z += model_weights[mi, j] * fv
                     if z > 40.0:
                         z = 40.0
                     elif z < -40.0:

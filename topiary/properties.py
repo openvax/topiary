@@ -39,10 +39,12 @@ named groups:
   Calis et al. (2013) position-weighted immunogenicity score (plus legacy
   core fields).
 * ``"predicted"`` — lightweight L2-regularized sequence probability models
-  calibrated on open ``pepsynth`` v0.4.0 datasets (``on_resin_aggregation_prob``,
-  ``solution_aggregation_prob``, ``protected_insolubility_prob``,
-  ``ambient_batch_failure_prob``, ``jpt_spot_unrecovered_prob``,
-  ``gmp_purity_risk_prob``, ``aqueous_21d_degradation_prob``).
+  calibrated on open ``pepsynth`` v0.5.0 (model schema 2.0) source assays
+  (``on_resin_aggregation_prob``, ``solution_aggregation_prob``,
+  ``protected_insolubility_prob``, ``ambient_batch_failure_prob``,
+  ``jpt_spot_unrecovered_prob``, ``crg_filtered_absence_prob``,
+  ``aqueous_21d_degradation_prob``). Every score is conditioned on its source
+  assay event and population; clinical/GMP target calibration is unestablished.
 
 Three entry points:
 
@@ -615,13 +617,13 @@ TcrBulkyCount = _singleton("tcr_bulky_count")
 TcrPolarCount = _singleton("tcr_polar_count")
 CalisImmunogenicityScore = _singleton("calis_immunogenicity_score")
 
-# Calibrated sequence-intrinsic probability models
+# Calibrated sequence-intrinsic source-assay probability models
 OnResinAggregationProb = _singleton("on_resin_aggregation_prob")
 SolutionAggregationProb = _singleton("solution_aggregation_prob")
 ProtectedInsolubilityProb = _singleton("protected_insolubility_prob")
 AmbientBatchFailureProb = _singleton("ambient_batch_failure_prob")
 JptSpotUnrecoveredProb = _singleton("jpt_spot_unrecovered_prob")
-GmpPurityRiskProb = _singleton("gmp_purity_risk_prob")
+CrgFilteredAbsenceProb = _singleton("crg_filtered_absence_prob")
 Aqueous21dDegradationProb = _singleton("aqueous_21d_degradation_prob")
 
 __all__ = [
@@ -802,6 +804,6 @@ __all__ = [
     "ProtectedInsolubilityProb",
     "AmbientBatchFailureProb",
     "JptSpotUnrecoveredProb",
-    "GmpPurityRiskProb",
+    "CrgFilteredAbsenceProb",
     "Aqueous21dDegradationProb",
 ]

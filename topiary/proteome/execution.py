@@ -2810,6 +2810,10 @@ def _build_runplz_app_and_bind_kwargs(
                 if uses_gcs and not gcp_opts.get("scopes"):
                     # GCE default VM scope is read-only storage; GCS staging/publication needs cloud-platform.
                     gcp_opts["scopes"] = "cloud-platform"
+                if gcp_opts.get("boot_disk_gb") is None:
+                    # GCE stock Ubuntu CPU images default to a 10 GB boot disk, which
+                    # hits ENOSPC when building Docker images with PyTorch/TF deps (#1019).
+                    gcp_opts["boot_disk_gb"] = 100
                 if detach and "detach" not in gcp_opts:
                     gcp_opts["detach"] = True
                 if not gcp_opts.get("project") or not gcp_opts.get("zone"):
@@ -2858,6 +2862,7 @@ def _register_runplz_function(
     volumes: dict[str, Any] | None,
     outputs: Sequence[Any] | None,
     stage_name: str,
+    runplz_backend: str | None = None,
 ) -> Any:
     """Decorate a module-level worker function with exact ``runplz`` image, env, retry, workload, and storage kwargs."""
     image = runplz_mod.Image.from_registry(spec.base_image)
@@ -2875,9 +2880,13 @@ def _register_runplz_function(
         max(1, int(spec.shard_items)),
         unit="pair",
     )
+    gpu_target: Any = spec.gpu
+    if runplz_backend == "gcp" and spec.gpu == "L4":
+        # Fall back cleanly across compatible CUDA GPUs when L4 zones stock out on GCE.
+        gpu_target = ("L4", "T4", "A100")
     raw_kwargs: dict[str, Any] = {
         "image": image,
-        "gpu": spec.gpu,
+        "gpu": gpu_target,
         "min_cpu": spec.cpu,
         "min_memory": spec.memory_gb,
         "timeout": spec.timeout_seconds,
@@ -3134,29 +3143,61 @@ def dispatch_runplz_dag(
     cal_worker_fn = cloud_worker.run_calibration_shard
     pf_worker_fn = cloud_worker.run_prefilter_shard
 
+    # Helper: reuse a matching Stage 2 wave's container spec so Stage 1a calibration
+    # and Stage 3b haplotypes share the same Docker image and warm VM pool (#1017).
+    def _matching_stage2_wave_spec(target_predictors: Sequence[str], default_wave: str) -> WaveExecutionSpec | None:
+        target_set = {str(p) for p in target_predictors if str(p).strip()}
+        if not target_set:
+            return None
+        for ws in wave_specs:
+            if target_set.issubset({str(p) for p in ws.predictors}):
+                return ws
+        for ws in wave_specs:
+            if ws.wave_name == default_wave:
+                return ws
+        return None
+
     # Pre-register module-level workers before App.bind()
     cal_fn: Any | None = None
     if calibrate_ranks and calibration_predictors:
-        cal_cfg = build_wave_container_spec(
-            "torch_pmhc_gpu",
-            calibration_predictors,
-            accept_noncommercial=accept_noncommercial,
-        )
-        cal_spec = WaveExecutionSpec(
-            wave_name="calibration",
-            predictors=tuple(calibration_predictors),
-            base_image=str(cal_cfg["base_image"]),
-            gpu=cal_cfg.get("gpu"),
-            memory_gb=int(cal_cfg["memory_gb"]),
-            cpu=int(cal_cfg["cpu"]),
-            system_packages=tuple(cal_cfg.get("system_packages", ())),
-            pip_packages=tuple(cal_cfg.get("pip_packages", ())),
-            setup_commands=tuple(cal_cfg.get("setup_commands", ())),
-            manual_assets=tuple(cal_cfg.get("manual_assets", ())),
-            env=dict(cal_cfg.get("env", {})),
-            n_shards=len(calibration_predictors),
-            max_concurrency=min(8, len(calibration_predictors)),
-        )
+        shared_cal_wave = _matching_stage2_wave_spec(calibration_predictors, "torch_pmhc_gpu")
+        if shared_cal_wave is not None:
+            cal_spec = WaveExecutionSpec(
+                wave_name="calibration",
+                predictors=tuple(calibration_predictors),
+                base_image=shared_cal_wave.base_image,
+                gpu=shared_cal_wave.gpu,
+                memory_gb=shared_cal_wave.memory_gb,
+                cpu=shared_cal_wave.cpu,
+                system_packages=shared_cal_wave.system_packages,
+                pip_packages=shared_cal_wave.pip_packages,
+                setup_commands=shared_cal_wave.setup_commands,
+                manual_assets=shared_cal_wave.manual_assets,
+                env=dict(shared_cal_wave.env),
+                n_shards=len(calibration_predictors),
+                max_concurrency=min(8, len(calibration_predictors)),
+            )
+        else:
+            cal_cfg = build_wave_container_spec(
+                "torch_pmhc_gpu",
+                calibration_predictors,
+                accept_noncommercial=accept_noncommercial,
+            )
+            cal_spec = WaveExecutionSpec(
+                wave_name="calibration",
+                predictors=tuple(calibration_predictors),
+                base_image=str(cal_cfg["base_image"]),
+                gpu=cal_cfg.get("gpu"),
+                memory_gb=int(cal_cfg["memory_gb"]),
+                cpu=int(cal_cfg["cpu"]),
+                system_packages=tuple(cal_cfg.get("system_packages", ())),
+                pip_packages=tuple(cal_cfg.get("pip_packages", ())),
+                setup_commands=tuple(cal_cfg.get("setup_commands", ())),
+                manual_assets=tuple(cal_cfg.get("manual_assets", ())),
+                env=dict(cal_cfg.get("env", {})),
+                n_shards=len(calibration_predictors),
+                max_concurrency=min(8, len(calibration_predictors)),
+            )
         cal_fn = _register_runplz_function(
             app,
             runplz,
@@ -3165,6 +3206,7 @@ def dispatch_runplz_dag(
             volumes=volumes,
             outputs=outputs,
             stage_name="stage1_calibration",
+            runplz_backend=runplz_backend,
         )
 
     pf_fn: Any | None = None
@@ -3197,6 +3239,7 @@ def dispatch_runplz_dag(
             volumes=volumes,
             outputs=pf_outputs,
             stage_name="stage1_prefilter",
+            runplz_backend=runplz_backend,
         )
 
     wave_fns: dict[str, Any] = {}
@@ -3210,31 +3253,50 @@ def dispatch_runplz_dag(
             volumes=volumes,
             outputs=outputs,
             stage_name=f"stage2_{spec.wave_name}",
+            runplz_backend=runplz_backend,
         )
 
     hap_fn: Any | None = None
     active_hap_preds = tuple(dict.fromkeys(str(p) for p in haplotype_predictors if str(p).strip()))
     if active_hap_preds and sample_allele_sets:
-        hap_cfg = build_wave_container_spec(
-            "mhcflurry_gpu",
-            active_hap_preds,
-            accept_noncommercial=accept_noncommercial,
-        )
-        hap_spec = WaveExecutionSpec(
-            wave_name="haplotype",
-            predictors=active_hap_preds,
-            base_image=str(hap_cfg["base_image"]),
-            gpu=hap_cfg.get("gpu"),
-            memory_gb=int(hap_cfg["memory_gb"]),
-            cpu=int(hap_cfg["cpu"]),
-            system_packages=tuple(hap_cfg.get("system_packages", ())),
-            pip_packages=tuple(hap_cfg.get("pip_packages", ())),
-            setup_commands=tuple(hap_cfg.get("setup_commands", ())),
-            manual_assets=tuple(hap_cfg.get("manual_assets", ())),
-            env=dict(hap_cfg.get("env", {})),
-            n_shards=max(1, len(context_shards)),
-            max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
-        )
+        shared_hap_wave = _matching_stage2_wave_spec(active_hap_preds, "mhcflurry_gpu")
+        if shared_hap_wave is not None:
+            hap_spec = WaveExecutionSpec(
+                wave_name="haplotype",
+                predictors=active_hap_preds,
+                base_image=shared_hap_wave.base_image,
+                gpu=shared_hap_wave.gpu,
+                memory_gb=shared_hap_wave.memory_gb,
+                cpu=shared_hap_wave.cpu,
+                system_packages=shared_hap_wave.system_packages,
+                pip_packages=shared_hap_wave.pip_packages,
+                setup_commands=shared_hap_wave.setup_commands,
+                manual_assets=shared_hap_wave.manual_assets,
+                env=dict(shared_hap_wave.env),
+                n_shards=max(1, len(context_shards)),
+                max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+            )
+        else:
+            hap_cfg = build_wave_container_spec(
+                "mhcflurry_gpu",
+                active_hap_preds,
+                accept_noncommercial=accept_noncommercial,
+            )
+            hap_spec = WaveExecutionSpec(
+                wave_name="haplotype",
+                predictors=active_hap_preds,
+                base_image=str(hap_cfg["base_image"]),
+                gpu=hap_cfg.get("gpu"),
+                memory_gb=int(hap_cfg["memory_gb"]),
+                cpu=int(hap_cfg["cpu"]),
+                system_packages=tuple(hap_cfg.get("system_packages", ())),
+                pip_packages=tuple(hap_cfg.get("pip_packages", ())),
+                setup_commands=tuple(hap_cfg.get("setup_commands", ())),
+                manual_assets=tuple(hap_cfg.get("manual_assets", ())),
+                env=dict(hap_cfg.get("env", {})),
+                n_shards=max(1, len(context_shards)),
+                max_concurrency=min(4 if runplz_backend in _VM_POOL_BACKENDS else 24, max(1, len(context_shards))),
+            )
         hap_fn = _register_runplz_function(
             app,
             runplz,
@@ -3243,6 +3305,7 @@ def dispatch_runplz_dag(
             volumes=volumes,
             outputs=outputs,
             stage_name="stage3b_haplotype",
+            runplz_backend=runplz_backend,
         )
 
     app.bind(runplz_backend, **bind_kwargs)

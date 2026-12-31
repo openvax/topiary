@@ -485,19 +485,58 @@ def load_property_models() -> dict[str, Any]:
 
 
 def property_model_metadata() -> dict[str, Any]:
-    """Return provenance, dataset DOIs, SHA-256 digests, and CV metrics for calibrated property models.
+    """Return provenance, source events, conditioning populations, and CV metrics for calibrated property models.
 
     Returns
     -------
     dict[str, Any]
         Dictionary containing ``schema_version``, ``source_release``,
-        ``waltz_6mer_pssm`` summary metrics, and per-model training counts,
-        DOIs, feature lists, and 5-fold cross-validation AUROC / PR-AUC / Brier
-        scores.
+        ``generator``, ``consumer``, ``retired_models``, ``waltz_6mer_pssm``
+        summary metrics, and per-model training/calibration events,
+        conditioning populations, DOIs, feature lists, cross-validation
+        metrics, and explicit ``target_calibration`` status.
     """
     raw = load_property_models()
     waltz = raw["waltz_6mer_pssm"]
-    return {
+
+    def _model_entry(spec: dict[str, Any]) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "description": spec["description"],
+            "doi": spec["doi"],
+            "n_train": spec["n_train"],
+            "n_positive": spec["n_positive"],
+            "regularization_l2": spec["regularization_l2"],
+            "cv_auroc": spec["cv_auroc"],
+            "cv_pr_auc": spec["cv_pr_auc"],
+            "cv_brier": spec["cv_brier"],
+            "features": list(spec["features"]),
+        }
+        optional_fields = (
+            "positive_rate",
+            "inverse_regularization_C",
+            "cv_average_precision",
+            "cv_ece",
+            "training_event",
+            "calibration_event",
+            "population",
+            "conditioning_population",
+            "source_id",
+            "transfer_proxy",
+            "target_calibration",
+            "transfer",
+            "row_exclusions",
+            "feature_policy",
+            "missing_values",
+            "training",
+            "model_schema",
+        )
+        for key in optional_fields:
+            if key in spec:
+                val = spec[key]
+                entry[key] = dict(val) if isinstance(val, dict) else val
+        return entry
+
+    result: dict[str, Any] = {
         "schema_version": raw["schema_version"],
         "source_release": dict(raw["source_release"]),
         "waltz_6mer_pssm": {
@@ -510,35 +549,14 @@ def property_model_metadata() -> dict[str, Any]:
             "apr_threshold": waltz["apr_threshold"],
         },
         "models": {
-            name: {
-                "description": spec["description"],
-                "doi": spec["doi"],
-                "n_train": spec["n_train"],
-                "n_positive": spec["n_positive"],
-                "regularization_l2": spec["regularization_l2"],
-                "cv_auroc": spec["cv_auroc"],
-                "cv_pr_auc": spec["cv_pr_auc"],
-                "cv_brier": spec["cv_brier"],
-                **(
-                    {"cv_ece": spec["cv_ece"]}
-                    if "cv_ece" in spec
-                    else {}
-                ),
-                **(
-                    {"truex_batch_transfer_auroc": spec["truex_batch_transfer_auroc"]}
-                    if "truex_batch_transfer_auroc" in spec
-                    else {}
-                ),
-                **(
-                    {"truex_below95_transfer_auroc": spec["truex_below95_transfer_auroc"]}
-                    if "truex_below95_transfer_auroc" in spec
-                    else {}
-                ),
-                "features": list(spec["features"]),
-            }
+            name: _model_entry(spec)
             for name, spec in raw["models"].items()
         },
     }
+    for top_key in ("generator", "consumer", "retired_models"):
+        if top_key in raw:
+            result[top_key] = dict(raw[top_key])
+    return result
 
 
 def _build_waltz_lut() -> tuple[np.ndarray, float]:

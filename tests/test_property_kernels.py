@@ -24,6 +24,7 @@ from topiary.property_kernels import (
     VALID_PROPERTY_GROUPS,
     compute_properties_batch,
 )
+from topiary.property_tables import load_property_models
 from topiary.self_kernels import parakeet_available
 
 
@@ -250,7 +251,11 @@ def test_property_kernel_input_validation_and_metadata():
         isoelectric_point(None)  # type: ignore[arg-type]
 
     meta = property_model_metadata()
+    assert meta["schema_version"] == "2.0"
     assert meta["source_release"]["package"] == "pepsynth"
+    assert meta["source_release"]["version"] == "0.5.0"
+    assert "gmp_purity_risk_prob" not in meta["models"]
+    assert "gmp_purity_risk_prob" in meta["retired_models"]
     assert meta["waltz_6mer_pssm"]["cv_auroc"] > 0.80
     for model_name in (
         "on_resin_aggregation_prob",
@@ -258,7 +263,7 @@ def test_property_kernel_input_validation_and_metadata():
         "protected_insolubility_prob",
         "ambient_batch_failure_prob",
         "jpt_spot_unrecovered_prob",
-        "gmp_purity_risk_prob",
+        "crg_filtered_absence_prob",
         "aqueous_21d_degradation_prob",
     ):
         spec = meta["models"][model_name]
@@ -266,3 +271,38 @@ def test_property_kernel_input_validation_and_metadata():
         assert 0.5 < spec["cv_auroc"] < 1.0
         assert spec["doi"]
         assert len(spec["features"]) > 0
+        assert spec["training_event"]
+        assert spec["calibration_event"] == spec["training_event"]
+        assert spec["population"]
+        assert "target_calibration" in spec
+
+    # Verify pepsynth#7 contract: explicit source events, unestablished target calibration,
+    # and exact sigmoid(intercept + dot(features, weights)) parity within 1e-7.
+    expected_v050_events = {
+        "ambient_batch_failure_prob": "PepSySco MS1 abundance ratio did not pass",
+        "jpt_spot_unrecovered_prob": "Wilhelm HLA-II absent from identifications",
+        "crg_filtered_absence_prob": "CRG order absent from filtered stability table",
+        "aqueous_21d_degradation_prob": "CRG cluster 2 versus 3",
+    }
+    raw_models = load_property_models()["models"]
+    for mname, expected_event in expected_v050_events.items():
+        m_meta = meta["models"][mname]
+        assert m_meta["training_event"] == expected_event
+        assert m_meta["calibration_event"] == expected_event
+        assert m_meta["target_calibration"] == "unestablished"
+        assert m_meta["conditioning_population"]["event"] == expected_event
+        assert m_meta["model_schema"] == "2.0"
+
+    assert meta["models"]["crg_filtered_absence_prob"]["transfer_proxy"] is True
+    assert meta["models"]["ambient_batch_failure_prob"]["transfer_proxy"] is True
+
+    for seq in ("ACDEFGHIKLMNPQRSTVWY", "AAAAAHHHHCCPP", "CNGNGMWWK", "EEDDDRRRRKNQPP", "NA"):
+        all_props = peptide_properties(seq)
+        for mname in expected_v050_events:
+            spec = raw_models[mname]
+            z = float(spec["intercept"]) + sum(
+                float(w) * (0.0 if math.isnan(float(all_props[f])) else float(all_props[f]))
+                for f, w in zip(spec["features"], spec["weights"], strict=True)
+            )
+            expected_prob = 1.0 / (1.0 + math.exp(-z))
+            assert abs(all_props[mname] - expected_prob) < 1e-7, (seq, mname)

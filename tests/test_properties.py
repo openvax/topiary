@@ -365,7 +365,7 @@ def test_immunogenicity_calis_matches_mhctools_and_calibrated_models_and_dsl():
     assert math.isnan(peptide_properties("", include=["on_resin_aggregation_prob"])["on_resin_aggregation_prob"])
     assert math.isnan(peptide_properties("", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"])
 
-    # New v0.4.0 pepsynth calibrated models separate canonical hard vs easy peptides
+    # Calibrated v0.5.0 pepsynth source-assay models separate canonical hard vs easy peptides
     hard_batch = peptide_properties("VVVVIIIILLLLFFF", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"]
     easy_batch = peptide_properties("KDKESRTKDKESRTK", include=["ambient_batch_failure_prob"])["ambient_batch_failure_prob"]
     assert hard_batch > easy_batch + 0.3
@@ -374,9 +374,19 @@ def test_immunogenicity_calis_matches_mhctools_and_calibrated_models_and_dsl():
     easy_jpt = peptide_properties("AKDESRTKAKDESRTK", include=["jpt_spot_unrecovered_prob"])["jpt_spot_unrecovered_prob"]
     assert hard_jpt > easy_jpt + 0.4
 
-    hard_ox = peptide_properties("AMMMMWWWCCCMMMK", include=["gmp_purity_risk_prob"])["gmp_purity_risk_prob"]
-    easy_ox = peptide_properties("AKDESRTKAKDESRK", include=["gmp_purity_risk_prob"])["gmp_purity_risk_prob"]
-    assert hard_ox > easy_ox + 0.5
+    hard_crg = peptide_properties("AMMMMWWWCCCMMMK", include=["crg_filtered_absence_prob"])["crg_filtered_absence_prob"]
+    easy_crg = peptide_properties("AKDESRTKAKDESRK", include=["crg_filtered_absence_prob"])["crg_filtered_absence_prob"]
+    assert hard_crg > easy_crg + 0.5
+
+    # Retired gmp_purity_risk_prob label must fail loudly and never alias crg_filtered_absence_prob (pepsynth#7)
+    import topiary.properties as props_mod
+
+    assert not hasattr(props_mod, "GmpPurityRiskProb")
+    assert hasattr(props_mod, "CrgFilteredAbsenceProb")
+    assert "gmp_purity_risk_prob" not in props_mod.available_properties()
+    assert "crg_filtered_absence_prob" in props_mod.available_properties()
+    with pytest.raises(ValueError, match="Unknown properties"):
+        peptide_properties("SIINFEKL", include=["gmp_purity_risk_prob"])
 
     hard_aq = peptide_properties("CLLLFWVVVLLLFWK", include=["aqueous_21d_degradation_prob"])["aqueous_21d_degradation_prob"]
     easy_aq = peptide_properties("AKDESRTKAK", include=["aqueous_21d_degradation_prob"])["aqueous_21d_degradation_prob"]
