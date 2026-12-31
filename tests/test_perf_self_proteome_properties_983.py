@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
 import sqlite3
 
@@ -195,68 +196,69 @@ def test_binding_evidence_validates_predictions_only_once(monkeypatch):
 
 
 def test_iter_ensembl_proteins_batched_sqlite_matches_fallback():
-    conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE CDS (protein_id TEXT, gene_id TEXT, transcript_id TEXT)")
-    conn.executemany(
-        "INSERT INTO CDS VALUES (?, ?, ?)",
-        [
-            ("ENSP1", "ENSG1", "ENST1"),
-            ("ENSP1", "ENSG1", "ENST1"),
-            ("ENSP2", "ENSG2", "ENST2"),
-            ("ENSP3", "ENSG3", "ENST3a"),
-            ("ENSP3", "ENSG3", "ENST3b"),  # ambiguous tx -> fallback to protein_id
-            ("ENSP4", "ENSG4a", "ENST4a"),
-            ("ENSP4", "ENSG4b", "ENST4b"),  # ambiguous gene -> skipped
-            ("ENSP5", "ENSG_SKIP", "ENST5"),
-        ],
-    )
-    seqs = {
-        "ENSP1": "MAAAA",
-        "ENSP2": "MBBBB",
-        "ENSP3": "MCCCC",
-        "ENSP4": "MDDDD",
-        "ENSP5": "MEEEE",
-    }
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE CDS (protein_id TEXT, gene_id TEXT, transcript_id TEXT)")
+        conn.executemany(
+            "INSERT INTO CDS VALUES (?, ?, ?)",
+            [
+                ("ENSP1", "ENSG1", "ENST1"),
+                ("ENSP1", "ENSG1", "ENST1"),
+                ("ENSP2", "ENSG2", "ENST2"),
+                ("ENSP3", "ENSG3", "ENST3a"),
+                ("ENSP3", "ENSG3", "ENST3b"),  # ambiguous tx -> fallback to protein_id
+                ("ENSP4", "ENSG4a", "ENST4a"),
+                ("ENSP4", "ENSG4b", "ENST4b"),  # ambiguous gene -> skipped
+                ("ENSP5", "ENSG_SKIP", "ENST5"),
+            ],
+        )
+        seqs = {
+            "ENSP1": "MAAAA",
+            "ENSP2": "MBBBB",
+            "ENSP3": "MCCCC",
+            "ENSP4": "MDDDD",
+            "ENSP5": "MEEEE",
+        }
 
-    class _FakeDB:
-        def column_exists(self, table, col):
-            return table == "CDS" and col in {"protein_id", "gene_id", "transcript_id"}
+        class _FakeDB:
+            def column_exists(self, table, col):
+                return table == "CDS" and col in {"protein_id", "gene_id", "transcript_id"}
 
-        def run_sql_query(self, sql, query_params=()):
-            return conn.execute(sql, query_params).fetchall()
+            def run_sql_query(self, sql, query_params=()):
+                return conn.execute(sql, query_params).fetchall()
 
-    class _FakeGenome:
-        def __init__(self, with_db):
-            if with_db:
-                self.db = _FakeDB()
+        class _FakeGenome:
+            def __init__(self, with_db):
+                if with_db:
+                    self.db = _FakeDB()
 
-        def protein_ids(self):
-            return ["ENSP1", "ENSP2", "ENSP3", "ENSP4", "ENSP5"]
+            def protein_ids(self):
+                return ["ENSP1", "ENSP2", "ENSP3", "ENSP4", "ENSP5"]
 
-        def gene_id_of_protein_id(self, pid):
-            rows = conn.execute("SELECT DISTINCT gene_id FROM CDS WHERE protein_id=?", (pid,)).fetchall()
-            if len(rows) != 1:
-                raise ValueError(pid)
-            return rows[0][0]
+            def gene_id_of_protein_id(self, pid):
+                rows = conn.execute("SELECT DISTINCT gene_id FROM CDS WHERE protein_id=?", (pid,)).fetchall()
+                if len(rows) != 1:
+                    raise ValueError(pid)
+                return rows[0][0]
 
-        def transcript_id_of_protein_id(self, pid):
-            rows = conn.execute("SELECT DISTINCT transcript_id FROM CDS WHERE protein_id=?", (pid,)).fetchall()
-            if len(rows) != 1:
-                raise ValueError(pid)
-            return rows[0][0]
+            def transcript_id_of_protein_id(self, pid):
+                rows = conn.execute("SELECT DISTINCT transcript_id FROM CDS WHERE protein_id=?", (pid,)).fetchall()
+                if len(rows) != 1:
+                    raise ValueError(pid)
+                return rows[0][0]
 
-        def protein_sequence(self, pid):
-            return seqs.get(pid)
+            def protein_sequence(self, pid):
+                return seqs.get(pid)
 
-    def gene_filter(gid):
-        return gid != "ENSG_SKIP"
-    batched = list(_iter_ensembl_proteins(_FakeGenome(with_db=True), gene_filter))
-    fallback = list(_iter_ensembl_proteins(_FakeGenome(with_db=False), gene_filter))
-    assert batched == fallback == [
-        ("ENSG1", "ENST1", "ENSP1", "MAAAA"),
-        ("ENSG2", "ENST2", "ENSP2", "MBBBB"),
-        ("ENSG3", "ENSP3", "ENSP3", "MCCCC"),
-    ]
+        def gene_filter(gid):
+            return gid != "ENSG_SKIP"
+
+        batched = list(_iter_ensembl_proteins(_FakeGenome(with_db=True), gene_filter))
+        fallback = list(_iter_ensembl_proteins(_FakeGenome(with_db=False), gene_filter))
+        assert batched == fallback == [
+            ("ENSG1", "ENST1", "ENSP1", "MAAAA"),
+            ("ENSG2", "ENST2", "ENSP2", "MBBBB"),
+            ("ENSG3", "ENSP3", "ENSP3", "MCCCC"),
+        ]
 
 
 def test_factorized_properties_parity_with_scalar_nulls_and_dtypes():

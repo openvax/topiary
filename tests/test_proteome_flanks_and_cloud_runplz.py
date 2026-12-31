@@ -851,3 +851,193 @@ def test_public_exports_for_666():
     assert callable(topiary.build_wave_container_spec)
     assert callable(topiary.parse_backend_options)
     assert topiary.parse_flank_variant_spec("mhcflurry-flank5") == ("mhcflurry", 5)
+
+
+def test_wave_container_spec_uses_uv_and_cpu_pytorch_index_on_cpu_waves(tmp_path):
+    """CPU waves use PyTorch CPU index + uv, GPU waves use uv CUDA PyPI, and wave_image_* overrides skip cold builds (#1023)."""
+    runplz = pytest.importorskip("runplz")
+    from topiary.proteome import (
+        PYTORCH_CPU_INDEX_URL,
+        build_wave_image_install_commands,
+        cloud_worker,
+    )
+
+    # 1. CPU waves set torch_wheel_index to PyTorch CPU wheel index; GPU waves leave it None
+    dtu_spec = build_wave_container_spec("dtu_cpu", ["netmhcpan42-el"], accept_noncommercial=True)
+    proc_spec = build_wave_container_spec("proc_cpu", ["pepsickle", "eramer"], accept_noncommercial=True)
+    hla_spec = build_wave_container_spec("hlapollo_cpu", ["hlapollo"], accept_noncommercial=True)
+    gpu_spec = build_wave_container_spec("torch_pmhc_gpu", ["mhcprime", "bigmhc-el"], accept_noncommercial=True)
+    flurry_spec = build_wave_container_spec("mhcflurry_gpu", ["mhcflurry"], accept_noncommercial=True)
+
+    for cpu_spec in (dtu_spec, proc_spec, hla_spec):
+        assert cpu_spec["torch_wheel_index"] == PYTORCH_CPU_INDEX_URL
+        assert cpu_spec["package_installer"] == "uv"
+    for gspec in (gpu_spec, flurry_spec):
+        assert gspec["torch_wheel_index"] is None
+        assert gspec["package_installer"] == "uv"
+
+    # Isolated worker venv setup commands prefer uv when on PATH with venv/pip fallback
+    assert any("uv venv" in cmd and "pepsickle_python" in cmd for cmd in proc_spec["setup_commands"])
+
+    # 2. Direct install command helper formats CPU vs GPU uv commands cleanly
+    cpu_cmds = build_wave_image_install_commands(
+        ["topiary>=6.71.0", "mhctools>=4.55.0", "runplz"],
+        torch_wheel_index=PYTORCH_CPU_INDEX_URL,
+    )
+    assert len(cpu_cmds) == 1
+    assert "--index-url https://download.pytorch.org/whl/cpu" in cpu_cmds[0]
+    assert "--extra-index-url https://download.pytorch.org/whl/cpu" in cpu_cmds[0]
+    assert "--index-strategy unsafe-best-match" in cpu_cmds[0]
+
+    gpu_cmds = build_wave_image_install_commands(
+        ["topiary>=6.71.0", "mhctools>=4.55.0", "runplz", "torch>=2"],
+        torch_wheel_index=None,
+    )
+    assert len(gpu_cmds) == 1
+    assert gpu_cmds[0].startswith("uv pip install --system --no-cache ")
+    assert "whl/cpu" not in gpu_cmds[0]
+
+    # 3. Render real runplz.Image Dockerfiles for CPU, GPU, pip-fallback, and prebuilt image overrides
+    wave_specs = build_runplz_wave_specs(
+        {"dtu_cpu": ("netmhcpan42-el",), "torch_pmhc_gpu": ("mhcprime",)},
+        n_inputs=100,
+        n_alleles=2,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    by_wave = {s.wave_name: s for s in wave_specs}
+    app = runplz.App(name="topiary-test-1023")
+
+    fn_cpu = _register_runplz_function(
+        app,
+        runplz,
+        cloud_worker.run_dtu_cpu_shard,
+        spec=by_wave["dtu_cpu"],
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_dtu_cpu",
+        runplz_backend="gcp",
+    )
+    df_cpu = fn_cpu.image.render_dockerfile()
+    assert 'RUN ["pip", "install", "--no-cache-dir", "uv"]' in df_cpu
+    assert "https://download.pytorch.org/whl/cpu" in df_cpu
+    assert "uv pip install --system --no-cache" in df_cpu
+
+    fn_gpu = _register_runplz_function(
+        app,
+        runplz,
+        cloud_worker.run_torch_pmhc_gpu_shard,
+        spec=by_wave["torch_pmhc_gpu"],
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_torch_pmhc_gpu",
+        runplz_backend="gcp",
+    )
+    df_gpu = fn_gpu.image.render_dockerfile()
+    assert 'RUN ["pip", "install", "--no-cache-dir", "uv"]' in df_gpu
+    assert "whl/cpu" not in df_gpu
+    assert "uv pip install --system --no-cache" in df_gpu
+
+    # Pre-built wave image skips cold apt/pip/fetch layers cleanly and does not break GcpConfig
+    prebuilt_opts = {
+        "project": "my-gcp-proj",
+        "zone": "us-east1-b",
+        "wave_image_torch_pmhc_gpu": "us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0",
+        "package_installer": "uv",
+    }
+    _, _, _, gcp_cfg = _build_runplz_app_and_bind_kwargs(
+        runplz,
+        "gcp",
+        backend_options=prebuilt_opts,
+        archive_root=tmp_path / "arch_prebuilt",
+        effective_group_id="proteome-prebuilt-1023",
+        repo_root=Path(cloud_worker.__file__).resolve().parent,
+        detach=False,
+        uses_gcs=False,
+    )
+    assert isinstance(gcp_cfg, runplz.GcpConfig)
+
+    from dataclasses import replace as dc_replace
+
+    prebuilt_spec = dc_replace(
+        by_wave["torch_pmhc_gpu"],
+        prebuilt_image="us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0",
+    )
+    app_pre = runplz.App(name="topiary-test-prebuilt")
+    fn_pre = _register_runplz_function(
+        app_pre,
+        runplz,
+        cloud_worker.run_torch_pmhc_gpu_shard,
+        spec=prebuilt_spec,
+        volumes=None,
+        outputs=None,
+        stage_name="stage2_torch_pmhc_gpu",
+        runplz_backend="gcp",
+    )
+    df_pre = fn_pre.image.render_dockerfile()
+    assert df_pre.startswith("FROM us-east1-docker.pkg.dev/demo/topiary/torch-gpu:6.71.0\n")
+    assert "pip" not in df_pre
+    assert "apt-get" not in df_pre
+
+    # Public exports present on topiary and topiary.proteome
+    assert topiary.build_wave_image_install_commands is build_wave_image_install_commands
+    assert callable(topiary.estimate_proteome_context_counts)
+
+
+def test_all_proteome_capabilities_and_proteome_full_resolve_mhctools_metadata_and_runtime_requirements():
+    """Every static capability and every proteome-full predictor resolves canonical MHCTools metadata & runtime_requirements (#1004)."""
+    import mhctools
+    import mhctools.metadata as mhctools_meta
+    from topiary.proteome.planning import (
+        CANONICAL_PREDICTOR_COLUMNS,
+        MODEL_PRESETS,
+        _STATIC_CAPABILITIES,
+    )
+
+    # 1. TAP-SMM capabilities keep Topiary scheduling/output names while using canonical MHCTools keys
+    for topiary_name, canonical_key, live_cls, default_live_name, default_live_flank_n in (
+        ("human-tapsmm", "tap-smm-human", mhctools.HumanTAPSMM, "human-tapsmm-flank1", 1),
+        ("mouse-tapsmm", "tap-smm-mouse", mhctools.MouseTAPSMM, "mouse-tapsmm-no-flank", 0),
+    ):
+        static_cap = _STATIC_CAPABILITIES[topiary_name]
+        assert static_cap.name == topiary_name
+        assert static_cap.mhctools_name == canonical_key
+        assert CANONICAL_PREDICTOR_COLUMNS[topiary_name] == ("tapsmm_k0", "tapsmm_max_k0_4")
+
+        for query in (topiary_name, canonical_key, live_cls(precursor_overhangs=(0, 1, 2, 3, 4))):
+            resolved = resolve_predictor_capability(query)
+            assert resolved.name == topiary_name
+            assert resolved.mhctools_name == canonical_key
+            assert resolved.flank_radius_n == 4
+            assert resolved.wave_profile == "proc_cpu"
+            assert mhctools_meta.predictor_metadata(resolved.mhctools_name).name == canonical_key
+            rt = mhctools_meta.runtime_requirements(resolved.mhctools_name)
+            assert rt.compatibility_group == "builtin"
+
+        # Default live instances use Peters (2003) overhangs=(0, 1) for human and Burgevin (2008) (0,)
+        # for mouse, so #1007 auto-suffixing isolates them from the 0..4 proteome sweep capability.
+        default_live = resolve_predictor_capability(live_cls())
+        assert default_live.name == default_live_name
+        assert default_live.mhctools_name == canonical_key
+        assert default_live.flank_radius_n == default_live_flank_n
+        assert default_live.wave_profile == "proc_cpu"
+
+    # 2. Every static capability (except synthetic test-only 'random') resolves cleanly in MHCTools
+    for name, cap in sorted(_STATIC_CAPABILITIES.items()):
+        if name == "random":
+            continue
+        meta = mhctools_meta.predictor_metadata(cap.mhctools_name)
+        assert meta.name == cap.mhctools_name, f"{name!r} mhctools_name={cap.mhctools_name!r} != {meta.name!r}"
+        rt = mhctools_meta.runtime_requirements(cap.mhctools_name)
+        assert rt is not None
+
+    # 3. Entire proteome-full panel resolves metadata + runtime_requirements + wave container specs
+    full_names = list(MODEL_PRESETS["proteome-full"]) + ["mouse-tapsmm"]
+    for pname in full_names:
+        cap = resolve_predictor_capability(pname)
+        meta = mhctools_meta.predictor_metadata(cap.mhctools_name)
+        assert meta.name == cap.mhctools_name
+        rt = mhctools_meta.runtime_requirements(cap.mhctools_name)
+        assert rt is not None
+        spec = build_wave_container_spec(cap.wave_profile, [pname], accept_noncommercial=True)
+        assert spec["wave_name"] == cap.wave_profile

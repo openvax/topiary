@@ -123,9 +123,11 @@ from .planning import (
     DEFAULT_CLASS2_LENGTHS,
     PredictorCapability,
     ProteomeExecutionPlan,
+    _estimate_per_predictor_stats_from_large_contexts,
     allowed_lengths_for_capability,
     build_allele_compatibility_matrix,
     build_wave_schedule,
+    estimate_proteome_context_counts,
     filter_contexts_for_capability,
     resolve_execution_backend,
     resolve_predictor_list,
@@ -1377,40 +1379,127 @@ def plan_proteome_run(
             extra_proteins=extra_proteins,
             extra_peptides=extra_peptides,
         )
-    if contexts_df is None or extraction_stats is None:
-        _, contexts_df, extraction_stats = extract_peptide_contexts(
-            corpus,
-            lengths=all_lengths,
-            flank_length=resolved_flank_length,
-            always_include_peptides=always_include_peptides,
-            include_occurrences=False,
-            include_flanks=False,
-        )
+    # Use exact extraction on small corpora / tests; use O(N_seqs) length +
+    # stratified-sample estimation on large reference proteomes so --dry-run and
+    # --max-cost-usd preflight finish in ~0.2 s instead of >8 min (#1020).
+    _PLAN_EXACT_MAX_SEQUENCES = 2_000
+    _PLAN_EXACT_MAX_RESIDUES = 1_000_000
+    _PLAN_EXACT_MAX_CONTEXTS = 100_000
 
     per_pred: dict[str, dict[str, Any]] = {}
-    for cap in caps:
-        cap_allowed_lens = allowed_lengths_for_capability(
-            cap,
-            class1_lengths=c1_lengths,
-            class2_lengths=c2_lengths,
-            all_lengths=all_lengths,
+    n_c1_ctx: int
+    n_c2_ctx: int
+    n_contexts_total: int
+
+    if contexts_df is None or extraction_stats is None:
+        unique_seqs = corpus.unique_sequences if not corpus.is_preextracted else pd.DataFrame()
+        n_unique_seqs = len(unique_seqs)
+        total_residues = (
+            int(unique_seqs["protein_length"].sum()) if not unique_seqs.empty else 0
         )
-        _, pstats = filter_contexts_for_capability(
-            contexts_df,
-            cap,
-            allowed_lengths=cap_allowed_lens,
-            proteins_df=corpus.proteins_df,
+        use_fast_estimate = (
+            not corpus.is_preextracted
+            and (
+                n_unique_seqs > _PLAN_EXACT_MAX_SEQUENCES
+                or total_residues > _PLAN_EXACT_MAX_RESIDUES
+            )
         )
-        compat_als = compat_report.compatible_alleles_by_predictor.get(cap.name, ())
-        per_pred[cap.name] = {
-            **pstats,
-            "biological_role": cap.biological_role,
-            "wave_profile": cap.wave_profile,
-            "is_allele_dependent": cap.is_allele_dependent,
-            "compatible_alleles": len(compat_als),
-            "license_tier": cap.license_tier,
-            "requires_calibration": cap.requires_calibration,
-        }
+        if use_fast_estimate:
+            extraction_stats, raw_per_pred, n_c1_ctx, n_c2_ctx = (
+                estimate_proteome_context_counts(
+                    corpus,
+                    caps,
+                    lengths=all_lengths,
+                    class1_lengths=c1_lengths,
+                    class2_lengths=c2_lengths,
+                    flank_length=resolved_flank_length,
+                    always_include_peptides=always_include_peptides,
+                )
+            )
+            n_contexts_total = int(extraction_stats.get("n_unique_contexts", 0))
+            for cap in caps:
+                compat_als = compat_report.compatible_alleles_by_predictor.get(cap.name, ())
+                per_pred[cap.name] = {
+                    **raw_per_pred[cap.name],
+                    "biological_role": cap.biological_role,
+                    "wave_profile": cap.wave_profile,
+                    "is_allele_dependent": cap.is_allele_dependent,
+                    "compatible_alleles": len(compat_als),
+                    "license_tier": cap.license_tier,
+                    "requires_calibration": cap.requires_calibration,
+                }
+        else:
+            _, contexts_df, extraction_stats = extract_peptide_contexts(
+                corpus,
+                lengths=all_lengths,
+                flank_length=resolved_flank_length,
+                always_include_peptides=always_include_peptides,
+                include_occurrences=False,
+                include_flanks=False,
+            )
+
+    if not per_pred:
+        assert contexts_df is not None
+        n_contexts_total = int(len(contexts_df))
+        if n_contexts_total > _PLAN_EXACT_MAX_CONTEXTS:
+            raw_per_pred = _estimate_per_predictor_stats_from_large_contexts(
+                contexts_df,
+                caps,
+                class1_lengths=c1_lengths,
+                class2_lengths=c2_lengths,
+                all_lengths=all_lengths,
+                proteins_df=corpus.proteins_df,
+            )
+            for cap in caps:
+                compat_als = compat_report.compatible_alleles_by_predictor.get(cap.name, ())
+                per_pred[cap.name] = {
+                    **raw_per_pred[cap.name],
+                    "biological_role": cap.biological_role,
+                    "wave_profile": cap.wave_profile,
+                    "is_allele_dependent": cap.is_allele_dependent,
+                    "compatible_alleles": len(compat_als),
+                    "license_tier": cap.license_tier,
+                    "requires_calibration": cap.requires_calibration,
+                }
+        else:
+            for cap in caps:
+                cap_allowed_lens = allowed_lengths_for_capability(
+                    cap,
+                    class1_lengths=c1_lengths,
+                    class2_lengths=c2_lengths,
+                    all_lengths=all_lengths,
+                )
+                _, pstats = filter_contexts_for_capability(
+                    contexts_df,
+                    cap,
+                    allowed_lengths=cap_allowed_lens,
+                    proteins_df=corpus.proteins_df,
+                )
+                compat_als = compat_report.compatible_alleles_by_predictor.get(cap.name, ())
+                per_pred[cap.name] = {
+                    **pstats,
+                    "biological_role": cap.biological_role,
+                    "wave_profile": cap.wave_profile,
+                    "is_allele_dependent": cap.is_allele_dependent,
+                    "compatible_alleles": len(compat_als),
+                    "license_tier": cap.license_tier,
+                    "requires_calibration": cap.requires_calibration,
+                }
+        len_series = (
+            contexts_df["peptide_length"]
+            if (not contexts_df.empty and "peptide_length" in contexts_df.columns)
+            else (contexts_df["peptide"].str.len() if not contexts_df.empty else pd.Series(dtype="int64"))
+        )
+        n_c1_ctx = (
+            int(len_series.isin(c1_lengths).sum())
+            if (not contexts_df.empty and c1_lengths)
+            else n_contexts_total
+        )
+        n_c2_ctx = (
+            int(len_series.isin(c2_lengths).sum())
+            if (not contexts_df.empty and c2_lengths)
+            else 0
+        )
 
     waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu)
     pf_norm = _normalize_prefilter_spec(
@@ -1439,7 +1528,7 @@ def plan_proteome_run(
     fast_path_used = False
     if not detach:
         use_fast_path, fp_reason = should_use_local_fast_path(
-            len(contexts_df),
+            n_contexts_total,
             len(norm_alleles),
             caps,
             backend_resolution=effective_backend_info,
@@ -1477,21 +1566,6 @@ def plan_proteome_run(
         for tw in transfer_warnings:
             logger.warning("%s", tw)
 
-    len_series = (
-        contexts_df["peptide_length"]
-        if (not contexts_df.empty and "peptide_length" in contexts_df.columns)
-        else (contexts_df["peptide"].str.len() if not contexts_df.empty else pd.Series(dtype="int64"))
-    )
-    n_c1_ctx = (
-        int(len_series.isin(c1_lengths).sum())
-        if (not contexts_df.empty and c1_lengths)
-        else int(len(contexts_df))
-    )
-    n_c2_ctx = (
-        int(len_series.isin(c2_lengths).sum())
-        if (not contexts_df.empty and c2_lengths)
-        else 0
-    )
     cost_backend = str(
         effective_backend_info.get("runplz_backend")
         or effective_backend_info.get("resolved_backend")
@@ -2125,12 +2199,15 @@ def predict_proteome(
         )
     norm_species = normalize_species_name(species)
     resolved_tmodel = _resolve_translation_model_choice(translation_model, norm_species)
-    need_tx_seqs = include_transcript_sequences or (
-        resolved_tmodel in ("simple", "joint", "ribonn")
-        and transcript_translation is None
-        and input_peptides is None
-        and proteome_fasta is None
-        and sequences is None
+    need_tx_seqs = (not dry_run) and (
+        include_transcript_sequences
+        or (
+            resolved_tmodel in ("simple", "joint", "ribonn")
+            and transcript_translation is None
+            and input_peptides is None
+            and proteome_fasta is None
+            and sequences is None
+        )
     )
 
     allele_resolution, sample_sets, cell_profiles, resolved_cell_lines, excluded_canon = _resolve_samples_and_alleles(
@@ -2545,7 +2622,7 @@ def predict_proteome(
 
     plan = (
         preflight_plan
-        if preflight_plan is not None
+        if (preflight_plan is not None and not preflight_plan.extraction_stats.get("estimated"))
         else plan_proteome_run(
             **plan_common_kwargs,
             contexts_df=enriched_contexts,

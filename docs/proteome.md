@@ -205,11 +205,16 @@ scales across cloud backends (`modal`, `gcp`, `aws`, `brev`, `ssh`, `slurm`,
   `--gcp-project`, `--gcp-zone`, `--gcp-machine-type`, `--gcp-spot`,
   `--gcp-scopes` (auto-defaulting to `cloud-platform` when GCS is used), or
   repeatable `--backend-option KEY=VAL`. Container image layers (`apt_install`,
-  `pip_install`, model download commands, and isolated worker virtualenvs) are
-  derived per wave from `mhctools.metadata.runtime_requirements()`, and CPU
-  waves pack onto fat multi-core VMs (16 vCPU / 32 GB RAM) on VM backends
-  (`gcp`, `aws`, `brev`). Planning runs `runplz.storage.planning.plan_transfers()`
-  offline to flag potential cross-region egress charges before launch.
+  parallel `uv` installs, model download commands, and isolated worker
+  virtualenvs) are derived per wave from `mhctools.metadata.runtime_requirements()`;
+  CPU-only waves (`dtu_cpu`, `proc_cpu`, `hlapollo_cpu`) automatically resolve
+  CPU-only PyTorch (`https://download.pytorch.org/whl/cpu`) so they never
+  download ~2.5 GB of CUDA libraries, and pre-built registry images can be
+  supplied per wave via `--backend-option wave_image_<wave>=<image_ref>` to
+  skip cold builds entirely. CPU waves pack onto fat multi-core VMs (16 vCPU /
+  32 GB RAM) on VM backends (`gcp`, `aws`, `brev`). Planning runs
+  `runplz.storage.planning.plan_transfers()` offline to flag potential
+  cross-region egress charges before launch.
 - **Small-job local fast-path:** Under `--backend auto`, small jobs
   (`< 50,000` units and `< 90s` estimated local runtime) stay in-process via
   `mhctools.hardware` instead of paying cloud container cold-start latency.

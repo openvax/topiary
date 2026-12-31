@@ -16,12 +16,16 @@ acids.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+import gzip
 import hashlib
 import logging
+from operator import itemgetter
 import os
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 import numpy as np
@@ -893,6 +897,12 @@ def _strip_id_version(value: Any) -> str:
     return text
 
 
+_SEQ_STRIP_WS_TRANS = str.maketrans("", "", "\n\r \t")
+_ENSEMBL_PEP_TAG_RE = re.compile(
+    r"(?:^|\s)(gene|transcript|gene_symbol|transcript_biotype):(\S+)"
+)
+
+
 def _assign_seq_ids(rows_df: pd.DataFrame) -> pd.DataFrame:
     """Assign deterministic integer ``seq_id`` values to identical protein sequences."""
     if rows_df.empty:
@@ -904,15 +914,18 @@ def _assign_seq_ids(rows_df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=list(PROTEIN_CATALOG_COLUMNS))
     df["protein_length"] = df["sequence"].str.len().astype("int64")
     # Deterministic integer seq_id assignment ordered by first appearance after sorting
-    # by (protein_id, transcript_id, orf_source) so identical corpora yield identical IDs.
+    # by (protein_id, transcript_id, orf_source) — adding sequence only as a tie-breaker
+    # when needed so large Ensembl proteomes avoid sorting 245k full amino-acid strings.
+    sort_cols = ["protein_id", "transcript_id", "orf_source"]
+    if df.duplicated(subset=sort_cols).any():
+        sort_cols.append("sequence")
     df = df.sort_values(
-        ["protein_id", "transcript_id", "orf_source", "sequence"],
+        sort_cols,
         kind="mergesort",
         na_position="last",
     ).reset_index(drop=True)
-    unique_seqs = pd.Index(df["sequence"].drop_duplicates())
-    seq_to_id = {seq: idx for idx, seq in enumerate(unique_seqs)}
-    df["seq_id"] = df["sequence"].map(seq_to_id).astype("int64")
+    codes, _ = pd.factorize(df["sequence"], sort=False)
+    df["seq_id"] = codes.astype("int64")
     for col in PROTEIN_CATALOG_COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -940,173 +953,576 @@ def _filter_biotypes(
     return df
 
 
+def _read_fasta_text(path: Path) -> str:
+    """Read a plain or gzipped FASTA file into a single ASCII/UTF-8 string."""
+    if path.suffix.lower() == ".gz":
+        with gzip.open(path, "rb") as handle:
+            return handle.read().decode("ascii", errors="replace")
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
+def _parse_simple_fasta_dict(paths: Sequence[Path]) -> dict[str, str]:
+    """Parse one or more plain/gzipped FASTA files into ``{id: UPPER_SEQ}``."""
+    out: dict[str, str] = {}
+    for path in paths:
+        raw_text = _read_fasta_text(path)
+        for chunk in raw_text.split(">")[1:]:
+            nl = chunk.find("\n")
+            if nl < 0:
+                continue
+            hdr = chunk[:nl].strip()
+            if not hdr:
+                continue
+            key = hdr.split(None, 1)[0]
+            seq = chunk[nl + 1 :].translate(_SEQ_STRIP_WS_TRANS).upper()
+            if key and seq:
+                out[key] = seq
+    return out
+
+
+def _load_ensembl_proteins_from_fasta(
+    genome: Any,
+    conn: Any,
+    db: Any,
+) -> pd.DataFrame | None:
+    """Fast-path Ensembl ``pep.all.fa.gz`` parser extracting full provenance without scanning CDS.
+
+    Standard Ensembl protein FASTA headers carry ``gene:``, ``transcript:``,
+    ``transcript_biotype:``, and (on modern releases) ``gene_symbol:``. Returns
+    ``None`` immediately if any record lacks Ensembl ``transcript:`` / ``gene:``
+    tags so custom or GENCODE FASTAs fall back cleanly to the SQLite ``CDS`` path.
+    """
+    protein_sequences = getattr(genome, "protein_sequences", None)
+    raw_paths = getattr(protein_sequences, "fasta_paths", None)
+    if not raw_paths or not isinstance(raw_paths, (list, tuple)):
+        return None
+    paths = [Path(p) for p in raw_paths]
+    if not paths or not all(p.is_file() for p in paths):
+        return None
+
+    pids: list[str] = []
+    tids: list[str] = []
+    gids: list[str] = []
+    gsyms: list[str] = []
+    biotypes: list[str] = []
+    seqs: list[str] = []
+    any_symbol = False
+
+    for path in paths:
+        raw_text = _read_fasta_text(path)
+        chunks = raw_text.split(">")
+        if len(chunks) <= 1:
+            return None
+        for chunk in chunks[1:]:
+            nl = chunk.find("\n")
+            if nl < 0:
+                continue
+            hdr = chunk[:nl]
+            desc_idx = hdr.find(" description:")
+            meta_hdr = hdr[:desc_idx] if desc_idx >= 0 else hdr
+            sp_idx = meta_hdr.find(" ")
+            if sp_idx < 0:
+                return None
+            pid_raw = meta_hdr[:sp_idx].strip()
+            pid = _strip_id_version(pid_raw) or pid_raw
+            tid = ""
+            gid = ""
+            gsym = ""
+            biotype = ""
+            for key, val in _ENSEMBL_PEP_TAG_RE.findall(meta_hdr[sp_idx:]):
+                if key == "transcript":
+                    tid = val
+                elif key == "gene":
+                    gid = _strip_id_version(val) or val
+                elif key == "gene_symbol":
+                    gsym = val
+                    any_symbol = True
+                elif key == "transcript_biotype":
+                    biotype = val
+            if not tid or not gid:
+                # Non-Ensembl FASTA header format -> fall back cleanly to SQLite CDS.
+                return None
+            seq = chunk[nl + 1 :].translate(_SEQ_STRIP_WS_TRANS)
+            if not seq:
+                continue
+            if seq.endswith("*"):
+                seq = seq.rstrip("*")
+                if not seq:
+                    continue
+            if not seq.isupper():
+                seq = seq.upper()
+            pids.append(pid)
+            tids.append(tid)
+            gids.append(gid)
+            gsyms.append(gsym)
+            biotypes.append(biotype)
+            seqs.append(seq)
+
+    if not pids:
+        return None
+
+    # Older Ensembl releases (e.g. GRCh37 Ensembl 75) omit gene_symbol: from pep.all.fa.gz;
+    # backfill from the small SQLite gene table (~60k rows, ~50 ms) when available.
+    if not any_symbol and conn is not None and db is not None:
+        column_exists = getattr(db, "column_exists", None)
+        if callable(column_exists) and column_exists("gene", "gene_name"):
+            try:
+                gene_names = {
+                    str(g_id): str(g_name)
+                    for g_id, g_name in conn.execute(
+                        "SELECT gene_id, gene_name FROM gene "
+                        "WHERE gene_id IS NOT NULL AND gene_name IS NOT NULL AND gene_name != ''"
+                    ).fetchall()
+                }
+                if gene_names:
+                    gsyms = [gene_names.get(gid, "") for gid in gids]
+            except Exception as exc:
+                logger.debug("Gene symbol backfill from SQLite gene table failed: %s", exc)
+
+    return pd.DataFrame({
+        "protein_id": pids,
+        "transcript_id": tids,
+        "gene_id": gids,
+        "gene_symbol": gsyms,
+        "biotype": biotypes,
+        "orf_source": "ensembl",
+        "sequence": seqs,
+    })
+
+
+def _load_ensembl_transcript_sequences_bulk(
+    genome: Any,
+    proteins_df: pd.DataFrame,
+) -> pd.DataFrame | None:
+    """Bulk-load spliced transcript cDNA and exact UTR/CDS offsets via SQLite + cDNA FASTA (#1020).
+
+    Replaces ~800k per-transcript PyEnsembl SQLite queries on full human Ensembl
+    proteomes with three sequential table scans (``start_codon``, ``stop_codon``,
+    ``exon``) plus one cDNA FASTA read while preserving exact parity with
+    ``Transcript.complete``, ``start_codon_spliced_offsets``, and
+    ``stop_codon_spliced_offsets``. Returns ``None`` if the genome lacks SQLite
+    tables or transcript FASTAs so the caller can fall back to the PyEnsembl API.
+    """
+    db = getattr(genome, "db", None)
+    conn = getattr(db, "connection", None)
+    tx_sequences = getattr(genome, "transcript_sequences", None)
+    if db is None or conn is None or tx_sequences is None or proteins_df.empty:
+        return None
+
+    # Map normalized stable transcript_id -> first observed metadata from proteins_df
+    needed_meta: dict[str, tuple[str, str, str, str]] = {}
+    for tid, gid, gsym, bt in zip(
+        proteins_df["transcript_id"].tolist(),
+        proteins_df["gene_id"].tolist(),
+        proteins_df["gene_symbol"].tolist(),
+        proteins_df["biotype"].tolist(),
+        strict=True,
+    ):
+        stable = normalize_transcript_id(tid)
+        if stable and stable not in needed_meta:
+            needed_meta[stable] = (str(tid), str(gid or ""), str(gsym or ""), str(bt or ""))
+    if not needed_meta:
+        return None
+
+    try:
+        starts: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for tid, strand, s, e in conn.execute(
+            "SELECT transcript_id, strand, start, end FROM start_codon"
+        ):
+            tid_s = str(tid)
+            if tid_s in needed_meta:
+                starts[tid_s].append((str(strand), int(s), int(e)))
+
+        if not starts:
+            return None
+
+        stops: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for tid, strand, s, e in conn.execute(
+            "SELECT transcript_id, strand, start, end FROM stop_codon"
+        ):
+            tid_s = str(tid)
+            if tid_s in starts:
+                stops[tid_s].append((str(strand), int(s), int(e)))
+
+        # Require complete 3-bp start and stop codons before scanning exons
+        candidate_tids: dict[str, str] = {}
+        for tid_s, sp_list in stops.items():
+            st_list = starts[tid_s]
+            if sum(e - s + 1 for _, s, e in st_list) != 3:
+                continue
+            if sum(e - s + 1 for _, s, e in sp_list) != 3:
+                continue
+            candidate_tids[tid_s] = st_list[0][0]
+
+        if not candidate_tids:
+            return None
+
+        exons: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for tid, s, e in conn.execute("SELECT transcript_id, start, end FROM exon"):
+            tid_s = str(tid)
+            if tid_s in candidate_tids:
+                exons[tid_s].append((int(s), int(e)))
+    except Exception as exc:
+        logger.debug("Bulk SQLite transcript offset scan fell back to pyensembl API: %s", exc)
+        return None
+
+    # Compute exact spliced UTR/CDS geometry for every complete candidate transcript
+    offsets_by_tid: dict[str, tuple[int, int, int]] = {}
+    for tid_s, strand in candidate_tids.items():
+        ex_list = exons.get(tid_s)
+        if not ex_list:
+            continue
+        is_fwd = strand != "-"
+        ex_list.sort(key=itemgetter(0), reverse=not is_fwd)
+
+        cum = 0
+        ex_spans: list[tuple[int, int, int]] = []
+        for es, ee in ex_list:
+            ex_spans.append((es, ee, cum))
+            cum += ee - es + 1
+
+        st_min = cum + 1
+        st_max = -1
+        valid = True
+        for _, s, e in starts[tid_s]:
+            for pos in range(s, e + 1):
+                mapped = -1
+                for es, ee, c in ex_spans:
+                    if es <= pos <= ee:
+                        mapped = c + (pos - es) if is_fwd else c + (ee - pos)
+                        break
+                if mapped < 0:
+                    valid = False
+                    break
+                if mapped < st_min:
+                    st_min = mapped
+                if mapped > st_max:
+                    st_max = mapped
+            if not valid:
+                break
+        if not valid or (st_max - st_min) != 2:
+            continue
+
+        sp_min = cum + 1
+        sp_max = -1
+        for _, s, e in stops[tid_s]:
+            for pos in range(s, e + 1):
+                mapped = -1
+                for es, ee, c in ex_spans:
+                    if es <= pos <= ee:
+                        mapped = c + (pos - es) if is_fwd else c + (ee - pos)
+                        break
+                if mapped < 0:
+                    valid = False
+                    break
+                if mapped < sp_min:
+                    sp_min = mapped
+                if mapped > sp_max:
+                    sp_max = mapped
+            if not valid:
+                break
+        if not valid or (sp_max - sp_min) != 2:
+            continue
+
+        cds_end = sp_max + 1
+        cds_size = cds_end - st_min
+        if st_min < 0 or cds_size <= 0 or (cds_size % 3) != 0 or cds_end > cum:
+            continue
+        offsets_by_tid[tid_s] = (st_min, cds_size, cds_end)
+
+    if not offsets_by_tid:
+        return None
+
+    # Load cDNA sequences once — prefer already-cached dictionary or cDNA-only FASTA
+    # (skipping ~250k irrelevant ncRNA transcripts in Ensembl ncrna.fa.gz).
+    cdna_dict: Mapping[str, str] | None = getattr(tx_sequences, "_fasta_dictionary", None)
+    if not isinstance(cdna_dict, Mapping):
+        raw_paths = getattr(tx_sequences, "fasta_paths", None)
+        cdna_paths: list[Path] = []
+        if isinstance(raw_paths, (list, tuple)):
+            cdna_paths = [
+                Path(p)
+                for p in raw_paths
+                if "cdna" in Path(p).name.lower() and Path(p).is_file()
+            ]
+        if cdna_paths:
+            cdna_dict = _parse_simple_fasta_dict(cdna_paths)
+        else:
+            loaded = getattr(tx_sequences, "fasta_dictionary", None)
+            cdna_dict = loaded if isinstance(loaded, Mapping) else None
+    if not isinstance(cdna_dict, Mapping):
+        return None
+
+    unversioned_cdna: dict[str, str] = {}
+    for raw_key, seq in cdna_dict.items():
+        if not seq:
+            continue
+        key_s = str(raw_key)
+        unversioned_cdna.setdefault(key_s, str(seq))
+        stripped = _strip_id_version(key_s)
+        if stripped:
+            unversioned_cdna.setdefault(stripped, str(seq))
+
+    tx_ids: list[str] = []
+    tx_gids: list[str] = []
+    tx_gsyms: list[str] = []
+    tx_bts: list[str] = []
+    tx_seqs: list[str] = []
+    tx_u5: list[int] = []
+    tx_cds: list[int] = []
+    tx_u3: list[int] = []
+
+    for stable_tid, (orig_tid, gid, gsym, bt) in needed_meta.items():
+        geom = offsets_by_tid.get(stable_tid)
+        if geom is None:
+            continue
+        utr5_size, cds_size, cds_end = geom
+        cdna = cdna_dict.get(orig_tid) or cdna_dict.get(stable_tid) or unversioned_cdna.get(stable_tid)
+        if not cdna:
+            continue
+        cdna_str = str(cdna)
+        if not cdna_str.isupper():
+            cdna_str = cdna_str.upper()
+        if cds_end > len(cdna_str):
+            continue
+        tx_ids.append(orig_tid)
+        tx_gids.append(gid)
+        tx_gsyms.append(gsym)
+        tx_bts.append(bt)
+        tx_seqs.append(cdna_str)
+        tx_u5.append(utr5_size)
+        tx_cds.append(cds_size)
+        tx_u3.append(len(cdna_str) - cds_end)
+
+    if not tx_ids:
+        return None
+    return pd.DataFrame({
+        "transcript_id": tx_ids,
+        "gene_id": tx_gids,
+        "gene_symbol": tx_gsyms,
+        "biotype": tx_bts,
+        "tx_sequence": tx_seqs,
+        "utr5_size": tx_u5,
+        "cds_size": tx_cds,
+        "utr3_size": tx_u3,
+    })
+
+
 def _load_ensembl_protein_rows(
     genome: Any,
     *,
     include_transcript_sequences: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
-    """Load Ensembl protein-to-transcript-to-gene provenance using bulk SQLite CDS queries.
+    """Load Ensembl protein-to-transcript-to-gene provenance and optional spliced transcripts.
 
-    Handles Ensembl 115's unversioned ``protein_id`` in the SQLite ``CDS`` table
-    versus versioned ``ENSP...version`` FASTA keys so 100% of annotated proteins
-    resolve to their exact transcript and gene provenance.
+    Uses a fast single-pass Ensembl ``pep.all.fa.gz`` header+sequence loader when
+    standard Ensembl FASTA tags are present, falling back to bulk SQLite ``CDS``
+    queries (supporting both ``transcript_biotype`` on modern Ensembl and legacy
+    ``biotype``) and finally the per-protein PyEnsembl API. When
+    ``include_transcript_sequences=True``, computes exact spliced UTR/CDS offsets
+    via three bulk SQLite table scans instead of per-transcript queries (#1020).
     """
     db = getattr(genome, "db", None)
     conn = getattr(db, "connection", None)
-    protein_sequences = getattr(genome, "protein_sequences", None)
-    fasta_dict = (
-        getattr(protein_sequences, "fasta_dictionary", None)
-        if protein_sequences is not None
-        else None
-    )
 
-    records: list[dict[str, Any]] = []
-    if db is not None and conn is not None and isinstance(fasta_dict, Mapping):
-        try:
-            # Index unversioned protein IDs -> FASTA sequences once in O(N).
-            unversioned_fasta: dict[str, str] = {}
-            for raw_key, seq in fasta_dict.items():
-                if not seq:
-                    continue
-                unversioned_fasta.setdefault(str(raw_key), str(seq))
-                stripped = _strip_id_version(raw_key)
-                if stripped:
-                    unversioned_fasta.setdefault(stripped, str(seq))
+    proteins_df = _load_ensembl_proteins_from_fasta(genome, conn, db)
 
-            column_exists = getattr(db, "column_exists", None)
-            has_pver = bool(callable(column_exists) and column_exists("CDS", "protein_version"))
-            has_tver = bool(callable(column_exists) and column_exists("CDS", "transcript_version"))
-            has_tbiotype = bool(
-                callable(column_exists) and column_exists("transcript", "biotype")
-            )
-            has_tgene = bool(
-                callable(column_exists) and column_exists("transcript", "gene_name")
-            )
-            biotype_by_tx: dict[str, str] = {}
-            if has_tbiotype:
-                for tx_id, bt in conn.execute(
-                    "SELECT DISTINCT transcript_id, biotype FROM transcript "
-                    "WHERE transcript_id IS NOT NULL AND transcript_id != ''"
-                ).fetchall():
-                    biotype_by_tx[str(tx_id)] = str(bt or "")
-            gene_name_by_tx: dict[str, str] = {}
-            if has_tgene:
-                for tx_id, gname in conn.execute(
-                    "SELECT DISTINCT transcript_id, gene_name FROM transcript "
-                    "WHERE transcript_id IS NOT NULL AND transcript_id != ''"
-                ).fetchall():
-                    gene_name_by_tx[str(tx_id)] = str(gname or "")
+    if proteins_df is None:
+        protein_sequences = getattr(genome, "protein_sequences", None)
+        fasta_dict = (
+            getattr(protein_sequences, "fasta_dictionary", None)
+            if protein_sequences is not None
+            else None
+        )
+        pids: list[str] = []
+        tids: list[str] = []
+        gids: list[str] = []
+        gsyms: list[str] = []
+        bts: list[str] = []
+        seqs: list[str] = []
 
-            select_cols = ["protein_id", "transcript_id", "gene_id", "gene_name"]
-            if has_pver:
-                select_cols.append("protein_version")
-            if has_tver:
-                select_cols.append("transcript_version")
-            query = (
-                f"SELECT DISTINCT {', '.join(select_cols)} FROM CDS "
-                "WHERE protein_id IS NOT NULL AND protein_id != ''"
-            )
-            for row in conn.execute(query).fetchall():
-                row_map = dict(zip(select_cols, row, strict=True))
-                pid = str(row_map["protein_id"])
-                pver = str(row_map.get("protein_version") or "").strip()
-                tid_raw = str(row_map.get("transcript_id") or "").strip()
-                tver = str(row_map.get("transcript_version") or "").strip()
-                versioned_tid = f"{tid_raw}.{tver}" if (tid_raw and tver) else tid_raw
-                gid = str(row_map.get("gene_id") or "").strip()
-                gsym = str(row_map.get("gene_name") or gene_name_by_tx.get(tid_raw, "") or "").strip()
-                biotype = biotype_by_tx.get(tid_raw, "")
-
-                seq = None
-                if pver:
-                    seq = fasta_dict.get(f"{pid}.{pver}")
-                if seq is None:
-                    seq = fasta_dict.get(pid) or unversioned_fasta.get(_strip_id_version(pid))
-                if not seq:
-                    seq = genome.protein_sequence(pid)
-                if not seq:
-                    continue
-                records.append({
-                    "protein_id": pid,
-                    "transcript_id": versioned_tid or tid_raw,
-                    "gene_id": gid,
-                    "gene_symbol": gsym,
-                    "biotype": biotype,
-                    "orf_source": "ensembl",
-                    "sequence": str(seq),
-                })
-        except Exception as exc:
-            logger.debug("Bulk SQLite CDS query fell back to pyensembl API: %s", exc)
-            records = []
-
-    if not records:
-        for pid in genome.protein_ids():
-            seq = genome.protein_sequence(pid)
-            if not seq:
-                continue
-            tid = ""
-            gid = ""
-            gsym = ""
-            biotype = ""
+        if db is not None and conn is not None and isinstance(fasta_dict, Mapping):
             try:
-                tx = genome.transcript_by_protein_id(pid)
-                tid = str(getattr(tx, "id", "") or "")
-                gid = str(getattr(tx, "gene_id", "") or "")
-                gsym = str(getattr(tx, "gene_name", "") or "")
-                biotype = str(getattr(tx, "biotype", "") or "")
-            except Exception:
-                try:
-                    gid = str(genome.gene_id_of_protein_id(pid) or "")
-                except Exception:
-                    gid = ""
-            records.append({
-                "protein_id": str(pid),
-                "transcript_id": tid,
-                "gene_id": gid,
-                "gene_symbol": gsym,
-                "biotype": biotype,
-                "orf_source": "ensembl",
-                "sequence": str(seq),
-            })
+                # Index unversioned protein IDs -> FASTA sequences once in O(N).
+                unversioned_fasta: dict[str, str] = {}
+                for raw_key, seq in fasta_dict.items():
+                    if not seq:
+                        continue
+                    unversioned_fasta.setdefault(str(raw_key), str(seq))
+                    stripped = _strip_id_version(raw_key)
+                    if stripped:
+                        unversioned_fasta.setdefault(stripped, str(seq))
 
-    proteins_df = pd.DataFrame(records)
+                column_exists = getattr(db, "column_exists", None)
+                has_col = callable(column_exists)
+                has_pver = bool(has_col and column_exists("CDS", "protein_version"))
+                has_tver = bool(has_col and column_exists("CDS", "transcript_version"))
+                cds_bt_col = (
+                    "transcript_biotype"
+                    if (has_col and column_exists("CDS", "transcript_biotype"))
+                    else ("biotype" if (has_col and column_exists("CDS", "biotype")) else None)
+                )
+                has_cds_gname = bool(has_col and column_exists("CDS", "gene_name"))
+
+                biotype_by_tx: dict[str, str] = {}
+                if cds_bt_col is None and has_col:
+                    tx_bt_col = (
+                        "transcript_biotype"
+                        if column_exists("transcript", "transcript_biotype")
+                        else ("biotype" if column_exists("transcript", "biotype") else None)
+                    )
+                    if tx_bt_col is not None:
+                        for tx_id, bt in conn.execute(
+                            f"SELECT DISTINCT transcript_id, {tx_bt_col} FROM transcript "
+                            "WHERE transcript_id IS NOT NULL AND transcript_id != ''"
+                        ).fetchall():
+                            biotype_by_tx[str(tx_id)] = str(bt or "")
+
+                gene_name_by_tx: dict[str, str] = {}
+                if not has_cds_gname and has_col and column_exists("transcript", "gene_name"):
+                    for tx_id, gname in conn.execute(
+                        "SELECT DISTINCT transcript_id, gene_name FROM transcript "
+                        "WHERE transcript_id IS NOT NULL AND transcript_id != ''"
+                    ).fetchall():
+                        gene_name_by_tx[str(tx_id)] = str(gname or "")
+
+                select_cols = ["protein_id", "transcript_id", "gene_id"]
+                if has_cds_gname:
+                    select_cols.append("gene_name")
+                if cds_bt_col is not None:
+                    select_cols.append(cds_bt_col)
+                if has_pver:
+                    select_cols.append("protein_version")
+                if has_tver:
+                    select_cols.append("transcript_version")
+                col_idx = {name: i for i, name in enumerate(select_cols)}
+                idx_gname = col_idx.get("gene_name")
+                idx_bt = col_idx.get(cds_bt_col) if cds_bt_col is not None else None
+                idx_pver = col_idx.get("protein_version")
+                idx_tver = col_idx.get("transcript_version")
+
+                query = (
+                    f"SELECT DISTINCT {', '.join(select_cols)} FROM CDS "
+                    "WHERE protein_id IS NOT NULL AND protein_id != ''"
+                )
+                for row in conn.execute(query).fetchall():
+                    pid = str(row[0])
+                    tid_raw = str(row[1] or "").strip()
+                    gid = str(row[2] or "").strip()
+                    pver = str(row[idx_pver] or "").strip() if idx_pver is not None else ""
+                    tver = str(row[idx_tver] or "").strip() if idx_tver is not None else ""
+                    versioned_tid = f"{tid_raw}.{tver}" if (tid_raw and tver) else tid_raw
+                    raw_gname = row[idx_gname] if idx_gname is not None else None
+                    gsym = str(raw_gname or gene_name_by_tx.get(tid_raw, "") or "").strip()
+                    biotype = (
+                        str(row[idx_bt] or "")
+                        if idx_bt is not None
+                        else biotype_by_tx.get(tid_raw, "")
+                    )
+
+                    seq = fasta_dict.get(f"{pid}.{pver}") if pver else None
+                    if seq is None:
+                        seq = fasta_dict.get(pid) or unversioned_fasta.get(_strip_id_version(pid))
+                    if not seq:
+                        prot_seq_fn = getattr(genome, "protein_sequence", None)
+                        seq = prot_seq_fn(pid) if callable(prot_seq_fn) else None
+                    if not seq:
+                        continue
+                    pids.append(pid)
+                    tids.append(versioned_tid or tid_raw)
+                    gids.append(gid)
+                    gsyms.append(gsym)
+                    bts.append(biotype)
+                    seqs.append(str(seq))
+            except Exception as exc:
+                logger.debug("Bulk SQLite CDS query fell back to pyensembl API: %s", exc)
+                pids.clear()
+                tids.clear()
+                gids.clear()
+                gsyms.clear()
+                bts.clear()
+                seqs.clear()
+
+        if not pids:
+            for pid in genome.protein_ids():
+                seq = genome.protein_sequence(pid)
+                if not seq:
+                    continue
+                tid = ""
+                gid = ""
+                gsym = ""
+                biotype = ""
+                try:
+                    tx = genome.transcript_by_protein_id(pid)
+                    tid = str(getattr(tx, "id", "") or "")
+                    gid = str(getattr(tx, "gene_id", "") or "")
+                    gsym = str(getattr(tx, "gene_name", "") or "")
+                    biotype = str(getattr(tx, "biotype", "") or "")
+                except Exception:
+                    try:
+                        gid = str(genome.gene_id_of_protein_id(pid) or "")
+                    except Exception:
+                        gid = ""
+                pids.append(str(pid))
+                tids.append(tid)
+                gids.append(gid)
+                gsyms.append(gsym)
+                bts.append(biotype)
+                seqs.append(str(seq))
+
+        proteins_df = (
+            pd.DataFrame({
+                "protein_id": pids,
+                "transcript_id": tids,
+                "gene_id": gids,
+                "gene_symbol": gsyms,
+                "biotype": bts,
+                "orf_source": "ensembl",
+                "sequence": seqs,
+            })
+            if pids
+            else pd.DataFrame()
+        )
+
     transcripts_df: pd.DataFrame | None = None
     if include_transcript_sequences and not proteins_df.empty:
-        tx_rows: list[dict[str, Any]] = []
-        seen_tids: set[str] = set()
-        for tid in proteins_df["transcript_id"].tolist():
-            stable_tid = normalize_transcript_id(tid)
-            if not stable_tid or stable_tid in seen_tids:
-                continue
-            seen_tids.add(stable_tid)
-            try:
-                tx = genome.transcript_by_id(stable_tid)
-                cdna = getattr(tx, "sequence", None)
-                if not cdna or not getattr(tx, "complete", False):
+        transcripts_df = _load_ensembl_transcript_sequences_bulk(genome, proteins_df)
+        if transcripts_df is None:
+            tx_rows: list[dict[str, Any]] = []
+            seen_tids: set[str] = set()
+            for tid in proteins_df["transcript_id"].tolist():
+                stable_tid = normalize_transcript_id(tid)
+                if not stable_tid or stable_tid in seen_tids:
                     continue
-                start_offsets = getattr(tx, "start_codon_spliced_offsets", None)
-                stop_offsets = getattr(tx, "stop_codon_spliced_offsets", None)
-                if not start_offsets or not stop_offsets:
+                seen_tids.add(stable_tid)
+                try:
+                    tx = genome.transcript_by_id(stable_tid)
+                    cdna = getattr(tx, "sequence", None)
+                    if not cdna or not getattr(tx, "complete", False):
+                        continue
+                    start_offsets = getattr(tx, "start_codon_spliced_offsets", None)
+                    stop_offsets = getattr(tx, "stop_codon_spliced_offsets", None)
+                    if not start_offsets or not stop_offsets:
+                        continue
+                    utr5_size = int(min(start_offsets))
+                    cds_end = int(max(stop_offsets)) + 1
+                    cds_size = cds_end - utr5_size
+                    if utr5_size < 0 or cds_size <= 0 or cds_end > len(cdna):
+                        continue
+                    tx_rows.append({
+                        "transcript_id": str(tid),
+                        "gene_id": str(getattr(tx, "gene_id", "") or ""),
+                        "gene_symbol": str(getattr(tx, "gene_name", "") or ""),
+                        "biotype": str(getattr(tx, "biotype", "") or ""),
+                        "tx_sequence": str(cdna).upper(),
+                        "utr5_size": utr5_size,
+                        "cds_size": cds_size,
+                        "utr3_size": len(cdna) - cds_end,
+                    })
+                except Exception:
                     continue
-                utr5_size = int(min(start_offsets))
-                cds_end = int(max(stop_offsets)) + 1
-                cds_size = cds_end - utr5_size
-                if utr5_size < 0 or cds_size <= 0 or cds_end > len(cdna):
-                    continue
-                tx_rows.append({
-                    "transcript_id": str(tid),
-                    "gene_id": str(getattr(tx, "gene_id", "") or ""),
-                    "gene_symbol": str(getattr(tx, "gene_name", "") or ""),
-                    "biotype": str(getattr(tx, "biotype", "") or ""),
-                    "tx_sequence": str(cdna).upper(),
-                    "utr5_size": utr5_size,
-                    "cds_size": cds_size,
-                    "utr3_size": len(cdna) - cds_end,
-                })
-            except Exception:
-                continue
-        if tx_rows:
-            transcripts_df = pd.DataFrame(tx_rows)
+            if tx_rows:
+                transcripts_df = pd.DataFrame(tx_rows)
 
     return proteins_df, transcripts_df
 

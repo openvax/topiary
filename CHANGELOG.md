@@ -1,5 +1,17 @@
 # Changelog
 
+## 6.71.0
+
+- Accelerate whole-proteome Ensembl loading, `--dry-run`, and `--max-cost-usd` preflight planning (#1020):
+  - Skipped transcript cDNA/UTR loading when `dry_run=True` and replaced the ~800k per-transcript PyEnsembl SQLite loop in `_load_ensembl_protein_rows(..., include_transcript_sequences=True)` with bulk SQLite `start_codon`/`stop_codon`/`exon` table scans plus cDNA-only FASTA loading (verified 0 mismatches against PyEnsembl `Transcript` offsets).
+  - Added a direct Ensembl `pep.all.fa.gz` header+sequence fast-path (with automatic SQLite `gene` symbol backfill for older releases and fallback to bulk SQLite `CDS` for non-Ensembl FASTAs), fixed missing `transcript_biotype` column lookup on modern Ensembl releases (properly excluding NMD/retained-intron biotypes under `exclude_noncoding=True`), and sped up `_assign_seq_ids()` via `pd.factorize()`.
+  - Added public `estimate_proteome_context_counts()` (gene-stratified midpoint sampling preserving splice-isoform redundancy + exact O(N_seqs) raw-window and C-flank truncation math) and wired it into `plan_proteome_run()` so full-proteome `--dry-run` and `--max-cost-usd` planning avoids multi-minute, multi-GB full extraction.
+- Speed up cold cloud `runplz` container builds (#1023):
+  - Added `PYTORCH_CPU_INDEX_URL`, `build_wave_image_install_commands()`, `torch_wheel_index`, and `package_installer="uv"` on `build_wave_container_spec()` / `WaveExecutionSpec` so CPU-only waves (`dtu_cpu`, `proc_cpu`, `hlapollo_cpu`) resolve CPU-only `torch==2.x+cpu` (~180 MB) instead of ~2.5 GB CUDA wheels and all waves install Python dependencies in parallel via `uv` (including isolated worker virtualenvs).
+  - Added pre-built wave image overrides (`--backend-option wave_image_<wave>=<ref>` or `backend_options={"wave_images": {...}}`) to skip cold image builds when using pre-pushed registry images.
+- Use canonical MHCTools registry keys (`tap-smm-human`, `tap-smm-mouse`) when consuming planning metadata and runtime requirements for `human-tapsmm` / `mouse-tapsmm` while preserving Topiary scheduling and column names (#1004).
+- Fix Python 3.13/3.14 test compatibility in `--output-sep` help assertions and deterministic SQLite connection closure via `contextlib.closing` (#1024).
+
 ## 6.70.0
 
 - Migrate calibrated peptide property models to `pepsynth v0.5.0` (model schema `2.0`, `openvax/pepsynth#7`):

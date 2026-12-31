@@ -714,10 +714,15 @@ def test_cli_overhaul_help_structure_and_discovery_subcommands(capsys):
         "Variant Audit & Translation Initiation:",
         "Output & Error Handling:",
         "--translation-initiation",
-        "--output ",
-        "--output-sep ",
     ):
         assert expected in help_text, f"Missing {expected!r} in topiary --help"
+
+    # Python 3.12 renders `--output-sep CHAR, --output-csv-sep CHAR`, whereas
+    # Python 3.13+ omits the repeated metavar (`--output-sep, --output-csv-sep CHAR`) (#1024).
+    for opt_token in ("--output", "--output-sep"):
+        assert re.search(rf"{re.escape(opt_token)}(?:[\s,])", help_text), (
+            f"Missing complete option token {opt_token!r} in topiary --help"
+        )
 
     for retired_or_clutter in (
         "Target ORFs, Hybrid Expression",

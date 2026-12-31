@@ -831,3 +831,319 @@ def test_compute_auroc_vectorized_ties_parity():
     assert math.isclose(compute_auroc(y, scores), _pairwise_auroc(y, scores), rel_tol=1e-12, abs_tol=1e-12)
     assert compute_auroc([0, 1, 0, 1], [0.5, 0.5, 0.5, 0.5]) == 0.5
     assert compute_auroc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]) == 1.0
+
+
+def test_ensembl_fasta_fastpath_and_bulk_sqlite_transcript_offsets(tmp_path):
+    """Direct pep.all.fa.gz parsing, Ensembl 75 gene_symbol backfill, transcript_biotype filtering, and bulk SQLite UTR/CDS offsets (#1020)."""
+    import contextlib
+    import gzip
+    import sqlite3
+    from types import SimpleNamespace
+
+    from topiary.proteome import load_proteome_corpus
+    from topiary.proteome.corpus import _load_ensembl_protein_rows
+
+    # Build a realistic mini PyEnsembl SQLite DB with:
+    # - ENST000001 (+ strand, 2 exons, split start codon across exon 1/2: 2bp + 1bp, 5'UTR=2, CDS=12, 3'UTR=3 -> cDNA len 17)
+    # - ENST000002 (- strand, 2 exons, complete 3bp start/stop: 5'UTR=3, CDS=9, 3'UTR=2 -> cDNA len 14)
+    # - ENST000003 (incomplete: missing stop codon -> excluded from transcripts_df)
+    # - ENST000004 (nonsense_mediated_decay -> excluded by exclude_noncoding=True)
+    db_path = tmp_path / "mini_ensembl.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE gene (gene_id TEXT, gene_name TEXT)")
+        conn.execute("CREATE TABLE exon (transcript_id TEXT, strand TEXT, start INT, end INT)")
+        conn.execute("CREATE TABLE start_codon (transcript_id TEXT, strand TEXT, start INT, end INT)")
+        conn.execute("CREATE TABLE stop_codon (transcript_id TEXT, strand TEXT, start INT, end INT)")
+        conn.execute(
+            "CREATE TABLE CDS (protein_id TEXT, transcript_id TEXT, gene_id TEXT, gene_name TEXT, "
+            "transcript_biotype TEXT, protein_version TEXT, transcript_version TEXT)"
+        )
+
+        conn.executemany(
+            "INSERT INTO gene VALUES (?, ?)",
+            [("ENSG0001", "GENE1"), ("ENSG0002", "GENE2"), ("ENSG0003", "GENE3"), ("ENSG0004", "NMD4")],
+        )
+        # ENST000001 (+): exon1=[100..103] (4bp: spliced 0..3), exon2=[200..212] (13bp: spliced 4..16), total=17
+        # start_codon split: [102..103] (spliced 2,3) + [200..200] (spliced 4) -> utr5=2
+        # stop_codon: [207..209] (spliced 11,12,13) -> cds_end=14, cds=12, utr3=3
+        conn.executemany(
+            "INSERT INTO exon VALUES (?, ?, ?, ?)",
+            [
+                ("ENST000001", "+", 100, 103),
+                ("ENST000001", "+", 200, 212),
+                # ENST000002 (-): exon1=[500..505] (6bp: spliced 0..5, 505->0..500->5),
+                # exon2=[400..407] (8bp: spliced 6..13, 407->6..400->13), total=14
+                # start_codon: [500..502] -> spliced 3,4,5 -> utr5=3
+                # stop_codon: [402..404] -> spliced 9,10,11 -> cds_end=12, cds=9, utr3=2
+                ("ENST000002", "-", 400, 407),
+                ("ENST000002", "-", 500, 505),
+                ("ENST000003", "+", 600, 620),
+                ("ENST000004", "+", 700, 720),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO start_codon VALUES (?, ?, ?, ?)",
+            [
+                ("ENST000001", "+", 102, 103),
+                ("ENST000001", "+", 200, 200),
+                ("ENST000002", "-", 500, 502),
+                ("ENST000003", "+", 602, 604),
+                ("ENST000004", "+", 702, 704),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO stop_codon VALUES (?, ?, ?, ?)",
+            [
+                ("ENST000001", "+", 207, 209),
+                ("ENST000002", "-", 402, 404),
+                ("ENST000004", "+", 711, 713),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO CDS VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("ENSP0001", "ENST000001", "ENSG0001", "GENE1", "protein_coding", "1", "2"),
+                ("ENSP0002", "ENST000002", "ENSG0002", "GENE2", "protein_coding", "1", "1"),
+                ("ENSP0003", "ENST000003", "ENSG0003", "GENE3", "protein_coding", "1", "1"),
+                ("ENSP0004", "ENST000004", "ENSG0004", "NMD4", "nonsense_mediated_decay", "1", "1"),
+            ],
+        )
+        conn.commit()
+
+        def _col_exists(table: str, col: str) -> bool:
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            return col in cols
+
+        db_stub = SimpleNamespace(connection=conn, column_exists=_col_exists)
+
+        # 1. Ensembl 115-style pep.all.fa.gz + cdna.all.fa.gz (with unused ncrna.fa.gz skipped!)
+        pep_gz = tmp_path / "Homo_sapiens.GRCh38.pep.all.fa.gz"
+        with gzip.open(pep_gz, "wt", encoding="utf-8") as fh:
+            fh.write(
+                ">ENSP0001.1 pep chromosome:GRCh38:1:100:212:1 gene:ENSG0001.3 transcript:ENST000001.2 "
+                "gene_biotype:protein_coding transcript_biotype:protein_coding gene_symbol:GENE1 description:d1\n"
+                "MAAAAAAAA\n"
+                ">ENSP0002.1 pep chromosome:GRCh38:1:400:505:-1 gene:ENSG0002.1 transcript:ENST000002.1 "
+                "gene_biotype:protein_coding transcript_biotype:protein_coding gene_symbol:GENE2\n"
+                "MCCCCCCCC*\n"
+                ">ENSP0003.1 pep chromosome:GRCh38:1:600:620:1 gene:ENSG0003.1 transcript:ENST000003.1 "
+                "gene_biotype:protein_coding transcript_biotype:protein_coding gene_symbol:GENE3\n"
+                "MDDDDDDDD\n"
+                ">ENSP0004.1 pep chromosome:GRCh38:1:700:720:1 gene:ENSG0004.1 transcript:ENST0004.1 "
+                "gene_biotype:protein_coding transcript_biotype:nonsense_mediated_decay gene_symbol:NMD4\n"
+                "MEEEEEEEE\n"
+            )
+        cdna_gz = tmp_path / "Homo_sapiens.GRCh38.cdna.all.fa.gz"
+        with gzip.open(cdna_gz, "wt", encoding="utf-8") as fh:
+            fh.write(
+                ">ENST000001.2 cdna\n" + "AA" + "ATGAAACCCGGG" + "TTT" + "\n"
+                ">ENST000002.1 cdna\n" + "CCC" + "ATGGGGTAA" + "GG" + "\n"
+                ">ENST000003.1 cdna\n" + "AA" + "ATGGGGCCC" + "\n"
+                ">ENST000004.1 cdna\n" + "AA" + "ATGGGGCCCTAA" + "AAA" + "\n"
+            )
+        ncrna_gz = tmp_path / "Homo_sapiens.GRCh38.ncrna.fa.gz"
+        with gzip.open(ncrna_gz, "wt", encoding="utf-8") as fh:
+            fh.write(">ENST999999.1 ncrna\nACGTACGT\n")
+
+        def _forbid_tx_by_id(tid):
+            raise AssertionError(f"Per-transcript transcript_by_id({tid!r}) must not be called in bulk path")
+
+        genome_stub = SimpleNamespace(
+            release=115,
+            reference_name="GRCh38",
+            db=db_stub,
+            protein_sequences=SimpleNamespace(fasta_paths=[str(pep_gz)]),
+            transcript_sequences=SimpleNamespace(fasta_paths=[str(cdna_gz), str(ncrna_gz)]),
+            transcript_by_id=_forbid_tx_by_id,
+        )
+
+        corpus = load_proteome_corpus(
+            species="human",
+            genome=genome_stub,
+            exclude_noncoding=True,
+            include_transcript_sequences=True,
+        )
+        # NMD4 was properly filtered out via transcript_biotype (regression check!)
+        assert sorted(corpus.proteins_df["protein_id"].tolist()) == ["ENSP0001", "ENSP0002", "ENSP0003"]
+        assert corpus.proteins_df.loc[corpus.proteins_df["protein_id"] == "ENSP0002", "sequence"].iloc[0] == "MCCCCCCCC"
+        assert corpus.transcripts_df is not None
+        tx_by_id = corpus.transcripts_df.set_index("transcript_id")
+        # Split-codon + strand transcript
+        assert int(tx_by_id.loc["ENST000001.2", "utr5_size"]) == 2
+        assert int(tx_by_id.loc["ENST000001.2", "cds_size"]) == 12
+        assert int(tx_by_id.loc["ENST000001.2", "utr3_size"]) == 3
+        # Minus-strand transcript
+        assert int(tx_by_id.loc["ENST000002.1", "utr5_size"]) == 3
+        assert int(tx_by_id.loc["ENST000002.1", "cds_size"]) == 9
+        assert int(tx_by_id.loc["ENST000002.1", "utr3_size"]) == 2
+        # Incomplete ENST000003 excluded
+        assert "ENST000003.1" not in tx_by_id.index
+
+        # 2. Ensembl 75-style FASTA without gene_symbol: backfills from SQLite gene table
+        pep75_gz = tmp_path / "Homo_sapiens.GRCh37.75.pep.all.fa.gz"
+        with gzip.open(pep75_gz, "wt", encoding="utf-8") as fh:
+            fh.write(
+                ">ENSP0001 pep:known chromosome:GRCh37:1:100:212:1 gene:ENSG0001 transcript:ENST000001 "
+                "transcript_biotype:protein_coding\nMAAAAAAAA\n"
+            )
+        genome75 = SimpleNamespace(
+            db=db_stub,
+            protein_sequences=SimpleNamespace(fasta_paths=[str(pep75_gz)]),
+        )
+        df75, _ = _load_ensembl_protein_rows(genome75, include_transcript_sequences=False)
+        assert df75.iloc[0]["gene_symbol"] == "GENE1"
+        assert df75.iloc[0]["biotype"] == "protein_coding"
+
+        # 3. Non-Ensembl FASTA falls back to SQLite CDS path and STILL populates transcript_biotype
+        custom_fa = tmp_path / "custom.fa"
+        custom_fa.write_text(">ENSP0001.1\nMAAAAAAAA\n>ENSP0004.1\nMEEEEEEEE\n", encoding="utf-8")
+        genome_cds = SimpleNamespace(
+            db=db_stub,
+            protein_sequences=SimpleNamespace(
+                fasta_paths=[str(custom_fa)],
+                fasta_dictionary={"ENSP0001.1": "MAAAAAAAA", "ENSP0004.1": "MEEEEEEEE"},
+            ),
+        )
+        df_cds, _ = _load_ensembl_protein_rows(genome_cds, include_transcript_sequences=False)
+        bt_map = dict(zip(df_cds["protein_id"], df_cds["biotype"], strict=True))
+        assert bt_map["ENSP0001"] == "protein_coding"
+        assert bt_map["ENSP0004"] == "nonsense_mediated_decay"
+
+
+def test_dry_run_skips_transcript_sequences_and_fast_estimates_large_proteome(tmp_path, monkeypatch):
+    """dry_run=True skips include_transcript_sequences, and estimate_proteome_context_counts captures splice-isoform sharing (#1020)."""
+    from topiary.proteome import (
+        ProteomeCorpus,
+        estimate_proteome_context_counts,
+        load_proteome_corpus,
+        plan_proteome_run,
+        predict_proteome,
+        resolve_predictor_capability,
+    )
+
+    # 1. Verify dry_run=True passes include_transcript_sequences=False even for translation_model='simple'
+    seen_flags: list[bool] = []
+    orig_loader = load_proteome_corpus
+
+    def _spy_loader(*args, **kwargs):
+        seen_flags.append(bool(kwargs.get("include_transcript_sequences", False)))
+        return orig_loader(
+            species="human",
+            sequences={"P1": "MERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPREL"},
+        )
+
+    monkeypatch.setattr("topiary.proteome.pipeline.load_proteome_corpus", _spy_loader)
+    plan_dry = predict_proteome(
+        output_dir=tmp_path / "dry_tx_skip",
+        species="human",
+        alleles=["HLA-A*02:01"],
+        predictors=["mhcflurry"],
+        lengths=(9,),
+        translation_model="simple",
+        backend="local",
+        dry_run=True,
+    )
+    assert seen_flags == [False]
+    assert plan_dry.translation_model == "simple"
+
+    # 2. Gene-stratified estimator accurately reflects 4x within-gene splice-isoform redundancy
+    rng = np.random.default_rng(123)
+    aas = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+    rows = []
+    for g_idx in range(60):
+        base = "".join(rng.choice(aas, size=80))
+        # 4 splice isoforms sharing 65/80 residues -> true unique peptides << raw windows
+        for iso in range(4):
+            alt_tail = "".join(rng.choice(aas, size=15))
+            rows.append({
+                "protein_id": f"ENSP{g_idx:04d}_{iso}",
+                "transcript_id": f"ENST{g_idx:04d}_{iso}",
+                "gene_id": f"ENSG{g_idx:04d}",
+                "gene_symbol": f"G{g_idx}",
+                "biotype": "protein_coding",
+                "orf_source": "ensembl",
+                "sequence": base[:65] + alt_tail,
+            })
+    from topiary.proteome.corpus import _assign_seq_ids
+
+    prots_df = _assign_seq_ids(pd.DataFrame(rows))
+    syn_corpus = ProteomeCorpus(
+        proteins_df=prots_df,
+        provenance={
+            "corpus_mode": "ensembl",
+            "species": "homo_sapiens",
+            "protein_count": len(prots_df),
+            "unique_sequence_count": int(prots_df["seq_id"].nunique()),
+        },
+    )
+    caps = [
+        resolve_predictor_capability("mhcflurry"),
+        resolve_predictor_capability("mhcflurry-no-flank"),
+        resolve_predictor_capability("pepsickle"),
+    ]
+    _, exact_ctx, exact_stats = extract_peptide_contexts(
+        syn_corpus,
+        lengths=(8, 9, 10, 11, 12),
+        flank_length=15,
+        include_occurrences=False,
+        include_flanks=False,
+    )
+    est_stats, est_pp, est_c1, est_c2 = estimate_proteome_context_counts(
+        syn_corpus,
+        caps,
+        lengths=(8, 9, 10, 11, 12),
+        class1_lengths=(8, 9, 10, 11, 12),
+        class2_lengths=(),
+        flank_length=15,
+        sample_genes=30,
+    )
+    assert est_stats["estimated"] is True
+    assert est_c2 == 0
+    # Must match exact isoform-compressed unique peptide count within 15% (would be ~3x off without gene grouping!)
+    exact_peps = int(exact_stats["n_unique_peptides"])
+    est_peps = int(est_stats["n_unique_peptides"])
+    assert abs(est_peps - exact_peps) / exact_peps < 0.15
+    assert est_pp["mhcflurry"]["n_unique_inputs"] >= est_pp["mhcflurry-no-flank"]["n_unique_inputs"]
+    assert est_pp["pepsickle"]["n_skipped_c_flank"] > 0
+    assert est_c1 == est_stats["n_unique_contexts"]
+
+    # 3. Verify plan_proteome_run switches cleanly to fast estimate when corpus exceeds threshold
+    big_rows = []
+    for g_idx in range(520):
+        base = "".join(rng.choice(aas, size=60))
+        for iso in range(4):
+            big_rows.append({
+                "protein_id": f"BIGP{g_idx:04d}_{iso}",
+                "transcript_id": f"BIGT{g_idx:04d}_{iso}",
+                "gene_id": f"BIGG{g_idx:04d}",
+                "gene_symbol": f"BG{g_idx}",
+                "biotype": "protein_coding",
+                "orf_source": "ensembl",
+                "sequence": base[:45] + "".join(rng.choice(aas, size=15)),
+            })
+    big_prots = _assign_seq_ids(pd.DataFrame(big_rows))
+    big_corpus = ProteomeCorpus(
+        proteins_df=big_prots,
+        provenance={
+            "corpus_mode": "ensembl",
+            "species": "homo_sapiens",
+            "protein_count": len(big_prots),
+            "unique_sequence_count": int(big_prots["seq_id"].nunique()),
+        },
+    )
+    assert big_corpus.unique_sequences.shape[0] > 2000
+    monkeypatch.setattr(
+        "topiary.proteome.pipeline.extract_peptide_contexts",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Full extract_peptide_contexts must not run on large dry-run")),
+    )
+    big_plan = plan_proteome_run(
+        species="human",
+        alleles=["HLA-A*02:01"],
+        predictors=["mhcflurry", "mhcflurry-no-flank"],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+        corpus=big_corpus,
+    )
+    assert big_plan.extraction_stats["estimated"] is True
+    assert "estimated from" in big_plan.format_summary()
