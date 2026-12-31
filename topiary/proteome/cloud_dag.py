@@ -21,6 +21,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -623,11 +624,61 @@ def _compact_work_shards_into_archive(
     return {"compacted_files": merged_files}
 
 
+def _fallback_collect_published_files(
+    dest: Any,
+    collect_dir: Path,
+) -> int:
+    """Download published artifact files via ``pull_file_from_cloud`` when ``collect_from_receipt`` fails (#1036)."""
+    files = getattr(dest, "files", ()) or ()
+    if not files:
+        return 0
+    out_root = collect_dir.resolve()
+    downloaded = 0
+    for pf in files:
+        rel_raw = str(getattr(pf, "path", "") or "").strip()
+        uri = str(getattr(pf, "uri", "") or "").strip()
+        if not rel_raw or not uri or rel_raw.startswith("/") or ".." in Path(rel_raw).parts:
+            continue
+        out_path = (out_root / rel_raw).resolve()
+        if not out_path.is_relative_to(out_root):
+            continue
+        if not is_cloud_storage_uri(uri):
+            src_local = Path(uri)
+            if src_local.is_file():
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_local, out_path)
+                downloaded += 1
+            continue
+        if "/" not in uri.split("://", 1)[1]:
+            continue
+        parent_uri, fname = uri.rsplit("/", 1)
+        if not fname:
+            continue
+        parent_target = parse_storage_target(parent_uri)
+        pulled = pull_file_from_cloud(parent_target, fname, out_path)
+        if pulled is None or not out_path.is_file():
+            continue
+        expected_sha = str(getattr(pf, "sha256", "") or "").strip().lower()
+        if expected_sha:
+            actual_sha = hashlib.sha256(out_path.read_bytes()).hexdigest().lower()
+            if actual_sha != expected_sha:
+                out_path.unlink(missing_ok=True)
+                logger.warning(
+                    "SHA-256 mismatch on fallback download of %s (expected %s, got %s); skipped.",
+                    uri,
+                    expected_sha,
+                    actual_sha,
+                )
+                continue
+        downloaded += 1
+    return downloaded
+
+
 def _collect_published_shard_dir(
     shard_dir: Path,
     work_root: Path,
 ) -> Path:
-    """Download Parquet files referenced by ``.runplz/publication.json`` when present (#1001)."""
+    """Download Parquet files referenced by ``.runplz/publication.json`` when present (#1001, #1036)."""
     receipt_path = shard_dir / ".runplz" / "publication.json"
     if not receipt_path.is_file():
         return shard_dir
@@ -656,11 +707,26 @@ def _collect_published_shard_dir(
             pub_mod.collect_from_receipt(receipt, dest_name, collect_dir)
         except Exception as exc:
             logger.warning(
-                "collect_from_receipt failed for destination %s (%s): %s",
+                "collect_from_receipt failed for destination %s (%s): %s; trying direct cloud fallback.",
                 dest_name,
                 receipt_path,
                 exc,
             )
+            try:
+                n_fb = _fallback_collect_published_files(dest, collect_dir)
+                if n_fb > 0:
+                    logger.info(
+                        "Collected %d published file(s) via direct cloud fallback for destination %s.",
+                        n_fb,
+                        dest_name,
+                    )
+            except Exception as fb_exc:
+                logger.warning(
+                    "Direct cloud fallback also failed for destination %s (%s): %s",
+                    dest_name,
+                    receipt_path,
+                    fb_exc,
+                )
     return collect_dir
 
 
@@ -1131,17 +1197,18 @@ def dispatch_runplz_dag(
     work_root = work_dir_path(archive_root)
     work_root.mkdir(parents=True, exist_ok=True)
 
-    # Stage 0: Persist context shards (partitioned by length when high-fanout CPU waves exist)
+    # Stage 0: Persist context shards (partition by length only when corpus exceeds one shard chunk #1036)
     if contexts_df is None and (archive_root / "contexts.parquet").is_file():
         contexts_df = pd.read_parquet(archive_root / "contexts.parquet")
     ctx_frame = contexts_df if contexts_df is not None else pd.DataFrame(columns=["peptide", "n_flank", "c_flank"])
     has_cpu_fanout = any(s.shard_unit == "allele_length_chunk" for s in wave_specs)
     default_ctx_chunk = min((s.shard_items for s in wave_specs), default=250_000)
+    partition_by_length = has_cpu_fanout and len(ctx_frame) > max(1, default_ctx_chunk)
     context_shards = write_context_shards(
         ctx_frame,
         archive_root,
         shard_size=max(1, default_ctx_chunk),
-        partition_by_length=has_cpu_fanout,
+        partition_by_length=partition_by_length,
     )
     if target.is_cloud:
         for desc in context_shards:
@@ -1438,11 +1505,12 @@ def dispatch_runplz_dag(
         )
         lifetime_s = int(pool_opts.get("worker_lifetime_seconds") or default_lifetime)
         idle_s = min(lifetime_s, int(pool_opts.get("worker_idle_seconds") or 600))
+        total_wave_conc = sum(max(1, int(s.max_concurrency)) for s in wave_specs)
         max_pool_conc = max(
             1,
             int(
                 pool_opts.get("worker_max_concurrency")
-                or max((int(s.max_concurrency) for s in wave_specs), default=1)
+                or total_wave_conc
             ),
         )
         reuse_kwargs = _filter_callable_kwargs(
@@ -2205,12 +2273,118 @@ def _relocate_dtu_launcher_script(script_path: Path) -> None:
             pass
 
 
+_DTU_PLATFORM_DIR_PREFIXES: tuple[str, ...] = ("Linux_", "Darwin_")
+
+
+def _host_dtu_platform() -> str:
+    """Return the DTU platform directory name matching the current host (e.g. ``Linux_x86_64``)."""
+    machine_raw = platform.machine().lower()
+    machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(machine_raw, platform.machine())
+    return f"{platform.system()}_{machine}"
+
+
+def _detect_dtu_tool_from_dir(root_dir: Path, plat_dirs: Sequence[Path]) -> str | None:
+    """Identify which DTU tool lives in *root_dir* from ``data/version``, ``<plat>/bin``, or dir name (#1036)."""
+    version_file = root_dir / "data" / "version"
+    candidates: list[str] = []
+    if version_file.is_file():
+        try:
+            candidates.append(version_file.read_text(encoding="latin-1", errors="replace").lower())
+        except OSError:
+            pass
+    for pdir in plat_dirs:
+        bdir = pdir / "bin"
+        if bdir.is_dir():
+            for child in sorted(bdir.iterdir()):
+                candidates.append(child.name.lower())
+    candidates.append(root_dir.name.lower())
+    for text in candidates:
+        for prefix, tool_name in _DTU_ARCHIVE_PREFIXES:
+            if prefix in text:
+                return tool_name
+    return None
+
+
+def _ensure_executable(path: Path) -> None:
+    try:
+        cur_mode = path.stat().st_mode
+        if not (cur_mode & stat.S_IXUSR):
+            path.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError:
+        pass
+
+
+def _set_env_if_missing_or_stale(var_name: str, value: str) -> None:
+    cur = os.environ.get(var_name, "").strip()
+    if not cur or not Path(cur).exists():
+        os.environ[var_name] = value
+
+
+def _configure_extracted_dtu_tree(sroot: Path) -> None:
+    """Repair ``<plat>/data -> ../data`` symlinks, chmod helper binaries, and wire DTU env vars (#1036).
+
+    Handles pre-unpacked or repacked DTU tarballs (such as ``netmhcpan42f_linux.tar.gz``
+    containing ``Linux_x86_64/bin/netMHCpan-4.2`` + ``data/version`` without a top-level
+    ``netMHCpan-4.2/`` directory or tcsh wrapper) so raw ELF binaries find
+    ``$NETMHCpan/data/version``, ``$NETMHCpan/bin/nnalign_gaps_*``, and ``$TMPDIR``.
+    """
+    if not sroot.is_dir():
+        return
+    host_plat = _host_dtu_platform()
+    dir_candidates = [sroot, *(d for d in sorted(sroot.rglob("*")) if d.is_dir())]
+    for root_dir in dir_candidates:
+        data_dir = root_dir / "data"
+        if not data_dir.is_dir():
+            continue
+        plat_dirs = [
+            d
+            for d in sorted(root_dir.iterdir())
+            if d.is_dir() and d.name.startswith(_DTU_PLATFORM_DIR_PREFIXES) and (d / "bin").is_dir()
+        ]
+        if not plat_dirs:
+            continue
+        for pdir in plat_dirs:
+            # Ensure <plat_dir>/data resolves to root_dir/data
+            link_path = pdir / "data"
+            if link_path.is_symlink() and not link_path.exists():
+                try:
+                    link_path.unlink()
+                except OSError:
+                    pass
+            if not link_path.exists() and not link_path.is_symlink():
+                try:
+                    link_path.symlink_to("../data", target_is_directory=True)
+                except OSError:
+                    pass
+            # Ensure raw binaries & helper binaries (nnalign_gaps_*, mhcfsa2psseq, estimate_PCC) are +x
+            for child in sorted((pdir / "bin").iterdir()):
+                if child.is_file():
+                    _ensure_executable(child)
+
+        active_plat = next((d for d in plat_dirs if d.name == host_plat), plat_dirs[0])
+        tool = _detect_dtu_tool_from_dir(root_dir, plat_dirs)
+        _set_env_if_missing_or_stale("TMPDIR", tempfile.gettempdir())
+        _set_env_if_missing_or_stale("NMHOME", str(root_dir))
+        if tool == "netmhcpan":
+            _set_env_if_missing_or_stale("NETMHCpan", str(active_plat))
+        elif tool == "netmhciipan":
+            _set_env_if_missing_or_stale("NETMHCIIpan", str(active_plat))
+            _set_env_if_missing_or_stale("NetMHCIIpanPLAT", str(active_plat))
+        elif tool == "netmhcstabpan":
+            _set_env_if_missing_or_stale("NETMHCstabpan", str(active_plat))
+        elif tool == "netmhc":
+            _set_env_if_missing_or_stale("NETMHC", str(active_plat))
+        elif tool == "netchop":
+            _set_env_if_missing_or_stale("NETCHOP", str(root_dir))
+            _set_env_if_missing_or_stale("NCHOME", str(root_dir))
+
+
 def _prepare_worker_tools_env(
     payload: Mapping[str, Any],
     *,
     dtu_mount: Path = Path("/inputs/dtu"),
 ) -> dict[str, Any]:
-    """Unpack/install staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003, #1034)."""
+    """Unpack/install staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003, #1034, #1036)."""
     roots_to_scan: list[Path] = []
     if dtu_mount.exists():
         roots_to_scan.append(dtu_mount)
@@ -2233,9 +2407,14 @@ def _prepare_worker_tools_env(
             if not callable(install_fn):
                 return None
             inst = install_fn(tool_name, archive_path)
+            launcher_path = getattr(inst, "path", None)
+            if launcher_path:
+                bin_dir = Path(str(launcher_path)).parent
+                if bin_dir.is_dir():
+                    return bin_dir
             inst_path = getattr(inst, "install_path", None)
             if inst_path:
-                bin_dir = Path(str(inst_path)).parent
+                bin_dir = Path(str(inst_path)) / "bin"
                 if bin_dir.is_dir():
                     return bin_dir
         except Exception as exc:
@@ -2265,7 +2444,8 @@ def _prepare_worker_tools_env(
         if installed_bin is not None:
             dtu_bin_dirs.append(installed_bin)
             extracted_dirs.append(installed_bin.parent)
-            search_roots.append(installed_bin.parent)
+            # Do NOT walk installed_bin.parent in search_roots so internal raw
+            # Linux_x86_64/bin/* binaries never shadow mhctools' managed launcher (#1036).
             return
         slug = hashlib.sha256(str(archive_path).encode("utf-8")).hexdigest()[:10]
         dest = extract_base / f"{label}_{slug}"
@@ -2308,6 +2488,7 @@ def _prepare_worker_tools_env(
         _add_path_dir(bdir)
 
     for sroot in search_roots:
+        _configure_extracted_dtu_tree(sroot)
         if (sroot / "bin").is_dir():
             _add_path_dir(sroot / "bin")
             if any((sroot / "bin").glob("netMHC*")) and not os.environ.get("NETMHC_BUNDLE_HOME"):
@@ -2324,12 +2505,7 @@ def _prepare_worker_tools_env(
                 (".tar.gz", ".tgz", ".tar", ".zip", ".txt", ".md", ".pdf", ".dat", ".csv", ".tsv", ".py")
             ):
                 _relocate_dtu_launcher_script(cand)
-                try:
-                    cur_mode = cand.stat().st_mode
-                    if not (cur_mode & stat.S_IXUSR):
-                        cand.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                except OSError:
-                    pass
+                _ensure_executable(cand)
                 _add_path_dir(cand.parent)
                 if low_name.startswith("hlapollo") and not os.environ.get("HLAPOLLO_HOME"):
                     os.environ["HLAPOLLO_HOME"] = str(cand.parent)
@@ -2339,7 +2515,7 @@ def _prepare_worker_tools_env(
         new_entries = [p for p in path_entries if p not in existing_path.split(os.pathsep)]
         if new_entries:
             os.environ["PATH"] = os.pathsep.join([*new_entries, existing_path]) if existing_path else os.pathsep.join(new_entries)
-        if not os.environ.get("MHCTOOLS_DTU_CACHE"):
+        if not os.environ.get("MHCTOOLS_DTU_CACHE") and search_roots:
             os.environ["MHCTOOLS_DTU_CACHE"] = str(search_roots[0])
 
     return {

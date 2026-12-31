@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.73.3
+
+- Fix `predict-proteome` GPU/CPU multi-allele weight reloading, extracted DTU runtime environment setup, Stage 2 VM pool concurrency, small-corpus length sharding, and GCS receipt collection fallback (#1036):
+  - Grouped pending alleles sharing identical missing input contexts into bounded multi-allele batches (up to 32 alleles) inside `run_predictor_local()` (`topiary/proteome/local_execution.py`) so predictors without `.for_genotype()` or `.predict(..., alleles=)` (`MHCPrime`, `BigMHC_*`, `CapHLA_*`, `SPEARMINT`, `NetMHCpan*`, `NetMHCIIpan*`, `HLApollo`) load model weights once per allele batch (and reuse that instance for calibration when needed) instead of reloading weights once per individual allele.
+  - Added `_configure_extracted_dtu_tree()` in `_prepare_worker_tools_env()` (`topiary/proteome/cloud_dag.py`) to repair `<plat_dir>/data -> ../data` symlinks, ensure helper binaries under `<plat_dir>/bin` are executable, and wire `NETMHCpan` / `NETMHCIIpan` / `NetMHCIIpanPLAT` / `NETMHCstabpan` / `NETMHC` / `NMHOME` / `TMPDIR` for pre-unpacked or repacked DTU archives (e.g. `Linux_x86_64/bin/netMHCpan-4.2` + `data/version`), and fixed `_try_mhctools_dtu_install()` to resolve the managed launcher directory (`inst.path.parent`) without exposing internal raw binaries on `PATH`.
+  - Set `max_pool_conc` in `dispatch_runplz_dag()` to `sum(max(1, s.max_concurrency) for s in wave_specs)` (instead of `max(...)`) so independent Stage 2 VM waves execute concurrently, and gated `partition_by_length` on `len(ctx_frame) > default_ctx_chunk` so small/targeted corpora avoid unnecessary per-length container fan-out.
+  - Added `_fallback_collect_published_files()` in `_collect_published_shard_dir()` so cloud publication receipts fall back to `pull_file_from_cloud()` (with path-safety and SHA-256 verification) when `runplz.storage.publication.collect_from_receipt()` fails on private cloud storage auth errors.
+
 ## 6.73.2
 
 - Fix `predict-proteome` predictor instantiation, Stage 1a allele filtering, DTU launcher relocation, and unsupported-allele reporting (#1033, #1034):
