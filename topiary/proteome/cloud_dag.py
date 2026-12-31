@@ -2154,12 +2154,63 @@ def _resolve_worker_per_allele_passing(payload: Mapping[str, Any]) -> dict[str, 
     return None
 
 
+_DTU_ARCHIVE_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("netmhciipan", "netmhciipan"),
+    ("netmhcstabpan", "netmhcstabpan"),
+    ("netmhccons", "netmhccons"),
+    ("netmhcpan", "netmhcpan"),
+    ("netchop", "netchop"),
+    ("netmhc", "netmhc"),
+)
+_DTU_HOME_SETENV_RE = re.compile(r"(?m)^([ \t]*setenv[ \t]+(?:NMHOME|NCHOME)[ \t]+)(.+)$")
+
+
+def _detect_dtu_tool_from_archive(archive_path: Path) -> str | None:
+    """Identify a DTU tool name from an archive's filename or top-level tar members (#1034)."""
+    candidates: list[str] = [archive_path.name.lower()]
+    if tarfile.is_tarfile(archive_path):
+        try:
+            with tarfile.open(archive_path, "r:*") as tf:
+                for idx, member in enumerate(tf):
+                    if idx >= 8:
+                        break
+                    top = member.name.removeprefix("./").split("/")[0].lower()
+                    if top:
+                        candidates.append(top)
+        except (tarfile.TarError, OSError):
+            pass
+    for text in candidates:
+        for prefix, tool_name in _DTU_ARCHIVE_PREFIXES:
+            if prefix in text:
+                return tool_name
+    return None
+
+
+def _relocate_dtu_launcher_script(script_path: Path) -> None:
+    """Rewrite hardcoded DTU ``setenv NMHOME`` / ``NCHOME`` paths inside extracted wrapper scripts (#1034)."""
+    try:
+        if not script_path.is_file() or script_path.stat().st_size > 1024 * 1024:
+            return
+        raw = script_path.read_text(encoding="latin-1")
+    except OSError:
+        return
+    if not raw.startswith("#!") or not _DTU_HOME_SETENV_RE.search(raw):
+        return
+    relocated_home = str(script_path.parent)
+    updated = _DTU_HOME_SETENV_RE.sub(lambda m: f'{m.group(1)}"{relocated_home}"', raw)
+    if updated != raw:
+        try:
+            script_path.write_text(updated, encoding="latin-1")
+        except OSError:
+            pass
+
+
 def _prepare_worker_tools_env(
     payload: Mapping[str, Any],
     *,
     dtu_mount: Path = Path("/inputs/dtu"),
 ) -> dict[str, Any]:
-    """Unpack staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003)."""
+    """Unpack/install staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003, #1034)."""
     roots_to_scan: list[Path] = []
     if dtu_mount.exists():
         roots_to_scan.append(dtu_mount)
@@ -2170,6 +2221,26 @@ def _prepare_worker_tools_env(
     extract_base.mkdir(parents=True, exist_ok=True)
     extracted_dirs: list[Path] = []
     search_roots: list[Path] = []
+    dtu_bin_dirs: list[Path] = []
+
+    def _try_mhctools_dtu_install(archive_path: Path) -> Path | None:
+        tool_name = _detect_dtu_tool_from_archive(archive_path)
+        if tool_name is None or not tarfile.is_tarfile(archive_path):
+            return None
+        try:
+            dtu_mod = importlib.import_module("mhctools.dtu")
+            install_fn = getattr(dtu_mod, "install", None)
+            if not callable(install_fn):
+                return None
+            inst = install_fn(tool_name, archive_path)
+            inst_path = getattr(inst, "install_path", None)
+            if inst_path:
+                bin_dir = Path(str(inst_path)).parent
+                if bin_dir.is_dir():
+                    return bin_dir
+        except Exception as exc:
+            logger.debug("mhctools.dtu.install(%r, %s) fell back to direct extraction: %s", tool_name, archive_path, exc)
+        return None
 
     def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -2189,13 +2260,22 @@ def _prepare_worker_tools_env(
                 zf.extractall(dest_dir)
             marker.write_text("ok\n", encoding="utf-8")
 
+    def _stage_archive(archive_path: Path, label: str) -> None:
+        installed_bin = _try_mhctools_dtu_install(archive_path)
+        if installed_bin is not None:
+            dtu_bin_dirs.append(installed_bin)
+            extracted_dirs.append(installed_bin.parent)
+            search_roots.append(installed_bin.parent)
+            return
+        slug = hashlib.sha256(str(archive_path).encode("utf-8")).hexdigest()[:10]
+        dest = extract_base / f"{label}_{slug}"
+        _safe_extract_archive(archive_path, dest)
+        extracted_dirs.append(dest)
+        search_roots.append(dest)
+
     for mount_root in roots_to_scan:
         if mount_root.is_file():
-            slug = hashlib.sha256(str(mount_root).encode("utf-8")).hexdigest()[:10]
-            dest = extract_base / f"tool_{slug}"
-            _safe_extract_archive(mount_root, dest)
-            extracted_dirs.append(dest)
-            search_roots.append(dest)
+            _stage_archive(mount_root, "tool")
         elif mount_root.is_dir():
             search_roots.append(mount_root)
             for item in sorted(mount_root.rglob("*")):
@@ -2203,11 +2283,7 @@ def _prepare_worker_tools_env(
                     continue
                 low = item.name.lower()
                 if low.endswith((".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".zip")):
-                    slug = hashlib.sha256(str(item).encode("utf-8")).hexdigest()[:10]
-                    dest = extract_base / f"{item.stem}_{slug}"
-                    _safe_extract_archive(item, dest)
-                    extracted_dirs.append(dest)
-                    search_roots.append(dest)
+                    _stage_archive(item, item.stem)
 
     # Discover executable directories (bin/, netMHCpan*, netMHCIIpan*, netMHCstabpan*, MixMHC*, HLApollo*)
     exec_prefixes = (
@@ -2228,6 +2304,9 @@ def _prepare_worker_tools_env(
         if s not in path_entries:
             path_entries.append(s)
 
+    for bdir in dtu_bin_dirs:
+        _add_path_dir(bdir)
+
     for sroot in search_roots:
         if (sroot / "bin").is_dir():
             _add_path_dir(sroot / "bin")
@@ -2244,6 +2323,7 @@ def _prepare_worker_tools_env(
             if any(low_name.startswith(pref) for pref in exec_prefixes) and not low_name.endswith(
                 (".tar.gz", ".tgz", ".tar", ".zip", ".txt", ".md", ".pdf", ".dat", ".csv", ".tsv", ".py")
             ):
+                _relocate_dtu_launcher_script(cand)
                 try:
                     cur_mode = cand.stat().st_mode
                     if not (cur_mode & stat.S_IXUSR):
@@ -2270,7 +2350,7 @@ def _prepare_worker_tools_env(
 
 def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 1a worker executing 10k reference calibration inside a ``runplz`` container."""
-    from .planning import resolve_predictor_capability
+    from .planning import _mhctools_filter_supported_alleles, resolve_predictor_capability
 
     t0 = time.monotonic()
     _prepare_worker_tools_env(payload)
@@ -2287,6 +2367,27 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     cap = resolve_predictor_capability(pred_name)
+    skipped_unsupported_alleles: list[dict[str, str]] = []
+    if alleles:
+        _, definitive_rej, _ = _mhctools_filter_supported_alleles(cap, alleles)
+        if definitive_rej:
+            rej_set = {a for a, _ in definitive_rej}
+            for rej_al, rej_reason in definitive_rej:
+                logger.warning(
+                    "Skipping unsupported allele %s for %s during Stage 1a calibration: %s",
+                    rej_al,
+                    cap.name,
+                    rej_reason,
+                )
+                skipped_unsupported_alleles.append({"allele": rej_al, "reason": rej_reason})
+            alleles = tuple(a for a in alleles if a not in rej_set)
+    if not alleles:
+        return {
+            "predictor": pred_name,
+            "calibrated_rows": 0,
+            "skipped_unsupported_alleles": skipped_unsupported_alleles,
+            "elapsed_seconds": round(time.monotonic() - t0, 3),
+        }
     contexts_df = _resolve_worker_calibration_contexts_df(
         payload,
         cap,
@@ -2318,6 +2419,7 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "predictor": pred_name,
         "calibrated_rows": int(len(ref_df)) if ref_df is not None else 0,
+        "skipped_unsupported_alleles": skipped_unsupported_alleles,
         "elapsed_seconds": round(time.monotonic() - t0, 3),
     }
 
