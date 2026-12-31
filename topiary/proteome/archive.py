@@ -33,7 +33,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -147,6 +149,14 @@ def _downcast_floats_for_parquet(df: pd.DataFrame, float_precision: str) -> pd.D
     return out
 
 
+def unique_atomic_temp_path(target: str | Path) -> Path:
+    """Return a process- and thread-unique sibling temporary path for atomic ``os.replace`` writes (#1027)."""
+    dest = Path(target)
+    return dest.with_name(
+        f".{dest.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+
+
 def write_parquet_atomic(
     df: pd.DataFrame,
     path: str | Path,
@@ -165,7 +175,7 @@ def write_parquet_atomic(
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path = unique_atomic_temp_path(target)
 
     prepared = _downcast_floats_for_parquet(df, float_precision)
     table = pa.Table.from_pandas(prepared, preserve_index=False)
@@ -208,7 +218,7 @@ def write_json_atomic(payload: Mapping[str, Any], path: str | Path) -> Path:
     """Write a JSON document atomically with deterministic formatting."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path = unique_atomic_temp_path(target)
     encoded = json.dumps(normalize_python_types(dict(payload)), indent=2, sort_keys=True) + "\n"
     try:
         tmp_path.write_text(encoded, encoding="utf-8")

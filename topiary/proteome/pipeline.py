@@ -119,6 +119,8 @@ from .execution import (
     run_predictor_local,
 )
 from .planning import (
+    CLASS1_ONLY_MODEL_PRESETS,
+    CLASS2_ONLY_MODEL_PRESETS,
     DEFAULT_CLASS1_LENGTHS,
     DEFAULT_CLASS2_LENGTHS,
     PredictorCapability,
@@ -130,6 +132,7 @@ from .planning import (
     estimate_proteome_context_counts,
     filter_contexts_for_capability,
     resolve_execution_backend,
+    resolve_predictor_capability,
     resolve_predictor_list,
     resolve_required_flank_length,
     should_use_local_fast_path,
@@ -766,12 +769,54 @@ def _compute_corpus_fingerprint(
     return h.hexdigest()
 
 
+def _requested_predictor_mhc_classes(
+    capabilities: Sequence[PredictorCapability] | None,
+    *,
+    predictors: Any = None,
+    add_predictors: Sequence[Any] | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(wants_class1, wants_class2)`` for the requested predictors and preset (#1027)."""
+    if capabilities is None:
+        return True, True
+
+    def _iter_added_caps() -> list[PredictorCapability]:
+        added: list[PredictorCapability] = []
+        if not add_predictors:
+            return added
+        for item in add_predictors:
+            if isinstance(item, str):
+                for part in item.split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        added.append(resolve_predictor_capability(cleaned))
+            else:
+                added.append(resolve_predictor_capability(item))
+        return added
+
+    preset_key = predictors.strip().lower() if isinstance(predictors, str) else ""
+    if preset_key in CLASS1_ONLY_MODEL_PRESETS:
+        added_caps = _iter_added_caps()
+        wants_c2 = any(c.mhc_class in ("II", "both") for c in added_caps)
+        return True, wants_c2
+    if preset_key in CLASS2_ONLY_MODEL_PRESETS:
+        added_caps = _iter_added_caps()
+        wants_c1 = any(c.mhc_class in ("I", "both") for c in added_caps)
+        return wants_c1, True
+
+    wants_c1 = any(c.mhc_class in ("I", "both", "none") for c in capabilities)
+    wants_c2 = any(c.mhc_class in ("II", "both") for c in capabilities)
+    return wants_c1, wants_c2
+
+
 def _resolve_length_configuration(
     *,
     lengths: Sequence[int] | None,
     class1_lengths: Sequence[int] | None,
     class2_lengths: Sequence[int] | None,
     resolution: AllelePanelResolution,
+    capabilities: Sequence[PredictorCapability] | None = None,
+    predictors: Any = None,
+    add_predictors: Sequence[Any] | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
     """Return ``(all_lengths, class1_lengths, class2_lengths)`` respecting explicit & multi-class defaults."""
     def _clean(seq: Sequence[int]) -> tuple[int, ...]:
@@ -780,8 +825,17 @@ def _resolve_length_configuration(
             raise ValueError(f"Peptide lengths must be positive integers, got {seq!r}.")
         return tuple(vals)
 
-    has_c1 = bool(resolution.class1_alleles or resolution.other_alleles)
-    has_c2 = bool(resolution.class2_alleles)
+    preds_want_c1, preds_want_c2 = _requested_predictor_mhc_classes(
+        capabilities,
+        predictors=predictors,
+        add_predictors=add_predictors,
+    )
+    if resolution.alleles:
+        has_c1 = bool(resolution.class1_alleles or resolution.other_alleles) and preds_want_c1
+        has_c2 = bool(resolution.class2_alleles) and preds_want_c2
+    else:
+        has_c1 = preds_want_c1
+        has_c2 = preds_want_c2
 
     if class1_lengths is not None or class2_lengths is not None:
         c1 = _clean(class1_lengths) if class1_lengths is not None else (
@@ -1354,6 +1408,9 @@ def plan_proteome_run(
         class1_lengths=class1_lengths,
         class2_lengths=class2_lengths,
         resolution=allele_resolution,
+        capabilities=caps,
+        predictors=predictors,
+        add_predictors=add_predictors,
     )
     resolved_flank_length = resolve_required_flank_length(caps, flank_length)
 
@@ -2223,14 +2280,8 @@ def predict_proteome(
     validate_allele_exclusion_and_weights(excluded_canon, parsed_allele_weights)
     has_c1 = bool(allele_resolution.class1_alleles or allele_resolution.other_alleles)
     has_c2 = bool(allele_resolution.class2_alleles)
-    all_lengths, c1_lengths, c2_lengths = _resolve_length_configuration(
-        lengths=lengths,
-        class1_lengths=class1_lengths,
-        class2_lengths=class2_lengths,
-        resolution=allele_resolution,
-    )
-
     # Resolve predictors early so auto flank_length=None promotes to max required flank radius
+    # and length extraction is gated on the classes of the requested predictors (#1027).
     backend_preview = resolve_execution_backend(backend)
     resolved_preds = resolve_predictor_list(
         predictors,
@@ -2246,8 +2297,18 @@ def predict_proteome(
         has_class1_alleles=has_c1 if allele_resolution.alleles else None,
         has_class2_alleles=has_c2 if allele_resolution.alleles else None,
     )
+    resolved_caps = tuple(cap for cap, _ in resolved_preds)
+    all_lengths, c1_lengths, c2_lengths = _resolve_length_configuration(
+        lengths=lengths,
+        class1_lengths=class1_lengths,
+        class2_lengths=class2_lengths,
+        resolution=allele_resolution,
+        capabilities=resolved_caps,
+        predictors=predictors,
+        add_predictors=add_predictors,
+    )
     resolved_flank_length = resolve_required_flank_length(
-        [cap for cap, _ in resolved_preds],
+        resolved_caps,
         flank_length,
     )
 

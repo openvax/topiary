@@ -39,6 +39,16 @@ DEFAULT_CLASS2_LENGTHS: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20, 2
 
 NONCOMMERCIAL_LICENSE_TIERS: frozenset[str] = frozenset({"academic", "dtu", "unlicensed"})
 
+#: Single-class model presets intended strictly for MHC Class I / processing sweeps (#1027).
+CLASS1_ONLY_MODEL_PRESETS: frozenset[str] = frozenset(
+    {"fast", "class1-core", "class1-open", "class1-full", "processing-full"}
+)
+
+#: Single-class model presets intended strictly for MHC Class II sweeps (#1027).
+CLASS2_ONLY_MODEL_PRESETS: frozenset[str] = frozenset(
+    {"class2-core", "class2-open", "class2-full"}
+)
+
 #: PyTorch CPU-only wheel index used on CPU-only cloud container waves so
 #: ``mhctools``'s ``torch>=2`` runtime dependency does not download ~2.5 GB
 #: of CUDA/NVIDIA libraries onto CPU VMs (#1023).
@@ -1858,9 +1868,15 @@ def resolve_predictor_list(
     predictor lists are never silently pruned.
     """
     norm_sp = normalize_species_name(species)
-    is_combined_preset = isinstance(predictors, str) and predictors.strip().lower() in (
+    preset_key = predictors.strip().lower() if isinstance(predictors, str) else ""
+    is_combined_preset = preset_key in (
         "proteome-open",
         "proteome-full",
+    )
+    single_class_preset_mhc: str | None = (
+        "I"
+        if preset_key in CLASS1_ONLY_MODEL_PRESETS
+        else ("II" if preset_key in CLASS2_ONLY_MODEL_PRESETS else None)
     )
     items: list[Any] = []
     if isinstance(predictors, str):
@@ -1929,6 +1945,17 @@ def resolve_predictor_list(
             if cap.name in exclude_set:
                 continue
             live_obj = item
+
+        # Scope dual-class predictors (e.g. CapHLA) expanded from a single-class preset
+        # so e.g. --model-preset class1-full on a cell line with Class II alleles does not
+        # schedule Class II alleles on 8-12mers (#1027).
+        if (
+            single_class_preset_mhc is not None
+            and cap.name not in explicit_add_names
+            and cap.is_allele_dependent
+            and cap.mhc_class == "both"
+        ):
+            cap = replace(cap, mhc_class=single_class_preset_mhc)
 
         # Auto-prune unused MHC class models only for combined broad presets
         if is_combined_preset and cap.name not in explicit_add_names and cap.is_allele_dependent:
