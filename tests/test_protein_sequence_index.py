@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import mmap
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -69,3 +71,14 @@ def test_mapped_index_reuses_arrays_and_record_order(tmp_path):
             ProteinSequenceIndex(data, entry_starts=np.array([1], dtype=np.uint32))
         with pytest.raises(ValueError, match="prefix table"):
             ProteinSequenceIndex(data, prefix_table=original.prefix_table[::-1])
+
+
+def test_small_reference_can_build_without_loading_a_native_runtime():
+    subprocess.run([sys.executable, "-c", """
+import sys
+from topiary import ProteinSequenceIndex
+
+index = ProteinSequenceIndex.from_sequences(["MASIINFEKL" * 10_000])
+assert index.matching_entry_indices("SIINFEKL") == {0}
+assert "parakeet" not in sys.modules
+"""], check=True)

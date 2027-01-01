@@ -350,8 +350,8 @@ def protein_prefix_index(raw: np.ndarray, *, backend: BackendChoice = "auto") ->
         One-dimensional uint8 protein buffer. Every byte outside A to Z
         interrupts a run, including NUL record separators.
     backend : {"auto", "numpy", "parakeet"}
-        Computation backend. Buffers of 4 GiB or larger use 64-bit NumPy
-        positions.
+        Automatic dispatch uses NumPy below 1 MiB to avoid compiler
+        startup. Buffers of 4 GiB or larger use 64-bit NumPy positions.
 
     Returns
     -------
@@ -362,6 +362,10 @@ def protein_prefix_index(raw: np.ndarray, *, backend: BackendChoice = "auto") ->
     """
     if raw.ndim != 1 or raw.dtype != np.uint8:
         raise ValueError("Expected one-dimensional uint8 protein data")
+    # Building this table is a one-time operation. For small references the
+    # native backend startup costs more than building the entire table (#1055).
+    if backend == "auto" and len(raw) < 2**20:
+        backend = "numpy"
     if _use_parakeet(backend, len(raw)) and len(raw) < 2**32:
         offsets, positions = _parakeet_kernels()["index_prefixes"](np.ascontiguousarray(raw))
         return offsets, positions[:int(offsets[-1])]
@@ -378,6 +382,11 @@ def protein_prefix_index(raw: np.ndarray, *, backend: BackendChoice = "auto") ->
         keys <<= 5
         keys |= codes[positions + delta]
     np.cumsum(np.bincount(keys, minlength=2**20), out=offsets[1:])
+    if dtype is np.uint32:
+        # Sorting the position as the low word preserves input order per key.
+        packed = (keys.astype(np.uint64) << 32) | positions
+        packed.sort()
+        return offsets, packed.astype(dtype)
     return offsets, positions[np.argsort(keys, stable=True)]
 
 
