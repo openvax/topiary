@@ -3,7 +3,7 @@
 <p class="report-subtitle">Architecture, ranking expressions, self-proteome annotation, and benchmarks</p>
 
 <div class="report-meta">
-<span><strong>Software:</strong> Topiary v6.73.7 (Python 3.11+, pandas 3.x), 2026-12-31</span>
+<span><strong>Software:</strong> Topiary v6.74.0 (Python 3.11+, pandas 3.x), 2027-01-01</span>
 <span><strong>Source:</strong> <a href="https://github.com/openvax/topiary">github.com/openvax/topiary</a></span>
 <span><strong>Technical Report PDF:</strong> <a href="assets/technical-report/topiary-technical-report.pdf">topiary-technical-report.pdf</a></span>
 <span><strong>Preprint Draft (WIP):</strong> <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-main.pdf">main.pdf</a> &middot; <a href="https://github.com/openvax/topiary/blob/master/preprint/topiary-preprint-combined.pdf">combined.pdf</a></span>
@@ -14,7 +14,7 @@
 
 Topiary is the Python library and command-line tool in the OpenVax stack for predicting, filtering, and ranking MHC-presented epitopes. It ingests somatic DNA variants (including structural variants via `--vcf`), tumor RNA assemblies (`isovar 2.x`), RNA fusion caller tables, noncanonical ORFs (`orfdata`), protein sequences, and external pipeline reports (pVACseq, LENS, Exacto, Topiary TSV), normalizes cross-species MHC alleles with `mhcgnomes`, executes one or more predictors through `mhctools`, and returns long or wide pandas DataFrames with replayable ranking expressions.
 
-This living technical report documents Topiary v6.73.7: the unified `ProteinFragment` target space, unit-typed expression and protein synthesis rates, multi-rank and odds-space ranking expressions, streaming whole-proteome `topiary predict-proteome` orchestration, Parakeet-accelerated `SelfProteome` indexing, the `topiary.properties` biophysical catalog, human and murine Class I processing, and a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes.
+This living technical report documents Topiary v6.74.0: the unified `ProteinFragment` target space, unit-typed expression and protein synthesis rates, multi-rank and odds-space ranking expressions, streaming whole-proteome `topiary predict-proteome` orchestration, Parakeet-accelerated `SelfProteome` indexing, the `topiary.properties` biophysical catalog, human and murine Class I processing, and a five-module live benchmark snapshot spanning human (HLA), mouse (H2), and dog (DLA) epitopes.
 
 ---
 
@@ -297,6 +297,8 @@ A `SelectionPolicy` bundles filter expressions, a scoring formula, sort directio
 ## Self-Proteome Annotation and Cross-Reactivity
 
 Binary proteome subtraction removes clinically useful CTAs (`PRAME`, `MAGEA4`, `CTAG1B`), while whitelisting CTA gene symbols ignores shared peptides encoded by paralogs or normal-tissue proteins. `SelfProteome.from_oncoref_bundle()` instead indexes a verified offline OncoRef sequence bundle and retains every matching protein origin together with its safety role (`exclude`, `review`, or `allow`). As of v6.63.0, `SelfProteome` stores flat CSR provenance buckets with 5-bit `uint64` k-mer packing (lengths 1–12) and dispatches index packing, fused `par.allpairs` + `par.fold` nearest-neighbor scans (`blosum62` and `hamming`), early-exit bounded Hamming scans, and Myers' 64-bit bit-parallel Levenshtein scans through [Parakeet](https://github.com/iskandr/parakeet) (`topiary.self_kernels`), eliminating multi-gigabyte upfront string/provenance dictionaries and pigeonhole seed caches while retaining an identical pure-NumPy fallback.
+
+For exact substring queries across many lengths, `ProteinSequenceIndex` stores the input proteins in order and groups starting positions by four-letter prefix. Each lookup checks the complete query against the original bytes. Short queries and prefixes outside uppercase A–Z use literal search. The index can reuse read-only memory mappings and returns each matching record once, including separate records with identical sequences. The fixed-length similarity search in `SelfProteome` is unchanged.
 
 ![Figure 6](assets/technical-report/figures/fig6_oncoref_self_proteome.svg)
 

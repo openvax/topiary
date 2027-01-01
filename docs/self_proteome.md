@@ -72,6 +72,26 @@ binding concordance do not establish native tissue presentation or recognition
 These outputs organize evidence for review; they are not a calibrated
 cross-reactivity probability or a vaccine-safety declaration.
 
+## Exact matches across lengths
+
+Use `ProteinSequenceIndex` when you need every source record containing a
+literal substring and have no fixed set of peptide lengths. It returns
+zero-based input indices. Repeated hits in one protein count once, and
+identical sequences from distinct records retain separate indices.
+
+```python
+from topiary import ProteinSequenceIndex
+
+proteins = ["MASIINFEKL", "MASIINFEKL", "SIINFEKM"]
+index = ProteinSequenceIndex.from_sequences(proteins)
+assert index.matching_entry_indices("SIINFEKL") == {0, 1}
+assert "SIINFEK" in index
+```
+
+Searches are case-sensitive and cannot span records. Keep the original
+record list to resolve each index to its source metadata. For distances,
+near matches and annotated origins, use `SelfProteome`.
+
 ## All-match evidence
 
 ```python

@@ -13,6 +13,7 @@ rebuild the preprint independently via ``python preprint/build_preprint.py``.
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import re
 from pathlib import Path
 
@@ -45,7 +46,7 @@ PRINT_CSS = """
     margin-bottom: 8pt;
   }
   @top-right {
-    content: "Living Technical Report · December 2026";
+    content: "Living Technical Report__REPORT_MONTH__";
     font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
     font-size: 7.5pt;
     color: #525860;
@@ -311,6 +312,9 @@ li {
 
 def render_report_html(md_text: str) -> str:
     """Convert ``docs/technical-report.md`` into print-styled HTML for WeasyPrint."""
+    stamp = re.search(r"<strong>Software:</strong>[^\n]*?, (\d{4}-\d{2}-\d{2})</span>", md_text)
+    month = date.fromisoformat(stamp[1]).strftime(" · %B %Y") if stamp else ""
+    css = PRINT_CSS.replace("__REPORT_MONTH__", month)
     lines = md_text.splitlines()
     out_md: list[str] = []
     i = 0
@@ -400,7 +404,7 @@ def render_report_html(md_text: str) -> str:
     )
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-        f"<style>{PRINT_CSS}</style></head><body>"
+        f"<style>{css}</style></head><body>"
         f"{title_html}{abstract_html}{body_html}</body></html>"
     )
 

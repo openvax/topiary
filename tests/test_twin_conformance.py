@@ -1368,3 +1368,20 @@ def test_hitlist_cohort_and_single_line_readers_agree(tmp_path, monkeypatch):
                 assert not frame["hitlist_dda_observed"].any()
             if modes == ["missing"]:
                 assert frame.empty and meta["status"] == "loaded"
+
+
+def test_exact_sequence_index_matches_self_proteome_origins():
+    from topiary import ProteinSequenceIndex, SelfProteome
+
+    proteins = ["MASIINFEKLSIINFEKL", "MASIINFEKL", "MASIINFEKL", "SIINFEKM", "AAAACCCC"]
+    queries = ["SIINFEKL", "SIINFEKM", "AAAA", "FEKLSIIN", "FEKMAAAA", "MASIINFEKLSIINFEKL"]
+    reference = SelfProteome.from_peptides(
+        {str(i): seq for i, seq in enumerate(proteins)},
+        peptide_lengths=sorted({len(p) for p in queries}),
+    )
+    index = ProteinSequenceIndex.from_sequences(proteins)
+    for query in queries:
+        assert (query in reference) == (query in index)
+        assert index.matching_entry_indices(query) == {
+            int(gene) for gene, _, _ in reference.provenance(query)
+        }

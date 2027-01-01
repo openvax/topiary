@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.74.0
+
+- Find exact peptide matches of any length with `ProteinSequenceIndex`. Preserve input order, duplicate sources and read-only mapped data across queries (#1055).
+- Derive the technical report PDF header from its cover date (#1056).
+
 ## 6.73.9
 
 - Check the configured Parakeet backend without loading unused OpenMP runtimes that can abort macOS processes after PyTorch imports (#1054).

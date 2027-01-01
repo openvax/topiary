@@ -103,6 +103,10 @@ def test_technical_report_html_and_preprint_tex_converters():
         "topiary_build_technical_report",
     )
     html = report_builder.render_report_html(REPORT_MD.read_text(encoding="utf-8"))
+    dated = report_builder.render_report_html(
+        "# Topiary\n<span><strong>Software:</strong> Topiary v1.0.0, 2027-03-12</span>\n### Abstract"
+    )
+    assert "Living Technical Report · March 2027" in dated
     assert "Topiary Technical Report" in html
     assert "fig1_workflow.svg" in html
     assert "fig6_oncoref_self_proteome.svg" in html
