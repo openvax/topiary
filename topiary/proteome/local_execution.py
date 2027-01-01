@@ -253,16 +253,29 @@ def instantiate_mhctools_predictor(
         env_prec = os.environ.get("MHCTOOLS_PRECISION", "").strip().lower()
         if not env_prec or env_prec == "auto":
             # SPEARMINT runs an 815M-param ESM2-650M backbone over ~380-token
-            # full-MHC sequences; use CUDA bf16 autocast on Ampere/Ada/Hopper
-            # and fp16 autocast on Turing/Volta (T4) for ~6-8x speedup (#1044).
+            # full-MHC sequences; use native CUDA bf16 autocast on Ampere/Ada/Hopper
+            # (sm_80+) and hardware fp16 Tensor Cores on Turing/Volta (T4 sm_75)
+            # instead of PyTorch 2.x emulated bf16 (#1044, #1046).
             try:
                 import torch
 
                 if torch.cuda.is_available():
                     bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
-                    extra_kwargs["precision"] = (
-                        "bf16" if (callable(bf16_ok) and bf16_ok()) else "fp16"
-                    )
+                    native_bf16 = False
+                    if callable(bf16_ok):
+                        try:
+                            native_bf16 = bool(bf16_ok(including_emulation=False))
+                        except TypeError:
+                            cap_fn = getattr(torch.cuda, "get_device_capability", None)
+                            if callable(cap_fn):
+                                try:
+                                    major = cap_fn()[0]
+                                    native_bf16 = bool(bf16_ok()) and int(major) >= 8
+                                except Exception:
+                                    native_bf16 = bool(bf16_ok())
+                            else:
+                                native_bf16 = bool(bf16_ok())
+                    extra_kwargs["precision"] = "bf16" if native_bf16 else "fp16"
             except ImportError:
                 pass
     if capability.is_allele_dependent:
