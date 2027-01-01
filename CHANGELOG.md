@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.73.7
+
+- Fix Turing T4 emulated `bf16` selection in `SPEARMINT` and avoid `DeepTAP` cuDNN `bfloat16` GRU failures on `torch_pmhc_gpu` (#1046):
+  - Check `torch.cuda.is_bf16_supported(including_emulation=False)` (with `get_device_capability()[0] >= 8` fallback) in `instantiate_mhctools_predictor()` (`topiary/proteome/local_execution.py`) so Tesla T4 (`sm_75`) selects hardware `fp16` Tensor Cores instead of PyTorch 2.x emulated `bf16`.
+  - Remove `MHCTOOLS_PRECISION=auto` from `CONTAINER_WAVES["torch_pmhc_gpu"]` (keeping it on `esm_pmhc_gpu`) so `DeepTAP`'s cuDNN `nn.GRU` stays in FP32 and does not hit `CUDNN_STATUS_NOT_SUPPORTED` (`openvax/mhctools#1000`).
+
 ## 6.73.6
 
 - Calibrate `spearmint` GPU throughput priors, route heavy ESM2 models to a dedicated `esm_pmhc_gpu` wave, and enable CUDA mixed precision on GPU waves (#1044):

@@ -2189,7 +2189,8 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
     waves = build_wave_schedule(caps)
     assert waves["torch_pmhc_gpu"] == ("mhcprime", "bigmhc-el", "deeptap")
     assert waves["esm_pmhc_gpu"] == ("spearmint",)
-    assert CONTAINER_WAVES["torch_pmhc_gpu"]["env"]["MHCTOOLS_PRECISION"] == "auto"
+    # torch_pmhc_gpu stays FP32 to avoid cuDNN bfloat16 GRU failures in DeepTAP (#1046)
+    assert "MHCTOOLS_PRECISION" not in CONTAINER_WAVES["torch_pmhc_gpu"]["env"]
     assert CONTAINER_WAVES["esm_pmhc_gpu"]["env"]["MHCTOOLS_PRECISION"] == "auto"
 
     # 2. Calibrated ESM2-650M throughput & multi-GPU allele-batch sharding for 57,500 pairs
@@ -2239,15 +2240,23 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
     monkeypatch.setattr(mhctools_cli_args, "resolve_predictor", lambda name: _FakeSpearmint if name == "spearmint" else None)
     spear_cap = resolve_predictor_capability("spearmint")
 
+    # PyTorch 2.16 on Tesla T4 (sm_75): is_bf16_supported() defaults to including_emulation=True
+    # and returns True, while including_emulation=False returns False -> MUST pick hardware fp16 (#1046).
     fake_torch_t4 = types.ModuleType("torch")
-    fake_torch_t4.cuda = SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: False)  # type: ignore[attr-defined]
+    fake_torch_t4.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        is_bf16_supported=lambda including_emulation=True: bool(including_emulation),
+    )
     monkeypatch.setitem(sys.modules, "torch", fake_torch_t4)
     monkeypatch.delenv("MHCTOOLS_PRECISION", raising=False)
     instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])
     assert captured_kwargs[-1]["precision"] == "fp16"
 
     fake_torch_l4 = types.ModuleType("torch")
-    fake_torch_l4.cuda = SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True)  # type: ignore[attr-defined]
+    fake_torch_l4.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        is_bf16_supported=lambda including_emulation=True: True,
+    )
     monkeypatch.setitem(sys.modules, "torch", fake_torch_l4)
     monkeypatch.setenv("MHCTOOLS_PRECISION", "auto")
     instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])

@@ -81,7 +81,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "system_packages": ["git"],
         "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz", "torch>=2"],
         "setup_commands": [],
-        "env": {"MHCTOOLS_PRECISION": "auto"},
+        "env": {},
     },
     "esm_pmhc_gpu": {
         "description": "Large protein-language-model / ESM2 pMHC predictors (SPEARMINT)",
