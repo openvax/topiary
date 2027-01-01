@@ -1915,15 +1915,16 @@ def test_collect_published_shard_dir_falls_back_to_pull_file_from_cloud_1036(tmp
 
 
 def test_release_predictor_gpu_memory_closes_warm_workers_and_clears_caches_1038(tmp_path, monkeypatch):
-    """release_predictor_gpu_memory shuts down mhctools warm workers, clears model caches, and frees CUDA VRAM (#1038)."""
+    """release_predictor_gpu_memory delegates to mhctools.release_model_memory and falls back on older mhctools (#1038)."""
     import sys
     import threading
     import types
     from topiary.proteome import cloud_dag, local_execution
 
     events: list[str] = []
+    fake_mhctools_legacy = types.ModuleType("mhctools")
     fake_ww = types.ModuleType("mhctools.warm_worker")
-    fake_ww.close_warm_workers = lambda: events.append("close_warm_workers")  # type: ignore[attr-defined]
+    fake_ww.close_warm_workers = lambda: (events.append("close_warm_workers"), 1)[1]  # type: ignore[attr-defined]
 
     fake_bigmhc = types.ModuleType("mhctools.bigmhc")
     fake_bigmhc._CACHE_LOCK = threading.Lock()  # type: ignore[attr-defined]
@@ -1938,6 +1939,8 @@ def test_release_predictor_gpu_memory_closes_warm_workers_and_clears_caches_1038
         empty_cache=lambda: events.append("cuda_empty_cache"),
     )
 
+    # 1. Legacy mhctools (<4.56.0) fallback path without release_model_memory
+    monkeypatch.setitem(sys.modules, "mhctools", fake_mhctools_legacy)
     monkeypatch.setitem(sys.modules, "mhctools.warm_worker", fake_ww)
     monkeypatch.setitem(sys.modules, "mhctools.bigmhc", fake_bigmhc)
     monkeypatch.setitem(sys.modules, "mhctools.spearmint", fake_spearmint)
@@ -1952,6 +1955,22 @@ def test_release_predictor_gpu_memory_closes_warm_workers_and_clears_caches_1038
     assert events == ["close_warm_workers", "cuda_empty_cache"]
     assert fake_bigmhc._MODEL_CACHE == {}
     assert fake_spearmint._MODEL_CACHE == {}
+
+    # 2. Modern mhctools (>=4.56.0) path delegates once to mhctools.release_model_memory without double-calling
+    events.clear()
+    fake_mhctools_modern = types.ModuleType("mhctools")
+    fake_mhctools_modern.release_model_memory = lambda: (  # type: ignore[attr-defined]
+        events.append("public_release"),
+        {"warm_workers": 1, "bigmhc": 2},
+    )[1]
+    monkeypatch.setitem(sys.modules, "mhctools", fake_mhctools_modern)
+    summary_modern = local_execution.release_predictor_gpu_memory()
+    assert summary_modern == {
+        "closed_warm_workers": 1,
+        "cleared_model_caches": 2,
+        "cuda_cache_emptied": 1,
+    }
+    assert events == ["public_release"]
 
     # Verify _run_remote_wave_worker invokes release_predictor_gpu_memory after every predictor even on error
     release_calls: list[int] = []

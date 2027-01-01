@@ -1478,6 +1478,9 @@ def _find_reusable_haplotype_rows(
 def release_predictor_gpu_memory() -> dict[str, int]:
     """Close warm ``mhctools`` sidecar workers, clear cached GPU models, and release CUDA VRAM (#1038).
 
+    Delegates to ``mhctools.release_model_memory()`` when available
+    (``mhctools>=4.56.0``), and falls back to explicit warm-worker shutdown,
+    module cache clearing, and ``torch.cuda.empty_cache()`` on older releases.
     Safe to call between sequential predictors in multi-model local or cloud
     workers without triggering unnecessary imports of optional dependencies.
 
@@ -1490,25 +1493,39 @@ def release_predictor_gpu_memory() -> dict[str, int]:
     closed_workers = 0
     cleared_caches = 0
     cuda_emptied = 0
-
-    ww_mod = sys.modules.get("mhctools.warm_worker")
-    if ww_mod is not None:
-        close_fn = getattr(ww_mod, "close_warm_workers", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-                closed_workers = 1
-            except Exception as exc:
-                logger.debug("mhctools.warm_worker.close_warm_workers() failed: %s", exc)
+    used_public_release = False
 
     mhctools_mod = sys.modules.get("mhctools")
     public_release = getattr(mhctools_mod, "release_model_memory", None) if mhctools_mod is not None else None
     if callable(public_release):
         try:
-            public_release()
+            released = public_release()
+            used_public_release = True
+            if isinstance(released, Mapping):
+                closed_workers = int(released.get("warm_workers", 0))
+                cleared_caches = sum(int(v) for k, v in released.items() if k != "warm_workers")
+            else:
+                closed_workers = 1
+            torch_mod = sys.modules.get("torch")
+            cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+            is_avail = getattr(cuda_mod, "is_available", None)
+            if callable(is_avail) and is_avail():
+                cuda_emptied = 1
         except Exception as exc:
             logger.debug("mhctools.release_model_memory() failed: %s", exc)
 
+    if not used_public_release:
+        ww_mod = sys.modules.get("mhctools.warm_worker")
+        if ww_mod is not None:
+            close_fn = getattr(ww_mod, "close_warm_workers", None)
+            if callable(close_fn):
+                try:
+                    closed_ret = close_fn()
+                    closed_workers = int(closed_ret) if isinstance(closed_ret, int) else 1
+                except Exception as exc:
+                    logger.debug("mhctools.warm_worker.close_warm_workers() failed: %s", exc)
+
+    extra_cleared = 0
     for mod_name in (
         "mhctools.bigmhc",
         "mhctools.caphla",
@@ -1527,28 +1544,29 @@ def release_predictor_gpu_memory() -> dict[str, int]:
             try:
                 if lock is not None:
                     with lock:
-                        cleared_caches += len(cache)
+                        extra_cleared += len(cache)
                         cache.clear()
                 else:
-                    cleared_caches += len(cache)
+                    extra_cleared += len(cache)
                     cache.clear()
             except Exception as exc:
                 logger.debug("Failed clearing %s.%s: %s", mod_name, attr, exc)
+    cleared_caches += extra_cleared
 
-    gc.collect()
-
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        cuda_mod = getattr(torch_mod, "cuda", None)
-        is_avail = getattr(cuda_mod, "is_available", None)
-        empty_fn = getattr(cuda_mod, "empty_cache", None)
-        if callable(is_avail) and callable(empty_fn):
-            try:
-                if is_avail():
-                    empty_fn()
-                    cuda_emptied = 1
-            except Exception as exc:
-                logger.debug("torch.cuda.empty_cache() failed: %s", exc)
+    if not used_public_release or extra_cleared > 0:
+        gc.collect()
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            is_avail = getattr(cuda_mod, "is_available", None)
+            empty_fn = getattr(cuda_mod, "empty_cache", None)
+            if callable(is_avail) and callable(empty_fn):
+                try:
+                    if is_avail():
+                        empty_fn()
+                        cuda_emptied = 1
+                except Exception as exc:
+                    logger.debug("torch.cuda.empty_cache() failed: %s", exc)
 
     return {
         "closed_warm_workers": closed_workers,
