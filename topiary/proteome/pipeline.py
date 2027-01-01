@@ -76,10 +76,10 @@ from .alleles import (
     CellLineProfile,
     build_allele_catalog_frame,
     build_sample_catalog_frame,
-    load_cell_line_multi_omic_expression,
-    load_hitlist_cell_line_ligands,
+    load_cell_line_multi_omic_expression_batch,
+    load_hitlist_cell_line_ligands_batch,
     load_sample_genotypes_file,
-    lookup_hitlist_cell_line_ms_studies,
+    lookup_hitlist_cell_line_ms_studies_batch,
     resolve_allele_panels,
     resolve_cell_line_profile,
 )
@@ -2133,10 +2133,7 @@ def _hydrate_cell_line_expression_and_catalogs(
     sample_expr_details: dict[str, str] = {}
     sample_expr_frames: list[pd.DataFrame] = []
     single_line_bulk_prot: pd.DataFrame | None = None
-    hitlist_ms_summaries: dict[str, dict[str, Any]] = {
-        line_name: lookup_hitlist_cell_line_ms_studies(line_name)
-        for line_name in resolved_cell_lines
-    }
+    hitlist_ms_summaries = lookup_hitlist_cell_line_ms_studies_batch(resolved_cell_lines)
 
     if (
         use_cell_line_expression
@@ -2145,8 +2142,9 @@ def _hydrate_cell_line_expression_and_catalogs(
         and resolved_gene_tpm is None
         and cancer_type is None
     ):
+        bundles = load_cell_line_multi_omic_expression_batch(resolved_cell_lines)
         for target_line in resolved_cell_lines:
-            bundle = load_cell_line_multi_omic_expression(target_line)
+            bundle = bundles.pop(target_line)
             g_map = bundle["gene_tpm"]
             g_meta = bundle["gene_meta"]
             tx_map = bundle["transcript_tpm"]
@@ -2283,6 +2281,7 @@ def _extract_and_enrich_proteome_contexts(
     single_line_bulk_prot: pd.DataFrame | None,
     resolved_cell_lines: Sequence[str],
     attach_hitlist_ligands: bool,
+    hitlist_ms_summaries: Mapping[str, dict[str, Any]],
     hitlist_bundle: Any | None,
     hitlist_acquisition_modes: Sequence[str] | None,
 ) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, Any], dict[str, Any], Path | None]:
@@ -2337,12 +2336,13 @@ def _extract_and_enrich_proteome_contexts(
     hitlist_attached_to_contexts = False
     if want_hitlist_ligands and resolved_cell_lines:
         loaded_ligand_frames: list[pd.DataFrame] = []
-        for line_name in resolved_cell_lines:
-            lig_df, lig_meta = load_hitlist_cell_line_ligands(
-                line_name,
-                bundle=hitlist_bundle,
-                acquisition_modes=hitlist_acquisition_modes,
-            )
+        ligand_tables = load_hitlist_cell_line_ligands_batch(
+            resolved_cell_lines,
+            bundle=hitlist_bundle,
+            acquisition_modes=hitlist_acquisition_modes,
+            study_summaries=hitlist_ms_summaries,
+        )
+        for line_name, (lig_df, lig_meta) in ligand_tables.items():
             hitlist_ligands_provenance[line_name] = lig_meta
             if lig_df is not None:
                 part = lig_df.copy()
@@ -3553,6 +3553,7 @@ def predict_proteome(
         single_line_bulk_prot=single_line_bulk_prot,
         resolved_cell_lines=resolved_cell_lines,
         attach_hitlist_ligands=attach_hitlist_ligands,
+        hitlist_ms_summaries=hitlist_ms_summaries,
         hitlist_bundle=hitlist_bundle,
         hitlist_acquisition_modes=hitlist_acquisition_modes,
     )

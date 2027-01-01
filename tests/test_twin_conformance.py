@@ -1336,3 +1336,35 @@ def test_protein_synthesis_dsl_twin_and_policy_roundtrip_conformance():
             ev_rest["score"],
             check_names=False,
         )
+
+
+def test_hitlist_cohort_and_single_line_readers_agree(tmp_path, monkeypatch):
+    import topiary
+    from tests.test_proteome_pipeline import cohort_hitlist_fixture
+
+    cohort_hitlist_fixture(tmp_path, monkeypatch)
+    names = ["HeLa", "JY"]
+    cohort_twins = (
+        (topiary.load_cell_line_multi_omic_expression, topiary.load_cell_line_multi_omic_expression_batch),
+        (topiary.lookup_hitlist_cell_line_ms_studies, topiary.lookup_hitlist_cell_line_ms_studies_batch),
+    )
+    for single, batch in cohort_twins:
+        assert batch([]) == {}
+        assert batch(names) == {name: single(name) for name in names}
+
+    rna = topiary.load_cell_line_expression_batch(names)
+    for name in names:
+        for level in ("gene", "transcript"):
+            assert rna[name][level] == topiary.load_cell_line_expression(name, granularity=level)
+
+    for modes in (None, ["dia"], ["missing"]):
+        cohort = topiary.load_hitlist_cell_line_ligands_batch(names, acquisition_modes=modes)
+        for name in names:
+            frame, meta = topiary.load_hitlist_cell_line_ligands(name, acquisition_modes=modes)
+            pd.testing.assert_frame_equal(cohort[name][0], frame)
+            assert cohort[name][1] == meta
+            if modes == ["dia"]:
+                assert len(frame) == 1 and frame["hitlist_dia_observed"].all()
+                assert not frame["hitlist_dda_observed"].any()
+            if modes == ["missing"]:
+                assert frame.empty and meta["status"] == "loaded"

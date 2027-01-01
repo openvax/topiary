@@ -2502,7 +2502,12 @@ def test_multi_shard_wave_receipt_aggregates_allele_counts_accurately(tmp_path, 
 
 def test_prepare_worker_tools_env_mixmhc2pred_os_selection_and_dtu_case_aliases_1049_1050(tmp_path, monkeypatch):
     """_prepare_worker_tools_env selects OS-matching MixMHC2pred binary (#1050) and symlinks capitalized DTU binaries (#1049)."""
+    import tempfile
     from topiary.proteome.cloud_dag import _create_dtu_binary_aliases, _prepare_worker_tools_env
+
+    # The worker mutates both PATH and previously absent cache variables.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     # 1. MixMHC2pred tarball containing BOTH macOS Mach-O MixMHC2pred and Linux ELF MixMHC2pred_unix (#1050)
     dtu_mount = tmp_path / "inputs_dtu_m2"
@@ -2673,7 +2678,7 @@ def test_stage1b_prefilter_avoids_length_shard_explosion_and_group_id_distinguis
     assert Path(str(recorded_shards["stage2_torch_pmhc_gpu"][0]["shard_contexts_path"])).name == "postfilter_shard=0000.parquet"
 
 
-def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1050(tmp_path):
+def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1050(tmp_path, monkeypatch):
     """Fast waves coalesce small Stage 0 shards, colocated pepsickle is never duplicated across allele groups, and cloud runs colocate pepsickle on GPU by default (#1050)."""
     from topiary.proteome import cloud_dag, plan_proteome_run
     from topiary.proteome.planning import PYTORCH_CPU_INDEX_URL
@@ -2721,6 +2726,11 @@ def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1
     # Verify worker loader reads coalesced shard_contexts_paths seamlessly
     loaded_df = cloud_dag._resolve_worker_contexts_df(proc_payloads[0])
     assert len(loaded_df) == 10
+    incomplete = {**proc_payloads[0], "shard_contexts_paths": [
+        ctx_shards[0]["path"], str(tmp_path / "absent.parquet"),
+    ]}
+    with pytest.raises(FileNotFoundError, match="absent.parquet"):
+        cloud_dag._resolve_worker_contexts_df(incomplete, contexts_mount=tmp_path)
 
     # mhcflurry_gpu (shard_items=1M pairs, 10 alleles -> 100k ctx/shard) coalesces 20 -> 5 payloads!
     flurry_payloads = cloud_dag._build_wave_shard_payloads(
@@ -2787,6 +2797,11 @@ def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1
     )
     assert "proc_cpu" in local_plan.waves and "pepsickle" in local_plan.waves["proc_cpu"]
 
+    # Exercise the real planner without requiring cloud credentials or the cloud extra.
+    monkeypatch.setattr(
+        "topiary.proteome.planning._try_import_runplz",
+        lambda: SimpleNamespace(resolve_backend=lambda name: name),
+    )
     cloud_plan = plan_proteome_run(
         sequences={"P1": "AAAAASIINFEKLACCCCC"},
         alleles=["HLA-A*02:01"],
@@ -2916,7 +2931,10 @@ def test_batched_mhcflurry_preserves_processing_and_derives_haplotypes_without_g
     assert float(hap_a.loc["SIINFEKLA", "mhcflurry_haplotype_pres"]) == pytest.approx(0.90, abs=1e-4)
     assert hap_a.loc["GILGFVFTL", "best_allele"] == "HLA-A*02:01"
 
-    # Separate direct call verifies tie-breaking respects genotype allele order when not cloned via identical set
+    hap_reversed = arch.haplotype("mhcflurry", samples=["S_B07_first"]).set_index("peptide")
+    assert hap_reversed.loc["GILGFVFTL", "best_allele"] == "HLA-B*07:02"
+
+    # Cross-archive derivation should make the same choice.
     direct_dir = tmp_path / "direct_tie"
     direct_dir.mkdir()
     res_direct = derive_haplotype_from_per_allele(
@@ -2930,6 +2948,15 @@ def test_batched_mhcflurry_preserves_processing_and_derives_haplotypes_without_g
     hap_b = ProteomeArchive(direct_dir).haplotype("mhcflurry", samples=["S_B07_first"]).set_index("peptide")
     assert hap_b.loc["SIINFEKLA", "best_allele"] == "HLA-A*02:01"
     assert hap_b.loc["GILGFVFTL", "best_allele"] == "HLA-B*07:02"  # tie won by first genotype allele!
+
+    partial_dir = tmp_path / "partial"
+    partial_path = pmhc_allele_parquet_path(partial_dir, "mhcflurry", alleles[1])
+    write_parquet_atomic(arch.pmhc("mhcflurry", alleles=[alleles[1]]).iloc[:1], partial_path)
+    result = derive_haplotype_from_per_allele(
+        partial_dir, "mhcflurry", {"incomplete": alleles}, reuse_archives=[arch_dir],
+    )
+    assert result["missing_samples"] == ["incomplete"]
+    assert not (partial_dir / "haplotype" / "mhcflurry" / "incomplete.parquet").exists()
 
     # 3. Cloud dispatch_runplz_dag skips remote Stage 3b GPU wave when Stage 2 wrote complete pmhc/mhcflurry/
     hap_wave_invoked = {"count": 0}

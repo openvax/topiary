@@ -1277,17 +1277,17 @@ def dispatch_runplz_dag(
     work_root = work_dir_path(archive_root)
     work_root.mkdir(parents=True, exist_ok=True)
 
-    # Stage 0: Persist context shards (partition by length only when corpus exceeds one shard chunk #1036;
-    # avoid letting tiny ESM pair-budget waves drag down context shard size for fast waves #1050)
+    # Keep input files small enough for the slowest wave. Fast waves combine
+    # files in their payloads. Only a CPU wave needs length partitioning.
     if contexts_df is None and (archive_root / "contexts.parquet").is_file():
         contexts_df = pd.read_parquet(archive_root / "contexts.parquet")
     ctx_frame = contexts_df if contexts_df is not None else pd.DataFrame(columns=["peptide", "n_flank", "c_flank"])
-    has_cpu_fanout = any(s.shard_unit == "allele_length_chunk" for s in wave_specs)
-    chunk_candidates = [s.shard_items for s in wave_specs if s.wave_name != "esm_pmhc_gpu"] or [
-        s.shard_items for s in wave_specs
-    ]
-    default_ctx_chunk = min(chunk_candidates, default=250_000)
-    partition_by_length = has_cpu_fanout and len(ctx_frame) > max(1, default_ctx_chunk)
+    default_ctx_chunk = min((s.shard_items for s in wave_specs), default=250_000)
+    length_split_threshold = min(
+        (s.shard_items for s in wave_specs if s.shard_unit == "allele_length_chunk"),
+        default=math.inf,
+    )
+    partition_by_length = len(ctx_frame) > length_split_threshold
     context_shards = write_context_shards(
         ctx_frame,
         archive_root,
@@ -1627,6 +1627,7 @@ def dispatch_runplz_dag(
     stage1_prefilter_receipt: dict[str, Any] | None = None
     stage3b_haplotype_receipts: dict[str, Any] = {}
     duplicate_haplotype_clones: list[tuple[str, str]] = []
+    remaining_hap_preds = list(active_hap_preds)
     shard_dirs_to_compact: list[Path] = []
     per_allele_passing_path: str | None = None
 
@@ -1823,12 +1824,12 @@ def dispatch_runplz_dag(
                 # Honor the same chunk-size guard as Stage 0 so small post-prefilter
                 # corpora never explode into 5-10 tiny per-length shards, and write
                 # with a distinct prefix to avoid stale volume cache collisions (#1050).
-                filtered_partition_by_length = has_cpu_fanout and len(filtered_ctx) > max(1, default_ctx_chunk)
+                ctx_frame = filtered_ctx
                 context_shards = write_context_shards(
                     filtered_ctx,
                     archive_root,
                     shard_size=max(1, default_ctx_chunk),
-                    partition_by_length=filtered_partition_by_length,
+                    partition_by_length=len(filtered_ctx) > length_split_threshold,
                     filename_prefix="postfilter_",
                 )
                 if target.is_cloud:
@@ -1842,8 +1843,15 @@ def dispatch_runplz_dag(
         wave_payload_map: dict[str, list[dict[str, Any]]] = {}
         for spec in wave_specs:
             w_out_root = work_root / "waves" / spec.wave_name
+            # The prefilter may have removed most of the work the planner
+            # used to size the allele fan-out.
+            payload_spec = spec
+            if stage1_prefilter_receipt is not None:
+                pairs = len(ctx_frame) * max(1, len(alleles))
+                needed = max(1, math.ceil(pairs / max(1, spec.shard_items)))
+                payload_spec = replace(spec, n_shards=min(needed, spec.n_shards))
             w_payloads = _build_wave_shard_payloads(
-                spec,
+                payload_spec,
                 archive_root=archive_root,
                 storage_uri=target.raw_uri,
                 alleles_by_predictor=al_by_pred,
@@ -1987,9 +1995,8 @@ def dispatch_runplz_dag(
         # Stage 3b: Cloud joint allele-set (haplotype) wave deduplicated by canonical allele_set (#1002).
         # For decomposable default MHCflurry variants (affinity_pooling="min"),
         # compact Stage 2 per-allele pmhc/ outputs and derive haplotype Parquet
-        # tables on CPU in <1 s instead of launching a redundant Stage 3b GPU VM (#1050).
+        # tables locally when every required per-allele score is present (#1050).
         if hap_fn is not None and sample_allele_sets:
-            remaining_hap_preds: list[str] = list(active_hap_preds)
             if not detach and any(is_decomposable_haplotype_predictor(p) for p in remaining_hap_preds):
                 if shard_dirs_to_compact:
                     _compact_work_shards_into_archive(
@@ -2007,7 +2014,7 @@ def dispatch_runplz_dag(
                         archive_root,
                         pname,
                         sample_allele_sets,
-                        contexts_df=ctx_frame if not ctx_frame.empty else None,
+                        contexts_df=ctx_frame,
                         allowed_lengths=(
                             allowed_lengths_by_predictor.get(pname)
                             if allowed_lengths_by_predictor
@@ -2157,7 +2164,7 @@ def dispatch_runplz_dag(
                         )
         # Clone compacted haplotype files onto any sibling samples sharing the identical allele_set
         for target_sname, src_sname in duplicate_haplotype_clones:
-            for pname in active_hap_preds:
+            for pname in remaining_hap_preds:
                 src_p = haplotype_sample_parquet_path(archive_root, pname, src_sname)
                 dst_p = haplotype_sample_parquet_path(archive_root, pname, target_sname)
                 if src_p.is_file():
@@ -2279,8 +2286,9 @@ def _resolve_worker_context_shard_paths(
                 resolved_multi.append(cand)
                 continue
             mounted_cand = contexts_mount / cand.name
-            if mounted_cand.is_file():
-                resolved_multi.append(mounted_cand)
+            if not mounted_cand.is_file():
+                raise FileNotFoundError(f"Missing context shard {cand} (also checked {mounted_cand})")
+            resolved_multi.append(mounted_cand)
         if resolved_multi:
             return resolved_multi
 

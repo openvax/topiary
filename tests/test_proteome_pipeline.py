@@ -1684,15 +1684,14 @@ def test_cell_line_genotypes_from_hitlist_and_reference_expression(monkeypatch, 
 
     monkeypatch.setattr(
         alleles_mod,
-        "load_cell_line_expression",
-        lambda name, *, granularity="gene": (
-            (
-                {"ENSG00000001": 88.5},
-                {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "HeLa", "n_genes": 1},
-            )
-            if granularity == "gene"
-            else (None, {"source": None})
-        ),
+        "load_cell_line_expression_batch",
+        lambda names: {
+            name: {
+                "gene": ({"ENSG00000001": 88.5}, {"source": "oncoref:hpa_cell_line_rna", "cell_line_matched": "HeLa", "n_genes": 1}),
+                "transcript": (None, {"source": None}),
+            }
+            for name in names
+        },
     )
     monkeypatch.setattr(
         alleles_mod,
@@ -1739,15 +1738,14 @@ def test_predict_cell_line_reuse_archives_and_matching_haplotype_dedup(monkeypat
 
     monkeypatch.setattr(
         alleles_mod,
-        "load_cell_line_expression",
-        lambda name, *, granularity="gene": (
-            (
-                {"ENSG00000001": 42.0},
-                {"source": "hitlist.line_expression", "expression_backend": "packaged_csv", "n_genes": 1},
-            )
-            if granularity == "gene"
-            else (None, {"source": None})
-        ),
+        "load_cell_line_expression_batch",
+        lambda names: {
+            name: {
+                "gene": ({"ENSG00000001": 42.0}, {"source": "hitlist.line_expression", "expression_backend": "packaged_csv", "n_genes": 1}),
+                "transcript": (None, {"source": None}),
+            }
+            for name in names
+        },
     )
     monkeypatch.setattr(
         alleles_mod,
@@ -3139,3 +3137,90 @@ def test_class1_only_predictors_and_presets_do_not_extract_class2_lengths_1027(t
     assert set(ctx["peptide"].str.len().unique().tolist()) == {9}
 
 
+
+
+def cohort_hitlist_fixture(tmp_path, monkeypatch):
+    """Small projected Parquet reads with duplicate measurements and overlapping labels."""
+    from collections import Counter
+
+    calls = Counter()
+    pd.DataFrame([
+        ("HeLa", "gene", "ENSG1", "", 2.0),
+        ("HeLa", "gene", "ENSG1", "", 6.0),
+        ("HeLa", "transcript", "ENSG1", "ENST1", 28.0),
+        ("JY", "gene", "ENSG1", "", 0.0),
+        ("JY", "transcript", "ENSG1", "ENST1", 9.0),
+        ("other", "gene", "ENSG1", "", 1000.0),
+    ], columns=["line_key", "granularity", "gene_id", "transcript_id", "tpm"]).to_parquet(
+        tmp_path / "rna.parquet", index=False
+    )
+    ms = pd.DataFrame([
+        ("HeLa", "HeLa_1", "siinfekla", "DIA", "32"),
+        ("HeLa", "HeLa_2", "SIINFEKLA", "DDA", "21"),
+        ("HeLa", "HeLa_2", "SIINFEKLA", "dda", "21"),
+        ("J-Y", "JY_1", "SIINFEKLA", "DDA", "45"),
+        ("", "JY_2", "MMMSIINFE", "DIA", None),
+        ("", "JY2", "OTHERPEPT", "DIA", "99"),
+    ], columns=["cell_line_name", "sample_label", "peptide", "acquisition_mode", "pmid"])
+    ms.to_parquet(tmp_path / "ms.parquet", index=False)
+
+    def read_rna(*, line_key, granularity, columns):
+        calls["rna"] += 1
+        calls["keys"] = tuple(line_key)
+        calls["columns"] = tuple(columns)
+        filters = [("line_key", "in", line_key)]
+        if granularity:
+            filters.append(("granularity", "==", granularity))
+        return pd.read_parquet(tmp_path / "rna.parquet", filters=filters, columns=columns)
+
+    def read_ms(*, bundle, mhc_class, with_sample_context):
+        calls["ms"] += 1
+        assert with_sample_context
+        return pd.read_parquet(bundle / "ms.parquet")
+
+    def inventory():
+        calls["inventory"] += 1
+        return ms.drop_duplicates("sample_label")
+
+    monkeypatch.setitem(sys.modules, "hitlist", SimpleNamespace(
+        generate_ms_samples_table=inventory, load_ms_dataset=read_ms, latest_bundle=lambda: tmp_path,
+    ))
+    monkeypatch.setitem(sys.modules, "hitlist.line_expression", SimpleNamespace(
+        resolve_sample_expression_anchor=lambda name: SimpleNamespace(
+            expression_match_tier=1, expression_key=name, expression_backend="test"
+        ),
+        load_line_expression=read_rna,
+    ))
+    monkeypatch.setattr("topiary.proteome.alleles._try_import_hitlist_bulk_proteomics", lambda: None)
+    return calls
+
+
+def test_predict_proteome_reads_hitlist_once_for_cohort(tmp_path, monkeypatch):
+    _ensure_public_hitlist_genotypes(monkeypatch)
+    calls = cohort_hitlist_fixture(tmp_path, monkeypatch)
+    archive = predict_proteome(
+        output_dir=tmp_path / "cohort",
+        cell_lines=["HeLa", "JY"],
+        sequences={"P1": "AAAAMMMSIINFEKLAVVVVVV"},
+        predictors=[_StubGenotypeAwareMHCflurry()],
+        lengths=(9,), translation_model="none", backend="local",
+        attach_hitlist_ligands=True,
+    )
+    assert calls["rna"] == calls["ms"] == calls["inventory"] == 1
+    assert set(calls["keys"]) == {"HeLa", "JY"}
+    assert set(calls["columns"]) == {"line_key", "granularity", "gene_id", "transcript_id", "tpm"}
+    rna = archive.sample_expression().set_index(["sample_name", "granularity"])["tpm"]
+    assert rna.to_dict() == {
+        ("HeLa", "gene"): 4.0, ("HeLa", "transcript"): 28.0,
+        ("JY", "gene"): 0.0, ("JY", "transcript"): 9.0,
+    }
+    ligands = archive.hitlist_ligands().set_index(["cell_line", "peptide"])
+    assert len(ligands) == 3
+    shared = ligands.loc[("HeLa", "SIINFEKLA")]
+    assert shared["hitlist_acquisition_modes"] == "DDA;DIA"
+    assert shared["hitlist_pmids"] == "21;32"
+    assert shared["hitlist_n_observations"] == 3
+    assert ligands.loc[("JY", "SIINFEKLA"), "hitlist_pmids"] == "45"
+    assert ligands.loc[("JY", "MMMSIINFE"), "hitlist_pmids"] == ""
+    assert "hitlist_ms_observed" not in archive.contexts()
+    assert archive.provenance["hitlist_ligands"]["JY"]["n_matched_peptides"] == 2

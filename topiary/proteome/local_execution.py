@@ -2534,7 +2534,8 @@ def derive_haplotype_from_per_allele(
                 continue
             try:
                 df = ProteomeArchive(src_root).pmhc(cap.name, alleles=[al_str])
-            except Exception:
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read %s for haplotype derivation: %s", al_pq, exc)
                 continue
             if df.empty or pmhc_pres_col not in df.columns or not all(c in df.columns for c in base_key_cols):
                 continue
@@ -2544,7 +2545,6 @@ def derive_haplotype_from_per_allele(
             sub = df[keep_cols].drop_duplicates(subset=base_key_cols, keep="last").reset_index(drop=True)
             if pmhc_pr_col not in sub.columns:
                 sub[pmhc_pr_col] = float("nan")
-            sub["allele"] = al_str
             allele_frame_cache[al_str] = sub
             return sub
         allele_frame_cache[al_str] = None
@@ -2555,7 +2555,7 @@ def derive_haplotype_from_per_allele(
     n_derived = 0
     samples_skipped: dict[str, str] = {}
     missing_samples: list[str] = []
-    derived_by_genotype: dict[str, tuple[str, Path]] = {}
+    derived_by_genotype: dict[tuple[str, ...], Path] = {}
 
     for sname_raw, raw_als in sample_allele_sets.items():
         sname = str(sname_raw)
@@ -2589,9 +2589,13 @@ def derive_haplotype_from_per_allele(
                 samples_reused += 1
                 continue
 
-        # Clone from identical genotype already derived in this call
-        if allele_set_str in derived_by_genotype:
-            _, src_path = derived_by_genotype[allele_set_str]
+        if eligible_inputs is not None and eligible_inputs.empty:
+            samples_skipped[sname] = "no eligible contexts"
+            continue
+
+        # The canonical allele_set is sorted, but ties depend on input order.
+        if sample_als in derived_by_genotype:
+            src_path = derived_by_genotype[sample_als]
             cloned = pd.read_parquet(src_path)
             cloned["sample_name"] = sname
             write_parquet_atomic(cloned, out_path, float_precision=float_precision)
@@ -2599,47 +2603,43 @@ def derive_haplotype_from_per_allele(
             n_derived += int(len(cloned))
             continue
 
-        # Verify every allele in the genotype is available (and covers eligible_inputs when provided)
-        per_al_frames: list[pd.DataFrame] = []
-        complete = True
-        for al_rank, al_str in enumerate(sample_als):
-            al_df = _load_allele_pmhc(str(al_str))
+        # Align by context. Without an explicit target, every allele must
+        # cover exactly the same keys. Keep the first allele on score ties.
+        target = eligible_inputs
+        hap_df = None
+        for al_str in sample_als:
+            al_df = _load_allele_pmhc(al_str)
             if al_df is None or al_df.empty:
-                complete = False
                 break
-            if eligible_inputs is not None and not eligible_inputs.empty:
-                if not compute_missing_keys(eligible_inputs, al_df[base_key_cols], base_key_cols).empty:
-                    complete = False
-                    break
-                al_df = al_df.merge(eligible_inputs[base_key_cols], on=base_key_cols, how="inner")
-            al_tagged = al_df.copy()
-            al_tagged["_al_rank"] = al_rank
-            per_al_frames.append(al_tagged)
-
-        if not complete or not per_al_frames:
-            missing_samples.append(sname)
-            continue
-
-        stacked = pd.concat(per_al_frames, ignore_index=True)
-        # Strict argmax on presentation_score; ties break by genotype order (_al_rank asc)
-        stacked = stacked.sort_values(
-            by=[*base_key_cols, pmhc_pres_col, "_al_rank"],
-            ascending=[*([True] * len(base_key_cols)), False, True],
-            na_position="last",
-            kind="mergesort",
-        )
-        winners = stacked.drop_duplicates(subset=base_key_cols, keep="first").reset_index(drop=True)
-        hap_df = winners[base_key_cols].copy()
-        hap_df["sample_name"] = sname
-        hap_df["allele_set"] = allele_set_str
-        hap_df["best_allele"] = winners["allele"].astype(str)
-        hap_df[hap_pres_col] = pd.to_numeric(winners[pmhc_pres_col], errors="coerce")
-        hap_df[hap_pr_col] = pd.to_numeric(winners[pmhc_pr_col], errors="coerce")
-
-        write_parquet_atomic(hap_df, out_path, float_precision=float_precision)
-        derived_by_genotype[allele_set_str] = (sname, out_path)
-        samples_derived += 1
-        n_derived += int(len(hap_df))
+            if target is None:
+                target = al_df[base_key_cols]
+            if eligible_inputs is None and len(al_df) != len(target):
+                break
+            aligned = target[base_key_cols].merge(al_df, on=base_key_cols, how="left", validate="one_to_one")
+            scores = pd.to_numeric(aligned[pmhc_pres_col], errors="coerce")
+            if not np.isfinite(scores.to_numpy(dtype=float)).all():
+                break
+            ranks = pd.to_numeric(aligned[pmhc_pr_col], errors="coerce")
+            if hap_df is None:
+                hap_df = aligned[base_key_cols].copy()
+                hap_df["sample_name"] = sname
+                hap_df["allele_set"] = allele_set_str
+                hap_df["best_allele"] = al_str
+                hap_df[hap_pres_col] = scores.astype(float)
+                hap_df[hap_pr_col] = ranks.astype(float)
+            else:
+                improved = scores > hap_df[hap_pres_col]
+                hap_df.loc[improved, "best_allele"] = al_str
+                hap_df.loc[improved, hap_pres_col] = scores[improved]
+                hap_df.loc[improved, hap_pr_col] = ranks[improved]
+        else:
+            if hap_df is not None:
+                write_parquet_atomic(hap_df, out_path, float_precision=float_precision)
+                derived_by_genotype[sample_als] = out_path
+                samples_derived += 1
+                n_derived += int(len(hap_df))
+                continue
+        missing_samples.append(sname)
 
     return {
         "samples_derived": samples_derived,
@@ -2706,7 +2706,8 @@ def run_haplotype_predictor_local(
     pending_samples: list[tuple[str, tuple[str, ...], str, Path, pd.DataFrame]] = []
     # Deduplicate identical unseen genotypes within the same invocation so two
     # samples with the exact same allele_set only invoke the predictor ONCE!
-    seen_pending_genotypes: dict[str, tuple[str, Path]] = {}
+    can_derive = live_predictor is None and is_decomposable_haplotype_predictor(capability)
+    seen_pending_genotypes: dict[str | tuple[str, ...], tuple[str, Path]] = {}
     duplicate_genotype_targets: list[tuple[str, str, Path, Path]] = []
     samples_reused = 0
     total_reused = 0
@@ -2771,14 +2772,15 @@ def run_haplotype_predictor_local(
 
         # If an earlier pending sample in THIS same call already computes the exact same genotype
         # over the exact same full context set, reuse its freshly computed file instead of scoring twice!
-        if allele_set_str in seen_pending_genotypes and len(delta) == len(req):
-            src_sname, src_path = seen_pending_genotypes[allele_set_str]
+        genotype_key = sample_als if can_derive else allele_set_str
+        if genotype_key in seen_pending_genotypes and len(delta) == len(req):
+            src_sname, src_path = seen_pending_genotypes[genotype_key]
             duplicate_genotype_targets.append((str(sname), src_sname, src_path, out_path))
             continue
 
         pending_samples.append((str(sname), sample_als, allele_set_str, out_path, delta[base_key_cols].reset_index(drop=True)))
         if len(delta) == len(req):
-            seen_pending_genotypes[allele_set_str] = (str(sname), out_path)
+            seen_pending_genotypes[genotype_key] = (str(sname), out_path)
         for al in sample_als:
             if al not in all_needed_alleles:
                 all_needed_alleles.append(al)
@@ -2799,7 +2801,7 @@ def run_haplotype_predictor_local(
     # decomposable default MHCflurry variants (no live custom predictor) (#1050).
     samples_derived = 0
     n_derived = 0
-    if live_predictor is None and is_decomposable_haplotype_predictor(capability):
+    if can_derive:
         pending_map = {sname: list(sample_als) for sname, sample_als, _, _, _ in pending_samples}
         derived_res = derive_haplotype_from_per_allele(
             archive_root,
