@@ -64,6 +64,7 @@ from .planning import (
     PredictorCapability,
     build_wave_container_spec,
     build_wave_image_install_commands,
+    resolve_predictor_capability,
 )
 from .scheduling import build_runplz_workload
 from .storage import (
@@ -96,9 +97,10 @@ _WAVE_SHARD_DEFAULTS: dict[str, dict[str, Any]] = {
         "shard_unit": "context_or_allele_batch",
     },
     "esm_pmhc_gpu": {
-        "throughput_per_sec": 150.0,
-        "min_shard_items": 15_000,
-        "max_shard_items": 45_000,
+        # Measured live on GCP: L4 native bf16 = 17.8 pairs/s, T4 hardware fp16 = 12.7 pairs/s.
+        "throughput_per_sec": 18.0,
+        "min_shard_items": 10_000,
+        "max_shard_items": 25_000,
         "default_max_concurrency": 16,
         "shard_unit": "context_or_allele_batch",
     },
@@ -666,7 +668,12 @@ def _fallback_collect_published_files(
         pulled = pull_file_from_cloud(parent_target, fname, out_path)
         if pulled is None or not out_path.is_file():
             continue
-        expected_sha = str(getattr(pf, "sha256", "") or "").strip().lower()
+        expected_sha = (
+            str(getattr(pf, "sha256", "") or "")
+            .strip()
+            .lower()
+            .removeprefix("sha256:")
+        )
         if expected_sha:
             actual_sha = hashlib.sha256(out_path.read_bytes()).hexdigest().lower()
             if actual_sha != expected_sha:
@@ -1273,19 +1280,27 @@ def dispatch_runplz_dag(
     cal_worker_fn = cloud_worker.run_calibration_shard
     pf_worker_fn = cloud_worker.run_prefilter_shard
 
-    # Helper: reuse a matching Stage 2 wave's container spec so Stage 1a calibration
-    # and Stage 3b haplotypes share the same Docker image and warm VM pool (#1017).
-    def _matching_stage2_wave_spec(target_predictors: Sequence[str], default_wave: str) -> WaveExecutionSpec | None:
+    # Helper: reuse a matching Stage 2 wave's container spec ONLY when Stage 2
+    # covers every target predictor so prefilter-only predictors (e.g. caphla-el
+    # in class2-full) never inherit a Stage 2 Dockerfile missing their model
+    # assets (#1017, #1042).
+    def _matching_stage2_wave_spec(target_predictors: Sequence[str]) -> WaveExecutionSpec | None:
         target_set = {str(p) for p in target_predictors if str(p).strip()}
         if not target_set:
             return None
         for ws in wave_specs:
             if target_set.issubset({str(p) for p in ws.predictors}):
                 return ws
-        for ws in wave_specs:
-            if ws.wave_name == default_wave:
-                return ws
         return None
+
+    def _default_wave_profile_for(predictor_name: str, fallback: str = "torch_pmhc_gpu") -> str:
+        try:
+            wave_profile = resolve_predictor_capability(predictor_name).wave_profile
+            if wave_profile:
+                return str(wave_profile)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
+        return fallback
 
     wave_image_overrides, installer_override = _extract_wave_image_overrides(backend_options)
 
@@ -1306,10 +1321,23 @@ def dispatch_runplz_dag(
     if calibrate_ranks and calibration_predictors:
         grouped_cal_preds: dict[str, tuple[WaveExecutionSpec | None, list[str]]] = {}
         for pname in calibration_predictors:
-            matched_ws = _matching_stage2_wave_spec([pname], "torch_pmhc_gpu")
-            wkey = matched_ws.wave_name if matched_ws is not None else "torch_pmhc_gpu"
+            matched_ws = _matching_stage2_wave_spec([pname])
+            wkey = (
+                matched_ws.wave_name
+                if matched_ws is not None
+                else _default_wave_profile_for(str(pname), fallback="torch_pmhc_gpu")
+            )
             if wkey not in grouped_cal_preds:
                 grouped_cal_preds[wkey] = (matched_ws, [])
+            else:
+                existing_ws, existing_preds = grouped_cal_preds[wkey]
+                if existing_ws is not None and (
+                    matched_ws is None or matched_ws.wave_name != existing_ws.wave_name
+                ):
+                    # At least one predictor in this calibration group is absent
+                    # from Stage 2 (e.g. prefilter-only), so build a fresh spec
+                    # covering every predictor in the group (#1042).
+                    grouped_cal_preds[wkey] = (None, existing_preds)
             grouped_cal_preds[wkey][1].append(str(pname))
 
         multi_cal_groups = len(grouped_cal_preds) > 1
@@ -1382,8 +1410,17 @@ def dispatch_runplz_dag(
 
     pf_fn: Any | None = None
     if prefilter_predictors:
+        pf_profiles = [
+            _default_wave_profile_for(str(p), fallback="mhcflurry_gpu")
+            for p in prefilter_predictors
+        ]
+        pf_wave_key = (
+            "mhcflurry_gpu"
+            if "mhcflurry_gpu" in pf_profiles
+            else (pf_profiles[0] if pf_profiles else "mhcflurry_gpu")
+        )
         pf_cfg = build_wave_container_spec(
-            "mhcflurry_gpu",
+            pf_wave_key,
             prefilter_predictors,
             accept_noncommercial=accept_noncommercial,
         )
@@ -1405,7 +1442,7 @@ def dispatch_runplz_dag(
                 n_shards=max(1, len(context_shards)),
                 max_concurrency=min(24, max(1, len(context_shards))),
             ),
-            source_wave_name="mhcflurry_gpu",
+            source_wave_name=pf_wave_key,
         )
         pf_fn = _register_runplz_function(
             app,
@@ -1436,7 +1473,7 @@ def dispatch_runplz_dag(
     hap_fn: Any | None = None
     active_hap_preds = tuple(dict.fromkeys(str(p) for p in haplotype_predictors if str(p).strip()))
     if active_hap_preds and sample_allele_sets:
-        shared_hap_wave = _matching_stage2_wave_spec(active_hap_preds, "mhcflurry_gpu")
+        shared_hap_wave = _matching_stage2_wave_spec(active_hap_preds)
         if shared_hap_wave is not None:
             hap_spec = _apply_image_overrides(
                 WaveExecutionSpec(
@@ -1766,23 +1803,52 @@ def dispatch_runplz_dag(
             elapsed = round(time.monotonic() - t0, 3)
             hw_label = f"{spec.gpu}/{spec.cpu}cpu" if spec.gpu else f"{spec.cpu}cpu/{spec.memory_gb}GB"
             pred_merged: dict[str, Any] = {}
+            pred_seen_alleles: dict[str, set[str]] = {}
+            payload_by_shard = {int(p.get("shard_index", idx)): p for idx, p in enumerate(payloads)}
             collected_dirs: list[Path] = []
             for item in succ:
                 if item.get("runplz_outputs_dir"):
                     collected_dirs.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
                 shard_idx = int(item.get("shard_index", 0))
                 shard_sec = float(item.get("elapsed_seconds") or 0.0)
+                shard_payload = payload_by_shard.get(shard_idx, {})
+                raw_als_by_pred = shard_payload.get("alleles_by_predictor")
+                shard_als_by_pred: Mapping[str, Any] = (
+                    raw_als_by_pred if isinstance(raw_als_by_pred, Mapping) else {}
+                )
                 if isinstance(item.get("predictors"), Mapping):
                     for pname, pstats in item["predictors"].items():
                         n_sc = int(pstats.get("n_scored", 0))
                         n_re = int(pstats.get("n_reused", 0))
-                        prev = pred_merged.get(pname, {"n_scored": 0, "n_reused": 0, "shards": 0})
-                        pred_merged[pname] = {
+                        prev = pred_merged.get(pname, {})
+                        merged_entry = {
                             **dict(pstats),
                             "n_scored": int(prev.get("n_scored", 0)) + n_sc,
                             "n_reused": int(prev.get("n_reused", 0)) + n_re,
                             "shards": int(prev.get("shards", 0)) + 1,
                         }
+                        if "calibrated_reference_rows" in pstats or "calibrated_reference_rows" in prev:
+                            merged_entry["calibrated_reference_rows"] = (
+                                int(prev.get("calibrated_reference_rows", 0))
+                                + int(pstats.get("calibrated_reference_rows", 0))
+                            )
+                        shard_pred_als = shard_als_by_pred.get(pname)
+                        if isinstance(shard_pred_als, Sequence) and not isinstance(shard_pred_als, (str, bytes)):
+                            seen = pred_seen_alleles.setdefault(pname, set())
+                            seen.update(str(a) for a in shard_pred_als if str(a).strip())
+                            total_als = len(seen)
+                            merged_entry["n_alleles"] = total_als
+                            if "alleles_scored" in pstats or "alleles_scored" in prev:
+                                merged_entry["alleles_scored"] = min(
+                                    total_als,
+                                    int(prev.get("alleles_scored", 0)) + int(pstats.get("alleles_scored", 0)),
+                                )
+                            if "alleles_reused" in pstats or "alleles_reused" in prev:
+                                merged_entry["alleles_reused"] = min(
+                                    total_als,
+                                    int(prev.get("alleles_reused", 0)) + int(pstats.get("alleles_reused", 0)),
+                                )
+                        pred_merged[pname] = merged_entry
                         if progress_tracker is not None and not detach:
                             out_p = pstats.get("output_path")
                             progress_tracker.record_shard_receipt(
@@ -1945,8 +2011,6 @@ def dispatch_runplz_dag(
         # Ensure Stage 1a calibration tables are applied to any compacted pmhc outputs
         # that are still missing calibrated %Rank columns (safety net for detached/resumed shards).
         if calibrate_ranks and (archive_root / "calibration").is_dir():
-            from .planning import resolve_predictor_capability
-
             cal_candidates = list(
                 dict.fromkeys(
                     [
@@ -2562,7 +2626,7 @@ def _prepare_worker_tools_env(
 
 def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 1a worker executing 10k reference calibration inside a ``runplz`` container."""
-    from .planning import _mhctools_filter_supported_alleles, resolve_predictor_capability
+    from .planning import _mhctools_filter_supported_alleles
 
     t0 = time.monotonic()
     _prepare_worker_tools_env(payload)
@@ -2646,8 +2710,6 @@ def _run_remote_prefilter_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _run_remote_haplotype_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 3b worker executing joint allele-set (haplotype) scoring inside ``runplz`` (#1002)."""
-    from .planning import resolve_predictor_capability
-
     t0 = time.monotonic()
     _prepare_worker_tools_env(payload)
     out_dir = _resolve_worker_output_dir(payload)
@@ -2695,8 +2757,6 @@ def _run_remote_haplotype_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """Module-level Stage 2 worker executed inside a ``runplz`` container for one shard (#1001, #1003)."""
-    from .planning import resolve_predictor_capability
-
     t0 = time.monotonic()
     _prepare_worker_tools_env(payload)
     out_dir = _resolve_worker_output_dir(payload)

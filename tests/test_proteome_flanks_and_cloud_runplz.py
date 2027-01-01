@@ -1878,13 +1878,13 @@ def test_collect_published_shard_dir_falls_back_to_pull_file_from_cloud_1036(tmp
                         path="pmhc/mhcflurry/HLA-A_02_01.parquet",
                         uri="gs://demo-bucket/trial/.work/published/run-1036/pmhc/mhcflurry/HLA-A_02_01.parquet",
                         size=len(pq_bytes),
-                        sha256=pq_sha,
+                        sha256=f"sha256:{pq_sha}",
                     ),
                     PublishedFile(
                         path="../escape.parquet",
                         uri="gs://demo-bucket/trial/.work/published/run-1036/escape.parquet",
                         size=len(pq_bytes),
-                        sha256=pq_sha,
+                        sha256=f"sha256:{pq_sha}",
                     ),
                 ),
                 bytes_uploaded=len(pq_bytes),
@@ -2195,7 +2195,7 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
 
     # 2. Calibrated ESM2-650M throughput & multi-GPU allele-batch sharding for 57,500 pairs
     prof = get_throughput_profile("spearmint")
-    assert prof.throughput_pairs_per_sec_gpu is not None and prof.throughput_pairs_per_sec_gpu <= 500.0
+    assert prof.throughput_pairs_per_sec_gpu is not None and prof.throughput_pairs_per_sec_gpu <= 25.0
     assert prof.min_vram_gb >= 12.0
 
     wave_specs = build_runplz_wave_specs(
@@ -2207,7 +2207,7 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
     )
     by_wave = {ws.wave_name: ws for ws in wave_specs}
     assert by_wave["torch_pmhc_gpu"].n_shards == 1
-    assert by_wave["esm_pmhc_gpu"].n_shards == 2
+    assert by_wave["esm_pmhc_gpu"].n_shards == 6
     assert by_wave["esm_pmhc_gpu"].env["MHCTOOLS_PRECISION"] == "auto"
 
     alleles_23 = [f"HLA-A*02:{i:02d}" for i in range(1, 24)]
@@ -2225,7 +2225,7 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
         compact_ids=False,
         calibrate_ranks=True,
     )
-    assert len(payloads) == 2
+    assert len(payloads) == 6
     assert sorted(a for p in payloads for a in p["alleles"]) == sorted(alleles_23)
 
     # 3. SPEARMINT CUDA precision selection (fp16 on T4, bf16 on L4/A100, respects explicit MHCTOOLS_PRECISION)
@@ -2266,3 +2266,235 @@ def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda
     monkeypatch.setenv("MHCTOOLS_PRECISION", "fp32")
     instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])
     assert captured_kwargs[-1]["precision"] is None
+
+
+def test_stage1a_calibration_includes_prefilter_only_predictor_assets_1042(tmp_path, monkeypatch):
+    """Stage 1a calibration builds predictor assets when a prefilter-only predictor is absent from Stage 2 (#1042)."""
+    import sys
+    from typing import Any
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.cloud_dag import dispatch_runplz_dag
+
+    def _run_and_capture(stage2_waves, cal_preds, prefilter_preds, hap_preds=(), sample_sets=None):
+        captured: dict[str, tuple[str, Any]] = {}
+
+        def _capture_register(_app, _runplz, worker_fn, *, spec, stage_name, **_kw):
+            captured[stage_name] = (worker_fn.__name__, spec)
+            return SimpleNamespace(
+                spawn=lambda p: SimpleNamespace(
+                    outputs_dir=Path(p["shard_output_dir"]),
+                    _value={"predictor": p["predictor"]},
+                ),
+                map=lambda payloads, **_k: [
+                    SimpleNamespace(
+                        ok=True,
+                        value={
+                            "wave_name": p["wave_name"],
+                            "shard_index": p.get("shard_index", 0),
+                            "predictors": {},
+                        },
+                        outputs_dir=Path(p["shard_output_dir"]),
+                        attempts=1,
+                        error=None,
+                    )
+                    for p in payloads
+                ],
+            )
+
+        class _FakeApp:
+            def __init__(self, **_kw):
+                pass
+
+            def bind(self, *_a, **_kw):
+                return self
+
+        fake_runplz = SimpleNamespace(
+            App=_FakeApp,
+            gather=lambda futs, **_kw: [f._value for f in futs],
+        )
+        monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+        monkeypatch.setattr(cloud_dag, "_register_runplz_function", _capture_register)
+
+        wave_specs = build_runplz_wave_specs(
+            stage2_waves,
+            n_inputs=10,
+            n_alleles=1,
+            runplz_backend="gcp",
+            accept_noncommercial=True,
+        )
+        ctx_df = pd.DataFrame(
+            {"peptide": ["SLLQHLIGLAAA"], "n_flank": ["AAAAA"], "c_flank": ["CCCCC"]}
+        )
+        dispatch_runplz_dag(
+            wave_specs,
+            runplz_backend="gcp",
+            archive_dir=tmp_path / f"cal_{'_'.join(cal_preds)}_{len(hap_preds)}",
+            contexts_df=ctx_df,
+            alleles=["HLA-DRB1*01:01"],
+            calibration_predictors=list(cal_preds),
+            prefilter_predictors=list(prefilter_preds),
+            haplotype_predictors=list(hap_preds),
+            sample_allele_sets=sample_sets,
+            calibrate_ranks=True,
+            accept_noncommercial=True,
+        )
+        return captured
+
+    # Case 1: class2-full with prefilter-only caphla-el (absent from Stage 2 torch_pmhc_gpu)
+    cap_c2 = _run_and_capture(
+        {"torch_pmhc_gpu": ("deepmhciipro-el", "deepmhciipro-ba", "aegis", "hlaiipred", "graph-pmhc")},
+        cal_preds=["caphla-el"],
+        prefilter_preds=["caphla-el"],
+    )
+    stage2_cmds = cap_c2["stage2_torch_pmhc_gpu"][1].setup_commands
+    cal_cmds = cap_c2["stage1_calibration"][1].setup_commands
+    pf_cmds = cap_c2["stage1_prefilter"][1].setup_commands
+    assert not any("mhctools fetch caphla" in c for c in stage2_cmds)
+    assert any("mhctools fetch caphla" in c for c in cal_cmds), f"Missing caphla fetch in Stage 1a: {cal_cmds}"
+    assert any("mhctools fetch caphla" in c for c in pf_cmds), f"Missing caphla fetch in Stage 1b: {pf_cmds}"
+    assert cap_c2["stage1_calibration"][1].gpu == "L4"
+
+    # Case 2: mixed group — bigmhc-el IS in Stage 2 torch_pmhc_gpu, caphla-el is prefilter-only
+    cap_mixed = _run_and_capture(
+        {"torch_pmhc_gpu": ("bigmhc-el", "mhcprime")},
+        cal_preds=["bigmhc-el", "caphla-el"],
+        prefilter_preds=["caphla-el"],
+    )
+    mixed_cal_cmds = cap_mixed["stage1_calibration"][1].setup_commands
+    assert any("mhctools fetch bigmhc" in c for c in mixed_cal_cmds)
+    assert any("mhctools fetch caphla" in c for c in mixed_cal_cmds)
+
+    # Case 3: Stage 3b haplotype predictor absent from Stage 2 must not inherit wrong wave
+    cap_hap = _run_and_capture(
+        {"torch_pmhc_gpu": ("mhcprime",)},
+        cal_preds=[],
+        prefilter_preds=[],
+        hap_preds=["mhcflurry"],
+        sample_sets={"TC-797": ["HLA-A*02:01"]},
+    )
+    hap_spec = cap_hap["stage3b_haplotype"][1]
+    assert "mhcflurry" in hap_spec.pip_packages
+    assert any("mhcflurry-downloads" in c for c in hap_spec.setup_commands)
+
+
+def test_fallback_collect_published_files_strips_sha256_prefix_1043(tmp_path, monkeypatch):
+    """_fallback_collect_published_files accepts 'sha256:'-prefixed digests from runplz publication.json and rejects bad hashes (#1043)."""
+    import hashlib
+    from topiary.proteome import cloud_dag
+
+    payload_bytes = b"PAR1-fake-parquet-payload"
+    digest = hashlib.sha256(payload_bytes).hexdigest()
+
+    def _fake_pull(target, fname, out_path):
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_bytes(payload_bytes)
+        return Path(out_path)
+
+    monkeypatch.setattr(cloud_dag, "pull_file_from_cloud", _fake_pull)
+
+    dest = SimpleNamespace(
+        files=(
+            SimpleNamespace(
+                path="calibration/bigmhc-el_ref10k.parquet",
+                uri="gs://demo-bucket/run/calibration/bigmhc-el_ref10k.parquet",
+                sha256=f"sha256:{digest}",
+            ),
+            SimpleNamespace(
+                path="calibration/caphla-el_ref10k.parquet",
+                uri="gs://demo-bucket/run/calibration/caphla-el_ref10k.parquet",
+                sha256=f"SHA256:{digest.upper()}",
+            ),
+            SimpleNamespace(
+                path="pmhc/mhcflurry/HLA-A_02_01.parquet",
+                uri="gs://demo-bucket/run/pmhc/mhcflurry/HLA-A_02_01.parquet",
+                sha256=digest,
+            ),
+            SimpleNamespace(
+                path="pmhc/mhcflurry/corrupt.parquet",
+                uri="gs://demo-bucket/run/pmhc/mhcflurry/corrupt.parquet",
+                sha256="sha256:" + ("0" * 64),
+            ),
+        )
+    )
+    out_dir = tmp_path / "collected"
+    n_ok = cloud_dag._fallback_collect_published_files(dest, out_dir)
+    assert n_ok == 3
+    assert (out_dir / "calibration" / "bigmhc-el_ref10k.parquet").read_bytes() == payload_bytes
+    assert (out_dir / "calibration" / "caphla-el_ref10k.parquet").read_bytes() == payload_bytes
+    assert (out_dir / "pmhc" / "mhcflurry" / "HLA-A_02_01.parquet").read_bytes() == payload_bytes
+    assert not (out_dir / "pmhc" / "mhcflurry" / "corrupt.parquet").exists()
+
+
+def test_multi_shard_wave_receipt_aggregates_allele_counts_accurately(tmp_path, monkeypatch):
+    """Multi-shard allele-split waves aggregate n_alleles, alleles_scored, and calibrated_reference_rows across shards."""
+    import sys
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.cloud_dag import dispatch_runplz_dag
+
+    def _fake_register(_app, _runplz, _worker_fn, *, spec, stage_name, **_kw):
+        def _fake_map(payloads, **_k):
+            outcomes = []
+            for p in payloads:
+                pred_stats = {}
+                for pname in p["predictors"]:
+                    als = p["alleles_by_predictor"][pname]
+                    pred_stats[pname] = {
+                        "n_alleles": len(als),
+                        "alleles_scored": len(als),
+                        "alleles_reused": 0,
+                        "n_scored": len(als) * 100,
+                        "n_reused": 0,
+                        "calibrated_reference_rows": len(als) * 100,
+                    }
+                outcomes.append(
+                    SimpleNamespace(
+                        ok=True,
+                        value={
+                            "wave_name": p["wave_name"],
+                            "shard_index": p["shard_index"],
+                            "elapsed_seconds": 10.0,
+                            "predictors": pred_stats,
+                        },
+                        outputs_dir=Path(p["shard_output_dir"]),
+                        attempts=1,
+                        error=None,
+                    )
+                )
+            return outcomes
+
+        return SimpleNamespace(map=_fake_map)
+
+    class _FakeApp:
+        def __init__(self, **_kw):
+            pass
+
+        def bind(self, *_a, **_kw):
+            return self
+
+    monkeypatch.setitem(sys.modules, "runplz", SimpleNamespace(App=_FakeApp))
+    monkeypatch.setattr(cloud_dag, "_register_runplz_function", _fake_register)
+
+    alleles_23 = [f"HLA-A*02:{i:02d}" for i in range(1, 24)]
+    wave_specs = build_runplz_wave_specs(
+        {"esm_pmhc_gpu": ("spearmint",)},
+        n_inputs=2500,
+        n_alleles=len(alleles_23),
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    ctx_df = pd.DataFrame({"peptide": ["SLLQHLIGL"], "n_flank": ["AAAAA"], "c_flank": ["CCCCC"]})
+    dag = dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="gcp",
+        archive_dir=tmp_path / "agg_alleles",
+        contexts_df=ctx_df,
+        alleles=alleles_23,
+        alleles_by_predictor={"spearmint": alleles_23},
+        calibrate_ranks=False,
+    )
+    sp = dag["waves"]["esm_pmhc_gpu"]["predictors"]["spearmint"]
+    assert sp["shards"] == 6
+    assert sp["n_alleles"] == 23
+    assert sp["alleles_scored"] == 23
+    assert sp["n_scored"] == 2300
+    assert sp["calibrated_reference_rows"] == 2300
