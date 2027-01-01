@@ -277,6 +277,11 @@ def alleles_parquet_path(archive_dir: str | Path) -> Path:
     return Path(archive_dir) / "alleles.parquet"
 
 
+def flank_exclusions_path(archive_dir: str | Path, predictor_name: str) -> Path:
+    """Parquet ledger of unsupported flank contexts for a processing model."""
+    return Path(archive_dir) / "exclusions" / processing_parquet_path(archive_dir, predictor_name).name
+
+
 def processing_parquet_path(archive_dir: str | Path, predictor_name: str) -> Path:
     """Canonical path for an allele-agnostic processing predictor Parquet file."""
     safe = predictor_name.replace("/", "_")
@@ -339,7 +344,7 @@ def clear_archive_artifacts(archive_dir: str | Path) -> None:
         "manifest.json",
     ):
         (root / name).unlink(missing_ok=True)
-    for subdir in ("processing", "pmhc", "haplotype", "calibration", ".work"):
+    for subdir in ("processing", "pmhc", "haplotype", "calibration", "exclusions", ".work"):
         sub_path = root / subdir
         if sub_path.is_dir():
             shutil.rmtree(sub_path, ignore_errors=True)
@@ -711,6 +716,25 @@ class ProteomeArchive:
             elif is_v2:
                 found.add(p.stem)
         return sorted(found)
+
+    def flank_exclusions(self, predictor_name: str) -> pd.DataFrame:
+        """Return context IDs and reasons excluded by the model's flank alphabet.
+
+        Parameters
+        ----------
+        predictor_name : str
+            Processing predictor from the archive manifest.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per excluded input, before deduplication. Empty if no
+            exclusions were recorded. Earlier archives may lack this audit.
+        """
+        path = flank_exclusions_path(self.root, predictor_name)
+        if path.is_file():
+            return pd.read_parquet(path)
+        return pd.DataFrame(columns=["context_id", "reason"])
 
     def processing(self, predictor_name: str) -> pd.DataFrame:
         df = pd.read_parquet(processing_parquet_path(self.root, predictor_name))

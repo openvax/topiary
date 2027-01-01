@@ -709,27 +709,6 @@ def resolve_worker_hourly_rate_usd(
     return cpu_rate, f"reference:{norm_backend} ({PRICING_AS_OF})"
 
 
-def _compatible_allele_count(
-    cap: PredictorCapability,
-    *,
-    compatible_alleles_by_predictor: Mapping[str, Sequence[str]] | None,
-    n_class1_alleles: int,
-    n_class2_alleles: int,
-    n_other_alleles: int,
-) -> int:
-    if not cap.is_allele_dependent:
-        return 0
-    if compatible_alleles_by_predictor is not None and cap.name in compatible_alleles_by_predictor:
-        return len(compatible_alleles_by_predictor[cap.name])
-    if cap.mhc_class == "I":
-        return n_class1_alleles + n_other_alleles
-    if cap.mhc_class == "II":
-        return n_class2_alleles
-    if cap.mhc_class == "both":
-        return n_class1_alleles + n_class2_alleles + n_other_alleles
-    return 0
-
-
 def _try_runplz_plan_refinement(
     estimates: list[PredictorScheduleEstimate],
     *,
@@ -932,16 +911,64 @@ def estimate_proteome_cost_and_schedule(
     Combines Layer-1 calibrated throughput priors (:data:`PREDICTOR_THROUGHPUT_PROFILES`)
     with Layer-2 :func:`runplz.prices.list_prices` and :func:`runplz.planning.plan_call`
     when ``runplz`` is available on cloud backends. Checks ``max_cost_usd`` against
-    the conservative **upper-bound** total USD (compute + transfer) so budget caps
-    are safe against variance.
-    """
-    from .planning import CONTAINER_WAVES
+    high estimate for compute and transfer under the stated retention assumption.
 
+    Parameters
+    ----------
+    capabilities : sequence of PredictorCapability
+        Requested outputs. A prefilter-only predictor is charged separately.
+    prefilter_retention_fraction : float
+        Estimated fraction of screened inputs retained, from 0 to 1. The
+        percentile rank cutoff controls execution independently.
+    compatible_alleles_by_predictor : mapping, optional
+        Actual targets per predictor. Without a mapping, assume coverage
+        of the entire supported class. Overlapping screens count once.
+
+    Returns
+    -------
+    ProteomeCostAndScheduleEstimate
+        Per-model work and the resulting time, storage and budget estimates.
+    """
+    from .alleles import split_alleles_by_mhc_class
+    from .planning import CONTAINER_WAVES, resolve_predictor_capability
+
+    if not 0 <= prefilter_retention_fraction <= 1:
+        raise ValueError("prefilter_retention_fraction must be between 0 and 1.")
     pf_set: set[str] = set()
     if prefilter_predictors:
         pf_set.update(str(p).strip().lower() for p in prefilter_predictors if str(p).strip())
     if prefilter_predictor:
         pf_set.add(str(prefilter_predictor).strip().lower())
+
+    # A screen can be absent from the requested output predictors. Charge it
+    # once, at full cost, and union its coverage with that of other screens.
+    by_name = {c.name.lower(): c for c in capabilities}
+    screens = [
+        by_name[name] if name in by_name else resolve_predictor_capability(name)
+        for name in sorted(pf_set)
+    ]
+    pf_set = {c.name.lower() for c in screens}
+    for screen in screens:
+        by_name.setdefault(screen.name.lower(), screen)
+    capabilities = tuple(by_name.values())
+    compatible = compatible_alleles_by_predictor or {}
+    populations = {"I": n_class1_alleles + n_other_alleles, "II": n_class2_alleles}
+    targets = {}
+    for name, alleles in compatible.items():
+        c1, c2, other = split_alleles_by_mhc_class(alleles)
+        targets[name] = {"I": set(c1 + other), "II": set(c2)}
+    screened: dict[str, set[str]] = {"I": set(), "II": set()}
+    full_classes: set[str] = set()
+    for screen in screens:
+        if not screen.is_allele_dependent:
+            raise ValueError(f"Prefilter {screen.name!r} must score alleles.")
+        for cls in populations:
+            if screen.mhc_class not in (cls, "both"):
+                continue
+            if screen.name in targets:
+                screened[cls].update(targets[screen.name][cls])
+            else:
+                full_classes.add(cls)
 
     has_torch_gpu = any(c.wave_profile == "torch_pmhc_gpu" for c in capabilities)
     estimates: list[PredictorScheduleEstimate] = []
@@ -958,47 +985,49 @@ def estimate_proteome_cost_and_schedule(
         is_prefilter = cap.name.lower() in pf_set
         stage_group = "wave_0_prefilter" if is_prefilter else "wave_1_parallel"
 
-        if per_predictor_contexts is not None and cap.name in per_predictor_contexts:
-            n_ctx = int(per_predictor_contexts[cap.name])
-        elif cap.mhc_class == "II":
-            n_ctx = int(n_class2_contexts)
-        elif cap.mhc_class == "both":
-            n_ctx = int(n_class1_contexts if n_class1_alleles else 0) + int(
-                n_class2_contexts if n_class2_alleles else 0
-            )
-        else:
-            n_ctx = int(n_class1_contexts)
-
-        if pf_set and not is_prefilter and cap.mhc_class == "I" and n_ctx > 0:
-            n_ctx = max(1, int(round(n_ctx * float(prefilter_retention_fraction))))
-
-        n_al = _compatible_allele_count(
-            cap,
-            compatible_alleles_by_predictor=compatible_alleles_by_predictor,
-            n_class1_alleles=n_class1_alleles,
-            n_class2_alleles=n_class2_alleles,
-            n_other_alleles=n_other_alleles,
-        )
-
-        # Allele-independent processing predictors ALWAYS score strictly 1x contexts
+        # Count screened and unscreened pairs separately, even when two
+        # predictors support different subsets of the same MHC class.
+        counts = {"I": n_class1_contexts, "II": n_class2_contexts}
+        exact = (per_predictor_contexts or {}).get(cap.name)
+        classes = [cap.mhc_class] if cap.mhc_class in counts else list(counts)
+        n_al = n_ctx = n_items = 0
         if not cap.is_allele_dependent:
-            n_items = n_ctx
-        elif cap.mhc_class == "both":
-            c1_ctx = (
-                max(1, int(round(n_class1_contexts * prefilter_retention_fraction)))
-                if (pf_set and not is_prefilter and n_class1_contexts > 0)
-                else n_class1_contexts
-            )
-            n_items = c1_ctx * (n_class1_alleles + n_other_alleles) + n_class2_contexts * n_class2_alleles
-        else:
-            eff_alleles = float(n_al)
-            if (
-                cap.name == "hlapollo"
-                and candidate_allele_mask_avg_alleles is not None
-                and n_al > candidate_allele_mask_avg_alleles
+            # Processing runs once on the peptide union. Do not assume a
+            # per-allele reduction for a partially covered population.
+            n_ctx = int(exact) if exact is not None else sum(counts[cls] for cls in classes)
+            active = [cls for cls in classes if counts[cls] and populations[cls]]
+            if active and all(
+                cls in full_classes or len(screened[cls]) >= populations[cls] for cls in active
             ):
-                eff_alleles = float(candidate_allele_mask_avg_alleles)
-            n_items = int(round(n_ctx * eff_alleles))
+                n_ctx = round(n_ctx * prefilter_retention_fraction)
+            n_items = n_ctx
+        else:
+            for cls in classes:
+                named = targets.get(cap.name, {}).get(cls)
+                total = len(named) if named is not None else populations[cls]
+                if not total:
+                    continue
+                n_al += total
+                contexts = counts[cls]
+                if exact is not None:
+                    contexts = min(contexts, exact) if len(classes) > 1 else exact
+                covered = 0
+                if not is_prefilter:
+                    if cls in full_classes:
+                        covered = total
+                    elif named is not None:
+                        covered = len(named.intersection(screened[cls]))
+                    else:
+                        covered = min(total, len(screened[cls]))
+                kept = round(contexts * prefilter_retention_fraction)
+                if contexts and prefilter_retention_fraction > 0:
+                    kept = max(1, kept)
+                # n_contexts is the input envelope if even one allele needs
+                # the whole class. n_items is the actual pair count estimate.
+                n_ctx += kept if covered == total else contexts
+                n_items += covered * kept + (total - covered) * contexts
+            if cap.name == "hlapollo" and candidate_allele_mask_avg_alleles is not None:
+                n_items = min(n_items, round(n_ctx * candidate_allele_mask_avg_alleles))
 
         gpu = wave_cfg.get("gpu")
         cpu = int(wave_cfg.get("cpu", 4))

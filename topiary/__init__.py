@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.74.0"
+__version__ = "6.74.1"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -197,6 +197,8 @@ if TYPE_CHECKING:
         build_wave_image_install_commands as build_wave_image_install_commands,
         calibrate_estimate_from_pilot as calibrate_estimate_from_pilot,
         classify_alleles_for_planning as classify_alleles_for_planning,
+        prepare_predictor_inputs as prepare_predictor_inputs,
+        predictor_inputs_by_allele as predictor_inputs_by_allele,
         compute_auroc as compute_auroc,
         compute_average_precision as compute_average_precision,
         compute_precision_at_k as compute_precision_at_k,
@@ -871,6 +873,8 @@ LAZY_EXPORTS = {
     'build_wave_container_spec': ('.proteome', 'build_wave_container_spec'),
     'build_wave_image_install_commands': ('.proteome', 'build_wave_image_install_commands'),
     'calibrate_estimate_from_pilot': ('.proteome', 'calibrate_estimate_from_pilot'),
+    'prepare_predictor_inputs': ('.proteome', 'prepare_predictor_inputs'),
+    'predictor_inputs_by_allele': ('.proteome', 'predictor_inputs_by_allele'),
     'classify_alleles_for_planning': ('.proteome', 'classify_alleles_for_planning'),
     'compute_auroc': ('.proteome', 'compute_auroc'),
     'compute_average_precision': ('.proteome', 'compute_average_precision'),

@@ -40,6 +40,7 @@ from .archive import (
     pmhc_allele_parquet_path,
     pmhc_parquet_path,
     pmhc_predictor_dir,
+    flank_exclusions_path,
     processing_parquet_path,
     write_parquet_atomic,
 )
@@ -53,6 +54,8 @@ from .planning import (
     _mhctools_filter_supported_alleles,
     filter_contexts_for_capability,
     parse_flank_variant_spec,
+    prepare_predictor_inputs,
+    predictor_inputs_by_allele,
     resolve_predictor_capability,
 )
 
@@ -788,6 +791,7 @@ def calibrate_predictor_on_proteome(
     seed: int = 42,
     proteins_df: pd.DataFrame | None = None,
     allowed_lengths: Sequence[int] | None = None,
+    class_lengths: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[Any | None, pd.DataFrame | None]:
     """Fit an on-the-fly per-allele ``RankCalibrator`` on *n_peptides* sampled from the target proteome.
 
@@ -812,18 +816,36 @@ def calibrate_predictor_on_proteome(
         ref_input["n_flank"] = ""
     if "c_flank" not in ref_input.columns:
         ref_input["c_flank"] = ""
-    sample_df = sample_reference_peptides(ref_input, n_peptides=n_peptides, seed=seed)
-    if sample_df.empty:
+    # Sample each distinct length range independently. A mixed reference
+    # distribution would also change ranks for correctly routed peptides.
+    routed = predictor_inputs_by_allele(ref_input, capability, alleles, class_lengths=class_lengths)
+    groups: dict[int, list[str]] = {}
+    for allele, frame in routed.items():
+        groups.setdefault(id(frame), []).append(allele)
+    parts = []
+    for group in groups.values():
+        sample_df = sample_reference_peptides(routed[group[0]], n_peptides=n_peptides, seed=seed)
+        if sample_df.empty:
+            continue
+        view, pass_alleles = predictor, True
+        if len(groups) > 1:
+            view, pass_alleles = _view_for_allele_subset(
+                predictor, group, presentation_allele_mode="per_allele"
+            )
+        raw_res = _call_predictor_batch(
+            view,
+            sample_df["peptide"].tolist(),
+            n_flanks=sample_df["n_flank"].tolist() if capability.uses_flanking_sequences else None,
+            c_flanks=sample_df["c_flank"].tolist() if capability.uses_flanking_sequences else None,
+            alleles=group if pass_alleles else None,
+        )
+        frame = _results_to_pmhc_dataframe(raw_res, sample_df, capability, group, calibrator=None)
+        if len(groups) > 1 and "allele" in frame:
+            frame = frame.loc[frame.allele.isin(group)]
+        parts.append(frame)
+    if not parts:
         return None, None
-
-    raw_res = _call_predictor_batch(
-        predictor,
-        sample_df["peptide"].tolist(),
-        n_flanks=sample_df["n_flank"].tolist() if capability.uses_flanking_sequences else None,
-        c_flanks=sample_df["c_flank"].tolist() if capability.uses_flanking_sequences else None,
-        alleles=alleles,
-    )
-    ref_scored = _results_to_pmhc_dataframe(raw_res, sample_df, capability, alleles, calibrator=None)
+    ref_scored = pd.concat(parts, ignore_index=True)
     score_col, _ = _primary_score_and_rank_columns(capability, ref_scored)
     if score_col is None or ref_scored.empty or "allele" not in ref_scored.columns:
         return None, None
@@ -840,7 +862,7 @@ def calibrate_predictor_on_proteome(
     calibrator = _fit_rank_calibrator_from_scores(
         scores_by_allele,
         model_name=capability.name,
-        n_peptides=len(sample_df),
+        n_peptides=max(len(values) for values in scores_by_allele.values()),
         seed=seed,
     )
     if archive_dir is not None:
@@ -1668,6 +1690,7 @@ def is_predictor_complete_in_archive(
     alleles: Sequence[str],
     *,
     allowed_lengths: Sequence[int] | None = None,
+    class_lengths: Mapping[str, Sequence[int]] | None = None,
     proteins_df: pd.DataFrame | None = None,
     flank_length: int | None = None,
     require_calibrated_ranks: bool = True,
@@ -1680,12 +1703,24 @@ def is_predictor_complete_in_archive(
     archive_root = Path(archive_dir).expanduser().resolve()
     prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
     resolved_flank_len = _resolve_archive_flank_length(archive_root, flank_length)
-    eligible_inputs, _ = filter_contexts_for_capability(
+    eligible_inputs, _, excluded = prepare_predictor_inputs(
         contexts_df,
         capability,
         allowed_lengths=allowed_lengths,
         proteins_df=prots,
     )
+    if not capability.is_allele_dependent:
+        path = flank_exclusions_path(archive_root, capability.name)
+        if path.is_file():
+            saved = pd.read_parquet(path)
+            if not (saved.empty and excluded.empty) and not saved.sort_values(
+                "context_id", ignore_index=True
+            ).equals(excluded.sort_values("context_id", ignore_index=True)):
+                return False, 0
+        elif not excluded.empty:
+            return False, 0
+        if not excluded.empty and not processing_parquet_path(archive_root, capability.name).is_file():
+            return False, 0
     if eligible_inputs.empty:
         return True, 0
 
@@ -1702,6 +1737,7 @@ def is_predictor_complete_in_archive(
         return True, 0
 
     base_key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
+    routed = predictor_inputs_by_allele(eligible_inputs, capability, alleles, class_lengths=class_lengths)
     covered = 0
     for allele in alleles:
         al_str = str(allele)
@@ -1715,7 +1751,7 @@ def is_predictor_complete_in_archive(
             proteins_df=prots,
             flank_length=resolved_flank_len,
         )
-        missing_al = compute_missing_keys(eligible_inputs, existing_al, base_key_cols)
+        missing_al = compute_missing_keys(routed[al_str], existing_al, base_key_cols)
         if not missing_al.empty:
             return False, covered
         if require_calibrated_ranks and capability.requires_calibration:
@@ -1725,7 +1761,7 @@ def is_predictor_complete_in_archive(
                 pr_col not in df_al.columns or not pd.to_numeric(df_al[pr_col], errors="coerce").notna().any()
             ):
                 return False, covered
-        covered += int(len(eligible_inputs))
+        covered += len(routed[al_str])
     return True, covered
 
 
@@ -1835,6 +1871,7 @@ def run_predictor_local(
     resume: bool = True,
     reuse_archives: Sequence[str | Path] | None = None,
     allowed_lengths: Sequence[int] | None = None,
+    class_lengths: Mapping[str, Sequence[int]] | None = None,
     per_allele_peptides: Mapping[str, set[str]] | None = None,
     candidate_allele_mask: pd.DataFrame | None = None,
     calibrate_ranks: bool = True,
@@ -1869,7 +1906,7 @@ def run_predictor_local(
     prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
     resolved_flank_len = _resolve_archive_flank_length(archive_root, flank_length)
 
-    eligible_inputs, cap_stats = filter_contexts_for_capability(
+    eligible_inputs, cap_stats, excluded = prepare_predictor_inputs(
         contexts_df,
         capability,
         allowed_lengths=allowed_lengths,
@@ -1877,6 +1914,11 @@ def run_predictor_local(
     )
 
     if not capability.is_allele_dependent:
+        audit = flank_exclusions_path(archive_root, capability.name)
+        if excluded.empty:
+            audit.unlink(missing_ok=True)
+        else:
+            write_parquet_atomic(excluded, audit)
         out_path = processing_parquet_path(archive_dir, capability.name)
         key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
         existing = existing_key_frame(out_path, key_cols) if resume else None
@@ -1901,6 +1943,8 @@ def run_predictor_local(
                 n_reused = int(len(eligible_inputs) - len(delta_inputs))
 
         if delta_inputs.empty:
+            if eligible_inputs.empty and not excluded.empty and (not resume or not out_path.is_file()):
+                write_parquet_atomic(eligible_inputs, out_path)
             existing_full = (
                 pd.read_parquet(out_path)
                 if (return_frame and out_path.is_file())
@@ -2017,9 +2061,10 @@ def run_predictor_local(
     alleles_scored = 0
     reused_alleles_from_archives: dict[str, list[str]] = {}
 
+    routed = predictor_inputs_by_allele(eligible_inputs, capability, alleles, class_lengths=class_lengths)
     for allele in alleles:
         al_str = str(allele)
-        al_inputs = eligible_inputs
+        al_inputs = routed[al_str]
         if per_allele_peptides is not None and al_str in per_allele_peptides:
             al_inputs = al_inputs.loc[al_inputs["peptide"].isin(per_allele_peptides[al_str])].reset_index(drop=True)
         if mask_by_allele is not None:
@@ -2204,6 +2249,7 @@ def run_predictor_local(
             seed=calibration_seed,
             proteins_df=prots,
             allowed_lengths=allowed_lengths,
+            class_lengths=class_lengths,
         )
         if ref_df is not None:
             calibrated_n = int(len(ref_df))

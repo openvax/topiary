@@ -8789,3 +8789,27 @@ def test_composite_cli_uses_default_or_repeated_lengths_without_legacy_destinati
     ]))
     assert list(default.default_peptide_lengths) == list(DEFAULT_CLASS1_EPITOPE_LENGTHS)
     assert list(selected.default_peptide_lengths) == [8, 9, 11]
+
+
+def test_processing_flank_exclusions_in_fasta_archive(tmp_path):
+    from topiary import predict_proteome
+
+    fasta = tmp_path / "fragment.fa"
+    # Human Ensembl 115 fragment surrounding context 854 in #1058.
+    fasta.write_text(">fragment_854\nXAAAAAAAAAAAAAGVGGERSSRP\n")
+    archive = predict_proteome(
+        proteome_fasta=fasta, predictors=["human-tapsmm", "merops"], lengths=[8],
+        translation_model="none", backend="local", output_dir=tmp_path / "out",
+        live_progress=False, accept_noncommercial=True,
+    )
+    contexts = archive.contexts()
+    assert len(contexts) == 16
+    for model in ("human-tapsmm", "merops"):
+        audit = archive.flank_exclusions(model)
+        info = archive.manifest["predictors"][model]
+        assert info["n_skipped_unsupported_flank"] == len(audit) == 4
+        assert (archive.root / info["flank_exclusions"]).is_file()
+        rejected = contexts.loc[contexts.context_id.isin(audit.context_id)]
+        assert set(rejected.n_flank) == {"X", "XA", "XAA", "XAAA"}
+        assert "AAAA" in set(archive.processing(model).n_flank)
+        assert archive.flank_exclusions("pepsickle").empty

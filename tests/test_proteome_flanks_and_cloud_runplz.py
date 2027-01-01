@@ -2609,10 +2609,12 @@ def test_stage1b_prefilter_avoids_length_shard_explosion_and_group_id_distinguis
     ctx_df = pd.DataFrame(rows)
 
     recorded_shards: dict[str, list[dict[str, object]]] = {}
+    received = {}
 
     def _fake_register(_app, _runplz, _worker_fn, *, spec, stage_name, **_kw):
         def _fake_map(payloads, **_k):
             recorded_shards[stage_name] = list(payloads)
+            received[stage_name] = pd.read_parquet(payloads[0]["shard_contexts_path"]).context_id.tolist()
             outcomes = []
             for p in payloads:
                 if stage_name == "stage1_prefilter":
@@ -2676,6 +2678,25 @@ def test_stage1b_prefilter_avoids_length_shard_explosion_and_group_id_distinguis
     assert len(recorded_shards["stage2_torch_pmhc_gpu"]) == 1
     assert len(recorded_shards["stage2_dtu_cpu"]) == 1
     assert Path(str(recorded_shards["stage2_torch_pmhc_gpu"][0]["shard_contexts_path"])).name == "postfilter_shard=0000.parquet"
+
+    # A screen on Class I cannot remove Class II inputs (#1059).
+    a, dr = "HLA-A*02:01", "HLA-DRB1*01:01"
+    mixed = build_runplz_wave_specs(
+        {"torch_pmhc_gpu": ("mhcprime",), "dtu_cpu": ("netmhciipan43-el",)},
+        n_inputs=len(ctx_df), n_alleles=2, runplz_backend="gcp", accept_noncommercial=True,
+    )
+    dispatch_runplz_dag(
+        mixed, runplz_backend="gcp", archive_dir=tmp_path / "mixed", contexts_df=ctx_df,
+        alleles=[a, dr], alleles_by_predictor={"mhcflurry": [a], "mhcprime": [a], "netmhciipan43-el": [dr]},
+        allowed_lengths_by_predictor={"mhcflurry": [8, 9, 10, 11, 12]},
+        prefilter_predictors=["mhcflurry"], prefilter_scope="per-allele",
+        calibrate_ranks=False, accept_noncommercial=True,
+    )
+    assert received["stage2_dtu_cpu"] == list(range(20))
+    assert received["stage2_torch_pmhc_gpu"] == list(range(0, 20, 2))
+    screen = recorded_shards["stage1_prefilter"][0]
+    assert screen["allowed_lengths_by_predictor"]["mhcflurry"] == [8, 9, 10, 11, 12]
+    assert screen["alleles_by_predictor"] == {"mhcflurry": [a]}
 
 
 def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1050(tmp_path, monkeypatch):
@@ -3043,3 +3064,54 @@ def test_batched_mhcflurry_preserves_processing_and_derives_haplotypes_without_g
         resume=False,
     )
     assert probe_count["n"] == 1
+
+
+@pytest.mark.parametrize("name", ["human-tapsmm", "merops"])
+def test_ensembl115_flank_audit_survives_remote_compaction_and_resume(tmp_path, name):
+    from topiary.proteome.archive import ProteomeArchive, flank_exclusions_path
+    from topiary.proteome.cloud_dag import _compact_work_shards_into_archive
+    from topiary.proteome.local_execution import is_predictor_complete_in_archive, run_predictor_local
+
+    # Consecutive contexts from the human Ensembl 115 checkpoint in #1058.
+    contexts = pd.read_csv(Path(__file__).parent / "data" / "ensembl115_flanks.tsv", sep="\t")
+    cap = resolve_predictor_capability(name)
+    scored, stats = run_predictor_local(cap, contexts, [], archive_dir=tmp_path / "local")
+    assert stats["n_skipped_unsupported_flank"] == 4
+    assert set(scored.n_flank) == {"HLAS", "AAAA"}
+    assert scored.notna().all().all()
+
+    parts = []
+    for i, group in enumerate((contexts.iloc[1:5], contexts.iloc[[0, 5, 6]])):
+        source = tmp_path / f"shard-{i}.parquet"
+        group.to_parquet(source, index=False)
+        parts.append(tmp_path / f"out-{i}")
+        _run_remote_wave_worker(dict(
+            wave_name="proc_cpu", shard_index=i, predictors=[name], archive_dir=str(tmp_path),
+            shard_contexts_path=str(source), shard_output_dir=str(parts[-1]), alleles=[],
+        ))
+    assert ProteomeArchive(parts[0]).processing(name).empty
+    _compact_work_shards_into_archive(tmp_path, [*parts, parts[0]])
+    archive = ProteomeArchive(tmp_path)
+    pd.testing.assert_frame_equal(archive.processing(name), ProteomeArchive(tmp_path / "local").processing(name))
+    excluded = archive.flank_exclusions(name)
+    assert excluded.context_id.tolist() == [854, 855, 856, 857]
+    assert set(excluded.reason) == {"unsupported_n_flank"}
+    assert is_predictor_complete_in_archive(tmp_path, cap, contexts, []) == (True, len(scored))
+    flank_exclusions_path(tmp_path, name).unlink()
+    assert not is_predictor_complete_in_archive(tmp_path, cap, contexts, [])[0]
+    _, resumed = run_predictor_local(cap, contexts, [], archive_dir=tmp_path)
+    assert resumed["n_scored"] == 0 and resumed["n_reused"] == len(scored)
+    pd.testing.assert_frame_equal(archive.flank_exclusions(name), excluded)
+
+
+def test_requested_screen_mask_must_be_available(tmp_path):
+    from topiary.proteome.cloud_dag import _resolve_worker_per_allele_passing
+
+    path = tmp_path / "mask.json"
+    payload = {"per_allele_passing_path": str(path)}
+    assert _resolve_worker_per_allele_passing({}) is None
+    with pytest.raises(FileNotFoundError, match="mask"):
+        _resolve_worker_per_allele_passing(payload)
+    path.write_text('{"HLA-A*02:01": "SLLQHLIGL"}')
+    with pytest.raises(ValueError, match="mask"):
+        _resolve_worker_per_allele_passing(payload)

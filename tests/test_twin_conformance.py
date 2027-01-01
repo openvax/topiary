@@ -18,6 +18,12 @@ from topiary import (
     write_isovar_results,
 )
 
+from topiary.proteome import (
+    filter_contexts_for_capability,
+    prepare_predictor_inputs,
+    resolve_predictor_capability,
+)
+
 # EIF3K--CYP39A1 protein context from the HCC1395 recall fixture.
 SEQUENCE = "KLAEMLGDLSAGLKTRVFL"
 ROW = dict(gene1="EIF3K", gene2="CYP39A1", peptide_sequence="KLAEMLGDLS|AGLKTRVFL")
@@ -1385,3 +1391,44 @@ def test_exact_sequence_index_matches_self_proteome_origins():
         assert index.matching_entry_indices(query) == {
             int(gene) for gene, _, _ in reference.provenance(query)
         }
+
+
+PREDICTOR_INPUT_TWINS = (filter_contexts_for_capability, prepare_predictor_inputs)
+
+
+@pytest.mark.parametrize("name, rejected", [
+    ("human-tapsmm", [11, 13]),
+    ("merops", [11, 12, 13]),
+    ("deeptap", []),
+    ("pepsickle", []),
+    ("netcleave-i", [12, 13]),
+])
+def test_stored_and_reconstructed_predictor_inputs_agree(name, rejected):
+    contexts = pd.DataFrame({
+        "context_id": [10, 11, 12, 13],
+        "peptide": ["SLLQHLIGL"] * 4,
+        "n_flank": ["XEGGP", "EGGX", "EGGP", "EGGX"],
+        "c_flank": ["SSNPX", "SSNP", "XSNP", "XSNP"],
+        "primary_seq_id": range(4),
+        "primary_start_pos": [5, 4, 4, 4],
+    }, index=[4, 8, 9, 12])
+    proteins = pd.DataFrame({
+        "seq_id": contexts.primary_seq_id,
+        "sequence": contexts.n_flank + contexts.peptide + contexts.c_flank,
+    })
+    cap = resolve_predictor_capability(name)
+    baseline = None
+    for source in (contexts, contexts.drop(columns=["n_flank", "c_flank"])):
+        for prepare in PREDICTOR_INPUT_TWINS:
+            keys, stats, *audit = prepare(source, cap, proteins_df=proteins)
+            if baseline is None:
+                baseline = keys, stats
+            pd.testing.assert_frame_equal(keys, baseline[0])
+            assert stats == baseline[1]
+            assert stats["n_eligible_contexts"] == 4 - len(rejected)
+            if audit:
+                assert audit[0].context_id.tolist() == rejected
+                if name == "merops":
+                    assert audit[0].reason.tolist() == [
+                        "unsupported_n_flank", "unsupported_c_flank", "unsupported_both_flanks"
+                    ]

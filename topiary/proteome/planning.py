@@ -29,6 +29,7 @@ from ..alleles import canonical_allele_name
 from ..defaults import MODEL_PRESETS, VALID_BACKENDS
 from .alleles import AlleleClassification, classify_alleles_for_planning
 from .corpus import (
+    CANONICAL_AMINO_ACID_SET,
     ProteomeCorpus,
     contexts_need_flank_reconstruction,
     extract_peptide_contexts,
@@ -2213,16 +2214,62 @@ def filter_contexts_for_capability(
     minimum C-flank length, pass *proteins_df* so flanks are reconstructed on
     demand at the predictor's exact radii ONLY for length-eligible rows.
     """
-    if contexts_df.empty:
-        cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
-        return pd.DataFrame(columns=cols), {
-            "n_input_contexts": 0,
-            "n_eligible_contexts": 0,
-            "n_unique_inputs": 0,
-            "n_skipped_length": 0,
-            "n_skipped_c_flank": 0,
-        }
+    inputs, stats, _ = prepare_predictor_inputs(
+        contexts_df, capability, allowed_lengths=allowed_lengths, proteins_df=proteins_df
+    )
+    return inputs, stats
 
+
+PROCESSING_FLANK_ALPHABETS = {
+    name: "".join(sorted(CANONICAL_AMINO_ACID_SET))
+    for name in ("human-tapsmm", "mouse-tapsmm", "eramer", "merops", "netcleave-i", "netcleave-ii")
+}
+PROCESSING_FLANK_ALPHABETS["deeptap"] = "".join(sorted(CANONICAL_AMINO_ACID_SET)) + "X"
+PROCESSING_FLANK_ALPHABETS["pepsickle"] = "ABCDEFGHIJKLMNPQRSTUVWXYZ"
+
+
+def prepare_predictor_inputs(
+    contexts_df: pd.DataFrame,
+    capability: PredictorCapability,
+    *,
+    allowed_lengths: Sequence[int] | None = None,
+    proteins_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict[str, int], pd.DataFrame]:
+    """Select unique predictor inputs and trace unsupported flanks to their source contexts.
+
+    Parameters
+    ----------
+    contexts_df : pandas.DataFrame
+        Peptides with stored flanks or coordinates. Supply context_id for
+        persistent identifiers. Otherwise the input row index identifies a row.
+    capability : PredictorCapability
+        Model input lengths, flank radii and precursor length ceiling.
+    allowed_lengths : sequence of int, optional
+        Additional peptide length restriction for this MHC class.
+    proteins_df : pandas.DataFrame, optional
+        Sequence table for reconstructing omitted flanks.
+
+    Returns
+    -------
+    inputs, counts, exclusions : tuple
+        Deduplicated scoring keys, counts before and after filtering, and one
+        record per rejected source context with its ID and affected side.
+        Empty inputs return empty tables. Residues outside the model's window
+        never cause a rejection. Original sequence keys remain unchanged.
+    """
+    flanked = capability.uses_flanking_sequences
+    keys = ["peptide", "n_flank", "c_flank"] if flanked else ["peptide"]
+    stats = {
+        "n_input_contexts": len(contexts_df),
+        "n_eligible_contexts": 0,
+        "n_unique_inputs": 0,
+        "n_skipped_length": 0,
+        "n_skipped_c_flank": 0,
+        "n_skipped_unsupported_flank": 0,
+    }
+    exclusions = pd.DataFrame(columns=["context_id", "reason"])
+    if contexts_df.empty:
+        return pd.DataFrame(columns=keys), stats, exclusions
     lengths = (
         contexts_df["peptide_length"]
         if "peptide_length" in contexts_df.columns
@@ -2235,18 +2282,10 @@ def filter_contexts_for_capability(
         len_mask &= lengths >= capability.min_peptide_length
     if capability.max_peptide_length is not None:
         len_mask &= lengths <= capability.max_peptide_length
-    n_skipped_length = int((~len_mask).sum())
-
+    stats["n_skipped_length"] = int((~len_mask).sum())
     len_eligible = contexts_df.loc[len_mask]
     if len_eligible.empty:
-        cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
-        return pd.DataFrame(columns=cols), {
-            "n_input_contexts": int(len(contexts_df)),
-            "n_eligible_contexts": 0,
-            "n_unique_inputs": 0,
-            "n_skipped_length": n_skipped_length,
-            "n_skipped_c_flank": 0,
-        }
+        return pd.DataFrame(columns=keys), stats, exclusions
 
     needs_flanks = capability.uses_flanking_sequences or capability.min_c_flank_length > 0
     if needs_flanks and contexts_need_flank_reconstruction(len_eligible):
@@ -2271,57 +2310,94 @@ def filter_contexts_for_capability(
     if capability.min_c_flank_length > 0:
         c_lens = len_eligible["c_flank"].fillna("").astype(str).str.len()
         c_mask = c_lens >= capability.min_c_flank_length
-    n_skipped_c_flank = int((~c_mask).sum())
-
+    stats["n_skipped_c_flank"] = int((~c_mask).sum())
     eligible = len_eligible.loc[c_mask]
-    if eligible.empty:
-        cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
-        return pd.DataFrame(columns=cols), {
-            "n_input_contexts": int(len(contexts_df)),
-            "n_eligible_contexts": 0,
-            "n_unique_inputs": 0,
-            "n_skipped_length": n_skipped_length,
-            "n_skipped_c_flank": n_skipped_c_flank,
-        }
+    trimmed = eligible[keys].copy()
+    if flanked:
+        rn, rc = capability.flank_radius_n, capability.flank_radius_c
+        trimmed["n_flank"] = trimmed.n_flank.fillna("").str[-rn:] if rn else ""
+        trimmed["c_flank"] = trimmed.c_flank.fillna("").str[:rc] if rc else ""
 
-    if capability.uses_flanking_sequences:
-        rn = capability.flank_radius_n
-        rc = capability.flank_radius_c
-        nf_series = (
-            eligible["n_flank"].fillna("").astype(str).str[-rn:]
-            if rn > 0
-            else pd.Series("", index=eligible.index)
-        )
-        cf_series = (
-            eligible["c_flank"].fillna("").astype(str).str[:rc]
-            if rc > 0
-            else pd.Series("", index=eligible.index)
-        )
-        trimmed = pd.DataFrame({
-            "peptide": eligible["peptide"].to_numpy(),
-            "n_flank": nf_series.to_numpy(),
-            "c_flank": cf_series.to_numpy(),
-        })
-        dedup = (
-            trimmed.drop_duplicates(subset=["peptide", "n_flank", "c_flank"])
-            .sort_values(["peptide", "n_flank", "c_flank"], kind="mergesort")
-            .reset_index(drop=True)
-        )
-    else:
-        dedup = (
-            pd.DataFrame({"peptide": eligible["peptide"].drop_duplicates().to_numpy()})
-            .sort_values("peptide", kind="mergesort")
-            .reset_index(drop=True)
-        )
+        # mhctools validates the strings passed to each processing model.
+        # DeepTAP encodes X. Pepsickle has features for every letter except O.
+        model, _ = parse_flank_variant_spec(capability.name)
+        alphabet = PROCESSING_FLANK_ALPHABETS.get(model)
+        if alphabet is not None:
+            pattern = f"[^{alphabet}]"
+            bad_n = trimmed.n_flank.str.contains(pattern).to_numpy(dtype=bool, copy=True)
+            bad_c = trimmed.c_flank.str.contains(pattern).to_numpy(dtype=bool)
+            if capability.max_precursor_length is not None and bad_n.any():
+                # Only recheck rare suspect rows. Excess upstream residues
+                # are never part of a length-capped TAP or ERAMER precursor.
+                limit = capability.max_precursor_length
+                suspects = trimmed.loc[bad_n]
+                bad_n[bad_n] = [
+                    bool(re.search(pattern, flank[-room:])) if room > 0 else False
+                    for flank, room in zip(suspects.n_flank, limit - suspects.peptide.str.len(), strict=True)
+                ]
+            invalid = bad_n | bad_c
+            if invalid.any():
+                rejected = eligible.loc[invalid]
+                ids = rejected["context_id"] if "context_id" in rejected else rejected.index
+                exclusions = pd.DataFrame({
+                    "context_id": ids.to_numpy(),
+                    "reason": np.where(
+                        bad_n[invalid] & bad_c[invalid],
+                        "unsupported_both_flanks",
+                        np.where(bad_n[invalid], "unsupported_n_flank", "unsupported_c_flank"),
+                    ),
+                })
+                stats["n_skipped_unsupported_flank"] = len(exclusions)
+                trimmed = trimmed.loc[~invalid]
 
-    stats = {
-        "n_input_contexts": int(len(contexts_df)),
-        "n_eligible_contexts": int(len(eligible)),
-        "n_unique_inputs": int(len(dedup)),
-        "n_skipped_length": n_skipped_length,
-        "n_skipped_c_flank": n_skipped_c_flank,
-    }
-    return dedup, stats
+    dedup = trimmed.drop_duplicates().sort_values(keys, kind="mergesort", ignore_index=True)
+    stats["n_eligible_contexts"] = len(trimmed)
+    stats["n_unique_inputs"] = len(dedup)
+    return dedup, stats, exclusions
+
+
+def predictor_inputs_by_allele(
+    inputs: pd.DataFrame,
+    capability: PredictorCapability,
+    alleles: Sequence[str],
+    *,
+    class_lengths: Mapping[str, Sequence[int]] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Route the length union to each allele of a dual-class predictor.
+
+    Parameters
+    ----------
+    inputs : pandas.DataFrame
+        Unique scoring keys returned by :func:`prepare_predictor_inputs`.
+    capability : PredictorCapability
+        Single-class inputs already have the relevant length restriction.
+    alleles : sequence of str
+        Compatible allele names in the run.
+    class_lengths : mapping, optional
+        Peptide lengths keyed by MHC class ("I" and "II"). If omitted,
+        every allele receives all supplied inputs.
+
+    Returns
+    -------
+    dict of str to pandas.DataFrame
+        Read-only by convention. Alleles in the same class share one frame,
+        so the input table is split at most once per class.
+    """
+    if capability.mhc_class != "both" or not class_lengths:
+        return dict.fromkeys(alleles, inputs)
+    lengths = inputs["peptide"].str.len()
+    by_class = {}
+    routed = {}
+    classes = {a.allele: a.mhc_class for a in classify_alleles_for_planning(alleles)}
+    for allele in alleles:
+        cls = classes[canonical_allele_name(allele)]
+        if cls is None or cls not in class_lengths:
+            raise ValueError(f"Missing MHC class lengths for {allele!r}")
+        if cls not in by_class:
+            mask = lengths.isin(class_lengths[cls])
+            by_class[cls] = inputs if mask.all() else inputs.loc[mask].reset_index(drop=True)
+        routed[allele] = by_class[cls]
+    return routed
 
 
 def estimate_proteome_context_counts(
@@ -2380,7 +2456,6 @@ def estimate_proteome_context_counts(
     n_c2_contexts : int
         Estimated distinct contexts in *class2_lengths*.
     """
-    from .corpus import CANONICAL_AMINO_ACID_SET
 
     all_lens = tuple(sorted({int(x) for x in lengths}))
     c1_set = {int(x) for x in class1_lengths}
@@ -2720,13 +2795,16 @@ def _estimate_per_predictor_stats_from_large_contexts(
             allowed_lengths=cap_allowed,
             proteins_df=proteins_df,
         )
-        s_len_elig = int(sstats["n_eligible_contexts"]) + int(sstats["n_skipped_c_flank"])
+        s_len_elig = int(sstats["n_input_contexts"]) - int(sstats["n_skipped_length"])
         if s_len_elig > 0 and n_len_elig > 0:
             c_skip_frac = int(sstats["n_skipped_c_flank"]) / float(s_len_elig)
             n_skipped_c = min(n_len_elig, int(round(n_len_elig * c_skip_frac)))
         else:
             n_skipped_c = 0
-        n_elig = max(0, n_len_elig - n_skipped_c)
+        rejected = int(sstats["n_skipped_unsupported_flank"])
+        n_bad = round(n_len_elig * rejected / s_len_elig) if s_len_elig else 0
+        n_bad = min(n_bad, n_len_elig - n_skipped_c)
+        n_elig = n_len_elig - n_skipped_c - n_bad
         if int(sstats["n_eligible_contexts"]) > 0 and n_elig > 0:
             uniq_ratio = min(1.0, int(sstats["n_unique_inputs"]) / float(sstats["n_eligible_contexts"]))
             n_uniq = min(n_elig, max(int(sstats["n_unique_inputs"]), int(round(n_elig * uniq_ratio))))
@@ -2738,6 +2816,7 @@ def _estimate_per_predictor_stats_from_large_contexts(
             "n_unique_inputs": n_uniq,
             "n_skipped_length": n_skipped_len,
             "n_skipped_c_flank": n_skipped_c,
+            "n_skipped_unsupported_flank": n_bad,
         }
     return out
 
@@ -2873,6 +2952,11 @@ def build_allele_compatibility_matrix(
                         f"{cap.name} models MHC Class {cap.mhc_class} only "
                         f"(skipped Class {al.mhc_class} allele {al.allele})"
                     )
+            if reason is None and al.is_human and al.mhc_gene in {"DPA1", "DPB1", "DQA1", "DQB1"}:
+                reason = (
+                    f"{al.allele} is an unpaired chain. Provide an explicit HLA-DP or HLA-DQ "
+                    "alpha/beta pair, for example HLA-DQA1*01:02/DQB1*06:02."
+                )
             if reason is None and cap.supported_species == "human" and not al.is_human:
                 sp_label = al.species_latin or "non-human"
                 reason = (

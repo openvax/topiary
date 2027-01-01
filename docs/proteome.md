@@ -107,6 +107,10 @@ sample). Topiary keeps the two strictly separate:
   `K562.B*07:02`, and `721.221.A*02:01`, which inherit host expression). Run
   `topiary predict-proteome --list-cell-lines` to inspect available lines, or
   pass custom cohorts via `--samples-file <YAML|JSON|TSV|CSV>`.
+  Record the catalog revision alongside the sample file. For COLO 829, use the
+  [corrected Hitlist record](https://github.com/pirl-unc/hitlist/pull/1872)
+  or a verified sample file. Topiary rejects the superseded `HLA-C*07:06`
+  call for this line in older catalogs. The corrected call is `HLA-C*07:01`.
   For single-line and multi-cell-line runs without explicit `--transcript-tpm`
   or `--gene-tpm`, Topiary queries `hitlist.line_expression` strictly separated
   by `granularity="gene"` and `granularity="transcript"`, cached
@@ -140,16 +144,28 @@ sample). Topiary keeps the two strictly separate:
    MHC classes, `Pepsickle` receives `human_only=(species == "homo_sapiens")`,
    and `NetMHCstabpan` flags HLA-C alleles with a coverage note. Skipped pairs
    are recorded with plain-English reasons in `manifest.json` (pass
-   `--strict-alleles` to fail early on any unsupported pair).
+   `--strict-alleles` to fail early on any unsupported pair). Give both
+   chains for human HLA-DP and HLA-DQ, for example
+   `HLA-DQA1*01:02/DQB1*06:02`. A lone beta chain leaves the alpha
+   partner unknown. Topiary records it as unpaired and skips it.
 2. **Class I / Class II length separation & precursor/flank routing:** Specify
    `--class1-lengths 8-15` and `--class2-lengths 11-25` (defaulting to `8-12`
-   and `12-21` when Class II alleles are present). With `--flank-length auto`
+   and `12-21` when Class II alleles are present). Models that support both
+   classes score and calibrate each allele at its own class lengths. Use a
+   fresh archive when correcting older mixed runs, since resume preserves
+   previous rows. With `--flank-length auto`
    (the CLI default), extraction automatically promotes flanks to the largest
    radius needed by the selected models (e.g., 15 aa for MHCflurry, 10 aa for
    HLApollo, 8 aa for Pepsickle, 4 aa N-flank capped at `<= 17 aa` precursors
    for DeepTAP, and 3 aa N/C context for NetMHCpan 4.2c+, NetMHCIIpan 4.3a+,
    and DeepMHCIIpro). Allele-independent processing models run strictly once
-   regardless of allele count.
+   regardless of allele count. If a processing model cannot read a residue
+   within its input window, Topiary omits that context for that model and
+   preserves the original sequence in `contexts.parquet`. Inspect
+   `archive.flank_exclusions("human-tapsmm")` for the affected `context_id`
+   and reason. The manifest records the count and the path under
+   `exclusions/`. Models with different radii or alphabets can still score
+   those contexts. A missing score does not imply a score of zero.
 3. **Versioned NetMHCpan / NetMHCIIpan releases & generic `<model>-flank<N>` / `<model>-no-flank` variants (`mhctools>=4.52.36`):**
    Pin exact DTU patch or static builds directly in `--predictors` / `predictors=`
    using either launcher spellings (`netMHCpan-4.2c`, `netmhcpan-4.2f-el`,
@@ -175,9 +191,14 @@ sample). Topiary keeps the two strictly separate:
    predictors. For large multi-allele sweeps with slow CPU/ONNX models, supply
    `--prefilter-predictors mhcflurry bigmhc-el --prefilter-max-rank 5.0
    --prefilter-scope per-allele` to score downstream models on each allele's
-   per-allele rank union (keeping ~5–9% of peptides per allele even at 100+
-   alleles, leaving unscreened Class II alleles exhaustive, and protecting all
-   mutants and `--always-include-peptides` unconditionally).
+   union of passing peptides. Unscreened alleles retain every eligible
+   peptide. Mutants and `--always-include-peptides` pass unconditionally.
+   Set `--prefilter-retention-fraction 0.05` to estimate costs assuming
+   5% of screened pairs survive. The default estimate is 8%. Both MHC
+   classes use this assumption. Each screen runs at full cost, including
+   screens absent from `--predictors`. Only `--prefilter-max-rank` changes
+   the rank cutoff. Actual retention can exceed the estimate. Use a
+   fraction of `1` to budget for full coverage.
 5. **Additive somatic overlays alongside the reference proteome:** Compose a
    reference Ensembl proteome with `--extra-variants` (VCF/MAF via
    [Varcode](https://github.com/openvax/varcode)), `--extra-proteins` (custom

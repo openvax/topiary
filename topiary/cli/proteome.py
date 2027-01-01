@@ -375,6 +375,12 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
         help="Max percentile rank for optional adaptive prefilter union (default: 0.5 with --prefilter-predictor, 5.0 with --prefilter-predictors).",
     )
     models.add_argument(
+        "--prefilter-retention-fraction",
+        type=float,
+        default=None,
+        help="Expected fraction of screened pairs retained for cost estimates only (0 to 1, default 0.08).",
+    )
+    models.add_argument(
         "--prefilter-scope",
         default=None,
         choices=["per-allele", "per-peptide"],
@@ -1083,6 +1089,9 @@ def main(args_list: list[str] | None = None) -> int:
             "prefilter_predictors": prefilter_predictors,
             "prefilter_max_rank": prefilter_max_rank,
             "prefilter_scope": args.prefilter_scope,
+            "prefilter_retention_fraction": (
+                0.08 if args.prefilter_retention_fraction is None else args.prefilter_retention_fraction
+            ),
             "always_include_peptides": always_inc,
             "candidate_alleles_max_rank": args.candidate_alleles_max_rank,
             "calibrate_ranks": not args.no_calibrate_ranks,
@@ -1167,6 +1176,7 @@ def main(args_list: list[str] | None = None) -> int:
                 "prefilter_predictors": "prefilter_predictors",
                 "prefilter_max_rank": "prefilter_max_rank",
                 "prefilter_scope": "prefilter_scope",
+                "prefilter_retention_fraction": "prefilter_retention_fraction",
                 "always_include_peptides": "always_include_peptides",
                 "candidate_alleles_max_rank": "candidate_alleles_max_rank",
                 "calibrate_ranks": "no_calibrate_ranks",

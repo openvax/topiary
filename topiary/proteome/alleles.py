@@ -576,6 +576,15 @@ def resolve_cell_line_profile(
 
     prof = _resolve_host_profile(raw, mg, allow_low_endogenous=allow_low_endogenous)
     if prof is not None:
+        # The exon-only legacy call was superseded by full-length typing
+        # (pirl-unc/hitlist#1872, Bowen-James et al. 2025, Figure 3).
+        # Leave other lines and explicitly supplied genotypes untouched.
+        if _normalize_cell_line_lookup_key(prof.name) == "colo829" and "HLA-C*07:06" in prof.class1_alleles:
+            raise ValueError(
+                "Stale COLO 829 genotype in the installed Hitlist catalog (HLA-C*07:06). "
+                "Use the corrected Hitlist catalog (pirl-unc/hitlist#1872) or supply "
+                "a verified genotype via --samples-file instead of --cell-lines."
+            )
         return prof
 
     engineered = _parse_engineered_construct(raw, mg)
