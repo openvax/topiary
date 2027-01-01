@@ -475,6 +475,7 @@ def test_cloud_worker_standalone_bootstrap_and_runplz_out_with_per_allele_mask(t
         "run_prefilter_shard",
         "run_mhcflurry_gpu_shard",
         "run_torch_pmhc_gpu_shard",
+        "run_esm_pmhc_gpu_shard",
         "run_proc_cpu_shard",
         "run_hlapollo_cpu_shard",
         "run_dtu_cpu_shard",
@@ -2162,3 +2163,97 @@ def test_predict_proteome_cli_exits_3_on_partial_failure_1038(tmp_path, monkeypa
     assert manifest_ok["dag"]["status"] == "succeeded"
     assert rc_ok == 0
     assert "Wrote proteome archive" in err_ok
+
+
+def test_spearmint_routed_to_esm_pmhc_gpu_wave_with_calibrated_sharding_and_cuda_precision_1044(
+    tmp_path, monkeypatch,
+):
+    """SPEARMINT uses dedicated esm_pmhc_gpu wave, calibrated throughput/sharding, and CUDA mixed precision (#1044)."""
+    import sys
+    import types
+    from topiary.proteome import (
+        CONTAINER_WAVES,
+        build_runplz_wave_specs,
+        build_wave_schedule,
+        get_throughput_profile,
+        resolve_predictor_capability,
+    )
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.local_execution import instantiate_mhctools_predictor
+
+    # 1. Wave routing & GPU container env
+    caps = [
+        resolve_predictor_capability(p)
+        for p in ("mhcprime", "bigmhc-el", "spearmint", "deeptap")
+    ]
+    waves = build_wave_schedule(caps)
+    assert waves["torch_pmhc_gpu"] == ("mhcprime", "bigmhc-el", "deeptap")
+    assert waves["esm_pmhc_gpu"] == ("spearmint",)
+    assert CONTAINER_WAVES["torch_pmhc_gpu"]["env"]["MHCTOOLS_PRECISION"] == "auto"
+    assert CONTAINER_WAVES["esm_pmhc_gpu"]["env"]["MHCTOOLS_PRECISION"] == "auto"
+
+    # 2. Calibrated ESM2-650M throughput & multi-GPU allele-batch sharding for 57,500 pairs
+    prof = get_throughput_profile("spearmint")
+    assert prof.throughput_pairs_per_sec_gpu is not None and prof.throughput_pairs_per_sec_gpu <= 500.0
+    assert prof.min_vram_gb >= 12.0
+
+    wave_specs = build_runplz_wave_specs(
+        waves,
+        n_inputs=2500,
+        n_alleles=23,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    by_wave = {ws.wave_name: ws for ws in wave_specs}
+    assert by_wave["torch_pmhc_gpu"].n_shards == 1
+    assert by_wave["esm_pmhc_gpu"].n_shards == 2
+    assert by_wave["esm_pmhc_gpu"].env["MHCTOOLS_PRECISION"] == "auto"
+
+    alleles_23 = [f"HLA-A*02:{i:02d}" for i in range(1, 24)]
+    ctx_shards = [{"path": str(tmp_path / "shard=0000.parquet"), "peptide_length": None}]
+    payloads = cloud_dag._build_wave_shard_payloads(
+        by_wave["esm_pmhc_gpu"],
+        archive_root=tmp_path,
+        context_shards=ctx_shards,
+        alleles_by_predictor={"spearmint": alleles_23},
+        default_alleles=alleles_23,
+        species="homo_sapiens",
+        resume=True,
+        storage_uri=None,
+        float_precision="float32",
+        compact_ids=False,
+        calibrate_ranks=True,
+    )
+    assert len(payloads) == 2
+    assert sorted(a for p in payloads for a in p["alleles"]) == sorted(alleles_23)
+
+    # 3. SPEARMINT CUDA precision selection (fp16 on T4, bf16 on L4/A100, respects explicit MHCTOOLS_PRECISION)
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _FakeSpearmint:
+        def __init__(self, alleles, precision=None):
+            captured_kwargs.append({"alleles": list(alleles), "precision": precision})
+
+    import mhctools.cli.args as mhctools_cli_args
+
+    monkeypatch.setattr(mhctools_cli_args, "resolve_predictor", lambda name: _FakeSpearmint if name == "spearmint" else None)
+    spear_cap = resolve_predictor_capability("spearmint")
+
+    fake_torch_t4 = types.ModuleType("torch")
+    fake_torch_t4.cuda = SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: False)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_t4)
+    monkeypatch.delenv("MHCTOOLS_PRECISION", raising=False)
+    instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])
+    assert captured_kwargs[-1]["precision"] == "fp16"
+
+    fake_torch_l4 = types.ModuleType("torch")
+    fake_torch_l4.cuda = SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_l4)
+    monkeypatch.setenv("MHCTOOLS_PRECISION", "auto")
+    instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])
+    assert captured_kwargs[-1]["precision"] == "bf16"
+
+    # Explicit user override (e.g. MHCTOOLS_PRECISION=fp32) is left untouched
+    monkeypatch.setenv("MHCTOOLS_PRECISION", "fp32")
+    instantiate_mhctools_predictor(spear_cap, ["HLA-A*02:01"])
+    assert captured_kwargs[-1]["precision"] is None

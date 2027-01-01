@@ -95,6 +95,13 @@ _WAVE_SHARD_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_max_concurrency": 24,
         "shard_unit": "context_or_allele_batch",
     },
+    "esm_pmhc_gpu": {
+        "throughput_per_sec": 150.0,
+        "min_shard_items": 15_000,
+        "max_shard_items": 45_000,
+        "default_max_concurrency": 16,
+        "shard_unit": "context_or_allele_batch",
+    },
     "proc_cpu": {
         "throughput_per_sec": 2_500.0,
         "min_shard_items": 50_000,

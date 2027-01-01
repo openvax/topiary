@@ -219,14 +219,14 @@ PREDICTOR_THROUGHPUT_PROFILES: dict[str, PredictorThroughputProfile] = {
         min_vram_gb=12.0,
     ),
     "spearmint": PredictorThroughputProfile(
-        throughput_pairs_per_sec_gpu=60_000.0,
-        throughput_pairs_per_sec_cpu=2_000.0,
-        cold_start_seconds=40.0,
-        ideal_shard_seconds=240.0,
+        throughput_pairs_per_sec_gpu=150.0,
+        throughput_pairs_per_sec_cpu=2.0,
+        cold_start_seconds=45.0,
+        ideal_shard_seconds=300.0,
         max_workers=16,
         bytes_per_row_zstd=12.0,
-        min_vram_gb=8.0,
-        notes="Pure-PyTorch SPEARMINT pMHC-I stability on L4 GPU",
+        min_vram_gb=12.0,
+        notes="Pure-PyTorch SPEARMINT (815M-param ESM2-650M) pMHC-I stability with CUDA mixed precision",
     ),
     # High-fanout single-CPU ONNX / DTU binaries
     "hlapollo": PredictorThroughputProfile(
