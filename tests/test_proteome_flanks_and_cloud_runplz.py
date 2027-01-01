@@ -2498,3 +2498,521 @@ def test_multi_shard_wave_receipt_aggregates_allele_counts_accurately(tmp_path, 
     assert sp["alleles_scored"] == 23
     assert sp["n_scored"] == 2300
     assert sp["calibrated_reference_rows"] == 2300
+
+
+def test_prepare_worker_tools_env_mixmhc2pred_os_selection_and_dtu_case_aliases_1049_1050(tmp_path, monkeypatch):
+    """_prepare_worker_tools_env selects OS-matching MixMHC2pred binary (#1050) and symlinks capitalized DTU binaries (#1049)."""
+    from topiary.proteome.cloud_dag import _create_dtu_binary_aliases, _prepare_worker_tools_env
+
+    # 1. MixMHC2pred tarball containing BOTH macOS Mach-O MixMHC2pred and Linux ELF MixMHC2pred_unix (#1050)
+    dtu_mount = tmp_path / "inputs_dtu_m2"
+    dtu_mount.mkdir()
+    m2_tar = dtu_mount / "mixmhc2pred_linux.tar.gz"
+    with tarfile.open(m2_tar, "w:gz") as tf:
+        macho_bytes = b"\xcf\xfa\xed\xfe" + b"\x00" * 16
+        info_mac = tarfile.TarInfo(name="MixMHC2pred-release/MixMHC2pred")
+        info_mac.size = len(macho_bytes)
+        info_mac.mode = 0o644
+        tf.addfile(info_mac, io.BytesIO(macho_bytes))
+
+        elf_bytes = b"\x7fELF" + b"\x00" * 16
+        info_lin = tarfile.TarInfo(name="MixMHC2pred-release/MixMHC2pred_unix")
+        info_lin.size = len(elf_bytes)
+        info_lin.mode = 0o644
+        tf.addfile(info_lin, io.BytesIO(elf_bytes))
+
+    # 2. Repacked NetMHCIIpan 4.3 tarball with capitalized Linux_x86_64/bin/NetMHCIIpan-4.3 (#1049)
+    n2_tar = dtu_mount / "netmhciipan43k_repacked.tar.gz"
+    with tarfile.open(n2_tar, "w:gz") as tf:
+        elf_bin = b"\x7fELF" + b"\x00" * 24
+        info_bin = tarfile.TarInfo(name="Linux_x86_64/bin/NetMHCIIpan-4.3")
+        info_bin.size = len(elf_bin)
+        info_bin.mode = 0o644
+        tf.addfile(info_bin, io.BytesIO(elf_bin))
+
+        ver_bytes = b"4.3k\n"
+        info_ver = tarfile.TarInfo(name="data/version")
+        info_ver.size = len(ver_bytes)
+        info_ver.mode = 0o644
+        tf.addfile(info_ver, io.BytesIO(ver_bytes))
+
+    monkeypatch.delenv("MIXMHC2PRED_EXECUTABLE", raising=False)
+    monkeypatch.delenv("NETMHCIIpan", raising=False)
+    monkeypatch.delenv("NetMHCIIpanPLAT", raising=False)
+    monkeypatch.delenv("NMHOME", raising=False)
+    monkeypatch.delenv("MHCTOOLS_DTU_CACHE", raising=False)
+
+    res_linux = _prepare_worker_tools_env({}, dtu_mount=dtu_mount, host_system="Linux")
+    chosen_lin = Path(res_linux["mixmhc2pred_executable"])
+    assert chosen_lin.name == "MixMHC2pred_unix"
+    assert bool(chosen_lin.stat().st_mode & stat.S_IXUSR)
+    # macOS Mach-O sibling was NOT marked executable on Linux
+    macho_sibling = chosen_lin.parent / "MixMHC2pred"
+    assert macho_sibling.is_file()
+    assert not bool(macho_sibling.stat().st_mode & stat.S_IXUSR)
+
+    # Capitalized NetMHCIIpan-4.3 received lowercase unversioned symlink and platform data link (#1049)
+    n2_plat = Path(os.environ["NETMHCIIpan"])
+    assert (n2_plat / "data" / "version").is_file()
+    assert (n2_plat / "bin" / "netMHCIIpan").is_symlink()
+    assert os.readlink(n2_plat / "bin" / "netMHCIIpan") == "NetMHCIIpan-4.3"
+    assert (n2_plat / "bin" / "netMHCIIpan-4.3").is_file()
+
+    # On Darwin, MIXMHC2PRED_EXECUTABLE selects the Mach-O MixMHC2pred binary instead of ELF
+    monkeypatch.delenv("MIXMHC2PRED_EXECUTABLE", raising=False)
+    res_mac = _prepare_worker_tools_env({}, dtu_mount=dtu_mount, host_system="Darwin")
+    assert Path(res_mac["mixmhc2pred_executable"]).name == "MixMHC2pred"
+
+    # Direct alias helper covers NetMHCpan & NetMHCstabpan too
+    syn_bin = tmp_path / "syn_bin"
+    syn_bin.mkdir()
+    (syn_bin / "NetMHCpan-4.2").write_bytes(b"\x7fELF\x00\x00")
+    (syn_bin / "NetMHCstabpan-1.0").write_bytes(b"\x7fELF\x00\x00")
+    _create_dtu_binary_aliases(syn_bin)
+    assert (syn_bin / "netMHCpan").is_symlink()
+    assert (syn_bin / "netMHCstabpan").is_symlink()
+
+
+def test_stage1b_prefilter_avoids_length_shard_explosion_and_group_id_distinguishes_outputs_1050(
+    tmp_path, monkeypatch
+):
+    """Stage 1b honors chunk-size guard (no 5-10x length shard explosion) and make_runplz_group_id hashes output_uri (#1050)."""
+    import sys
+    from topiary.proteome import cloud_dag, make_runplz_group_id
+    from topiary.proteome.archive import pmhc_allele_parquet_path, write_parquet_atomic
+    from topiary.proteome.cloud_dag import dispatch_runplz_dag
+
+    # 1. make_runplz_group_id separates distinct archives using the same FASTA fingerprint
+    g1 = make_runplz_group_id("homo_sapiens", None, "same-fasta-fp", output_uri="gs://bucket/run-class1")
+    g2 = make_runplz_group_id("homo_sapiens", None, "same-fasta-fp", output_uri="gs://bucket/run-class2")
+    g1_resume = make_runplz_group_id("homo_sapiens", None, "same-fasta-fp", output_uri="gs://bucket/run-class1")
+    assert g1 != g2
+    assert g1 == g1_resume
+
+    # 2. Stage 1b small post-prefilter corpus (across 5 peptide lengths) stays 1 shard, not 5!
+    rows = []
+    for idx, plen in enumerate((8, 9, 10, 11, 12)):
+        for k in range(4):
+            pep = ("A" * (plen - 1)) + chr(ord("C") + k)
+            rows.append({
+                "context_id": idx * 4 + k,
+                "peptide": pep,
+                "peptide_length": plen,
+                "n_flank": "AAAAA",
+                "c_flank": "CCCCC",
+            })
+    ctx_df = pd.DataFrame(rows)
+
+    recorded_shards: dict[str, list[dict[str, object]]] = {}
+
+    def _fake_register(_app, _runplz, _worker_fn, *, spec, stage_name, **_kw):
+        def _fake_map(payloads, **_k):
+            recorded_shards[stage_name] = list(payloads)
+            outcomes = []
+            for p in payloads:
+                if stage_name == "stage1_prefilter":
+                    shard_out = Path(p["shard_output_dir"])
+                    # Keep 2 peptides per length (10 total across 5 lengths < 25k chunk)
+                    pf_df = pd.DataFrame({
+                        "peptide": [r["peptide"] for r in rows],
+                        "n_flank": ["AAAAA"] * len(rows),
+                        "c_flank": ["CCCCC"] * len(rows),
+                        "allele": ["HLA-A*02:01"] * len(rows),
+                        "mhcflurry_pres": [0.95 if i % 2 == 0 else 0.01 for i in range(len(rows))],
+                        "mhcflurry_pres_pr": [0.5 if i % 2 == 0 else 50.0 for i in range(len(rows))],
+                    })
+                    write_parquet_atomic(pf_df, pmhc_allele_parquet_path(shard_out, "mhcflurry", "HLA-A*02:01"))
+                outcomes.append(
+                    SimpleNamespace(
+                        ok=True,
+                        value={
+                            "wave_name": p["wave_name"],
+                            "shard_index": p.get("shard_index", 0),
+                            "predictors": {},
+                        },
+                        outputs_dir=Path(p["shard_output_dir"]),
+                        attempts=1,
+                        error=None,
+                    )
+                )
+            return outcomes
+
+        return SimpleNamespace(map=_fake_map)
+
+    class _FakeApp:
+        def __init__(self, **_kw):
+            pass
+
+        def bind(self, *_a, **_kw):
+            return self
+
+    monkeypatch.setitem(sys.modules, "runplz", SimpleNamespace(App=_FakeApp))
+    monkeypatch.setattr(cloud_dag, "_register_runplz_function", _fake_register)
+
+    wave_specs = build_runplz_wave_specs(
+        {"torch_pmhc_gpu": ("mhcprime",), "dtu_cpu": ("netmhcpan42-el",)},
+        n_inputs=len(ctx_df),
+        n_alleles=1,
+        runplz_backend="gcp",
+        accept_noncommercial=True,
+    )
+    dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="gcp",
+        archive_dir=tmp_path / "stage1b_guard",
+        contexts_df=ctx_df,
+        alleles=["HLA-A*02:01"],
+        prefilter_predictors=["mhcflurry"],
+        prefilter_max_rank=5.0,
+        calibrate_ranks=False,
+        accept_noncommercial=True,
+    )
+    # Must stay 1 shard (not 5 length shards) and use postfilter_ prefix
+    assert len(recorded_shards["stage2_torch_pmhc_gpu"]) == 1
+    assert len(recorded_shards["stage2_dtu_cpu"]) == 1
+    assert Path(str(recorded_shards["stage2_torch_pmhc_gpu"][0]["shard_contexts_path"])).name == "postfilter_shard=0000.parquet"
+
+
+def test_cross_wave_shard_coalescing_pepsickle_gpu_default_and_non_duplication_1050(tmp_path):
+    """Fast waves coalesce small Stage 0 shards, colocated pepsickle is never duplicated across allele groups, and cloud runs colocate pepsickle on GPU by default (#1050)."""
+    from topiary.proteome import cloud_dag, plan_proteome_run
+    from topiary.proteome.planning import PYTORCH_CPU_INDEX_URL
+
+    # 1. 20 context shards x 25k rows = 500k rows across 5 lengths
+    ctx_shards = []
+    for i in range(20):
+        p = tmp_path / f"len={8 + (i // 4)}_shard={i:04d}.parquet"
+        pd.DataFrame({"peptide": [f"PEPTIDE{i:02d}"], "n_flank": ["AAA"], "c_flank": ["CCC"]}).to_parquet(p, index=False)
+        ctx_shards.append({"shard_index": i, "path": str(p), "n_rows": 25_000, "peptide_length": 8 + (i // 4)})
+
+    alleles_10 = [f"HLA-A*02:{i:02d}" for i in range(1, 11)]
+    specs = {
+        s.wave_name: s
+        for s in build_runplz_wave_specs(
+            {
+                "mhcflurry_gpu": ("mhcflurry",),
+                "torch_pmhc_gpu": ("mhcprime", "pepsickle"),
+                "proc_cpu": ("eramer",),
+                "dtu_cpu": ("netmhcpan42-el",),
+            },
+            n_inputs=500_000,
+            n_alleles=10,
+            runplz_backend="modal",
+            accept_noncommercial=True,
+        )
+    }
+
+    # proc_cpu (shard_items=250k contexts) coalesces 20 x 25k shards into 2 payloads!
+    proc_payloads = cloud_dag._build_wave_shard_payloads(
+        specs["proc_cpu"],
+        archive_root=tmp_path,
+        storage_uri=str(tmp_path),
+        alleles_by_predictor={"eramer": ()},
+        default_alleles=(),
+        context_shards=ctx_shards,
+        species="human",
+        resume=True,
+        float_precision="float32",
+        compact_ids=False,
+        calibrate_ranks=False,
+    )
+    assert len(proc_payloads) == 2
+    assert len(proc_payloads[0]["shard_contexts_paths"]) == 10
+    # Verify worker loader reads coalesced shard_contexts_paths seamlessly
+    loaded_df = cloud_dag._resolve_worker_contexts_df(proc_payloads[0])
+    assert len(loaded_df) == 10
+
+    # mhcflurry_gpu (shard_items=1M pairs, 10 alleles -> 100k ctx/shard) coalesces 20 -> 5 payloads!
+    flurry_payloads = cloud_dag._build_wave_shard_payloads(
+        specs["mhcflurry_gpu"],
+        archive_root=tmp_path,
+        storage_uri=str(tmp_path),
+        alleles_by_predictor={"mhcflurry": alleles_10},
+        default_alleles=alleles_10,
+        context_shards=ctx_shards,
+        species="human",
+        resume=True,
+        float_precision="float32",
+        compact_ids=False,
+        calibrate_ranks=False,
+    )
+    assert len(flurry_payloads) == 5
+
+    # torch_pmhc_gpu with colocated pepsickle split across allele groups only runs pepsickle in allele group 0!
+    torch_spec = cloud_dag.WaveExecutionSpec(
+        wave_name="torch_pmhc_gpu",
+        predictors=("mhcprime", "pepsickle"),
+        base_image="python:3.12-slim",
+        gpu="L4",
+        memory_gb=24,
+        cpu=4,
+        pip_packages=(),
+        env={},
+        n_shards=4,
+        max_concurrency=4,
+        shard_unit="context_or_allele_batch",
+        shard_items=500_000,
+    )
+    torch_payloads = cloud_dag._build_wave_shard_payloads(
+        torch_spec,
+        archive_root=tmp_path,
+        storage_uri=str(tmp_path),
+        alleles_by_predictor={"mhcprime": alleles_10},
+        default_alleles=alleles_10,
+        context_shards=ctx_shards[:2],  # 1 coalesced ctx group of 50k rows
+        species="human",
+        resume=True,
+        float_precision="float32",
+        compact_ids=False,
+        calibrate_ranks=False,
+    )
+    assert len(torch_payloads) == 4
+    pepsickle_shards = [p for p in torch_payloads if "pepsickle" in p["predictors"]]
+    assert len(pepsickle_shards) == 1
+
+    # CPU proc_cpu Pepsickle venv uses PyTorch CPU index; GPU torch_pmhc_gpu Pepsickle venv uses CUDA PyPI
+    proc_pep = build_wave_container_spec("proc_cpu", ["pepsickle"], accept_noncommercial=True)
+    gpu_pep = build_wave_container_spec("torch_pmhc_gpu", ["mhcprime", "pepsickle"], accept_noncommercial=True)
+    assert any(PYTORCH_CPU_INDEX_URL in cmd and "pepsickle_python" in cmd for cmd in proc_pep["setup_commands"])
+    assert not any(PYTORCH_CPU_INDEX_URL in cmd for cmd in gpu_pep["setup_commands"])
+
+    # Cloud plan colocates pepsickle on GPU by default; local and explicit False keep proc_cpu
+    local_plan = plan_proteome_run(
+        sequences={"P1": "AAAAASIINFEKLACCCCC"},
+        alleles=["HLA-A*02:01"],
+        predictors=["mhcprime", "pepsickle"],
+        lengths=(9,),
+        translation_model="none",
+        backend="local",
+    )
+    assert "proc_cpu" in local_plan.waves and "pepsickle" in local_plan.waves["proc_cpu"]
+
+    cloud_plan = plan_proteome_run(
+        sequences={"P1": "AAAAASIINFEKLACCCCC"},
+        alleles=["HLA-A*02:01"],
+        predictors=["mhcprime", "pepsickle"],
+        lengths=(9,),
+        translation_model="none",
+        backend="modal",
+    )
+    assert "proc_cpu" not in cloud_plan.waves
+    assert "pepsickle" in cloud_plan.waves["torch_pmhc_gpu"]
+
+    cloud_opt_out = plan_proteome_run(
+        sequences={"P1": "AAAAASIINFEKLACCCCC"},
+        alleles=["HLA-A*02:01"],
+        predictors=["mhcprime", "pepsickle"],
+        lengths=(9,),
+        translation_model="none",
+        backend="modal",
+        colocate_pepsickle_on_gpu=False,
+    )
+    assert "proc_cpu" in cloud_opt_out.waves and "pepsickle" in cloud_opt_out.waves["proc_cpu"]
+
+
+def test_batched_mhcflurry_preserves_processing_and_derives_haplotypes_without_gpu_1050(tmp_path, monkeypatch):
+    """Batched MHCflurry broadcasts allele-less antigen_processing to all alleles and derives haplotypes from pmhc/ with 0 GPU waves (#1050)."""
+    import sys
+    from topiary.proteome import (
+        ProteomeArchive,
+        cloud_dag,
+        derive_haplotype_from_per_allele,
+        is_decomposable_haplotype_predictor,
+        run_haplotype_predictor_local,
+        run_predictor_local,
+    )
+    from topiary.proteome.archive import pmhc_allele_parquet_path, write_parquet_atomic
+
+    assert is_decomposable_haplotype_predictor("mhcflurry") is True
+    assert is_decomposable_haplotype_predictor("mhcflurry-no-flank") is True
+    assert is_decomposable_haplotype_predictor("mhcflurry-flank5") is True
+    assert is_decomposable_haplotype_predictor("class1-presentation") is False
+
+    # 1. Batched shared_predictor emits allele="" antigen_processing once per peptide -> preserved on ALL 3 alleles
+    class _BatchedMHCflurryStub:
+        def __init__(self, alleles):
+            self.alleles = list(alleles)
+            self.presentation_allele_mode = "per_allele"
+            self.calls: list[tuple[str, ...]] = []
+
+        def for_genotype(self, alleles):
+            view = _BatchedMHCflurryStub(alleles)
+            view.calls = self.calls
+            return view
+
+        def predict(self, peptides, n_flanks=None, c_flanks=None):
+            self.calls.append(tuple(self.alleles))
+            out = []
+            for pep in peptides:
+                preds = []
+                for al in self.alleles:
+                    # Tied presentation score between A*02:01 and B*07:02 for GILGFVFTL to test genotype tie-breaking!
+                    if pep == "SIINFEKLA":
+                        sc = {"HLA-A*01:01": 0.20, "HLA-A*02:01": 0.90, "HLA-B*07:02": 0.50}[al]
+                    else:
+                        sc = {"HLA-A*01:01": 0.10, "HLA-A*02:01": 0.80, "HLA-B*07:02": 0.80}[al]
+                    pr = round((1.0 - sc) * 10.0, 3)
+                    preds.append(_fake_mhc_pred(pep, al, "pMHC_presentation", sc, pr))
+                    preds.append(_fake_mhc_pred(pep, al, "pMHC_affinity", 100.0, 1.0, value=100.0))
+                # Matches real mhctools.MHCflurry: allele-less Kind.antigen_processing emitted ONCE per peptide
+                preds.append(_fake_mhc_pred(pep, "", "antigen_processing", 0.77, float("nan")))
+                out.append(SimpleNamespace(peptide=pep, preds=preds))
+            return out
+
+    ctx_df = pd.DataFrame({
+        "peptide": ["SIINFEKLA", "GILGFVFTL"],
+        "n_flank": ["AAAAA", "BBBBB"],
+        "c_flank": ["CCCCC", "DDDDD"],
+    })
+    alleles = ["HLA-A*01:01", "HLA-A*02:01", "HLA-B*07:02"]
+    stub = _BatchedMHCflurryStub(alleles)
+    arch_dir = tmp_path / "batched_arch"
+    arch_dir.mkdir()
+    cap = resolve_predictor_capability("mhcflurry")
+
+    _, stats = run_predictor_local(
+        cap,
+        ctx_df,
+        alleles,
+        archive_dir=arch_dir,
+        live_predictor=stub,
+        calibrate_ranks=False,
+        return_frame=False,
+    )
+    # 1 batched call for all 3 alleles (NOT 3 single-allele calls!)
+    assert len(stub.calls) == 1
+    assert set(stub.calls[0]) == set(alleles)
+    assert stats["alleles_scored"] == 3
+
+    arch = ProteomeArchive(arch_dir)
+    for al in alleles:
+        df_al = arch.pmhc("mhcflurry", alleles=[al])
+        assert len(df_al) == 2
+        assert np.allclose(df_al["mhcflurry_proc"].to_numpy(), 0.77, atol=1e-5)
+
+    # 2. derive_haplotype_from_per_allele & run_haplotype_predictor_local derive exact max + tie-breaking with 0 model loads
+    inst_calls: list[tuple[str, ...]] = []
+
+    def _forbid_instantiate(*_a, **_kw):
+        inst_calls.append(("called",))
+        raise AssertionError("Should not instantiate MHCflurry when pmhc/ covers all alleles")
+
+    monkeypatch.setattr("topiary.proteome.local_execution.instantiate_mhctools_predictor", _forbid_instantiate)
+    hstats = run_haplotype_predictor_local(
+        cap,
+        ctx_df,
+        {
+            "S_A02_first": ["HLA-A*02:01", "HLA-B*07:02"],
+            "S_B07_first": ["HLA-B*07:02", "HLA-A*02:01"],  # same genotype reversed -> tie breaks by genotype order
+        },
+        archive_dir=arch_dir,
+        resume=False,
+    )
+    assert inst_calls == []
+    assert hstats["derived_from_per_allele"] is True
+
+    hap_a = arch.haplotype("mhcflurry", samples=["S_A02_first"]).set_index("peptide")
+    assert hap_a.loc["SIINFEKLA", "best_allele"] == "HLA-A*02:01"
+    assert float(hap_a.loc["SIINFEKLA", "mhcflurry_haplotype_pres"]) == pytest.approx(0.90, abs=1e-4)
+    assert hap_a.loc["GILGFVFTL", "best_allele"] == "HLA-A*02:01"
+
+    # Separate direct call verifies tie-breaking respects genotype allele order when not cloned via identical set
+    direct_dir = tmp_path / "direct_tie"
+    direct_dir.mkdir()
+    res_direct = derive_haplotype_from_per_allele(
+        direct_dir,
+        "mhcflurry",
+        {"S_B07_first": ["HLA-B*07:02", "HLA-A*02:01"]},
+        contexts_df=ctx_df,
+        reuse_archives=[arch_dir],
+    )
+    assert res_direct["derived_from_per_allele"] is True
+    hap_b = ProteomeArchive(direct_dir).haplotype("mhcflurry", samples=["S_B07_first"]).set_index("peptide")
+    assert hap_b.loc["SIINFEKLA", "best_allele"] == "HLA-A*02:01"
+    assert hap_b.loc["GILGFVFTL", "best_allele"] == "HLA-B*07:02"  # tie won by first genotype allele!
+
+    # 3. Cloud dispatch_runplz_dag skips remote Stage 3b GPU wave when Stage 2 wrote complete pmhc/mhcflurry/
+    hap_wave_invoked = {"count": 0}
+
+    def _fake_register(_app, _runplz, _worker_fn, *, spec, stage_name, **_kw):
+        def _fake_map(payloads, **_k):
+            if stage_name == "stage3b_haplotype":
+                hap_wave_invoked["count"] += 1
+            outcomes = []
+            for p in payloads:
+                shard_out = Path(p["shard_output_dir"])
+                if stage_name == "stage2_mhcflurry_gpu":
+                    for al, sc in (("HLA-A*02:01", 0.90), ("HLA-B*07:02", 0.50)):
+                        write_parquet_atomic(
+                            pd.DataFrame({
+                                "peptide": ["SIINFEKLA", "GILGFVFTL"],
+                                "n_flank": ["AAAAA", "BBBBB"],
+                                "c_flank": ["CCCCC", "DDDDD"],
+                                "allele": [al, al],
+                                "mhcflurry_pres": [sc, 0.70],
+                                "mhcflurry_pres_pr": [1.0, 2.0],
+                            }),
+                            pmhc_allele_parquet_path(shard_out, "mhcflurry", al),
+                        )
+                outcomes.append(
+                    SimpleNamespace(
+                        ok=True,
+                        value={"wave_name": p["wave_name"], "shard_index": 0, "predictors": {}},
+                        outputs_dir=shard_out,
+                        attempts=1,
+                        error=None,
+                    )
+                )
+            return outcomes
+
+        return SimpleNamespace(map=_fake_map)
+
+    class _FakeApp:
+        def __init__(self, **_kw):
+            pass
+
+        def bind(self, *_a, **_kw):
+            return self
+
+    monkeypatch.setitem(sys.modules, "runplz", SimpleNamespace(App=_FakeApp))
+    monkeypatch.setattr(cloud_dag, "_register_runplz_function", _fake_register)
+
+    cloud_dir = tmp_path / "cloud_derived_hap"
+    wave_specs = build_runplz_wave_specs({"mhcflurry_gpu": ("mhcflurry",)}, n_inputs=2, n_alleles=2, runplz_backend="gcp")
+    dag_res = cloud_dag.dispatch_runplz_dag(
+        wave_specs,
+        runplz_backend="gcp",
+        archive_dir=cloud_dir,
+        contexts_df=ctx_df,
+        alleles=["HLA-A*02:01", "HLA-B*07:02"],
+        sample_allele_sets={"TC-797": ["HLA-A*02:01", "HLA-B*07:02"]},
+        haplotype_predictors=["mhcflurry"],
+        calibrate_ranks=False,
+    )
+    assert hap_wave_invoked["count"] == 0
+    assert dag_res["stage3b_haplotype"]["mhcflurry"]["derived_from_per_allele"] is True
+    assert dag_res["stage3b_haplotype"]["mhcflurry"]["shards"] == 0
+    derived_hap = ProteomeArchive(cloud_dir).haplotype("mhcflurry", samples=["TC-797"])
+    assert len(derived_hap) == 2
+    assert derived_hap.loc[derived_hap["peptide"] == "SIINFEKLA", "best_allele"].iloc[0] == "HLA-A*02:01"
+
+    # 4. Non-derived haplotype inference with 2 samples instantiates model ONCE (no double probe instantiation!)
+    missing_dir = tmp_path / "missing_pmhc_hap"
+    missing_dir.mkdir()
+    probe_count = {"n": 0}
+
+    def _counting_instantiate(cap_arg, alleles, **kw):
+        probe_count["n"] += 1
+        inst = _BatchedMHCflurryStub(alleles)
+        inst.presentation_allele_mode = kw.get("presentation_allele_mode", "per_allele")
+        return inst
+
+    monkeypatch.setattr("topiary.proteome.local_execution.instantiate_mhctools_predictor", _counting_instantiate)
+    run_haplotype_predictor_local(
+        cap,
+        ctx_df,
+        {"S1": ["HLA-A*02:01"], "S2": ["HLA-B*07:02"]},
+        archive_dir=missing_dir,
+        resume=False,
+    )
+    assert probe_count["n"] == 1

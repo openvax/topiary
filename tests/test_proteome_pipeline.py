@@ -179,9 +179,9 @@ class _StubDeepTAPPredictor:
 
 
 class _StubCalibratedPredictor:
-    """Probability-only pMHC predictor needing on-the-fly reference %Rank calibration."""
+    """Probability-only pan-species pMHC predictor needing on-the-fly reference %Rank calibration."""
 
-    name = "caphla-el"
+    name = "stub-calibrated"
     flank_radius_n = 0
     flank_radius_c = 0
     min_peptide_length = 7
@@ -485,11 +485,11 @@ def test_on_the_fly_canine_rank_calibration_and_deeptap_15mer_capping(tmp_path):
         calibration_n_peptides=50,
     )
     assert isinstance(archive, ProteomeArchive)
-    cal_df = archive.calibration("caphla-el")
+    cal_df = archive.calibration("stub-calibrated")
     assert cal_df is not None and not cal_df.empty
-    pmhc = archive.pmhc("caphla-el")
-    assert "caphla_el_pr" in pmhc.columns
-    siin_pr = pmhc.loc[pmhc["peptide"] == "SIINFEKLA", "caphla_el_pr"].iloc[0]
+    pmhc = archive.pmhc("stub-calibrated")
+    assert "stub_calibrated_score_pr" in pmhc.columns
+    siin_pr = pmhc.loc[pmhc["peptide"] == "SIINFEKLA", "stub_calibrated_score_pr"].iloc[0]
     assert 0.0 <= siin_pr <= 5.0  # strongest binder calibrated near 0% rank
     # DeepTAP scored 15-mers without exceeding 17 aa precursor bound
     assert max(dt.seen_lengths) <= 17
@@ -858,7 +858,7 @@ def test_archive_readers_and_rerun_prevent_stale_rankings_and_predictors(tmp_pat
     )
     assert isinstance(arch_cal1, ProteomeArchive)
     fp1 = arch_cal1.manifest["corpus"]["fingerprint"]
-    cal_before = arch_cal1.calibration("caphla-el")
+    cal_before = arch_cal1.calibration("stub-calibrated")
     assert cal_before is not None
 
     cal_pred2 = _StubCalibratedPredictor()
@@ -878,7 +878,7 @@ def test_archive_readers_and_rerun_prevent_stale_rankings_and_predictors(tmp_pat
     )
     assert isinstance(arch_cal2, ProteomeArchive)
     assert arch_cal2.manifest["corpus"]["fingerprint"] != fp1
-    cal_after = arch_cal2.calibration("caphla-el")
+    cal_after = arch_cal2.calibration("stub-calibrated")
     assert cal_after is not None
     assert set(cal_after["peptide"]) != set(cal_before["peptide"])
 
@@ -1625,11 +1625,12 @@ def test_haplotype_allele_set_mode_vs_per_allele_and_for_genotype_views(tmp_path
     )
     assert isinstance(arch, ProteomeArchive)
 
-    # Every per-allele call used strictly 1 allele in presentation_allele_mode='per_allele'
+    # Per-allele scoring batches identical-delta alleles in presentation_allele_mode='per_allele'
+    # so the processing network runs once per allele batch instead of N_alleles times (#1050)
     per_allele_calls = [(als, mode) for als, mode in stub.call_log if mode == "per_allele"]
     haplotype_calls = [(als, mode) for als, mode in stub.call_log if mode == "haplotype"]
-    assert len(per_allele_calls) == 4
-    assert all(len(als) == 1 for als, _ in per_allele_calls)
+    assert len(per_allele_calls) == 1
+    assert set(per_allele_calls[0][0]) == {"HLA-A*01:01", "HLA-A*02:01", "HLA-B*07:02", "HLA-B*08:01"}
     assert len(haplotype_calls) == 2
     assert {len(als) for als, _ in haplotype_calls} == {2}
 
@@ -2196,7 +2197,7 @@ def test_colocate_pepsickle_on_gpu_and_target_duration_sharding():
     }
     assert specs["mhcflurry_gpu"].shard_items >= 250_000
     assert specs["mhcflurry_gpu"].max_concurrency <= 24
-    assert 25_000 <= specs["hlapollo_cpu"].shard_items <= 50_000
+    assert 5_000 <= specs["hlapollo_cpu"].shard_items <= 25_000
     assert specs["hlapollo_cpu"].n_shards > specs["mhcflurry_gpu"].n_shards
     assert specs["hlapollo_cpu"].shard_unit == "allele_length_chunk"
     # proc_cpu is allele-invariant: sharded on 200k contexts (1 shard), NOT 200k x 20!
@@ -2509,11 +2510,11 @@ def test_predictor_capability_priors_and_two_layer_cost_estimation(monkeypatch):
     cap_hlapollo = resolve_predictor_capability("hlapollo")
     cap_pepsickle = resolve_predictor_capability("pepsickle")
 
-    assert cap_flurry.throughput_pairs_per_sec_gpu == 150_000.0
+    assert cap_flurry.throughput_pairs_per_sec_gpu == 75_000.0
     assert cap_flurry.scales_with_alleles is True
     assert cap_flurry.min_vram_gb >= 8.0
     assert cap_hlapollo.throughput_pairs_per_sec_gpu is None
-    assert cap_hlapollo.throughput_pairs_per_sec_cpu == 2_000.0
+    assert cap_hlapollo.throughput_pairs_per_sec_cpu == 20.0
     assert cap_pepsickle.scales_with_alleles is False
 
     # Allele-independent processing stays 1x regardless of 1 vs 100 alleles; pMHC scales 100x

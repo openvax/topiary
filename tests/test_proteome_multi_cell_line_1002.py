@@ -110,9 +110,9 @@ def test_resolve_low_endogenous_null_and_engineered_cell_lines():
     assert b721.class1_alleles == ()
     assert len(b721.class2_alleles) >= 1
 
-    # Expi293F resolves cleanly to HEK293T
+    # Expi293F resolves cleanly (its own entry in hitlist>=2.250 or aliased to HEK293T earlier)
     expi = resolve_cell_line_profile("Expi293F")
-    assert expi.name == "HEK293T"
+    assert expi.name in ("Expi293F", "HEK293T")
     assert "HLA-A*03:01" in expi.class1_alleles
 
     # Engineered mono-allelic <host>.<allele> constructs (including dotted 721.221)

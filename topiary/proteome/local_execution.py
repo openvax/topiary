@@ -53,6 +53,7 @@ from .planning import (
     _mhctools_filter_supported_alleles,
     filter_contexts_for_capability,
     parse_flank_variant_spec,
+    resolve_predictor_capability,
 )
 
 logger = logging.getLogger(__name__)
@@ -524,30 +525,85 @@ def _results_to_pmhc_dataframe(
     n_flanks = input_df["n_flank"].tolist() if use_flanks else [""] * len(peptides)
     c_flanks = input_df["c_flank"].tolist() if use_flanks else [""] * len(peptides)
 
+    n_peptides = len(peptides)
+    n_alleles = max(1, len(alleles))
+
+    def _resolve_flanks_for_pred(pred_obj: Any, pep_str: str, item_idx: int) -> tuple[str, str]:
+        if not use_flanks:
+            return "", ""
+        pred_nf = getattr(pred_obj, "n_flank", None)
+        pred_cf = getattr(pred_obj, "c_flank", None)
+        if pred_nf is not None and pred_cf is not None:
+            return str(pred_nf), str(pred_cf)
+        if item_idx < n_peptides and peptides[item_idx] == pep_str:
+            return n_flanks[item_idx], c_flanks[item_idx]
+        if n_peptides > 0:
+            # Flat multi-allele prediction lists can be allele-outer (idx % n_peptides)
+            # or peptide-outer (idx // n_alleles) (#1050).
+            mod_idx = item_idx % n_peptides
+            if peptides[mod_idx] == pep_str:
+                return n_flanks[mod_idx], c_flanks[mod_idx]
+            div_idx = item_idx // n_alleles
+            if div_idx < n_peptides and peptides[div_idx] == pep_str:
+                return n_flanks[div_idx], c_flanks[div_idx]
+        return (
+            n_flanks[item_idx] if item_idx < n_peptides else "",
+            c_flanks[item_idx] if item_idx < n_peptides else "",
+        )
+
     for idx, item in enumerate(results):
         preds = getattr(item, "preds", None)
         if preds is None:
             preds = [item]
-        pep_default = peptides[idx] if idx < len(peptides) else getattr(item, "peptide", "")
-        nf_default = n_flanks[idx] if idx < len(n_flanks) else ""
-        cf_default = c_flanks[idx] if idx < len(c_flanks) else ""
+        pep_default = peptides[idx] if idx < n_peptides else getattr(item, "peptide", "")
+        item_allele_keys: list[tuple[Any, ...]] = []
+        alleleless_preds: list[tuple[str, Any, Any, Any]] = []
         for pred in preds:
             pep = str(getattr(pred, "peptide", None) or pep_default)
-            allele = str(getattr(pred, "allele", None) or (alleles[0] if len(alleles) == 1 else ""))
-            key = (pep, nf_default, cf_default, allele) if use_flanks else (pep, allele)
-            row = by_key.get(key)
-            if row is None:
-                row = (
-                    {"peptide": pep, "n_flank": nf_default, "c_flank": cf_default, "allele": allele}
-                    if use_flanks
-                    else {"peptide": pep, "allele": allele}
-                )
-                by_key[key] = row
+            nf_val, cf_val = _resolve_flanks_for_pred(pred, pep, idx)
+            raw_allele = str(getattr(pred, "allele", None) or "")
             kind_str = str(getattr(pred, "kind", "") or "")
             score = getattr(pred, "score", None)
             val = getattr(pred, "value", None)
             pr = getattr(pred, "percentile_rank", None)
+            if not raw_allele and len(alleles) > 1:
+                # Allele-independent per-peptide predictions (e.g. MHCflurry
+                # Kind.antigen_processing emitted once with allele="") are
+                # broadcast across every allele row for this context (#1050).
+                alleleless_preds.append((kind_str, score, val, pr))
+                continue
+            allele = raw_allele or (str(alleles[0]) if len(alleles) == 1 else "")
+            key = (pep, nf_val, cf_val, allele) if use_flanks else (pep, allele)
+            row = by_key.get(key)
+            if row is None:
+                row = (
+                    {"peptide": pep, "n_flank": nf_val, "c_flank": cf_val, "allele": allele}
+                    if use_flanks
+                    else {"peptide": pep, "allele": allele}
+                )
+                by_key[key] = row
+            if key not in item_allele_keys:
+                item_allele_keys.append(key)
             _assign_canonical_prediction_fields(row, capability, kind_str, score, val, pr)
+        if alleleless_preds:
+            target_keys = item_allele_keys
+            if not target_keys:
+                nf_def, cf_def = _resolve_flanks_for_pred(item, str(pep_default), idx)
+                target_keys = [
+                    (str(pep_default), nf_def, cf_def, str(al)) if use_flanks else (str(pep_default), str(al))
+                    for al in alleles
+                ]
+                for key, al in zip(target_keys, alleles, strict=True):
+                    if key not in by_key:
+                        by_key[key] = (
+                            {"peptide": str(pep_default), "n_flank": nf_def, "c_flank": cf_def, "allele": str(al)}
+                            if use_flanks
+                            else {"peptide": str(pep_default), "allele": str(al)}
+                        )
+            for key in target_keys:
+                row = by_key[key]
+                for kind_str, score, val, pr in alleleless_preds:
+                    _assign_canonical_prediction_fields(row, capability, kind_str, score, val, pr)
 
     out = pd.DataFrame(list(by_key.values())) if by_key else pd.DataFrame(columns=key_cols)
     return _apply_calibrator_to_frame(out, capability, calibrator)
@@ -2152,38 +2208,81 @@ def run_predictor_local(
         if ref_df is not None:
             calibrated_n = int(len(ref_df))
 
-    # Stage C: Stream bounded chunks -> atomic per-allele Parquet
+    # Stage C: Stream bounded multi-allele chunks -> atomic per-allele Parquet.
+    # Batch alleles sharing identical missing contexts on BOTH shared_predictor
+    # (e.g. MHCflurry via .for_genotype(batch_alleles) in per_allele mode so
+    # the 15-aa processing convnet runs once per batch instead of N_alleles
+    # times, #1050) and non-shared predictors (#1036).
     total_scored = 0
     step = max(1, int(chunk_size))
-    if shared_predictor is not None:
-        for al_str, al_path, delta_al in pending_by_allele:
-            al_predictor, pass_al_kwarg = _view_for_allele_subset(
+    for batch_idx, (batch_delta, batch_entries) in enumerate(allele_batches):
+        batch_alleles = [al for al, _ in batch_entries]
+        owns_batch_predictor = False
+        if shared_predictor is not None:
+            batch_predictor, batch_pass_al_kwarg = _view_for_allele_subset(
                 shared_predictor,
-                [al_str],
+                batch_alleles,
                 presentation_allele_mode="per_allele",
             )
-            chunk_frames: list[pd.DataFrame] = []
-            for start in range(0, len(delta_al), step):
-                sub_inputs = delta_al.iloc[start : start + step].reset_index(drop=True)
-                raw_res = _call_predictor_batch(
-                    al_predictor,
-                    sub_inputs["peptide"].tolist(),
-                    n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
-                    c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
-                    alleles=[al_str] if pass_al_kwarg else None,
+        else:
+            if batch_idx == 0 and initial_predictor is not None:
+                batch_predictor = initial_predictor
+                initial_predictor = None
+            else:
+                batch_predictor = instantiate_mhctools_predictor(
+                    capability,
+                    alleles=batch_alleles,
+                    species=species,
                     presentation_allele_mode="per_allele",
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
                 )
-                chunk_df = _results_to_pmhc_dataframe(
-                    raw_res, sub_inputs, capability, [al_str], calibrator=calibrator
-                )
-                if not chunk_df.empty and "allele" in chunk_df.columns:
-                    chunk_df = chunk_df.loc[chunk_df["allele"] == al_str].reset_index(drop=True)
-                if not chunk_df.empty:
-                    chunk_frames.append(chunk_df)
+            owns_batch_predictor = True
+            batch_pass_al_kwarg = _predict_fn_accepts_kwarg(batch_predictor, "alleles")
 
+        batch_step = max(1, step // max(1, len(batch_alleles)))
+        frames_by_allele: dict[str, list[pd.DataFrame]] = {al: [] for al in batch_alleles}
+        exact_lookup = {al: al for al in batch_alleles}
+        canon_lookup = {(canonical_allele_name(al) or al): al for al in batch_alleles}
+
+        for start in range(0, len(batch_delta), batch_step):
+            sub_inputs = batch_delta.iloc[start : start + batch_step].reset_index(drop=True)
+            raw_res = _call_predictor_batch(
+                batch_predictor,
+                sub_inputs["peptide"].tolist(),
+                n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
+                c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
+                alleles=batch_alleles if batch_pass_al_kwarg else None,
+                presentation_allele_mode="per_allele",
+            )
+            chunk_df = _results_to_pmhc_dataframe(
+                raw_res, sub_inputs, capability, batch_alleles, calibrator=calibrator
+            )
+            if chunk_df.empty:
+                continue
+            if "allele" in chunk_df.columns:
+                for raw_al_val, grp_df in chunk_df.groupby("allele", sort=False):
+                    raw_al_str = str(raw_al_val)
+                    target_al = exact_lookup.get(raw_al_str) or canon_lookup.get(
+                        canonical_allele_name(raw_al_str) or raw_al_str
+                    )
+                    if target_al is None:
+                        continue
+                    part = grp_df.reset_index(drop=True)
+                    if raw_al_str != target_al:
+                        part = part.copy()
+                        part["allele"] = target_al
+                    frames_by_allele[target_al].append(part)
+            elif len(batch_alleles) == 1:
+                frames_by_allele[batch_alleles[0]].append(chunk_df)
+
+        if owns_batch_predictor:
+            del batch_predictor
+        for al_str, al_path in batch_entries:
+            al_frames = frames_by_allele[al_str]
             new_al_df = (
-                pd.concat(chunk_frames, ignore_index=True)
-                if chunk_frames
+                pd.concat(al_frames, ignore_index=True)
+                if al_frames
                 else pd.DataFrame(columns=key_cols)
             )
             _write_scored_allele_parquet(
@@ -2201,85 +2300,7 @@ def run_predictor_local(
                 float_precision=float_precision,
             )
             alleles_scored += 1
-            total_scored += int(len(delta_al))
-    else:
-        # Multi-allele batched path: instantiate once per identical-delta allele batch
-        # (reusing initial_predictor for batch 0) and split predictions per allele (#1036).
-        for batch_idx, (batch_delta, batch_entries) in enumerate(allele_batches):
-            batch_alleles = [al for al, _ in batch_entries]
-            if batch_idx == 0 and initial_predictor is not None:
-                batch_predictor = initial_predictor
-                initial_predictor = None
-            else:
-                batch_predictor = instantiate_mhctools_predictor(
-                    capability,
-                    alleles=batch_alleles,
-                    species=species,
-                    presentation_allele_mode="per_allele",
-                    dtu_cache=dtu_cache,
-                    netmhcpan_tarball=netmhcpan_tarball,
-                )
-            batch_pass_al_kwarg = _predict_fn_accepts_kwarg(batch_predictor, "alleles")
-            batch_step = max(1, step // max(1, len(batch_alleles)))
-            frames_by_allele: dict[str, list[pd.DataFrame]] = {al: [] for al in batch_alleles}
-            exact_lookup = {al: al for al in batch_alleles}
-            canon_lookup = {(canonical_allele_name(al) or al): al for al in batch_alleles}
-
-            for start in range(0, len(batch_delta), batch_step):
-                sub_inputs = batch_delta.iloc[start : start + batch_step].reset_index(drop=True)
-                raw_res = _call_predictor_batch(
-                    batch_predictor,
-                    sub_inputs["peptide"].tolist(),
-                    n_flanks=sub_inputs["n_flank"].tolist() if capability.uses_flanking_sequences else None,
-                    c_flanks=sub_inputs["c_flank"].tolist() if capability.uses_flanking_sequences else None,
-                    alleles=batch_alleles if batch_pass_al_kwarg else None,
-                    presentation_allele_mode="per_allele",
-                )
-                chunk_df = _results_to_pmhc_dataframe(
-                    raw_res, sub_inputs, capability, batch_alleles, calibrator=calibrator
-                )
-                if chunk_df.empty:
-                    continue
-                if "allele" in chunk_df.columns:
-                    for raw_al_val, grp_df in chunk_df.groupby("allele", sort=False):
-                        raw_al_str = str(raw_al_val)
-                        target_al = exact_lookup.get(raw_al_str) or canon_lookup.get(
-                            canonical_allele_name(raw_al_str) or raw_al_str
-                        )
-                        if target_al is None:
-                            continue
-                        part = grp_df.reset_index(drop=True)
-                        if raw_al_str != target_al:
-                            part = part.copy()
-                            part["allele"] = target_al
-                        frames_by_allele[target_al].append(part)
-                elif len(batch_alleles) == 1:
-                    frames_by_allele[batch_alleles[0]].append(chunk_df)
-
-            del batch_predictor
-            for al_str, al_path in batch_entries:
-                al_frames = frames_by_allele[al_str]
-                new_al_df = (
-                    pd.concat(al_frames, ignore_index=True)
-                    if al_frames
-                    else pd.DataFrame(columns=key_cols)
-                )
-                _write_scored_allele_parquet(
-                    al_str,
-                    al_path,
-                    new_al_df,
-                    archive_dir=archive_dir,
-                    capability=capability,
-                    contexts_df=contexts_df,
-                    prots=prots,
-                    resolved_flank_len=resolved_flank_len,
-                    key_cols=key_cols,
-                    compact_ids=compact_ids,
-                    resume=resume,
-                    float_precision=float_precision,
-                )
-                alleles_scored += 1
-                total_scored += int(len(batch_delta))
+            total_scored += int(len(batch_delta))
 
     combined_out = (
         ProteomeArchive(archive_dir).pmhc(capability.name, alleles=alleles)
@@ -2363,6 +2384,272 @@ def _results_to_haplotype_dataframe(
     if not rows:
         return pd.DataFrame(columns=[*base_cols, "sample_name", "allele_set", "best_allele", pres_col, pr_col])
     return pd.DataFrame(rows)
+
+
+_DECOMPOSABLE_HAPLOTYPE_BASE_PREDICTORS: frozenset[str] = frozenset({"mhcflurry"})
+
+
+def is_decomposable_haplotype_predictor(capability: PredictorCapability | str) -> bool:
+    """Return ``True`` when a predictor's default haplotype score is an exact per-allele max.
+
+    For default ``MHCflurry`` (``mhcflurry``, ``mhcflurry-no-flank``, and
+    ``mhcflurry-flank<N>`` under default min-IC50 affinity pooling),
+    ``Class1PresentationPredictor.predict()`` takes ``argmin_a affinity(p, a)``
+    with allele-independent processing and a single global presentation
+    percentile table, making haplotype presentation mathematically equal to
+    ``argmax_a presentation_score(p, a)`` with genotype-order tie-breaking
+    (#1050).
+
+    Parameters
+    ----------
+    capability : PredictorCapability or str
+        Predictor capability or name.
+
+    Returns
+    -------
+    bool
+    """
+    cap = capability if isinstance(capability, PredictorCapability) else resolve_predictor_capability(capability)
+    return cap.supports_haplotype_mode and _base_predictor_name(cap) in _DECOMPOSABLE_HAPLOTYPE_BASE_PREDICTORS
+
+
+def _pmhc_presentation_columns(capability: PredictorCapability) -> tuple[str, str]:
+    """Return ``(pres_col, pres_pr_col)`` in per-allele ``pmhc/`` Parquet files for *capability*."""
+    base_name = _base_predictor_name(capability)
+    flank_suffix = _flank_column_suffix(capability)
+    if base_name == "mhcflurry":
+        if flank_suffix == "":
+            return "mhcflurry_pres", "mhcflurry_pres_pr"
+        if flank_suffix == "_no_flank":
+            return "mhcflurry_pres_no_flank", "mhcflurry_pres_no_flank_pr"
+        p = f"mhcflurry{flank_suffix}"
+        return f"{p}_pres", f"{p}_pres_pr"
+    prefix = _column_prefix_for(capability)
+    return f"{prefix}_pres", f"{prefix}_pres_pr"
+
+
+def derive_haplotype_from_per_allele(
+    archive_dir: str | Path,
+    capability: PredictorCapability | str,
+    sample_allele_sets: Mapping[str, Sequence[str]],
+    *,
+    contexts_df: pd.DataFrame | None = None,
+    allowed_lengths: Sequence[int] | None = None,
+    float_precision: str = "float32",
+    resume: bool = True,
+    reuse_archives: Sequence[str | Path] | None = None,
+    proteins_df: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Derive ``haplotype/<predictor>/<SAMPLE>.parquet`` directly from per-allele ``pmhc/`` outputs (#1050).
+
+    Avoids launching a redundant neural/GPU pass for decomposable predictors
+    such as default ``MHCflurry`` (``mhcflurry``, ``mhcflurry-flank<N>``,
+    ``mhcflurry-no-flank``) when per-allele ``pmhc/<predictor>/<ALLELE>.parquet``
+    files already cover every allele in a sample's genotype. Ties break in the
+    exact genotype allele order. Samples missing any per-allele coverage are
+    reported in ``missing_samples`` without writing partial files so callers
+    can fall back to model inference.
+
+    Parameters
+    ----------
+    archive_dir : str or Path
+        Target proteome archive directory.
+    capability : PredictorCapability or str
+        Haplotype-capable predictor (must satisfy
+        :func:`is_decomposable_haplotype_predictor`).
+    sample_allele_sets : mapping of str -> sequence of str
+        Mapping from sample name to MHC allele list.
+    contexts_df : pandas.DataFrame, optional
+        Optional target contexts DataFrame. When supplied, checks that every
+        eligible context is covered by each allele in the sample's genotype
+        before deriving the sample.
+    allowed_lengths : sequence of int, optional
+        Optional peptide length restriction for *contexts_df*.
+    float_precision : str, default "float32"
+        Output float precision for Parquet serialization.
+    resume : bool, default True
+        When ``True``, skips samples already complete on disk and searches
+        *reuse_archives* for per-allele Parquet files.
+    reuse_archives : sequence of str or Path, optional
+        Additional archive directories searched for per-allele ``pmhc/`` files.
+    proteins_df : pandas.DataFrame, optional
+        Optional ``proteins.parquet`` frame for flank reconstruction.
+
+    Returns
+    -------
+    dict[str, Any]
+        Summary containing ``samples_derived``, ``samples_reused``,
+        ``samples_skipped``, ``missing_samples``, ``n_derived``,
+        ``derived_from_per_allele``, and ``output_dir``.
+    """
+    cap = capability if isinstance(capability, PredictorCapability) else resolve_predictor_capability(capability)
+    pred_dir = haplotype_predictor_dir(archive_dir, cap.name)
+    if not is_decomposable_haplotype_predictor(cap) or not sample_allele_sets:
+        return {
+            "samples_derived": 0,
+            "samples_reused": 0,
+            "samples_skipped": {},
+            "missing_samples": list(sample_allele_sets.keys()),
+            "n_derived": 0,
+            "derived_from_per_allele": False,
+            "output_dir": str(pred_dir),
+        }
+
+    archive_root = Path(archive_dir).expanduser().resolve()
+    search_archives: list[Path] = [archive_root]
+    if resume and reuse_archives:
+        for raw_src in reuse_archives:
+            p = Path(raw_src).expanduser().resolve()
+            if p.is_dir() and p not in search_archives:
+                search_archives.append(p)
+
+    base_key_cols = ["peptide", "n_flank", "c_flank"] if cap.uses_flanking_sequences else ["peptide"]
+    prefix = _column_prefix_for(cap)
+    hap_pres_col = f"{prefix}_haplotype_pres"
+    hap_pr_col = f"{prefix}_haplotype_pres_pr"
+    pmhc_pres_col, pmhc_pr_col = _pmhc_presentation_columns(cap)
+    max_hap = cap.max_haplotype_alleles or 6
+
+    eligible_inputs: pd.DataFrame | None = None
+    if contexts_df is not None:
+        prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
+        eligible_inputs, _ = filter_contexts_for_capability(
+            contexts_df,
+            cap,
+            allowed_lengths=allowed_lengths,
+            proteins_df=prots,
+        )
+
+    from .alleles import split_alleles_by_mhc_class
+
+    # Cache loaded per-allele frames within this call so shared alleles across samples load once
+    allele_frame_cache: dict[str, pd.DataFrame | None] = {}
+
+    def _load_allele_pmhc(al_str: str) -> pd.DataFrame | None:
+        if al_str in allele_frame_cache:
+            return allele_frame_cache[al_str]
+        for src_root in search_archives:
+            al_pq = pmhc_allele_parquet_path(src_root, cap.name, al_str)
+            if not al_pq.is_file():
+                continue
+            try:
+                df = ProteomeArchive(src_root).pmhc(cap.name, alleles=[al_str])
+            except Exception:
+                continue
+            if df.empty or pmhc_pres_col not in df.columns or not all(c in df.columns for c in base_key_cols):
+                continue
+            keep_cols = [*base_key_cols, pmhc_pres_col]
+            if pmhc_pr_col in df.columns:
+                keep_cols.append(pmhc_pr_col)
+            sub = df[keep_cols].drop_duplicates(subset=base_key_cols, keep="last").reset_index(drop=True)
+            if pmhc_pr_col not in sub.columns:
+                sub[pmhc_pr_col] = float("nan")
+            sub["allele"] = al_str
+            allele_frame_cache[al_str] = sub
+            return sub
+        allele_frame_cache[al_str] = None
+        return None
+
+    samples_derived = 0
+    samples_reused = 0
+    n_derived = 0
+    samples_skipped: dict[str, str] = {}
+    missing_samples: list[str] = []
+    derived_by_genotype: dict[str, tuple[str, Path]] = {}
+
+    for sname_raw, raw_als in sample_allele_sets.items():
+        sname = str(sname_raw)
+        c1, c2, other = split_alleles_by_mhc_class(raw_als)
+        if cap.mhc_class == "I":
+            sample_als = c1 + other
+        elif cap.mhc_class == "II":
+            sample_als = c2
+        else:
+            sample_als = c1 + c2 + other
+
+        if not sample_als:
+            samples_skipped[sname] = f"no MHC Class {cap.mhc_class} alleles in genotype"
+            continue
+        if len(sample_als) > max_hap:
+            samples_skipped[sname] = (
+                f"genotype has {len(sample_als)} Class {cap.mhc_class} alleles "
+                f"(exceeds {cap.name} haplotype limit of {max_hap})"
+            )
+            continue
+
+        allele_set_str = format_allele_set(sample_als)
+        out_path = haplotype_sample_parquet_path(archive_root, cap.name, sname)
+
+        # Already complete on disk?
+        if resume and out_path.is_file() and eligible_inputs is not None:
+            existing = existing_key_frame(out_path, [*base_key_cols, "allele_set"])
+            req = eligible_inputs.copy()
+            req["allele_set"] = allele_set_str
+            if compute_missing_keys(req, existing, [*base_key_cols, "allele_set"]).empty:
+                samples_reused += 1
+                continue
+
+        # Clone from identical genotype already derived in this call
+        if allele_set_str in derived_by_genotype:
+            _, src_path = derived_by_genotype[allele_set_str]
+            cloned = pd.read_parquet(src_path)
+            cloned["sample_name"] = sname
+            write_parquet_atomic(cloned, out_path, float_precision=float_precision)
+            samples_derived += 1
+            n_derived += int(len(cloned))
+            continue
+
+        # Verify every allele in the genotype is available (and covers eligible_inputs when provided)
+        per_al_frames: list[pd.DataFrame] = []
+        complete = True
+        for al_rank, al_str in enumerate(sample_als):
+            al_df = _load_allele_pmhc(str(al_str))
+            if al_df is None or al_df.empty:
+                complete = False
+                break
+            if eligible_inputs is not None and not eligible_inputs.empty:
+                if not compute_missing_keys(eligible_inputs, al_df[base_key_cols], base_key_cols).empty:
+                    complete = False
+                    break
+                al_df = al_df.merge(eligible_inputs[base_key_cols], on=base_key_cols, how="inner")
+            al_tagged = al_df.copy()
+            al_tagged["_al_rank"] = al_rank
+            per_al_frames.append(al_tagged)
+
+        if not complete or not per_al_frames:
+            missing_samples.append(sname)
+            continue
+
+        stacked = pd.concat(per_al_frames, ignore_index=True)
+        # Strict argmax on presentation_score; ties break by genotype order (_al_rank asc)
+        stacked = stacked.sort_values(
+            by=[*base_key_cols, pmhc_pres_col, "_al_rank"],
+            ascending=[*([True] * len(base_key_cols)), False, True],
+            na_position="last",
+            kind="mergesort",
+        )
+        winners = stacked.drop_duplicates(subset=base_key_cols, keep="first").reset_index(drop=True)
+        hap_df = winners[base_key_cols].copy()
+        hap_df["sample_name"] = sname
+        hap_df["allele_set"] = allele_set_str
+        hap_df["best_allele"] = winners["allele"].astype(str)
+        hap_df[hap_pres_col] = pd.to_numeric(winners[pmhc_pres_col], errors="coerce")
+        hap_df[hap_pr_col] = pd.to_numeric(winners[pmhc_pr_col], errors="coerce")
+
+        write_parquet_atomic(hap_df, out_path, float_precision=float_precision)
+        derived_by_genotype[allele_set_str] = (sname, out_path)
+        samples_derived += 1
+        n_derived += int(len(hap_df))
+
+    return {
+        "samples_derived": samples_derived,
+        "samples_reused": samples_reused,
+        "samples_skipped": samples_skipped,
+        "missing_samples": missing_samples,
+        "n_derived": n_derived,
+        "derived_from_per_allele": bool(samples_derived > 0 and not missing_samples),
+        "output_dir": str(pred_dir),
+    }
 
 
 def run_haplotype_predictor_local(
@@ -2508,21 +2795,76 @@ def run_haplotype_predictor_local(
             "output_dir": str(pred_dir),
         }
 
-    # Share weights across samples via .for_genotype() when available
+    # Fast exact CPU derivation from Stage 2 pmhc/<predictor>/*.parquet for
+    # decomposable default MHCflurry variants (no live custom predictor) (#1050).
+    samples_derived = 0
+    n_derived = 0
+    if live_predictor is None and is_decomposable_haplotype_predictor(capability):
+        pending_map = {sname: list(sample_als) for sname, sample_als, _, _, _ in pending_samples}
+        derived_res = derive_haplotype_from_per_allele(
+            archive_root,
+            capability,
+            pending_map,
+            contexts_df=contexts_df,
+            allowed_lengths=allowed_lengths,
+            float_precision=float_precision,
+            resume=resume,
+            reuse_archives=reuse_archives,
+            proteins_df=prots,
+        )
+        samples_derived = int(derived_res.get("samples_derived", 0))
+        n_derived = int(derived_res.get("n_derived", 0))
+        missing_set = set(derived_res.get("missing_samples") or ())
+        if samples_derived > 0:
+            pending_samples = [entry for entry in pending_samples if entry[0] in missing_set]
+            all_needed_alleles = []
+            for _, sample_als, _, _, _ in pending_samples:
+                for al in sample_als:
+                    if al not in all_needed_alleles:
+                        all_needed_alleles.append(al)
+
+    if not pending_samples:
+        # Clone freshly derived haplotype files onto any same-run duplicate genotypes
+        for target_sname, src_sname, src_path, dst_path in duplicate_genotype_targets:
+            if src_path.is_file():
+                cloned = pd.read_parquet(src_path)
+                cloned["sample_name"] = target_sname
+                write_parquet_atomic(cloned, dst_path, float_precision=float_precision)
+                haplotype_reuse[target_sname] = {
+                    "reused_from_archive": str(archive_root),
+                    "reused_from_sample": src_sname,
+                    "reused_from_file": str(src_path),
+                }
+                samples_reused += 1
+                total_reused += int(len(cloned))
+        return {
+            **cap_stats,
+            "samples_scored": samples_derived,
+            "samples_reused": samples_reused,
+            "samples_skipped": samples_skipped,
+            "haplotype_reuse": haplotype_reuse,
+            "n_scored": n_derived,
+            "n_reused": total_reused,
+            "derived_from_per_allele": True,
+            "output_dir": str(pred_dir),
+        }
+
+    # Share weights across samples via .for_genotype() without double-instantiating (#1050)
     shared_predictor: Any | None = None
     if live_predictor is not None:
         shared_predictor = live_predictor
     elif all_needed_alleles:
-        probe = instantiate_mhctools_predictor(
-            capability,
-            alleles=pending_samples[0][1],
-            species=species,
-            presentation_allele_mode="haplotype",
-            dtu_cache=dtu_cache,
-            netmhcpan_tarball=netmhcpan_tarball,
-        )
-        if callable(getattr(probe, "for_genotype", None)):
+        if len(pending_samples) == 1:
             shared_predictor = instantiate_mhctools_predictor(
+                capability,
+                alleles=pending_samples[0][1],
+                species=species,
+                presentation_allele_mode="haplotype",
+                dtu_cache=dtu_cache,
+                netmhcpan_tarball=netmhcpan_tarball,
+            )
+        else:
+            probe = instantiate_mhctools_predictor(
                 capability,
                 alleles=all_needed_alleles,
                 species=species,
@@ -2530,11 +2872,11 @@ def run_haplotype_predictor_local(
                 dtu_cache=dtu_cache,
                 netmhcpan_tarball=netmhcpan_tarball,
             )
-        elif len(pending_samples) == 1 or _predict_fn_accepts_kwarg(probe, "alleles"):
-            shared_predictor = probe
+            if callable(getattr(probe, "for_genotype", None)) or _predict_fn_accepts_kwarg(probe, "alleles"):
+                shared_predictor = probe
 
-    samples_scored = 0
-    total_scored = 0
+    samples_scored = samples_derived
+    total_scored = n_derived
     step = max(1, int(chunk_size))
     for sname, sample_als, allele_set_str, out_path, delta_df in pending_samples:
         if shared_predictor is not None:

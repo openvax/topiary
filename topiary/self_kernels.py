@@ -430,8 +430,8 @@ def encode_kmer_keys(
             continue
         out = int(offsets[p])
         win = np.lib.stride_tricks.sliding_window_view(codes[s:e], length)
-        keys[out:out + n] = np.bitwise_or.reduce(
-            win.astype(np.uint64) << shifts, axis=1,
+        np.bitwise_or.reduce(
+            win.astype(np.uint64) << shifts, axis=1, out=keys[out:out + n],
         )
         rec_ids[out:out + n] = p
         positions[out:out + n] = np.arange(n, dtype=np.int32)

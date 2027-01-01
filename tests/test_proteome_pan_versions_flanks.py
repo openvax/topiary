@@ -246,12 +246,12 @@ def test_parse_pan_release_spec_and_capability_resolution():
     # Throughput profiles map versioned releases onto CPU-only DTU profiles
     p_c1 = get_throughput_profile("netmhcpan-4.2f-el")
     assert p_c1.throughput_pairs_per_sec_gpu is None
-    assert p_c1.throughput_pairs_per_sec_cpu == 4_000.0
+    assert p_c1.throughput_pairs_per_sec_cpu == 1_000.0
     assert p_c1.max_workers == 128
 
     p_c2 = get_throughput_profile("netmhciipan-4.3k-static-el")
     assert p_c2.throughput_pairs_per_sec_gpu is None
-    assert p_c2.throughput_pairs_per_sec_cpu == 1_200.0
+    assert p_c2.throughput_pairs_per_sec_cpu == 500.0
     assert p_c2.max_workers == 128
 
     # Alias deduplication and license gating in resolve_predictor_list

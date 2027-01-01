@@ -296,25 +296,43 @@ def build_wave_container_spec(
     if "git" in sys_pkgs:
         _add_unique(sys_pkgs, ["ca-certificates"])
 
+    wave_gpu = base_cfg.get("gpu")
+
     # Materialize isolated worker virtualenvs inside the container image so
     # pandas<3 / TensorFlow / legacy Pepsickle packages never conflict with
     # Topiary's numpy>=2 / pandas>=3 host environment. Prefer uv when available
     # on PATH for parallel wheel downloads and fast venv creation (#1023).
+    # On CPU-only waves, route PyTorch inside PEPSICKLE_PYTHON to the CPU wheel
+    # index so pepsickle does not download ~2.5 GB of CUDA libraries (#1050).
     for w_env, w_pkgs in sorted(worker_venvs.items()):
         venv_slug = re.sub(r"[^a-z0-9]+", "_", w_env.lower()).strip("_")
         venv_dir = f"/opt/topiary-venvs/{venv_slug}"
         quoted_pkgs = " ".join(shlex.quote(p) for p in w_pkgs)
-        _add_unique(
-            setup_cmds,
-            [
-                f"if command -v uv >/dev/null 2>&1; then "
-                f"uv venv {venv_dir} && uv pip install --python {venv_dir}/bin/python --no-cache {quoted_pkgs}; "
-                f"else python3 -m venv {venv_dir} && {venv_dir}/bin/pip install --no-cache-dir {quoted_pkgs}; fi"
-            ],
-        )
+        if wave_gpu is None and w_env == "PEPSICKLE_PYTHON":
+            cpu_idx_q = shlex.quote(PYTORCH_CPU_INDEX_URL)
+            _add_unique(
+                setup_cmds,
+                [
+                    f"if command -v uv >/dev/null 2>&1; then "
+                    f"uv venv {venv_dir} "
+                    f"&& uv pip install --python {venv_dir}/bin/python --no-cache --index-url {cpu_idx_q} 'torch>=2' "
+                    f"&& uv pip install --python {venv_dir}/bin/python --no-cache --extra-index-url {cpu_idx_q} --index-strategy unsafe-best-match {quoted_pkgs}; "
+                    f"else python3 -m venv {venv_dir} "
+                    f"&& {venv_dir}/bin/pip install --no-cache-dir --index-url {cpu_idx_q} 'torch>=2' "
+                    f"&& {venv_dir}/bin/pip install --no-cache-dir --extra-index-url {cpu_idx_q} {quoted_pkgs}; fi"
+                ],
+            )
+        else:
+            _add_unique(
+                setup_cmds,
+                [
+                    f"if command -v uv >/dev/null 2>&1; then "
+                    f"uv venv {venv_dir} && uv pip install --python {venv_dir}/bin/python --no-cache {quoted_pkgs}; "
+                    f"else python3 -m venv {venv_dir} && {venv_dir}/bin/pip install --no-cache-dir {quoted_pkgs}; fi"
+                ],
+            )
         env_map[w_env] = f"{venv_dir}/bin/python"
 
-    wave_gpu = base_cfg.get("gpu")
     return {
         "wave_name": wave_name,
         "base_image": str(base_cfg["base_image"]),

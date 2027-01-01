@@ -3,7 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-__version__ = "6.73.8"
+__version__ = "6.73.9"
 
 # Static aliases for type checkers, docs, and editor discovery.
 # LAZY_EXPORTS below is the runtime source of truth.
@@ -201,6 +201,7 @@ if TYPE_CHECKING:
         compute_average_precision as compute_average_precision,
         compute_precision_at_k as compute_precision_at_k,
         contexts_need_flank_reconstruction as contexts_need_flank_reconstruction,
+        derive_haplotype_from_per_allele as derive_haplotype_from_per_allele,
         describe_cell_line as describe_cell_line,
         dispatch_runplz_dag as dispatch_runplz_dag,
         estimate_proteome_context_counts as estimate_proteome_context_counts,
@@ -213,6 +214,7 @@ if TYPE_CHECKING:
         generate_proteome_report as generate_proteome_report,
         inspect_proteome_status as inspect_proteome_status,
         is_cloud_storage_uri as is_cloud_storage_uri,
+        is_decomposable_haplotype_predictor as is_decomposable_haplotype_predictor,
         iter_peptide_context_batches as iter_peptide_context_batches,
         list_allele_panels as list_allele_panels,
         list_cell_lines as list_cell_lines,
@@ -868,6 +870,7 @@ LAZY_EXPORTS = {
     'compute_average_precision': ('.proteome', 'compute_average_precision'),
     'compute_precision_at_k': ('.proteome', 'compute_precision_at_k'),
     'contexts_need_flank_reconstruction': ('.proteome', 'contexts_need_flank_reconstruction'),
+    'derive_haplotype_from_per_allele': ('.proteome', 'derive_haplotype_from_per_allele'),
     'describe_cell_line': ('.proteome', 'describe_cell_line'),
     'dispatch_runplz_dag': ('.proteome', 'dispatch_runplz_dag'),
     'estimate_proteome_context_counts': ('.proteome', 'estimate_proteome_context_counts'),
@@ -880,6 +883,7 @@ LAZY_EXPORTS = {
     'generate_proteome_report': ('.proteome', 'generate_proteome_report'),
     'inspect_proteome_status': ('.proteome', 'inspect_proteome_status'),
     'is_cloud_storage_uri': ('.proteome', 'is_cloud_storage_uri'),
+    'is_decomposable_haplotype_predictor': ('.proteome', 'is_decomposable_haplotype_predictor'),
     'iter_peptide_context_batches': ('.proteome', 'iter_peptide_context_batches'),
     'list_allele_panels': ('.proteome', 'list_allele_panels'),
     'list_cell_lines': ('.proteome', 'list_cell_lines'),

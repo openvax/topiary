@@ -55,7 +55,9 @@ from .local_execution import (
     apply_calibration_to_archive_predictor,
     build_adaptive_prefilter,
     calibrate_predictor_on_proteome,
+    derive_haplotype_from_per_allele,
     instantiate_mhctools_predictor,
+    is_decomposable_haplotype_predictor,
     release_predictor_gpu_memory,
     run_haplotype_predictor_local,
     run_predictor_local,
@@ -80,19 +82,19 @@ logger = logging.getLogger(__name__)
 
 
 #: Baseline throughput (pairs or contexts per second per worker) used for
-#: target-duration shard sizing when ``shard_size=None`` (#964).
+#: target-duration shard sizing when ``shard_size=None`` (#964, #1050).
 _WAVE_SHARD_DEFAULTS: dict[str, dict[str, Any]] = {
     "mhcflurry_gpu": {
-        "throughput_per_sec": 120_000.0,
+        "throughput_per_sec": 75_000.0,
         "min_shard_items": 250_000,
         "max_shard_items": 1_000_000,
         "default_max_concurrency": 24,
         "shard_unit": "context_or_allele_batch",
     },
     "torch_pmhc_gpu": {
-        "throughput_per_sec": 45_000.0,
-        "min_shard_items": 250_000,
-        "max_shard_items": 1_000_000,
+        "throughput_per_sec": 3_000.0,
+        "min_shard_items": 150_000,
+        "max_shard_items": 900_000,
         "default_max_concurrency": 24,
         "shard_unit": "context_or_allele_batch",
     },
@@ -105,23 +107,25 @@ _WAVE_SHARD_DEFAULTS: dict[str, dict[str, Any]] = {
         "shard_unit": "context_or_allele_batch",
     },
     "proc_cpu": {
-        "throughput_per_sec": 2_500.0,
+        "throughput_per_sec": 1_000.0,
         "min_shard_items": 50_000,
         "max_shard_items": 250_000,
         "default_max_concurrency": 32,
         "shard_unit": "context",
     },
     "hlapollo_cpu": {
-        "throughput_per_sec": 2_000.0,
-        "min_shard_items": 25_000,
-        "max_shard_items": 50_000,
+        # Measured live: ~16.6 pairs/s per 1-vCPU ONNX worker (~5,000 pairs / 5 min) (#1050).
+        "throughput_per_sec": 20.0,
+        "min_shard_items": 5_000,
+        "max_shard_items": 25_000,
         "default_max_concurrency": 400,
         "shard_unit": "allele_length_chunk",
     },
     "dtu_cpu": {
-        "throughput_per_sec": 3_500.0,
+        # Measured live: ~1,018 pairs/s per 2-vCPU NetMHCpan 4.2 worker (#1050).
+        "throughput_per_sec": 1_000.0,
         "min_shard_items": 25_000,
-        "max_shard_items": 50_000,
+        "max_shard_items": 100_000,
         "default_max_concurrency": 200,
         "shard_unit": "allele_length_chunk",
     },
@@ -314,14 +318,19 @@ def write_context_shards(
     *,
     shard_size: int = 250_000,
     partition_by_length: bool = False,
+    filename_prefix: str = "",
 ) -> list[dict[str, Any]]:
     """Persist deterministic input context shards under hidden ``.work/contexts/`` (Stage 0, #964).
 
     Returns a list of JSON-serializable shard descriptors (``shard_index``,
-    ``path``, ``n_rows``, ``peptide_length``).
+    ``path``, ``n_rows``, ``peptide_length``). Pass a distinct
+    *filename_prefix* (for example ``"postfilter_"`` after Stage 1b) so
+    re-sharded outputs never collide with cached Stage 0 files on warm cloud
+    worker volumes (#1050).
     """
     ctx_work_dir = work_dir_path(archive_dir) / "contexts"
     ctx_work_dir.mkdir(parents=True, exist_ok=True)
+    prefix = str(filename_prefix or "")
     # When contexts omit flanks (store_flanks=False), stage proteins.parquet alongside
     # shards so remote containers can reconstruct predictor flanks on demand.
     if contexts_need_flank_reconstruction(contexts_df):
@@ -330,7 +339,7 @@ def write_context_shards(
         if src_prots.is_file() and not dst_prots.is_file():
             shutil.copy2(src_prots, dst_prots)
     if contexts_df.empty:
-        out_path = ctx_work_dir / "shard=0000.parquet"
+        out_path = ctx_work_dir / f"{prefix}shard=0000.parquet"
         write_parquet_atomic(contexts_df, out_path)
         return [{"shard_index": 0, "path": str(out_path), "n_rows": 0, "peptide_length": None}]
 
@@ -343,7 +352,7 @@ def write_context_shards(
             sub = contexts_df.loc[lens == pep_len].reset_index(drop=True)
             for start in range(0, len(sub), step):
                 chunk = sub.iloc[start : start + step].reset_index(drop=True)
-                out_path = ctx_work_dir / f"len={pep_len}_shard={idx:04d}.parquet"
+                out_path = ctx_work_dir / f"{prefix}len={pep_len}_shard={idx:04d}.parquet"
                 write_parquet_atomic(chunk, out_path)
                 descriptors.append({
                     "shard_index": idx,
@@ -355,7 +364,7 @@ def write_context_shards(
     else:
         for start in range(0, len(contexts_df), step):
             chunk = contexts_df.iloc[start : start + step].reset_index(drop=True)
-            out_path = ctx_work_dir / f"shard={idx:04d}.parquet"
+            out_path = ctx_work_dir / f"{prefix}shard={idx:04d}.parquet"
             write_parquet_atomic(chunk, out_path)
             descriptors.append({
                 "shard_index": idx,
@@ -371,11 +380,20 @@ def make_runplz_group_id(
     species: str,
     ensembl_release: int | None,
     fingerprint: str,
+    *,
+    output_uri: str | Path | None = None,
 ) -> str:
-    """Build a deterministic, ``runplz.monitor``-safe ``group_id`` label."""
+    """Build a deterministic, ``runplz.monitor``-safe ``group_id`` label.
+
+    When *output_uri* is provided, folds it into the hash so separate runs
+    against distinct archive directories or cloud prefixes using the same FASTA
+    receive distinct ``runplz`` monitor groups while ``--resume`` on the same
+    archive stays in the original group (#1050).
+    """
     sp_clean = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in str(species).strip().lower())
     rel_clean = f"r{ensembl_release}" if ensembl_release is not None else "custom"
-    hash8 = hashlib.sha256(str(fingerprint).encode("utf-8")).hexdigest()[:8]
+    hash_input = f"{fingerprint}|{output_uri}" if output_uri is not None and str(output_uri).strip() else str(fingerprint)
+    hash8 = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:8]
     raw = f"proteome-{sp_clean}-{rel_clean}-{hash8}"
     return raw[:95]
 
@@ -406,6 +424,64 @@ def _build_runplz_retries(runplz_mod: Any, spec: WaveExecutionSpec) -> Any:
         return spec.retries_max
 
 
+def _coalesce_context_shards(
+    context_shards: Sequence[Mapping[str, Any]],
+    *,
+    target_rows: int,
+    preserve_length: bool = False,
+) -> list[list[Mapping[str, Any]]]:
+    """Group consecutive small context shards up to *target_rows* for fast waves (#1050).
+
+    Prevents slower waves (e.g. ``dtu_cpu`` or ``hlapollo_cpu``) from forcing
+    fast GPU or allele-independent processing waves (``mhcflurry_gpu``,
+    ``torch_pmhc_gpu``, ``proc_cpu``) to spawn 10x–100x tiny shards without
+    duplicating Parquet files on disk or cloud object storage.
+    """
+    if len(context_shards) <= 1 or target_rows <= 0:
+        return [[cs] for cs in context_shards]
+    # Keep 1-to-1 when synthetic test descriptors omit n_rows
+    if any(int(cs.get("n_rows") or 0) <= 0 for cs in context_shards):
+        return [[cs] for cs in context_shards]
+
+    groups: list[list[Mapping[str, Any]]] = []
+    cur_group: list[Mapping[str, Any]] = []
+    cur_rows = 0
+    cur_len: Any = None
+    for cs in context_shards:
+        rows = int(cs.get("n_rows") or 0)
+        cs_len = cs.get("peptide_length")
+        len_mismatch = preserve_length and cur_group and cs_len != cur_len
+        would_exceed = cur_group and (cur_rows + rows > target_rows)
+        if len_mismatch or would_exceed:
+            groups.append(cur_group)
+            cur_group = [cs]
+            cur_rows = rows
+            cur_len = cs_len
+        else:
+            if not cur_group:
+                cur_len = cs_len
+            cur_group.append(cs)
+            cur_rows += rows
+    if cur_group:
+        groups.append(cur_group)
+    return groups
+
+
+def _context_group_payload_fields(ctx_group: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Emit ``shard_contexts_path`` (single) or ``shard_contexts_paths`` (coalesced) fields."""
+    if len(ctx_group) == 1:
+        return {
+            "shard_contexts_path": str(ctx_group[0]["path"]),
+            "peptide_length": ctx_group[0].get("peptide_length"),
+        }
+    lens = {cs.get("peptide_length") for cs in ctx_group}
+    same_len = next(iter(lens)) if len(lens) == 1 else None
+    return {
+        "shard_contexts_paths": [str(cs["path"]) for cs in ctx_group],
+        "peptide_length": same_len,
+    }
+
+
 def _build_wave_shard_payloads(
     spec: WaveExecutionSpec,
     *,
@@ -423,92 +499,82 @@ def _build_wave_shard_payloads(
     shard_output_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Expand one :class:`WaveExecutionSpec` into independent, immutable shard payloads."""
-    # Gather union of alleles needed by predictors in this wave
+    # Gather union of alleles needed by allele-dependent predictors in this wave
     wave_alleles: list[str] = []
+    pred_is_allele_dep: dict[str, bool] = {}
     for pname in spec.predictors:
-        for al in alleles_by_predictor.get(pname, default_alleles):
-            if al not in wave_alleles:
-                wave_alleles.append(str(al))
+        try:
+            is_dep = bool(resolve_predictor_capability(pname).is_allele_dependent)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            is_dep = spec.shard_unit != "context"
+        pred_is_allele_dep[pname] = is_dep
+        if is_dep:
+            for al in alleles_by_predictor.get(pname, default_alleles):
+                if al not in wave_alleles:
+                    wave_alleles.append(str(al))
+
+    # Coalesce small Stage 0 context shards up to this wave's own target context
+    # budget so fast GPU and proc_cpu waves never pay for slow waves' small chunks (#1050).
+    if spec.shard_unit == "context":
+        wave_target_ctx = max(1, int(spec.shard_items))
+    else:
+        wave_target_ctx = max(1, int(spec.shard_items) // max(1, len(wave_alleles)))
+    ctx_groups = _coalesce_context_shards(
+        context_shards,
+        target_rows=wave_target_ctx,
+        preserve_length=(spec.shard_unit == "allele_length_chunk"),
+    )
 
     is_high_fanout_cpu = spec.shard_unit == "allele_length_chunk" and bool(wave_alleles)
     is_gpu_allele_batch = (
         spec.shard_unit == "context_or_allele_batch"
         and len(wave_alleles) > 1
-        and spec.n_shards > len(context_shards)
+        and spec.n_shards > len(ctx_groups)
     )
 
     payloads: list[dict[str, Any]] = []
     shard_idx = 0
     out_dir_base = shard_output_root if shard_output_root is not None else archive_root
 
-    if is_high_fanout_cpu:
-        # Partition by (allele_group, length-homogeneous context shard) so slow CPU
-        # waves (HLApollo, NetMHCpan, NetMHCIIpan, NetMHCstabpan) fan out cleanly
-        n_ctx = max(1, len(context_shards))
+    if is_high_fanout_cpu or is_gpu_allele_batch:
+        n_ctx = max(1, len(ctx_groups))
         n_allele_groups = max(1, min(len(wave_alleles), math.ceil(spec.n_shards / n_ctx)))
         group_size = max(1, math.ceil(len(wave_alleles) / n_allele_groups))
         allele_groups = [
             wave_alleles[i : i + group_size]
             for i in range(0, len(wave_alleles), group_size)
         ]
-        for al_group in allele_groups:
-            for ctx_shard in context_shards:
+        for al_group_idx, al_group in enumerate(allele_groups):
+            # Allele-independent predictors colocated in a GPU wave (e.g. pepsickle
+            # inside torch_pmhc_gpu) MUST run only in allele group 0 so they score
+            # contexts 1x rather than N_allele_groups times (#1050).
+            group_preds = [
+                p for p in spec.predictors if (pred_is_allele_dep.get(p, True) or al_group_idx == 0)
+            ]
+            if not group_preds:
+                continue
+            for ctx_group in ctx_groups:
                 per_pred_als = {
-                    p: [a for a in alleles_by_predictor.get(p, default_alleles) if a in al_group]
-                    for p in spec.predictors
+                    p: (
+                        [a for a in alleles_by_predictor.get(p, default_alleles) if a in al_group]
+                        if pred_is_allele_dep.get(p, True)
+                        else []
+                    )
+                    for p in group_preds
                 }
                 payloads.append({
                     "wave_name": spec.wave_name,
                     "shard_index": shard_idx,
-                    "predictors": list(spec.predictors),
+                    "predictors": group_preds,
                     "archive_dir": str(archive_root),
                     "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
                     "storage_uri": storage_uri,
-                    "shard_contexts_path": str(ctx_shard["path"]),
-                    "peptide_length": ctx_shard.get("peptide_length"),
+                    **_context_group_payload_fields(ctx_group),
                     "alleles": list(al_group),
                     "alleles_by_predictor": per_pred_als,
                     "allowed_lengths_by_predictor": {
                         p: list(allowed_lengths_by_predictor[p])
-                        for p in spec.predictors
-                        if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
-                    },
-                    "species": species,
-                    "resume": bool(resume),
-                    "float_precision": float_precision,
-                    "compact_ids": bool(compact_ids),
-                    "calibrate_ranks": bool(calibrate_ranks),
-                })
-                shard_idx += 1
-    elif is_gpu_allele_batch:
-        # Pack groups of 5-20 alleles per GPU shard to amortize CUDA weight loading
-        n_ctx = max(1, len(context_shards))
-        target_groups = max(1, min(len(wave_alleles), math.ceil(spec.n_shards / n_ctx)))
-        group_size = max(1, math.ceil(len(wave_alleles) / target_groups))
-        allele_groups = [
-            wave_alleles[i : i + group_size]
-            for i in range(0, len(wave_alleles), group_size)
-        ]
-        for al_group in allele_groups:
-            for ctx_shard in context_shards:
-                per_pred_als = {
-                    p: [a for a in alleles_by_predictor.get(p, default_alleles) if a in al_group]
-                    for p in spec.predictors
-                }
-                payloads.append({
-                    "wave_name": spec.wave_name,
-                    "shard_index": shard_idx,
-                    "predictors": list(spec.predictors),
-                    "archive_dir": str(archive_root),
-                    "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
-                    "storage_uri": storage_uri,
-                    "shard_contexts_path": str(ctx_shard["path"]),
-                    "peptide_length": ctx_shard.get("peptide_length"),
-                    "alleles": list(al_group),
-                    "alleles_by_predictor": per_pred_als,
-                    "allowed_lengths_by_predictor": {
-                        p: list(allowed_lengths_by_predictor[p])
-                        for p in spec.predictors
+                        for p in group_preds
                         if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
                     },
                     "species": species,
@@ -519,9 +585,9 @@ def _build_wave_shard_payloads(
                 })
                 shard_idx += 1
     else:
-        for ctx_shard in context_shards:
+        for ctx_group in ctx_groups:
             per_pred_als = {
-                p: list(alleles_by_predictor.get(p, default_alleles))
+                p: (list(alleles_by_predictor.get(p, default_alleles)) if pred_is_allele_dep.get(p, True) else [])
                 for p in spec.predictors
             }
             payloads.append({
@@ -531,8 +597,7 @@ def _build_wave_shard_payloads(
                 "archive_dir": str(archive_root),
                 "shard_output_dir": str(out_dir_base / f"shard={shard_idx:04d}"),
                 "storage_uri": storage_uri,
-                "shard_contexts_path": str(ctx_shard["path"]),
-                "peptide_length": ctx_shard.get("peptide_length"),
+                **_context_group_payload_fields(ctx_group),
                 "alleles": list(wave_alleles),
                 "alleles_by_predictor": per_pred_als,
                 "allowed_lengths_by_predictor": {
@@ -1212,12 +1277,16 @@ def dispatch_runplz_dag(
     work_root = work_dir_path(archive_root)
     work_root.mkdir(parents=True, exist_ok=True)
 
-    # Stage 0: Persist context shards (partition by length only when corpus exceeds one shard chunk #1036)
+    # Stage 0: Persist context shards (partition by length only when corpus exceeds one shard chunk #1036;
+    # avoid letting tiny ESM pair-budget waves drag down context shard size for fast waves #1050)
     if contexts_df is None and (archive_root / "contexts.parquet").is_file():
         contexts_df = pd.read_parquet(archive_root / "contexts.parquet")
     ctx_frame = contexts_df if contexts_df is not None else pd.DataFrame(columns=["peptide", "n_flank", "c_flank"])
     has_cpu_fanout = any(s.shard_unit == "allele_length_chunk" for s in wave_specs)
-    default_ctx_chunk = min((s.shard_items for s in wave_specs), default=250_000)
+    chunk_candidates = [s.shard_items for s in wave_specs if s.wave_name != "esm_pmhc_gpu"] or [
+        s.shard_items for s in wave_specs
+    ]
+    default_ctx_chunk = min(chunk_candidates, default=250_000)
     partition_by_length = has_cpu_fanout and len(ctx_frame) > max(1, default_ctx_chunk)
     context_shards = write_context_shards(
         ctx_frame,
@@ -1262,7 +1331,9 @@ def dispatch_runplz_dag(
         for item in (tools_dir, dtu_tarball, *(dtu_tarballs or ()))
         if item is not None
     )
-    effective_group_id = group_id or make_runplz_group_id(species, None, str(archive_root))
+    effective_group_id = group_id or make_runplz_group_id(
+        species, None, str(archive_root), output_uri=target.raw_uri
+    )
     worker_repo_root = Path(cloud_worker.__file__).resolve().parent
     app, bind_kwargs, pool_opts, active_cfg = _build_runplz_app_and_bind_kwargs(
         runplz,
@@ -1749,11 +1820,16 @@ def dispatch_runplz_dag(
                 if target.is_cloud:
                     sync_file_to_cloud(mask_file, target)
             if not filtered_ctx.empty and len(filtered_ctx) < len(ctx_frame):
+                # Honor the same chunk-size guard as Stage 0 so small post-prefilter
+                # corpora never explode into 5-10 tiny per-length shards, and write
+                # with a distinct prefix to avoid stale volume cache collisions (#1050).
+                filtered_partition_by_length = has_cpu_fanout and len(filtered_ctx) > max(1, default_ctx_chunk)
                 context_shards = write_context_shards(
                     filtered_ctx,
                     archive_root,
                     shard_size=max(1, default_ctx_chunk),
-                    partition_by_length=has_cpu_fanout,
+                    partition_by_length=filtered_partition_by_length,
+                    filename_prefix="postfilter_",
                 )
                 if target.is_cloud:
                     for desc in context_shards:
@@ -1908,85 +1984,135 @@ def dispatch_runplz_dag(
                     all_failed_shards.extend(fail)
                     shard_dirs_to_compact.extend(dirs)
 
-        # Stage 3b: Cloud joint allele-set (haplotype) wave deduplicated by canonical allele_set (#1002)
+        # Stage 3b: Cloud joint allele-set (haplotype) wave deduplicated by canonical allele_set (#1002).
+        # For decomposable default MHCflurry variants (affinity_pooling="min"),
+        # compact Stage 2 per-allele pmhc/ outputs and derive haplotype Parquet
+        # tables on CPU in <1 s instead of launching a redundant Stage 3b GPU VM (#1050).
         if hap_fn is not None and sample_allele_sets:
-            unique_sample_sets: dict[str, list[str]] = {}
-            seen_genotypes: dict[str, str] = {}
-            for sname, raw_als in sample_allele_sets.items():
-                als_list = [str(a) for a in raw_als if str(a).strip()]
-                if not als_list:
-                    continue
-                g_key = format_allele_set(als_list)
-                if g_key in seen_genotypes:
-                    duplicate_haplotype_clones.append((str(sname), seen_genotypes[g_key]))
-                else:
-                    seen_genotypes[g_key] = str(sname)
-                    unique_sample_sets[str(sname)] = als_list
+            remaining_hap_preds: list[str] = list(active_hap_preds)
+            if not detach and any(is_decomposable_haplotype_predictor(p) for p in remaining_hap_preds):
+                if shard_dirs_to_compact:
+                    _compact_work_shards_into_archive(
+                        archive_root,
+                        shard_dirs_to_compact,
+                        float_precision=float_precision,
+                    )
+                    shard_dirs_to_compact = []
+                still_needed_hap: list[str] = []
+                for pname in remaining_hap_preds:
+                    if not is_decomposable_haplotype_predictor(pname):
+                        still_needed_hap.append(pname)
+                        continue
+                    derived = derive_haplotype_from_per_allele(
+                        archive_root,
+                        pname,
+                        sample_allele_sets,
+                        contexts_df=ctx_frame if not ctx_frame.empty else None,
+                        allowed_lengths=(
+                            allowed_lengths_by_predictor.get(pname)
+                            if allowed_lengths_by_predictor
+                            else None
+                        ),
+                        float_precision=float_precision,
+                        resume=resume,
+                    )
+                    if derived.get("missing_samples"):
+                        still_needed_hap.append(pname)
+                    else:
+                        stage3b_haplotype_receipts[pname] = {
+                            "samples_scored": int(derived.get("samples_derived", 0)),
+                            "samples_reused": int(derived.get("samples_reused", 0)),
+                            "samples_skipped": dict(derived.get("samples_skipped", {})),
+                            "n_scored": int(derived.get("n_derived", 0)),
+                            "shards": 0,
+                            "derived_from_per_allele": True,
+                            "output_dir": str(derived.get("output_dir", "")),
+                        }
+                remaining_hap_preds = still_needed_hap
 
-            if unique_sample_sets:
-                hap_out_root = work_root / "waves" / "haplotype"
-                hap_payloads: list[dict[str, Any]] = [
-                    {
-                        "wave_name": "haplotype",
-                        "shard_index": idx,
-                        "predictors": list(active_hap_preds),
-                        "archive_dir": str(archive_root),
-                        "shard_output_dir": str(hap_out_root / f"shard={idx:04d}"),
-                        "storage_uri": target.raw_uri,
-                        "shard_contexts_path": str(cshard["path"]),
-                        "sample_allele_sets": dict(unique_sample_sets),
-                        "allowed_lengths_by_predictor": {
-                            p: list(allowed_lengths_by_predictor[p])
-                            for p in active_hap_preds
-                            if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
-                        },
-                        "species": species,
-                        "resume": bool(resume),
-                        "float_precision": float_precision,
-                    }
-                    for idx, cshard in enumerate(context_shards)
-                ]
-                hap_conc = min(
-                    4 if runplz_backend in _VM_POOL_BACKENDS else 24,
-                    max(1, len(hap_payloads)),
-                )
-                hap_succ, hap_fail = _execute_decorated_wave(
-                    hap_fn,
-                    hap_payloads,
-                    max_concurrency=hap_conc,
-                    detach=detach,
-                )
-                all_failed_shards.extend(hap_fail)
-                for item in hap_succ:
-                    if item.get("runplz_outputs_dir"):
-                        shard_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
-                    if isinstance(item.get("predictors"), Mapping):
-                        for pname, hst in item["predictors"].items():
-                            prev = stage3b_haplotype_receipts.get(
-                                str(pname), {"samples_scored": 0, "n_scored": 0, "shards": 0}
-                            )
-                            stage3b_haplotype_receipts[str(pname)] = {
-                                **dict(hst),
-                                "samples_scored": max(
-                                    int(prev.get("samples_scored", 0)),
-                                    int(hst.get("samples_scored", 0)),
-                                ),
-                                "n_scored": int(prev.get("n_scored", 0)) + int(hst.get("n_scored", 0)),
-                                "shards": int(prev.get("shards", 0)) + 1,
-                                "unique_genotypes": len(unique_sample_sets),
-                                "deduplicated_samples": len(duplicate_haplotype_clones),
-                            }
-                shard_dirs_to_compact.extend(Path(str(p["shard_output_dir"])) for p in hap_payloads)
-                if detach:
-                    wave_receipts["haplotype"] = {
-                        "wave_name": "haplotype",
-                        "status": "detached",
-                        "n_shards": len(hap_payloads),
-                        "shards_succeeded": len(hap_succ),
-                        "shards_failed": len(hap_fail),
-                        "shard_receipts": hap_succ,
-                        "failed_shards": hap_fail,
-                    }
+            if remaining_hap_preds:
+                unique_sample_sets: dict[str, list[str]] = {}
+                seen_genotypes: dict[str, str] = {}
+                for sname, raw_als in sample_allele_sets.items():
+                    als_list = [str(a) for a in raw_als if str(a).strip()]
+                    if not als_list:
+                        continue
+                    g_key = format_allele_set(als_list)
+                    if g_key in seen_genotypes:
+                        duplicate_haplotype_clones.append((str(sname), seen_genotypes[g_key]))
+                    else:
+                        seen_genotypes[g_key] = str(sname)
+                        unique_sample_sets[str(sname)] = als_list
+
+                if unique_sample_sets:
+                    hap_out_root = work_root / "waves" / "haplotype"
+                    hap_ctx_groups = _coalesce_context_shards(
+                        context_shards,
+                        target_rows=250_000,
+                        preserve_length=False,
+                    )
+                    hap_payloads: list[dict[str, Any]] = [
+                        {
+                            "wave_name": "haplotype",
+                            "shard_index": idx,
+                            "predictors": list(remaining_hap_preds),
+                            "archive_dir": str(archive_root),
+                            "shard_output_dir": str(hap_out_root / f"shard={idx:04d}"),
+                            "storage_uri": target.raw_uri,
+                            **_context_group_payload_fields(cgrp),
+                            "sample_allele_sets": dict(unique_sample_sets),
+                            "allowed_lengths_by_predictor": {
+                                p: list(allowed_lengths_by_predictor[p])
+                                for p in remaining_hap_preds
+                                if allowed_lengths_by_predictor and p in allowed_lengths_by_predictor
+                            },
+                            "species": species,
+                            "resume": bool(resume),
+                            "float_precision": float_precision,
+                        }
+                        for idx, cgrp in enumerate(hap_ctx_groups)
+                    ]
+                    hap_conc = min(
+                        4 if runplz_backend in _VM_POOL_BACKENDS else 24,
+                        max(1, len(hap_payloads)),
+                    )
+                    hap_succ, hap_fail = _execute_decorated_wave(
+                        hap_fn,
+                        hap_payloads,
+                        max_concurrency=hap_conc,
+                        detach=detach,
+                    )
+                    all_failed_shards.extend(hap_fail)
+                    for item in hap_succ:
+                        if item.get("runplz_outputs_dir"):
+                            shard_dirs_to_compact.append(_collect_shard_dir(Path(str(item["runplz_outputs_dir"]))))
+                        if isinstance(item.get("predictors"), Mapping):
+                            for pname, hst in item["predictors"].items():
+                                prev = stage3b_haplotype_receipts.get(
+                                    str(pname), {"samples_scored": 0, "n_scored": 0, "shards": 0}
+                                )
+                                stage3b_haplotype_receipts[str(pname)] = {
+                                    **dict(hst),
+                                    "samples_scored": max(
+                                        int(prev.get("samples_scored", 0)),
+                                        int(hst.get("samples_scored", 0)),
+                                    ),
+                                    "n_scored": int(prev.get("n_scored", 0)) + int(hst.get("n_scored", 0)),
+                                    "shards": int(prev.get("shards", 0)) + 1,
+                                    "unique_genotypes": len(unique_sample_sets),
+                                    "deduplicated_samples": len(duplicate_haplotype_clones),
+                                }
+                    shard_dirs_to_compact.extend(Path(str(p["shard_output_dir"])) for p in hap_payloads)
+                    if detach:
+                        wave_receipts["haplotype"] = {
+                            "wave_name": "haplotype",
+                            "status": "detached",
+                            "n_shards": len(hap_payloads),
+                            "shards_succeeded": len(hap_succ),
+                            "shards_failed": len(hap_fail),
+                            "shard_receipts": hap_succ,
+                            "failed_shards": hap_fail,
+                        }
 
     # Stage 3: Detached handoff OR shard compaction & failure ledger persistence
     detached_meta: dict[str, Any] | None = None
@@ -2112,7 +2238,7 @@ _NON_CONTEXT_PARQUET_NAMES = frozenset(
         "hitlist_ligands.parquet",
     }
 )
-_LENGTH_SHARD_FILENAME_RE = re.compile(r"^len=(\d+)_shard=\d+\.parquet$")
+_LENGTH_SHARD_FILENAME_RE = re.compile(r"^(?:[a-zA-Z0-9_-]+_)?len=(\d+)_shard=\d+\.parquet$")
 _CALIBRATION_CONTEXT_COLUMNS = ("peptide", "n_flank", "c_flank", "seq_id", "offset", "length")
 
 
@@ -2420,12 +2546,60 @@ def _set_env_if_missing_or_stale(var_name: str, value: str) -> None:
         os.environ[var_name] = value
 
 
+_DTU_CANONICAL_BINARY_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("netmhciipan", "netMHCIIpan"),
+    ("netmhcstabpan", "netMHCstabpan"),
+    ("netmhcpan", "netMHCpan"),
+    ("netmhc", "netMHC"),
+    ("netchop", "netChop"),
+)
+
+
+def _create_dtu_binary_aliases(bin_dir: Path) -> None:
+    """Create canonical lowercase-leading & unversioned symlinks in ``<plat>/bin`` (#1049).
+
+    Repacked DTU tarballs on case-sensitive Linux can contain capitalized
+    binaries such as ``Linux_x86_64/bin/NetMHCIIpan-4.3`` without a sibling
+    ``netMHCIIpan-4.3`` or ``netMHCIIpan`` wrapper. Adding relative symlinks
+    (e.g. ``netMHCIIpan-4.3 -> NetMHCIIpan-4.3`` and
+    ``netMHCIIpan -> NetMHCIIpan-4.3``) lets ``mhctools`` discover them via
+    ``PATH`` without breaking case-insensitive filesystems (macOS APFS).
+    """
+    if not bin_dir.is_dir():
+        return
+    children = sorted(bin_dir.iterdir())
+    existing_exact = {c.name for c in children}
+    for child in children:
+        if not child.is_file():
+            continue
+        low = child.name.lower()
+        if low.endswith((".tar.gz", ".tgz", ".tar", ".zip", ".txt", ".md", ".pdf", ".dat", ".csv", ".tsv", ".py", ".sh", ".so", ".dylib")):
+            continue
+        for lower_pref, canon_pref in _DTU_CANONICAL_BINARY_PREFIXES:
+            if not low.startswith(lower_pref):
+                continue
+            rest = child.name[len(lower_pref) :]
+            if rest and rest[0] not in ("-", "_", ".") and not rest[0].isdigit():
+                continue
+            aliases = [f"{canon_pref}{rest}", canon_pref]
+            for alias in aliases:
+                if alias == child.name or alias in existing_exact:
+                    continue
+                alias_path = bin_dir / alias
+                try:
+                    alias_path.symlink_to(child.name)
+                    existing_exact.add(alias)
+                except OSError:
+                    pass
+            break
+
+
 def _configure_extracted_dtu_tree(sroot: Path) -> None:
-    """Repair ``<plat>/data -> ../data`` symlinks, chmod helper binaries, and wire DTU env vars (#1036).
+    """Repair ``<plat>/data -> ../data`` symlinks, chmod helper binaries, create case-normalized aliases, and wire DTU env vars (#1036, #1049).
 
     Handles pre-unpacked or repacked DTU tarballs (such as ``netmhcpan42f_linux.tar.gz``
-    containing ``Linux_x86_64/bin/netMHCpan-4.2`` + ``data/version`` without a top-level
-    ``netMHCpan-4.2/`` directory or tcsh wrapper) so raw ELF binaries find
+    or repacked ``NetMHCIIpan-4.3`` archives containing ``Linux_x86_64/bin/NetMHCIIpan-4.3``
+    + ``data/version`` without a top-level wrapper) so raw ELF binaries find
     ``$NETMHCpan/data/version``, ``$NETMHCpan/bin/nnalign_gaps_*``, and ``$TMPDIR``.
     """
     if not sroot.is_dir():
@@ -2460,6 +2634,7 @@ def _configure_extracted_dtu_tree(sroot: Path) -> None:
             for child in sorted((pdir / "bin").iterdir()):
                 if child.is_file():
                     _ensure_executable(child)
+            _create_dtu_binary_aliases(pdir / "bin")
 
         active_plat = next((d for d in plat_dirs if d.name == host_plat), plat_dirs[0])
         tool = _detect_dtu_tool_from_dir(root_dir, plat_dirs)
@@ -2479,17 +2654,50 @@ def _configure_extracted_dtu_tree(sroot: Path) -> None:
             _set_env_if_missing_or_stale("NCHOME", str(root_dir))
 
 
+_ELF_MAGIC = b"\x7fELF"
+_MACHO_MAGICS: tuple[bytes, ...] = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def _is_compatible_host_executable(path: Path, *, host_system: str | None = None) -> bool:
+    """Return ``False`` if *path* is a native binary compiled for a different OS (#1050).
+
+    Shell scripts (``#!``) and unknown files return ``True``; Mach-O binaries
+    return ``False`` on Linux and ELF binaries return ``False`` on Darwin.
+    """
+    sys_name = (host_system or platform.system()).strip().lower()
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    if len(head) < 4:
+        return True
+    if sys_name == "linux" and head in _MACHO_MAGICS:
+        return False
+    if sys_name == "darwin" and head == _ELF_MAGIC:
+        return False
+    return True
+
+
 def _prepare_worker_tools_env(
     payload: Mapping[str, Any],
     *,
     dtu_mount: Path = Path("/inputs/dtu"),
+    host_system: str | None = None,
 ) -> dict[str, Any]:
-    """Unpack/install staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003, #1034, #1036)."""
+    """Unpack/install staged DTU/academic archives under ``/inputs/dtu`` and wire ``PATH`` + cache env vars (#1003, #1034, #1036, #1050)."""
     roots_to_scan: list[Path] = []
     if dtu_mount.exists():
         roots_to_scan.append(dtu_mount)
     if not roots_to_scan:
-        return {"extracted_dirs": [], "path_entries": []}
+        return {"extracted_dirs": [], "path_entries": [], "mixmhc2pred_executable": os.environ.get("MIXMHC2PRED_EXECUTABLE")}
 
     extract_base = Path(tempfile.gettempdir()) / "topiary_worker_tools"
     extract_base.mkdir(parents=True, exist_ok=True)
@@ -2587,6 +2795,9 @@ def _prepare_worker_tools_env(
     for bdir in dtu_bin_dirs:
         _add_path_dir(bdir)
 
+    effective_host_sys = (host_system or platform.system()).strip().lower()
+    mixmhc2pred_candidates: list[Path] = []
+
     for sroot in search_roots:
         _configure_extracted_dtu_tree(sroot)
         if (sroot / "bin").is_dir():
@@ -2604,11 +2815,28 @@ def _prepare_worker_tools_env(
             if any(low_name.startswith(pref) for pref in exec_prefixes) and not low_name.endswith(
                 (".tar.gz", ".tgz", ".tar", ".zip", ".txt", ".md", ".pdf", ".dat", ".csv", ".tsv", ".py")
             ):
+                if not _is_compatible_host_executable(cand, host_system=effective_host_sys):
+                    continue
                 _relocate_dtu_launcher_script(cand)
                 _ensure_executable(cand)
                 _add_path_dir(cand.parent)
+                if low_name in ("mixmhc2pred", "mixmhc2pred_unix"):
+                    mixmhc2pred_candidates.append(cand)
                 if low_name.startswith("hlapollo") and not os.environ.get("HLAPOLLO_HOME"):
                     os.environ["HLAPOLLO_HOME"] = str(cand.parent)
+
+    # Explicitly select the OS-appropriate MixMHC2pred binary (MixMHC2pred_unix
+    # on Linux vs MixMHC2pred on macOS) so mhctools never resolves the macOS
+    # Mach-O binary bundled alongside MixMHC2pred_unix in Linux tarballs (#1050).
+    if mixmhc2pred_candidates:
+        existing_m2 = os.environ.get("MIXMHC2PRED_EXECUTABLE", "").strip()
+        if not existing_m2 or not Path(existing_m2).is_file():
+            preferred_name = "mixmhc2pred_unix" if effective_host_sys == "linux" else "mixmhc2pred"
+            chosen_m2 = next(
+                (p for p in mixmhc2pred_candidates if p.name.lower() == preferred_name),
+                mixmhc2pred_candidates[0],
+            )
+            os.environ["MIXMHC2PRED_EXECUTABLE"] = str(chosen_m2)
 
     if path_entries:
         existing_path = os.environ.get("PATH", "")
@@ -2621,6 +2849,7 @@ def _prepare_worker_tools_env(
     return {
         "extracted_dirs": [str(p) for p in extracted_dirs],
         "path_entries": path_entries,
+        "mixmhc2pred_executable": os.environ.get("MIXMHC2PRED_EXECUTABLE"),
     }
 
 
