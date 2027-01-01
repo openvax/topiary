@@ -1912,3 +1912,201 @@ def test_collect_published_shard_dir_falls_back_to_pull_file_from_cloud_1036(tmp
     assert out_pq.is_file()
     assert pd.read_parquet(out_pq)["peptide"].tolist() == ["SLLQHLIGL"]
     assert not (collected.parent / "escape.parquet").exists()
+
+
+def test_release_predictor_gpu_memory_closes_warm_workers_and_clears_caches_1038(tmp_path, monkeypatch):
+    """release_predictor_gpu_memory delegates to mhctools.release_model_memory and falls back on older mhctools (#1038)."""
+    import sys
+    import threading
+    import types
+    from topiary.proteome import cloud_dag, local_execution
+
+    events: list[str] = []
+    fake_mhctools_legacy = types.ModuleType("mhctools")
+    fake_ww = types.ModuleType("mhctools.warm_worker")
+    fake_ww.close_warm_workers = lambda: (events.append("close_warm_workers"), 1)[1]  # type: ignore[attr-defined]
+
+    fake_bigmhc = types.ModuleType("mhctools.bigmhc")
+    fake_bigmhc._CACHE_LOCK = threading.Lock()  # type: ignore[attr-defined]
+    fake_bigmhc._MODEL_CACHE = {("el", "cuda", "fp32"): ["heavy_weights"]}  # type: ignore[attr-defined]
+
+    fake_spearmint = types.ModuleType("mhctools.spearmint")
+    fake_spearmint._MODEL_CACHE = {("k",): "3gb_model", ("k2",): "extra"}  # type: ignore[attr-defined]
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        empty_cache=lambda: events.append("cuda_empty_cache"),
+    )
+
+    # 1. Legacy mhctools (<4.56.0) fallback path without release_model_memory
+    monkeypatch.setitem(sys.modules, "mhctools", fake_mhctools_legacy)
+    monkeypatch.setitem(sys.modules, "mhctools.warm_worker", fake_ww)
+    monkeypatch.setitem(sys.modules, "mhctools.bigmhc", fake_bigmhc)
+    monkeypatch.setitem(sys.modules, "mhctools.spearmint", fake_spearmint)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    summary = local_execution.release_predictor_gpu_memory()
+    assert summary == {
+        "closed_warm_workers": 1,
+        "cleared_model_caches": 3,
+        "cuda_cache_emptied": 1,
+    }
+    assert events == ["close_warm_workers", "cuda_empty_cache"]
+    assert fake_bigmhc._MODEL_CACHE == {}
+    assert fake_spearmint._MODEL_CACHE == {}
+
+    # 2. Modern mhctools (>=4.56.0) path delegates once to mhctools.release_model_memory without double-calling
+    events.clear()
+    fake_mhctools_modern = types.ModuleType("mhctools")
+    fake_mhctools_modern.release_model_memory = lambda: (  # type: ignore[attr-defined]
+        events.append("public_release"),
+        {"warm_workers": 1, "bigmhc": 2},
+    )[1]
+    monkeypatch.setitem(sys.modules, "mhctools", fake_mhctools_modern)
+    summary_modern = local_execution.release_predictor_gpu_memory()
+    assert summary_modern == {
+        "closed_warm_workers": 1,
+        "cleared_model_caches": 2,
+        "cuda_cache_emptied": 1,
+    }
+    assert events == ["public_release"]
+
+    # Verify _run_remote_wave_worker invokes release_predictor_gpu_memory after every predictor even on error
+    release_calls: list[int] = []
+    monkeypatch.setattr(cloud_dag, "release_predictor_gpu_memory", lambda: (release_calls.append(1), {})[1])
+    ctx_path = tmp_path / "shard=0000.parquet"
+    pd.DataFrame({"peptide": ["SLLQHLIGL"], "n_flank": ["AAA"], "c_flank": ["CCC"]}).to_parquet(ctx_path, index=False)
+
+    call_n = {"n": 0}
+
+    def _fake_run_pred(*_a, **_kw):
+        call_n["n"] += 1
+        if call_n["n"] == 2:
+            raise RuntimeError("boom on second model")
+        return pd.DataFrame(), {"n_scored": 1}
+
+    monkeypatch.setattr(cloud_dag, "run_predictor_local", _fake_run_pred)
+    with pytest.raises(RuntimeError, match="boom on second model"):
+        cloud_dag._run_remote_wave_worker({
+            "wave_name": "torch_pmhc_gpu",
+            "shard_index": 0,
+            "predictors": ["mhcprime", "bigmhc-el"],
+            "archive_dir": str(tmp_path),
+            "shard_output_dir": str(tmp_path / "out"),
+            "shard_contexts_path": str(ctx_path),
+            "alleles": ["HLA-A*02:01"],
+            "alleles_by_predictor": {"mhcprime": ["HLA-A*02:01"], "bigmhc-el": ["HLA-A*02:01"]},
+            "species": "human",
+        })
+    assert len(release_calls) == 2
+
+
+def test_is_predictor_complete_in_archive_and_stage0_stages_existing_calibration_1038(tmp_path, monkeypatch):
+    """is_predictor_complete_in_archive detects complete vs missing/uncalibrated outputs and Stage 0 stages prior calibration (#1038)."""
+    import sys
+    import types
+    from topiary.proteome import cloud_dag
+    from topiary.proteome.archive import pmhc_allele_parquet_path, processing_parquet_path, write_parquet_atomic
+    from topiary.proteome.local_execution import is_predictor_complete_in_archive
+    from topiary.proteome.planning import resolve_predictor_capability
+
+    arch = tmp_path / "resume_arch"
+    arch.mkdir()
+    ctx_df = pd.DataFrame({
+        "peptide": ["SLLQHLIGL", "SIINFEKLA"],
+        "n_flank": ["SALQ", "AAAA"],
+        "c_flank": ["SNLT", "CCCC"],
+    })
+
+    # Processing model incomplete -> complete
+    eramer_cap = resolve_predictor_capability("eramer")
+    assert is_predictor_complete_in_archive(arch, eramer_cap, ctx_df, ()) == (False, 0)
+    write_parquet_atomic(
+        pd.DataFrame({
+            "peptide": ["SLLQHLIGL", "SIINFEKLA"],
+            "n_flank": ["SALQ", "AAAA"],
+            "c_flank": ["", ""],
+            "eramer_internal": [0.1, 0.2],
+        }),
+        processing_parquet_path(arch, "eramer"),
+    )
+    assert is_predictor_complete_in_archive(arch, eramer_cap, ctx_df, ()) == (True, 2)
+
+    # Calibrated pMHC model incomplete when bigmhc_el_pr is missing, complete once populated
+    big_cap = resolve_predictor_capability("bigmhc-el")
+    al_path = pmhc_allele_parquet_path(arch, "bigmhc-el", "HLA-A*02:01")
+    write_parquet_atomic(
+        pd.DataFrame({
+            "peptide": ["SLLQHLIGL", "SIINFEKLA"],
+            "allele": ["HLA-A*02:01", "HLA-A*02:01"],
+            "bigmhc_el": [0.95, 0.2],
+        }),
+        al_path,
+    )
+    assert is_predictor_complete_in_archive(arch, big_cap, ctx_df, ["HLA-A*02:01"], require_calibrated_ranks=True) == (False, 0)
+    write_parquet_atomic(
+        pd.DataFrame({
+            "peptide": ["SLLQHLIGL", "SIINFEKLA"],
+            "allele": ["HLA-A*02:01", "HLA-A*02:01"],
+            "bigmhc_el": [0.95, 0.2],
+            "bigmhc_el_pr": [0.05, 50.0],
+        }),
+        al_path,
+    )
+    assert is_predictor_complete_in_archive(arch, big_cap, ctx_df, ["HLA-A*02:01"], require_calibrated_ranks=True) == (True, 2)
+
+    # Stage 0 stages pre-existing calibration/*.parquet even when calibration_predictors=()
+    cal_dir = arch / "calibration"
+    cal_dir.mkdir(parents=True)
+    pd.DataFrame({"peptide": ["SLLQHLIGL"], "allele": ["HLA-A*02:01"], "bigmhc_el": [0.95]}).to_parquet(
+        cal_dir / "bigmhc-el_ref10k.parquet", index=False
+    )
+    fake_runplz = types.ModuleType("runplz")
+    monkeypatch.setitem(sys.modules, "runplz", fake_runplz)
+    monkeypatch.setattr(cloud_dag, "_build_runplz_app_and_bind_kwargs", lambda *_a, **_kw: (SimpleNamespace(), {}, {}, None))
+    res = cloud_dag.dispatch_runplz_dag(
+        [],
+        runplz_backend="gcp",
+        archive_dir=arch,
+        alleles=["HLA-A*02:01"],
+        contexts_df=ctx_df,
+        calibration_predictors=(),
+        calibrate_ranks=True,
+    )
+    assert res["failed_shards"] == []
+    assert (arch / ".work" / "contexts" / "calibration" / "bigmhc-el_ref10k.parquet").is_file()
+
+
+def test_predict_proteome_cli_exits_3_on_partial_failure_1038(tmp_path, monkeypatch, capsys):
+    """topiary predict-proteome CLI prints a loud warning and exits 3 when manifest status is partial_failure (#1038)."""
+    from topiary.cli import proteome as proteome_cli
+    import topiary.proteome as proteome_pkg
+
+    fake_result = SimpleNamespace(
+        root=tmp_path / "partial_arch",
+        manifest={
+            "status": "partial_failure",
+            "extraction": {"n_unique_contexts": 2500},
+            "predictors": {"netmhcpan42-el": {}},
+            "dag": {
+                "failed_shards": [
+                    {"wave_name": "mhcflurry_gpu", "predictors": ["mhcflurry"]},
+                    {"wave_name": "torch_pmhc_gpu", "predictors": ["mhcprime", "bigmhc-el"]},
+                ]
+            },
+        },
+    )
+    monkeypatch.setattr(proteome_pkg, "predict_proteome", lambda **_kw: fake_result)
+    rc = proteome_cli.main([
+        "--proteome-fasta", str(tmp_path / "in.fa"),
+        "--alleles", "HLA-A*02:01",
+        "--predictors", "mhcflurry",
+        "--output-dir", str(tmp_path / "partial_arch"),
+    ])
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "partial failures" in err
+    assert "mhcflurry_gpu" in err
+    assert "torch_pmhc_gpu" in err
+    assert "--resume" in err

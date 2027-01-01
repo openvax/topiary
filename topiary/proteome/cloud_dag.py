@@ -56,6 +56,7 @@ from .local_execution import (
     build_adaptive_prefilter,
     calibrate_predictor_on_proteome,
     instantiate_mhctools_predictor,
+    release_predictor_gpu_memory,
     run_haplotype_predictor_local,
     run_predictor_local,
 )
@@ -1217,6 +1218,19 @@ def dispatch_runplz_dag(
         if staged_prots.is_file():
             sync_file_to_cloud(staged_prots, target)
 
+    # Stage any pre-existing calibration tables under .work/contexts/calibration/ so
+    # resumed Stage 2 cloud shards apply them even when Stage 1a is skipped (#1038).
+    if calibrate_ranks and (archive_root / "calibration").is_dir():
+        existing_cal_files = sorted((archive_root / "calibration").glob("*.parquet"))
+        if existing_cal_files:
+            staged_cal_dir = work_root / "contexts" / "calibration"
+            staged_cal_dir.mkdir(parents=True, exist_ok=True)
+            for cal_pq in existing_cal_files:
+                dst_staged = staged_cal_dir / cal_pq.name
+                shutil.copy2(cal_pq, dst_staged)
+                if target.is_cloud:
+                    sync_file_to_cloud(dst_staged, target)
+
     storage_spec = build_runplz_storage_spec(
         target,
         contexts_dir=work_root / "contexts",
@@ -1474,6 +1488,21 @@ def dispatch_runplz_dag(
             stage_name="stage3b_haplotype",
             runplz_backend=runplz_backend,
         )
+
+    if not cal_groups and pf_fn is None and not wave_fns and hap_fn is None:
+        return {
+            "group_id": effective_group_id,
+            "runplz_backend": runplz_backend,
+            "storage_mode": storage_spec.get("mode"),
+            "storage_uri": target.raw_uri,
+            "vm_worker_pool_used": False,
+            "detached": None,
+            "stage1_calibration": {},
+            "stage1_prefilter": None,
+            "stage3b_haplotype": {},
+            "waves": {},
+            "failed_shards": [],
+        }
 
     app.bind(runplz_backend, **bind_kwargs)
 
@@ -2575,23 +2604,26 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
         if contexts_need_flank_reconstruction(contexts_df)
         else None
     )
-    predictor = instantiate_mhctools_predictor(
-        cap,
-        alleles=alleles,
-        species=species,
-        presentation_allele_mode="per_allele",
-    )
-    _, ref_df = calibrate_predictor_on_proteome(
-        predictor,
-        cap,
-        contexts_df,
-        alleles,
-        archive_dir=out_dir,
-        n_peptides=n_peptides,
-        seed=seed,
-        proteins_df=proteins_df,
-        allowed_lengths=allowed_lengths,
-    )
+    try:
+        predictor = instantiate_mhctools_predictor(
+            cap,
+            alleles=alleles,
+            species=species,
+            presentation_allele_mode="per_allele",
+        )
+        _, ref_df = calibrate_predictor_on_proteome(
+            predictor,
+            cap,
+            contexts_df,
+            alleles,
+            archive_dir=out_dir,
+            n_peptides=n_peptides,
+            seed=seed,
+            proteins_df=proteins_df,
+            allowed_lengths=allowed_lengths,
+        )
+    finally:
+        release_predictor_gpu_memory()
     return {
         "predictor": pred_name,
         "calibrated_rows": int(len(ref_df)) if ref_df is not None else 0,
@@ -2631,18 +2663,21 @@ def _run_remote_haplotype_worker(payload: dict[str, Any]) -> dict[str, Any]:
     for pred_name in payload["predictors"]:
         cap = resolve_predictor_capability(pred_name)
         allowed_lens = lens_by_pred.get(pred_name)
-        hstats = run_haplotype_predictor_local(
-            cap,
-            contexts_df,
-            sample_sets,
-            archive_dir=out_dir,
-            species=species,
-            resume=resume,
-            allowed_lengths=allowed_lens,
-            float_precision=float_precision,
-            proteins_df=proteins_df,
-        )
-        stats[pred_name] = hstats
+        try:
+            hstats = run_haplotype_predictor_local(
+                cap,
+                contexts_df,
+                sample_sets,
+                archive_dir=out_dir,
+                species=species,
+                resume=resume,
+                allowed_lengths=allowed_lens,
+                float_precision=float_precision,
+                proteins_df=proteins_df,
+            )
+            stats[pred_name] = hstats
+        finally:
+            release_predictor_gpu_memory()
     return {
         "wave_name": "haplotype",
         "shard_index": int(payload.get("shard_index", 0)),
@@ -2685,23 +2720,28 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
         allowed_lens = lens_by_pred.get(pred_name)
         if allowed_lens is None and payload.get("peptide_length") is not None:
             allowed_lens = (int(payload["peptide_length"]),)
-        _, pred_stats = run_predictor_local(
-            cap,
-            contexts_df,
-            pred_alleles,
-            archive_dir=out_dir,
-            species=species,
-            resume=resume,
-            allowed_lengths=allowed_lens,
-            per_allele_peptides=per_allele_passing if cap.is_allele_dependent else None,
-            calibrate_ranks=calibrate_ranks,
-            calibration_dirs=calibration_dirs,
-            float_precision=float_precision,
-            compact_ids=compact_ids,
-            return_frame=False,
-            proteins_df=proteins_df,
-        )
-        stats[pred_name] = pred_stats
+        try:
+            _, pred_stats = run_predictor_local(
+                cap,
+                contexts_df,
+                pred_alleles,
+                archive_dir=out_dir,
+                species=species,
+                resume=resume,
+                allowed_lengths=allowed_lens,
+                per_allele_peptides=per_allele_passing if cap.is_allele_dependent else None,
+                calibrate_ranks=calibrate_ranks,
+                calibration_dirs=calibration_dirs,
+                float_precision=float_precision,
+                compact_ids=compact_ids,
+                return_frame=False,
+                proteins_df=proteins_df,
+            )
+            stats[pred_name] = pred_stats
+        finally:
+            # Release warm mhctools sidecars (e.g. MHCPrime) and cached GPU weights
+            # between sequential predictors so multi-model GPU waves fit on 15 GiB T4s (#1038).
+            release_predictor_gpu_memory()
     return {
         "wave_name": payload["wave_name"],
         "shard_index": int(payload.get("shard_index", 0)),

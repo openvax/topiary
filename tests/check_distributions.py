@@ -34,8 +34,11 @@ def check_runtime_metadata(metadata):
                for value in requirements)
     assert any(value in ("varcode>=15.21.9,<16", "varcode<16,>=15.21.9")
                for value in requirements)
-    assert any(value in ("isovar>=2.36.2,<3", "isovar<3,>=2.36.2")
-               for value in requirements)
+    assert any(
+        value.startswith("isovar")
+        and set(value.removeprefix("isovar").split(",")) == {">=2.36.2", "!=2.43.0", "<3"}
+        for value in requirements
+    )
     assert any(value in ("pyensembl>=2.48.2,<3.0.0", "pyensembl<3.0.0,>=2.48.2")
                for value in requirements)
     assert any(value in ("serializable>=2.0.0,<3.0.0", "serializable<3.0.0,>=2.0.0")
@@ -47,8 +50,10 @@ def check_runtime_metadata(metadata):
     assert "mhctools>=4.55.0" in requirements
     assert "oncoref>=1.67.38" in requirements
     for name in ("isovar", "pirlygenes", "oncoref", "weirdo", "serializable"):
-        assert any(value.startswith(name + ">=") or value.startswith(name + "<")
-                   for value in requirements if ";" not in value), name
+        assert any(
+            value.startswith((name + ">=", name + "<", name + "!="))
+            for value in requirements if ";" not in value
+        ), name
     assert sorted(metadata.get_all("Provides-Extra", [])) == ["cloud", "dev", "report", "titer"]
 
 

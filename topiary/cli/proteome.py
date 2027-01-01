@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import sys
@@ -1233,6 +1234,24 @@ def main(args_list: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 0
+    if manifest.get("status") == "partial_failure":
+        dag_info = manifest.get("dag") or {}
+        failed_shards = list(dag_info.get("failed_shards") or [])
+        failed_waves = sorted(
+            {
+                str(fs.get("wave_name") or "unknown")
+                for fs in failed_shards
+                if isinstance(fs, Mapping)
+            }
+        )
+        print(
+            f"WARNING: Proteome run finished with partial failures in {result.root}: "
+            f"{len(failed_shards)} failed shard(s) across wave(s) {failed_waves or ['unknown']}. "
+            f"See {result.root / '.work' / 'failed_shards.json'} and re-run with --resume (default) "
+            f"to complete only the missing predictions.",
+            file=sys.stderr,
+        )
+        return 3
     print(
         f"Wrote proteome archive to {result.root} "
         f"({manifest['extraction'].get('n_unique_contexts', 0)} distinct contexts, "

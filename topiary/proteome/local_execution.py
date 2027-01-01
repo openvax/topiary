@@ -10,12 +10,14 @@ per-allele / processing / haplotype scoring loops.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import gc
 import importlib
 import inspect
 import logging
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 import numpy as np
@@ -1471,6 +1473,174 @@ def _find_reusable_haplotype_rows(
     if len(reuse_entries) > 1:
         meta["additional_sources"] = reuse_entries[1:]
     return combined, meta
+
+
+def release_predictor_gpu_memory() -> dict[str, int]:
+    """Close warm ``mhctools`` sidecar workers, clear cached GPU models, and release CUDA VRAM (#1038).
+
+    Delegates to ``mhctools.release_model_memory()`` when available
+    (``mhctools>=4.56.0``), and falls back to explicit warm-worker shutdown,
+    module cache clearing, and ``torch.cuda.empty_cache()`` on older releases.
+    Safe to call between sequential predictors in multi-model local or cloud
+    workers without triggering unnecessary imports of optional dependencies.
+
+    Returns
+    -------
+    dict[str, int]
+        Counts of cleared module model caches and whether warm worker shutdown
+        and CUDA cache release ran.
+    """
+    closed_workers = 0
+    cleared_caches = 0
+    cuda_emptied = 0
+    used_public_release = False
+
+    mhctools_mod = sys.modules.get("mhctools")
+    public_release = getattr(mhctools_mod, "release_model_memory", None) if mhctools_mod is not None else None
+    if callable(public_release):
+        try:
+            released = public_release()
+            used_public_release = True
+            if isinstance(released, Mapping):
+                closed_workers = int(released.get("warm_workers", 0))
+                cleared_caches = sum(int(v) for k, v in released.items() if k != "warm_workers")
+            else:
+                closed_workers = 1
+            torch_mod = sys.modules.get("torch")
+            cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+            is_avail = getattr(cuda_mod, "is_available", None)
+            if callable(is_avail) and is_avail():
+                cuda_emptied = 1
+        except Exception as exc:
+            logger.debug("mhctools.release_model_memory() failed: %s", exc)
+
+    if not used_public_release:
+        ww_mod = sys.modules.get("mhctools.warm_worker")
+        if ww_mod is not None:
+            close_fn = getattr(ww_mod, "close_warm_workers", None)
+            if callable(close_fn):
+                try:
+                    closed_ret = close_fn()
+                    closed_workers = int(closed_ret) if isinstance(closed_ret, int) else 1
+                except Exception as exc:
+                    logger.debug("mhctools.warm_worker.close_warm_workers() failed: %s", exc)
+
+    extra_cleared = 0
+    for mod_name in (
+        "mhctools.bigmhc",
+        "mhctools.caphla",
+        "mhctools.spearmint",
+        "mhctools.deeptap",
+        "mhctools.tlstab",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        lock = getattr(mod, "_CACHE_LOCK", None)
+        for attr in ("_MODEL_CACHE", "_FOLD_MODEL_CACHE"):
+            cache = getattr(mod, attr, None)
+            if not isinstance(cache, dict) or not cache:
+                continue
+            try:
+                if lock is not None:
+                    with lock:
+                        extra_cleared += len(cache)
+                        cache.clear()
+                else:
+                    extra_cleared += len(cache)
+                    cache.clear()
+            except Exception as exc:
+                logger.debug("Failed clearing %s.%s: %s", mod_name, attr, exc)
+    cleared_caches += extra_cleared
+
+    if not used_public_release or extra_cleared > 0:
+        gc.collect()
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            is_avail = getattr(cuda_mod, "is_available", None)
+            empty_fn = getattr(cuda_mod, "empty_cache", None)
+            if callable(is_avail) and callable(empty_fn):
+                try:
+                    if is_avail():
+                        empty_fn()
+                        cuda_emptied = 1
+                except Exception as exc:
+                    logger.debug("torch.cuda.empty_cache() failed: %s", exc)
+
+    return {
+        "closed_warm_workers": closed_workers,
+        "cleared_model_caches": cleared_caches,
+        "cuda_cache_emptied": cuda_emptied,
+    }
+
+
+def is_predictor_complete_in_archive(
+    archive_dir: str | Path,
+    capability: PredictorCapability,
+    contexts_df: pd.DataFrame,
+    alleles: Sequence[str],
+    *,
+    allowed_lengths: Sequence[int] | None = None,
+    proteins_df: pd.DataFrame | None = None,
+    flank_length: int | None = None,
+    require_calibrated_ranks: bool = True,
+) -> tuple[bool, int]:
+    """Return ``(is_complete, n_covered_rows)`` if *archive_dir* already contains full outputs for *capability*.
+
+    Allows resumed cloud runs to skip re-provisioning waves whose predictors
+    are already 100% present and calibrated on disk (#1038).
+    """
+    archive_root = Path(archive_dir).expanduser().resolve()
+    prots = _resolve_proteins_for_contexts(archive_root, contexts_df, proteins_df)
+    resolved_flank_len = _resolve_archive_flank_length(archive_root, flank_length)
+    eligible_inputs, _ = filter_contexts_for_capability(
+        contexts_df,
+        capability,
+        allowed_lengths=allowed_lengths,
+        proteins_df=prots,
+    )
+    if eligible_inputs.empty:
+        return True, 0
+
+    if not capability.is_allele_dependent:
+        out_path = processing_parquet_path(archive_root, capability.name)
+        if not out_path.is_file():
+            return False, 0
+        key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
+        existing = existing_key_frame(out_path, key_cols)
+        missing = compute_missing_keys(eligible_inputs, existing, key_cols)
+        return missing.empty, int(len(eligible_inputs) - len(missing))
+
+    if not alleles:
+        return True, 0
+
+    base_key_cols = ["peptide", "n_flank", "c_flank"] if capability.uses_flanking_sequences else ["peptide"]
+    covered = 0
+    for allele in alleles:
+        al_str = str(allele)
+        al_path = pmhc_allele_parquet_path(archive_root, capability.name, al_str)
+        if not al_path.is_file():
+            return False, covered
+        existing_al = _existing_allele_keys(
+            al_path,
+            base_key_cols,
+            contexts_df,
+            proteins_df=prots,
+            flank_length=resolved_flank_len,
+        )
+        missing_al = compute_missing_keys(eligible_inputs, existing_al, base_key_cols)
+        if not missing_al.empty:
+            return False, covered
+        if require_calibrated_ranks and capability.requires_calibration:
+            df_al = pd.read_parquet(al_path)
+            _, pr_col = _primary_score_and_rank_columns(capability, df_al)
+            if pr_col is not None and (
+                pr_col not in df_al.columns or not pd.to_numeric(df_al[pr_col], errors="coerce").notna().any()
+            ):
+                return False, covered
+        covered += int(len(eligible_inputs))
+    return True, covered
 
 
 def _group_pending_alleles_by_delta(

@@ -33,7 +33,8 @@ dependencies = [
     "pyarrow>=18",
     "mhctools>=4.55.0",
     "weirdo>=2.4.0,<3",
-    "isovar>=2.36.2,<3",
+    # Exclude isovar 2.43.0 (openvax/isovar#1155: false-positive <50 bp indel sv_rna proteins).
+    "isovar>=2.36.2,!=2.43.0,<3",
     "pirlygenes>=6.4.10",
     "oncoref>=1.67.38",
     "orfdata>=0.81.1,<1",
