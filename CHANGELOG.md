@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.73.5
+
+- Stamp top-level `manifest["status"]` (and `manifest["dag"]["status"]`) in `predict_proteome()` (`topiary/proteome/pipeline.py`) and check both `manifest["status"]` and `manifest["dag"]["failed_shards"]` in `topiary predict-proteome` CLI (`topiary/cli/proteome.py`) so partial cloud failures reliably return exit code `3` instead of `0` (#1040).
+
 ## 6.73.4
 
 - Release GPU VRAM / warm `mhctools` sidecars between predictors, skip already-complete waves on cloud `--resume`, and exit non-zero (`3`) on partial cloud shard failures (#1038):

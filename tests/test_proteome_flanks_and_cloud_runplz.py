@@ -2079,34 +2079,84 @@ def test_is_predictor_complete_in_archive_and_stage0_stages_existing_calibration
 
 
 def test_predict_proteome_cli_exits_3_on_partial_failure_1038(tmp_path, monkeypatch, capsys):
-    """topiary predict-proteome CLI prints a loud warning and exits 3 when manifest status is partial_failure (#1038)."""
+    """Real predict_proteome() stamps manifest['status'] and CLI exits 3 on partial cloud failures (#1038, #1040)."""
+    import json
     from topiary.cli import proteome as proteome_cli
-    import topiary.proteome as proteome_pkg
+    from topiary.proteome import pipeline as pipeline_mod
 
-    fake_result = SimpleNamespace(
-        root=tmp_path / "partial_arch",
-        manifest={
-            "status": "partial_failure",
-            "extraction": {"n_unique_contexts": 2500},
-            "predictors": {"netmhcpan42-el": {}},
-            "dag": {
-                "failed_shards": [
-                    {"wave_name": "mhcflurry_gpu", "predictors": ["mhcflurry"]},
-                    {"wave_name": "torch_pmhc_gpu", "predictors": ["mhcprime", "bigmhc-el"]},
-                ]
-            },
-        },
-    )
-    monkeypatch.setattr(proteome_pkg, "predict_proteome", lambda **_kw: fake_result)
-    rc = proteome_cli.main([
-        "--proteome-fasta", str(tmp_path / "in.fa"),
+    fasta = tmp_path / "prame.fasta"
+    fasta.write_text(">PRAME\nMERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPRELFPPLFMAAFDGRHSQTLKAMVQAWPFTCLPLGVLMKGQHLHLETFKAVLDGLDVLLAQEVRPRRWKLQVLDLRKNSHQDFWTVWSGNRASLYSFPEPEAAQPMTKKRKVDGLSTEAEQPFIPVEVLVDLFLKEGACDELFSYLIEKVKRKKNVLRLCCKKLKIFAMPMQDIKMILKMVQLDSIEDLEVTCTWKLPTLAKFSPYLGQMINLRRLLLSHIHASSYISPEKEEQYIAQFTSQFLSLQCLQALYVDSLFFLRGRLDQLLRHVMNPLETLSITNCRLSEGDVMHLSQSPSVSQLSVLSLSGVMLTDVSPEPLQALLERASATLQDLVFDECGITDDQLLALLPSLSHCSQLTTLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTLHLERLAYLHARLRELLCELGRPSMVWLSANPCPHCGDRTFYDPEPILCPCFMPN\n")
+
+    # Force cloud DAG dispatch (disable local fast path) and simulate failed shards
+    monkeypatch.setattr(pipeline_mod, "should_use_local_fast_path", lambda *_a, **_kw: (False, "test"))
+
+    def _fake_failed_dag(*_a, **_kw):
+        return {
+            "group_id": "test-partial",
+            "storage_mode": "local",
+            "vm_worker_pool_used": False,
+            "stage1_calibration": {},
+            "stage1_prefilter": None,
+            "wave_receipts": {},
+            "failed_shards": [
+                {"wave_name": "mhcflurry_gpu", "predictors": ["mhcflurry"], "error": "ProvisioningError"},
+                {"wave_name": "torch_pmhc_gpu", "predictors": ["mhcprime"], "error": "OOM"},
+            ],
+            "detached": False,
+        }
+
+    monkeypatch.setattr(pipeline_mod, "dispatch_runplz_dag", _fake_failed_dag)
+    partial_dir = tmp_path / "partial_arch"
+    rc_fail = proteome_cli.main([
+        "--proteome-fasta", str(fasta),
         "--alleles", "HLA-A*02:01",
         "--predictors", "mhcflurry",
-        "--output-dir", str(tmp_path / "partial_arch"),
+        "--peptide-lengths", "9",
+        "--translation-model", "none",
+        "--backend", "gcp",
+        "--no-live-progress",
+        "--output-dir", str(partial_dir),
     ])
-    err = capsys.readouterr().err
-    assert rc == 3
-    assert "partial failures" in err
-    assert "mhcflurry_gpu" in err
-    assert "torch_pmhc_gpu" in err
-    assert "--resume" in err
+    err_fail = capsys.readouterr().err
+    manifest_fail = json.loads((partial_dir / "manifest.json").read_text())
+    assert manifest_fail["status"] == "partial_failure"
+    assert manifest_fail["dag"]["status"] == "partial_failure"
+    assert len(manifest_fail["dag"]["failed_shards"]) == 2
+    assert rc_fail == 3
+    assert "partial failures" in err_fail
+    assert "mhcflurry_gpu" in err_fail
+    assert "torch_pmhc_gpu" in err_fail
+    assert "--resume" in err_fail
+
+    # Contrast with a clean succeeded cloud DAG: manifest['status'] == 'succeeded' and CLI exits 0
+    monkeypatch.setattr(
+        pipeline_mod,
+        "dispatch_runplz_dag",
+        lambda *_a, **_kw: {
+            "group_id": "test-ok",
+            "storage_mode": "local",
+            "vm_worker_pool_used": False,
+            "stage1_calibration": {},
+            "stage1_prefilter": None,
+            "wave_receipts": {},
+            "failed_shards": [],
+            "detached": False,
+        },
+    )
+    ok_dir = tmp_path / "ok_arch"
+    rc_ok = proteome_cli.main([
+        "--proteome-fasta", str(fasta),
+        "--alleles", "HLA-A*02:01",
+        "--predictors", "mhcflurry",
+        "--peptide-lengths", "9",
+        "--translation-model", "none",
+        "--backend", "gcp",
+        "--no-live-progress",
+        "--output-dir", str(ok_dir),
+    ])
+    err_ok = capsys.readouterr().err
+    manifest_ok = json.loads((ok_dir / "manifest.json").read_text())
+    assert manifest_ok["status"] == "succeeded"
+    assert manifest_ok["dag"]["status"] == "succeeded"
+    assert rc_ok == 0
+    assert "Wrote proteome archive" in err_ok

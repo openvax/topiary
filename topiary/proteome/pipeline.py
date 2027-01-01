@@ -2902,8 +2902,16 @@ def _finalize_proteome_archive(
     if rank_expr is None:
         (out_root / "rankings.parquet").unlink(missing_ok=True)
 
+    failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
+    final_status = (
+        "detached"
+        if detach
+        else ("partial_failure" if failed_shards_list else "succeeded")
+    )
+
     manifest = {
         "schema": "topiary.proteome_archive.v2",
+        "status": final_status,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {
             "topiary": TOPIARY_VERSION,
@@ -2980,11 +2988,12 @@ def _finalize_proteome_archive(
         "detached": (dag_receipt or {}).get("detached"),
         "dag": {
             "group_id": run_group_id,
+            "status": final_status,
             "storage_mode": (dag_receipt or {}).get("storage_mode"),
             "vm_worker_pool_used": (dag_receipt or {}).get("vm_worker_pool_used", False),
             "stage1_calibration": (dag_receipt or {}).get("stage1_calibration", {}),
             "stage1_prefilter": (dag_receipt or {}).get("stage1_prefilter"),
-            "failed_shards": (dag_receipt or {}).get("failed_shards", []),
+            "failed_shards": list(failed_shards_list),
         } if dag_receipt is not None else None,
         "corpus": {
             **corpus.provenance,
@@ -3068,12 +3077,6 @@ def _finalize_proteome_archive(
         except ValueError as exc:
             logger.debug("Skipped automated MS QC audit: %s", exc)
 
-    failed_shards_list = (dag_receipt or {}).get("failed_shards") or []
-    final_status = (
-        "detached"
-        if detach
-        else ("partial_failure" if failed_shards_list else "succeeded")
-    )
     tracker.update_stage(
         "scoring",
         "succeeded" if final_status in ("succeeded", "detached") else "failed",
