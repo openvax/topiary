@@ -78,6 +78,12 @@ def run_torch_pmhc_gpu_shard(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @_runplz_entrypoint
+def run_esm_pmhc_gpu_shard(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute one Stage 2 ``esm_pmhc_gpu`` (heavy ESM2/LLM) shard inside a ``runplz`` worker."""
+    return _wave_impl(payload)
+
+
+@_runplz_entrypoint
 def run_proc_cpu_shard(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one Stage 2 ``proc_cpu`` shard inside a ``runplz`` worker."""
     return _wave_impl(payload)

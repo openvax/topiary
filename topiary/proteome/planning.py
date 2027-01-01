@@ -73,7 +73,7 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "env": {},
     },
     "torch_pmhc_gpu": {
-        "description": "PyTorch pMHC/TAP models (MHCPrime, BigMHC, CapHLA, SPEARMINT, DeepTAP, DeepMHCIIpro, AEGIS, HLAIIPred, Graph-pMHC)",
+        "description": "PyTorch pMHC/TAP models (MHCPrime, BigMHC, CapHLA, DeepTAP, DeepMHCIIpro, AEGIS, HLAIIPred, Graph-pMHC)",
         "base_image": "python:3.12-slim",
         "gpu": "L4",
         "memory_gb": 24,
@@ -81,7 +81,18 @@ CONTAINER_WAVES: dict[str, dict[str, Any]] = {
         "system_packages": ["git"],
         "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz", "torch>=2"],
         "setup_commands": [],
-        "env": {},
+        "env": {"MHCTOOLS_PRECISION": "auto"},
+    },
+    "esm_pmhc_gpu": {
+        "description": "Large protein-language-model / ESM2 pMHC predictors (SPEARMINT)",
+        "base_image": "python:3.12-slim",
+        "gpu": "L4",
+        "memory_gb": 24,
+        "cpu": 4,
+        "system_packages": ["git"],
+        "pip_packages": ["topiary", "mhctools>=4.55.0", "runplz", "torch>=2"],
+        "setup_commands": [],
+        "env": {"MHCTOOLS_PRECISION": "auto"},
     },
     "proc_cpu": {
         "description": "CPU antigen processing models (Pepsickle, NetCleave, ERAMER, TAPSMM, MEROPS)",
@@ -1103,7 +1114,7 @@ _STATIC_CAPABILITIES: dict[str, PredictorCapability] = {
         is_allele_dependent=True,
         mhc_class="I",
         license_tier="open",
-        wave_profile="torch_pmhc_gpu",
+        wave_profile="esm_pmhc_gpu",
         use_flanks=False,
     ),
     "aegis": PredictorCapability(
@@ -1300,7 +1311,7 @@ _WAVE_BY_NAME_PREFIX: tuple[tuple[str, str], ...] = (
     ("bigmhc", "torch_pmhc_gpu"),
     ("caphla", "torch_pmhc_gpu"),
     ("mhcprime", "torch_pmhc_gpu"),
-    ("spearmint", "torch_pmhc_gpu"),
+    ("spearmint", "esm_pmhc_gpu"),
     ("deeptap", "torch_pmhc_gpu"),
     ("deepmhcii", "torch_pmhc_gpu"),
     ("aegis", "torch_pmhc_gpu"),
@@ -3260,7 +3271,7 @@ def build_wave_schedule(
     is already active, routes ``pepsickle`` onto the warm PyTorch GPU wave
     instead of spawning a separate CPU pool (#964).
     """
-    wave_order = ("mhcflurry_gpu", "torch_pmhc_gpu", "proc_cpu", "hlapollo_cpu", "dtu_cpu")
+    wave_order = ("mhcflurry_gpu", "torch_pmhc_gpu", "esm_pmhc_gpu", "proc_cpu", "hlapollo_cpu", "dtu_cpu")
     has_torch_gpu = any(c.wave_profile == "torch_pmhc_gpu" for c in capabilities)
     grouped: dict[str, list[str]] = {}
     for cap in capabilities:

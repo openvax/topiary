@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.73.6
+
+- Calibrate `spearmint` GPU throughput priors, route heavy ESM2 models to a dedicated `esm_pmhc_gpu` wave, and enable CUDA mixed precision on GPU waves (#1044):
+  - Added `esm_pmhc_gpu` to `CONTAINER_WAVES` (`topiary/proteome/planning.py`), `_WAVE_SHARD_DEFAULTS` (`topiary/proteome/cloud_dag.py`), `build_wave_schedule()`, and `run_esm_pmhc_gpu_shard()` (`topiary/proteome/cloud_worker.py`), routing `spearmint` (815M-parameter ESM2-650M) out of the fast `torch_pmhc_gpu` wave so fast models (`mhcprime`, `bigmhc-*`, `caphla-*`, `deeptap`) finish and publish independently while `spearmint` shards cleanly across parallel GPUs.
+  - Updated `spearmint` in `PREDICTOR_THROUGHPUT_PROFILES` (`topiary/proteome/scheduling.py`) from `60,000` to `150.0` pairs/s GPU (`2.0` pairs/s CPU, `min_vram_gb=12.0`).
+  - Set `MHCTOOLS_PRECISION=auto` on `torch_pmhc_gpu` and `esm_pmhc_gpu` container waves, and selected CUDA `bf16` (Ampere/Ada/Hopper) or `fp16` (Turing T4) autocast in `instantiate_mhctools_predictor()` for `spearmint` when `MHCTOOLS_PRECISION` is unset or `"auto"` (respecting explicit user overrides).
+
 ## 6.73.5
 
 - Stamp top-level `manifest["status"]` (and `manifest["dag"]["status"]`) in `predict_proteome()` (`topiary/proteome/pipeline.py`) and check both `manifest["status"]` and `manifest["dag"]["failed_shards"]` in `topiary predict-proteome` CLI (`topiary/cli/proteome.py`) so partial cloud failures reliably return exit code `3` instead of `0` (#1040).
