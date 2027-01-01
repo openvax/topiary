@@ -2083,11 +2083,13 @@ def test_predict_proteome_cli_exits_3_on_partial_failure_1038(tmp_path, monkeypa
     import json
     from topiary.cli import proteome as proteome_cli
     from topiary.proteome import pipeline as pipeline_mod
+    from topiary.proteome import planning as planning_mod
 
     fasta = tmp_path / "prame.fasta"
     fasta.write_text(">PRAME\nMERRRLWGSIQSRYISMSVWTSPRRLVELAGQSLLKDEALAIAALELLPRELFPPLFMAAFDGRHSQTLKAMVQAWPFTCLPLGVLMKGQHLHLETFKAVLDGLDVLLAQEVRPRRWKLQVLDLRKNSHQDFWTVWSGNRASLYSFPEPEAAQPMTKKRKVDGLSTEAEQPFIPVEVLVDLFLKEGACDELFSYLIEKVKRKKNVLRLCCKKLKIFAMPMQDIKMILKMVQLDSIEDLEVTCTWKLPTLAKFSPYLGQMINLRRLLLSHIHASSYISPEKEEQYIAQFTSQFLSLQCLQALYVDSLFFLRGRLDQLLRHVMNPLETLSITNCRLSEGDVMHLSQSPSVSQLSVLSLSGVMLTDVSPEPLQALLERASATLQDLVFDECGITDDQLLALLPSLSHCSQLTTLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTLHLERLAYLHARLRELLCELGRPSMVWLSANPCPHCGDRTFYDPEPILCPCFMPN\n")
 
-    # Force cloud DAG dispatch (disable local fast path) and simulate failed shards
+    # Force cloud DAG dispatch without requiring optional runplz in base CI environments
+    monkeypatch.setattr(planning_mod, "_try_import_runplz", lambda: SimpleNamespace(resolve_backend=lambda name: name))
     monkeypatch.setattr(pipeline_mod, "should_use_local_fast_path", lambda *_a, **_kw: (False, "test"))
 
     def _fake_failed_dag(*_a, **_kw):
