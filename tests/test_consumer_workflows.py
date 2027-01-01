@@ -2933,6 +2933,9 @@ def isovar_fragments_from_reads(monkeypatch):
                 _iso_nom_runner = None
             if _iso_nom_runner is not None:
                 inputs.setattr(_iso_nom_runner, "top_varcode_effect", lambda variant, **kwargs: None, raising=False)
+            # alignment_file=object() is a synthetic non-BAM handle for local ReadCollector tests;
+            # skip junction-SV BAM fallback introduced for <50 bp indels in isovar>=2.43.1.
+            inputs.setattr("isovar.main.run_nomination_junctions", lambda *a, **kw: [], raising=False)
             return fragments_from_variants(
                 [variant], alignment_file=object(), read_collector=Collector(),
                 protein_sequence_creator=ProteinSequenceCreator(
