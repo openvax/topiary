@@ -3224,3 +3224,144 @@ def test_predict_proteome_reads_hitlist_once_for_cohort(tmp_path, monkeypatch):
     assert ligands.loc[("JY", "MMMSIINFE"), "hitlist_pmids"] == ""
     assert "hitlist_ms_observed" not in archive.contexts()
     assert archive.provenance["hitlist_ligands"]["JY"]["n_matched_peptides"] == 2
+
+
+def test_screen_cost_uses_class_and_actual_allele_coverage():
+    from topiary import estimate_proteome_cost_and_schedule
+
+    c1, c2, both = "netmhcpan42-el", "netmhciipan43-el", "caphla-ba"
+    caps = [resolve_predictor_capability(name) for name in (c1, c2, both)]
+
+    def estimate(retention, *, screens=("caphla-el",), targets=None, budget=None, n1=2):
+        plan = estimate_proteome_cost_and_schedule(
+            caps, backend="gcp", n_class1_contexts=1_000_000, n_class2_contexts=1_000_000,
+            n_class1_alleles=n1, n_class2_alleles=2, compatible_alleles_by_predictor=targets,
+            prefilter_predictors=screens, prefilter_retention_fraction=retention,
+            use_runplz_plan_call=False, max_cost_usd=budget,
+        )
+        return plan, {row.predictor: row for row in plan.predictor_estimates}
+
+    full, base = estimate(1)
+    screened, rows = estimate(0.05)
+    assert rows["caphla-el"].n_items == base["caphla-el"].n_items == 4_000_000
+    assert rows[c1].n_items == rows[c2].n_items == 100_000
+    assert rows[both].n_items == 200_000
+    assert rows[c2].estimated_output_mb < base[c2].estimated_output_mb
+    assert screened.total_compute_hours < full.total_compute_hours
+    budget = (full.total_cost_usd_high + screened.total_cost_usd_high) / 2
+    assert estimate(0.05, budget=budget)[0].within_budget
+    assert not estimate(1, budget=budget)[0].within_budget
+    assert estimate(0.05, n1=0)[1][c2].n_items == 100_000
+    assert estimate(0.05, screens=["mhcflurry"])[1][c2].n_items == 2_000_000
+    assert estimate(0)[1][c2].n_items == 0
+    with pytest.raises(ValueError, match="retention_fraction"):
+        estimate(1.01)
+
+    a, b, dr, dp = "HLA-A*02:01", "HLA-B*07:02", "HLA-DRB1*01:01", "HLA-DPA1*01:03/DPB1*02:01"
+    targets = {c1: [a, b], c2: [dr, dp], both: [a, b, dr, dp], "caphla-el": [dr, a], "mhcflurry": [a]}
+    _, partial = estimate(0.05, screens=["caphla-el", "mhcflurry"], targets=targets)
+    assert partial[c1].n_items == partial[c2].n_items == 1_050_000
+    assert partial[both].n_items == 2_100_000
+    assert partial["mhcflurry"].n_items == 1_000_000
+    assert partial["caphla-el"].n_items == 2_000_000
+
+
+def test_screen_only_estimate_replays_separately_from_rank_cutoff(tmp_path, capsys):
+    from topiary import load_proteome_run_spec
+
+    fasta = tmp_path / "prame.fa"
+    fasta.write_text(">PRAME\nLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTL\n")
+    args = [
+        "predict-proteome", "--proteome-fasta", str(fasta), "--alleles", "HLA-DRB1*01:01",
+        "--predictors", "hlaiipred", "--class2-lengths", "15", "--translation-model", "none",
+        "--backend", "local", "--prefilter-predictors", "caphla-el", "--prefilter-max-rank", "2",
+        "--dry-run-json", "--output-dir", str(tmp_path / "out"),
+    ]
+    rows = []
+    for fraction in ("0.25", "1"):
+        assert topiary_cli_main([*args, "--prefilter-retention-fraction", fraction]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(plan))
+        replay = load_proteome_run_spec(path)
+        assert replay["prefilter_retention_fraction"] == float(fraction)
+        assert replay["prefilter_max_rank"] == 2
+        rows.append({p["predictor"]: p["n_items"] for p in plan["cost_and_schedule"]["predictors"]})
+    assert rows[0]["caphla-el"] == rows[1]["caphla-el"] > 0
+    assert rows[0]["hlaiipred"] == round(rows[1]["hlaiipred"] * 0.25) > 0
+
+
+def test_class_ii_planning_requires_dp_dq_partners_even_without_model_catalog(monkeypatch):
+    import mhctools.metadata
+
+    monkeypatch.delattr(mhctools.metadata, "filter_supported_alleles", raising=False)
+    incomplete = ["HLA-DPB1*04:01", "HLA-DQB1*02:01", "HLA-DPA1*01:03", "HLA-DQA1*05:01"]
+    valid = ["HLA-DPA1*01:03/DPB1*04:01", "HLA-DQA1*05:01/DQB1*02:01", "HLA-DRB1*01:01"]
+    caps = [resolve_predictor_capability("aegis")]
+    report = build_allele_compatibility_matrix(caps, incomplete + valid)
+    assert list(report.compatible_alleles_by_predictor["aegis"]) == valid
+    assert [r["allele"] for r in report.skipped_pairs if "unpaired" in r["reason"]] == incomplete
+    with pytest.raises(ValueError, match="unpaired"):
+        build_allele_compatibility_matrix(caps, incomplete + valid, strict_alleles=True)
+
+
+def test_combined_model_scores_and_calibrates_only_its_class_lengths(tmp_path):
+    from topiary.proteome.local_execution import is_predictor_complete_in_archive
+
+    class DualClass(_StubSlowDownstreamPredictor):
+        name = "caphla-el"
+        mhc_class = "both"
+        min_peptide_length = 7
+        max_peptide_length = 25
+        flank_radius_n = flank_radius_c = 0
+        requires_calibration = True
+
+    fasta = tmp_path / "prame.fa"
+    fasta.write_text(">PRAME\nLSFYGNSISISALQSLLQHLIGLSNLTHVLYPVPLESYEDIHGTL\n")
+    a, dr = "HLA-A*02:01", "HLA-DRB1*01:01"
+    model = DualClass()
+    archive = predict_proteome(
+        proteome_fasta=fasta, alleles=[a, dr], predictors=[model],
+        class1_lengths=[9], class2_lengths=[15], translation_model="none", backend="local",
+        output_dir=tmp_path / "out", live_progress=False,
+    )
+    contexts = archive.contexts()
+    for allele, length in [(a, 9), (dr, 15)]:
+        expected = set(contexts.loc[contexts.peptide_length == length, "peptide"])
+        assert model.scored_by_allele[allele] == expected
+        assert set(archive.pmhc(model.name, alleles=[allele]).peptide) == expected
+    assert is_predictor_complete_in_archive(
+        archive.root, resolve_predictor_capability(model), contexts, [a, dr],
+        class_lengths={"I": [9], "II": [15]}, require_calibrated_ranks=False,
+    ) == (True, 68)
+
+
+def test_stale_colo829_catalog_does_not_override_verified_genotypes(monkeypatch):
+    from topiary.proteome import alleles as catalog
+
+    hit = SimpleNamespace(name="COLO 829", alleles=["HLA-C*03:04", "HLA-C*07:06"])
+    registry = SimpleNamespace(lookup_cell_line_genotype=lambda name: hit)
+    monkeypatch.setattr(catalog, "_try_import_hitlist_genotypes", lambda: registry)
+    with pytest.raises(ValueError, match="--samples-file"):
+        catalog.resolve_cell_line_profile("COLO829")
+    assert resolve_allele_panels(alleles=["HLA-C*07:06"]).alleles == ("HLA-C*07:06",)
+    hit.alleles[-1] = "HLA-C*07:01"
+    assert catalog.resolve_cell_line_profile("COLO829").class1_alleles == ("HLA-C*03:04", "HLA-C*07:01")
+
+
+def test_tapsmm_long_precursors_ignore_only_out_of_window_flanks(tmp_path):
+    from topiary.proteome.local_execution import run_predictor_local
+
+    inputs = pd.DataFrame({
+        "context_id": [1, 2, 3],
+        "peptide": ["SLLQHLIGLSNLTHV"] * 3,
+        "n_flank": ["XQ", "QX", "QQ"],
+        "c_flank": ["X", "", ""],
+    })
+    scores, counts = run_predictor_local(
+        resolve_predictor_capability("human-tapsmm"), inputs, [], archive_dir=tmp_path
+    )
+    assert counts["n_skipped_unsupported_flank"] == 1
+    assert ProteomeArchive(tmp_path).flank_exclusions("human-tapsmm").context_id.tolist() == [2]
+    assert set(scores.n_flank) == {"XQ", "QQ"}
+    assert scores.tapsmm_max_k0_4.nunique() == 1

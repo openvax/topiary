@@ -43,6 +43,7 @@ from .archive import (
     haplotype_sample_parquet_path,
     merge_parquet_incremental,
     pmhc_predictor_dir,
+    flank_exclusions_path,
     processing_parquet_path,
     read_manifest,
     work_dir_path,
@@ -624,15 +625,19 @@ def _compact_work_shards_into_archive(
 ) -> dict[str, int]:
     """Consolidate immutable per-shard Parquet outputs under ``.work/`` into flat per-allele files."""
     merged_files = 0
-    for sdir in shard_dirs:
+    exclusions: dict[str, list[pd.DataFrame]] = {}
+    for sdir in dict.fromkeys(shard_dirs):
         if not sdir.is_dir():
             continue
+        for audit in (sdir / "exclusions").glob("*.parquet"):
+            exclusions.setdefault(audit.stem, []).append(pd.read_parquet(audit))
         # Allele-independent processing outputs
         proc_dir = sdir / "processing"
         if proc_dir.is_dir():
             for pq_file in sorted(proc_dir.glob("*.parquet")):
                 df = pd.read_parquet(pq_file)
-                if df.empty:
+                exclusions.setdefault(pq_file.stem, [])
+                if df.empty and not (sdir / "exclusions" / pq_file.name).is_file():
                     continue
                 key_cols = (
                     ["peptide", "n_flank", "c_flank"]
@@ -696,6 +701,14 @@ def _compact_work_shards_into_archive(
             for pq_file in sorted(cal_dir.glob("*.parquet")):
                 shutil.copy2(pq_file, dst_cal_dir / pq_file.name)
                 merged_files += 1
+    for name, frames in exclusions.items():
+        path = flank_exclusions_path(archive_root, name)
+        if not frames:
+            path.unlink(missing_ok=True)
+            continue
+        combined = pd.concat(frames, ignore_index=True).drop_duplicates(ignore_index=True)
+        write_parquet_atomic(combined, path)
+        merged_files += 1
     return {"compacted_files": merged_files}
 
 
@@ -765,7 +778,7 @@ def _collect_published_shard_dir(
     # If files were already collected locally alongside metadata, use them directly
     if any(
         (shard_dir / sub).is_dir() and any((shard_dir / sub).rglob("*.parquet"))
-        for sub in ("pmhc", "processing", "haplotype", "calibration")
+        for sub in ("pmhc", "processing", "haplotype", "calibration", "exclusions")
     ):
         return shard_dir
     try:
@@ -1216,6 +1229,7 @@ def dispatch_runplz_dag(
     alleles: Sequence[str] = (),
     alleles_by_predictor: Mapping[str, Sequence[str]] | None = None,
     allowed_lengths_by_predictor: Mapping[str, Sequence[int]] | None = None,
+    class_lengths: Mapping[str, Sequence[int]] | None = None,
     calibration_predictors: Sequence[str] = (),
     prefilter_predictors: Sequence[str] = (),
     prefilter_max_rank: float = 5.0,
@@ -1688,6 +1702,7 @@ def dispatch_runplz_dag(
                         "shard_output_dir": str(work_root / "stage1_cal" / pname),
                         "storage_uri": target.raw_uri,
                         "shard_contexts_paths": list(cal_shard_paths),
+                        "class_lengths": class_lengths,
                         "alleles": list(al_by_pred.get(pname, alleles)),
                         **(
                             {"allowed_lengths": list(allowed_lengths_by_predictor[pname])}
@@ -1757,6 +1772,9 @@ def dispatch_runplz_dag(
                         if target.is_cloud:
                             sync_file_to_cloud(dst_staged, target)
 
+        exhaustive_shards = context_shards
+        exhaustive_count = len(ctx_frame)
+        unscreened: set[str] = set()
         # Stage 1b: Remote adaptive prefilter wave (fn.map) before Stage 2
         if pf_fn is not None and not detach:
             pf_out_root = work_root / "prefilter"
@@ -1765,6 +1783,9 @@ def dispatch_runplz_dag(
                     "wave_name": "prefilter",
                     "shard_index": idx,
                     "predictors": list(prefilter_predictors),
+                    "allowed_lengths_by_predictor": dict(allowed_lengths_by_predictor or {}),
+                    "class_lengths": class_lengths,
+                    "calibrate_ranks": calibrate_ranks,
                     "archive_dir": str(archive_root),
                     "shard_output_dir": str(pf_out_root / f"shard={idx:04d}"),
                     "storage_uri": target.raw_uri,
@@ -1812,6 +1833,7 @@ def dispatch_runplz_dag(
                 "stats": pf_stats,
             }
             if per_allele_passing is not None:
+                unscreened = set(alleles).difference(per_allele_passing)
                 mask_file = work_root / "contexts" / "per_allele_passing.json"
                 write_json_atomic(
                     {al: sorted(peps) for al, peps in per_allele_passing.items()},
@@ -1820,7 +1842,7 @@ def dispatch_runplz_dag(
                 per_allele_passing_path = str(mask_file)
                 if target.is_cloud:
                     sync_file_to_cloud(mask_file, target)
-            if not filtered_ctx.empty and len(filtered_ctx) < len(ctx_frame):
+            if len(filtered_ctx) < len(ctx_frame):
                 # Honor the same chunk-size guard as Stage 0 so small post-prefilter
                 # corpora never explode into 5-10 tiny per-length shards, and write
                 # with a distinct prefix to avoid stale volume cache collisions (#1050).
@@ -1846,8 +1868,13 @@ def dispatch_runplz_dag(
             # The prefilter may have removed most of the work the planner
             # used to size the allele fan-out.
             payload_spec = spec
+            # An allele absent from the screen must still see all contexts.
+            # Covered alleles in the same wave retain their per-allele mask.
+            needs_all = bool(unscreened) and any(
+                unscreened.intersection(al_by_pred.get(p, alleles)) for p in spec.predictors
+            )
             if stage1_prefilter_receipt is not None:
-                pairs = len(ctx_frame) * max(1, len(alleles))
+                pairs = (exhaustive_count if needs_all else len(ctx_frame)) * max(1, len(alleles))
                 needed = max(1, math.ceil(pairs / max(1, spec.shard_items)))
                 payload_spec = replace(spec, n_shards=min(needed, spec.n_shards))
             w_payloads = _build_wave_shard_payloads(
@@ -1856,7 +1883,7 @@ def dispatch_runplz_dag(
                 storage_uri=target.raw_uri,
                 alleles_by_predictor=al_by_pred,
                 default_alleles=alleles,
-                context_shards=context_shards,
+                context_shards=exhaustive_shards if needs_all else context_shards,
                 species=species,
                 resume=resume,
                 float_precision=float_precision,
@@ -1865,9 +1892,10 @@ def dispatch_runplz_dag(
                 allowed_lengths_by_predictor=allowed_lengths_by_predictor,
                 shard_output_root=w_out_root,
             )
-            if per_allele_passing_path is not None:
-                for p in w_payloads:
-                    p["per_allele_passing_path"] = per_allele_passing_path
+            for payload in w_payloads:
+                payload["class_lengths"] = class_lengths
+                if per_allele_passing_path is not None:
+                    payload["per_allele_passing_path"] = per_allele_passing_path
             wave_payload_map[spec.wave_name] = w_payloads
 
         def _run_one_wave(spec: WaveExecutionSpec) -> tuple[str, dict[str, Any], list[dict[str, Any]], list[Path]]:
@@ -2441,19 +2469,18 @@ def _resolve_worker_output_dir(payload: Mapping[str, Any]) -> Path:
 
 def _resolve_worker_per_allele_passing(payload: Mapping[str, Any]) -> dict[str, set[str]] | None:
     """Load persisted Stage 1b per-allele prefilter mask inside a remote worker (#1001)."""
-    candidates: list[Path] = []
     mask_path = payload.get("per_allele_passing_path")
-    if mask_path:
-        p = Path(str(mask_path))
-        candidates.append(p)
-        candidates.append(Path("/inputs/contexts") / p.name)
-    candidates.append(Path("/inputs/contexts/per_allele_passing.json"))
-    for cand in candidates:
-        if cand.is_file():
-            raw = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(raw, Mapping):
-                return {str(al): set(str(x) for x in peps) for al, peps in raw.items()}
-    return None
+    if not mask_path:
+        # A resumed Stage 1b can mount a previous run's mask.
+        return None
+    path = Path(str(mask_path))
+    for candidate in (path, Path("/inputs/contexts") / path.name):
+        if candidate.is_file():
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping) or not all(isinstance(v, list) for v in raw.values()):
+                raise ValueError(f"Invalid per-allele prefilter mask at {candidate}")
+            return {str(al): set(map(str, peps)) for al, peps in raw.items()}
+    raise FileNotFoundError(f"Missing Stage 1b per-allele prefilter mask: {path}")
 
 
 _DTU_ARCHIVE_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -2929,6 +2956,7 @@ def _run_remote_calibration_worker(payload: dict[str, Any]) -> dict[str, Any]:
             seed=seed,
             proteins_df=proteins_df,
             allowed_lengths=allowed_lengths,
+            class_lengths=payload.get("class_lengths"),
         )
     finally:
         release_predictor_gpu_memory()
@@ -3033,6 +3061,7 @@ def _run_remote_wave_worker(payload: dict[str, Any]) -> dict[str, Any]:
                 species=species,
                 resume=resume,
                 allowed_lengths=allowed_lens,
+                class_lengths=payload.get("class_lengths"),
                 per_allele_peptides=per_allele_passing if cap.is_allele_dependent else None,
                 calibrate_ranks=calibrate_ranks,
                 calibration_dirs=calibration_dirs,

@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.74.1
+
+- Honor separate Class I and II length ranges for dual-class predictors in scoring and rank calibration (#1060).
+- Reject the superseded COLO 829 call in older Hitlist catalogs and explain how to use an explicit genotype (pirl-unc/hitlist#1872).
+- Apply cost estimates to the alleles covered by each screen in both MHC classes. Keep unscreened alleles exhaustive in cloud per-allele runs and separate the expected retention fraction from the rank threshold (#1053, #1059).
+- Record context IDs and affected sides when a processing model cannot read a flank. Keep valid inputs, including residues outside the model's window, and preserve the audit on resume (#1058).
+- Identify missing human DP and DQ partners before dispatch, including when the worker holds the only copy of the model catalog (#1059).
+
 ## 6.74.0
 
 - Find exact peptide matches of any length with `ProteinSequenceIndex`. Preserve input order, duplicate sources and read-only mapped data across queries (#1055).
