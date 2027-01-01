@@ -2,6 +2,7 @@
 
 ## 6.73.9
 
+- Check the configured Parakeet backend without loading unused OpenMP runtimes that can abort macOS processes after PyTorch imports (#1054).
 - Select the Linux MixMHC2pred executable and create the names that NetMHCIIpan launchers expect in repacked archives (#1049, #1050).
 - Group small context shards by worker capacity, keep separate run histories for distinct output archives and adjust throughput estimates. Cloud runs can share a GPU wave with Pepsickle (#1050).
 - Batch per-allele predictions and derive default MHCflurry haplotype tables when the archive covers every required allele and context. Custom predictors still run their own joint inference (#1050).
