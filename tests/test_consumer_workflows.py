@@ -2917,7 +2917,7 @@ def isovar_fragments_from_reads(monkeypatch):
         from isovar import ReadCollector
 
         class Collector(ReadCollector):
-            def read_evidence_generator(self, variants, alignment_file):
+            def read_evidence_generator(self, variants, alignment_file, **_kwargs):
                 assert list(variants) == [variant]
                 yield variant, evidence
 
