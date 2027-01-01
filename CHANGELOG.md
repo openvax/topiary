@@ -6,6 +6,7 @@
   - Added and exported `release_predictor_gpu_memory()` in `topiary/proteome/local_execution.py` (closing `mhctools.warm_worker.close_warm_workers()`, clearing `_MODEL_CACHE` / `_FOLD_MODEL_CACHE` on already-imported GPU predictor modules, running `gc.collect()`, and calling `torch.cuda.empty_cache()` when CUDA is active) and invoked it in `finally:` blocks after every predictor in `_run_remote_wave_worker()`, `_run_remote_calibration_worker()`, `_run_remote_haplotype_worker()`, and multi-predictor local `predict_proteome()` runs so sequential GPU models (e.g. `mhcprime` -> `bigmhc-el` -> `caphla-el` -> `spearmint`) never accumulate VRAM to CUDA OOM on 15 GiB T4 GPUs.
   - Added `is_predictor_complete_in_archive()` in `topiary/proteome/local_execution.py`, skipped already-calibrated Stage 1a predictors and already-complete Stage 2 predictors during cloud `--resume` in `topiary/proteome/pipeline.py`, and staged pre-existing `calibration/*.parquet` files into `.work/contexts/calibration/` during Stage 0 of `dispatch_runplz_dag()` so resumed Stage 2 cloud shards reuse prior calibration tables without re-provisioning completed waves.
   - Updated `topiary predict-proteome` CLI (`topiary/cli/proteome.py`) to report failed waves/shards to stderr and return exit code `3` when `manifest["status"] == "partial_failure"` instead of exiting `0`.
+  - Excluded broken `isovar 2.43.0` (`isovar>=2.36.2,!=2.43.0,<3`; see `openvax/isovar#1155`) so users do not pick up false-positive `<50 bp` indel `sv_rna` proteins while upstream prepares a fix.
 
 ## 6.73.3
 
