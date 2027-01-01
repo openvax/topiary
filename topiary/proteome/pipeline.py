@@ -76,10 +76,10 @@ from .alleles import (
     CellLineProfile,
     build_allele_catalog_frame,
     build_sample_catalog_frame,
-    load_cell_line_multi_omic_expression,
-    load_hitlist_cell_line_ligands,
+    load_cell_line_multi_omic_expression_batch,
+    load_hitlist_cell_line_ligands_batch,
     load_sample_genotypes_file,
-    lookup_hitlist_cell_line_ms_studies,
+    lookup_hitlist_cell_line_ms_studies_batch,
     resolve_allele_panels,
     resolve_cell_line_profile,
 )
@@ -1328,7 +1328,7 @@ def plan_proteome_run(
     keep_prefilter_scores: bool = False,
     max_concurrency: int | None = None,
     target_shard_minutes: float = 5.0,
-    colocate_pepsickle_on_gpu: bool = False,
+    colocate_pepsickle_on_gpu: bool | None = None,
     detach: bool = False,
     max_cost_usd: float | None = None,
     pilot: bool = False,
@@ -1564,27 +1564,6 @@ def plan_proteome_run(
             else 0
         )
 
-    waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu)
-    pf_norm = _normalize_prefilter_spec(
-        prefilter=prefilter,
-        prefilter_predictors=prefilter_predictors,
-        prefilter_max_rank=prefilter_max_rank,
-        prefilter_scope=prefilter_scope,
-    )
-    prefilter_info = (
-        {
-            "predictor": pf_norm[0][0],
-            "predictors": list(pf_norm[0]),
-            "max_rank": float(pf_norm[1]),
-            "scope": pf_norm[2],
-        }
-        if pf_norm is not None
-        else None
-    )
-    hap_preds = tuple(
-        cap.name for cap in caps if cap.supports_haplotype_mode and sample_sets
-    )
-
     # Small-job local fast-path for backend="auto" (#964): avoid cloud cold start
     # on small somatic/test runs while ALWAYS honoring explicit cloud backends.
     effective_backend_info = dict(backend_info)
@@ -1606,6 +1585,34 @@ def plan_proteome_run(
                 "reason": fp_reason,
                 "local_fast_path_applied": True,
             }
+
+    # On cloud backends, colocate Pepsickle onto an active PyTorch GPU wave by
+    # default (~100k ctx/s on L4 vs ~620 ctx/s on CPU) unless opted out (#1050).
+    effective_colocate_pepsickle = (
+        effective_backend_info["execution_mode"] == "runplz"
+        if colocate_pepsickle_on_gpu is None
+        else bool(colocate_pepsickle_on_gpu)
+    )
+    waves = build_wave_schedule(caps, colocate_pepsickle_on_gpu=effective_colocate_pepsickle)
+    pf_norm = _normalize_prefilter_spec(
+        prefilter=prefilter,
+        prefilter_predictors=prefilter_predictors,
+        prefilter_max_rank=prefilter_max_rank,
+        prefilter_scope=prefilter_scope,
+    )
+    prefilter_info = (
+        {
+            "predictor": pf_norm[0][0],
+            "predictors": list(pf_norm[0]),
+            "max_rank": float(pf_norm[1]),
+            "scope": pf_norm[2],
+        }
+        if pf_norm is not None
+        else None
+    )
+    hap_preds = tuple(
+        cap.name for cap in caps if cap.supports_haplotype_mode and sample_sets
+    )
 
     storage_target_dict: dict[str, Any] = {}
     transfer_warnings: tuple[str, ...] = ()
@@ -1645,7 +1652,7 @@ def plan_proteome_run(
         per_predictor_contexts={k: int(v.get("n_unique_inputs", 0)) for k, v in per_pred.items()},
         compatible_alleles_by_predictor=compat_report.compatible_alleles_by_predictor,
         prefilter_predictors=pf_norm[0] if pf_norm is not None else None,
-        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        colocate_pepsickle_on_gpu=effective_colocate_pepsickle,
         max_workers=max_concurrency,
         target_shard_minutes=float(target_shard_minutes),
         max_cost_usd=max_cost_usd,
@@ -2126,10 +2133,7 @@ def _hydrate_cell_line_expression_and_catalogs(
     sample_expr_details: dict[str, str] = {}
     sample_expr_frames: list[pd.DataFrame] = []
     single_line_bulk_prot: pd.DataFrame | None = None
-    hitlist_ms_summaries: dict[str, dict[str, Any]] = {
-        line_name: lookup_hitlist_cell_line_ms_studies(line_name)
-        for line_name in resolved_cell_lines
-    }
+    hitlist_ms_summaries = lookup_hitlist_cell_line_ms_studies_batch(resolved_cell_lines)
 
     if (
         use_cell_line_expression
@@ -2138,8 +2142,9 @@ def _hydrate_cell_line_expression_and_catalogs(
         and resolved_gene_tpm is None
         and cancer_type is None
     ):
+        bundles = load_cell_line_multi_omic_expression_batch(resolved_cell_lines)
         for target_line in resolved_cell_lines:
-            bundle = load_cell_line_multi_omic_expression(target_line)
+            bundle = bundles.pop(target_line)
             g_map = bundle["gene_tpm"]
             g_meta = bundle["gene_meta"]
             tx_map = bundle["transcript_tpm"]
@@ -2276,6 +2281,7 @@ def _extract_and_enrich_proteome_contexts(
     single_line_bulk_prot: pd.DataFrame | None,
     resolved_cell_lines: Sequence[str],
     attach_hitlist_ligands: bool,
+    hitlist_ms_summaries: Mapping[str, dict[str, Any]],
     hitlist_bundle: Any | None,
     hitlist_acquisition_modes: Sequence[str] | None,
 ) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, Any], dict[str, Any], Path | None]:
@@ -2330,12 +2336,13 @@ def _extract_and_enrich_proteome_contexts(
     hitlist_attached_to_contexts = False
     if want_hitlist_ligands and resolved_cell_lines:
         loaded_ligand_frames: list[pd.DataFrame] = []
-        for line_name in resolved_cell_lines:
-            lig_df, lig_meta = load_hitlist_cell_line_ligands(
-                line_name,
-                bundle=hitlist_bundle,
-                acquisition_modes=hitlist_acquisition_modes,
-            )
+        ligand_tables = load_hitlist_cell_line_ligands_batch(
+            resolved_cell_lines,
+            bundle=hitlist_bundle,
+            acquisition_modes=hitlist_acquisition_modes,
+            study_summaries=hitlist_ms_summaries,
+        )
+        for line_name, (lig_df, lig_meta) in ligand_tables.items():
             hitlist_ligands_provenance[line_name] = lig_meta
             if lig_df is not None:
                 part = lig_df.copy()
@@ -3204,7 +3211,7 @@ def predict_proteome(
     keep_prefilter_scores: bool = False,
     max_concurrency: int | None = None,
     target_shard_minutes: float = 5.0,
-    colocate_pepsickle_on_gpu: bool = False,
+    colocate_pepsickle_on_gpu: bool | None = None,
     detach: bool = False,
     max_cost_usd: float | None = None,
     pilot: bool = False,
@@ -3457,7 +3464,12 @@ def predict_proteome(
         lengths=all_lengths,
         flank_length=resolved_flank_length,
     )
-    run_group_id = make_runplz_group_id(norm_species, resolved_release, corpus_fingerprint)
+    run_group_id = make_runplz_group_id(
+        norm_species,
+        resolved_release,
+        corpus_fingerprint,
+        output_uri=storage_target.raw_uri,
+    )
 
     prior_manifest: dict[str, Any] | None = None
     if resume and (out_root / "manifest.json").is_file():
@@ -3541,6 +3553,7 @@ def predict_proteome(
         single_line_bulk_prot=single_line_bulk_prot,
         resolved_cell_lines=resolved_cell_lines,
         attach_hitlist_ligands=attach_hitlist_ligands,
+        hitlist_ms_summaries=hitlist_ms_summaries,
         hitlist_bundle=hitlist_bundle,
         hitlist_acquisition_modes=hitlist_acquisition_modes,
     )
@@ -3582,6 +3595,11 @@ def predict_proteome(
         or plan.backend_resolution.get("resolved_backend")
         or "local"
     )
+    effective_colocate_pepsickle = (
+        plan.backend_resolution["execution_mode"] == "runplz"
+        if colocate_pepsickle_on_gpu is None
+        else bool(colocate_pepsickle_on_gpu)
+    )
     schedule_estimate = estimate_proteome_cost_and_schedule(
         plan.capabilities,
         backend=cost_backend,
@@ -3598,7 +3616,7 @@ def predict_proteome(
             for k, v in plan.allele_compatibility.get("compatible_alleles_by_predictor", {}).items()
         },
         prefilter_predictors=pf_spec_preview[0] if pf_spec_preview is not None else None,
-        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        colocate_pepsickle_on_gpu=effective_colocate_pepsickle,
         max_workers=max_concurrency,
         target_shard_minutes=float(target_shard_minutes),
         max_cost_usd=max_cost_usd,
@@ -3789,7 +3807,7 @@ def predict_proteome(
         keep_prefilter_scores=keep_prefilter_scores,
         max_concurrency=max_concurrency,
         target_shard_minutes=target_shard_minutes,
-        colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
+        colocate_pepsickle_on_gpu=effective_colocate_pepsickle,
         detach=detach,
         run_group_id=run_group_id,
         backend_options=backend_options,

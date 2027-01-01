@@ -110,9 +110,9 @@ def test_resolve_low_endogenous_null_and_engineered_cell_lines():
     assert b721.class1_alleles == ()
     assert len(b721.class2_alleles) >= 1
 
-    # Expi293F resolves cleanly to HEK293T
+    # Expi293F resolves cleanly (its own entry in hitlist>=2.250 or aliased to HEK293T earlier)
     expi = resolve_cell_line_profile("Expi293F")
-    assert expi.name == "HEK293T"
+    assert expi.name in ("Expi293F", "HEK293T")
     assert "HLA-A*03:01" in expi.class1_alleles
 
     # Engineered mono-allelic <host>.<allele> constructs (including dotted 721.221)
@@ -159,10 +159,10 @@ def test_load_cell_line_expression_strict_granularity_and_bulk_proteomics(monkey
             )
 
         @staticmethod
-        def load_line_expression(*, line_key: str, granularity: str | None = None):
+        def load_line_expression(*, line_key, granularity=None, columns=None):
             recorded_granularities.append(granularity)
             # Intentionally return mixed rows even if granularity is passed to verify double defense
-            return mixed_df.copy()
+            return mixed_df.assign(line_key=line_key[0])
 
     monkeypatch.setattr("topiary.proteome.alleles._try_import_hitlist_line_expression", lambda: _FakeLineExpr)
 
@@ -243,7 +243,10 @@ def test_multi_cell_line_sample_expression_parquet_and_per_sample_materializatio
             "bulk_proteomics_meta": {"source": "hitlist.bulk_proteomics", "n_proteins": 1, "provenance": "cell_line_bulk_proteomics"},
         }
 
-    monkeypatch.setattr("topiary.proteome.pipeline.load_cell_line_multi_omic_expression", _fake_multi_omic)
+    monkeypatch.setattr(
+        "topiary.proteome.pipeline.load_cell_line_multi_omic_expression_batch",
+        lambda names: {name: _fake_multi_omic(name) for name in names},
+    )
 
     # Two isoforms of PRAME share SIINFEKLA -> HeLa peptide_tpm = 50 + 30 = 80, JY peptide_tpm = 2 + 0 = 2
     tx_meta = pd.DataFrame([

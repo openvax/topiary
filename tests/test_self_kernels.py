@@ -48,6 +48,28 @@ def test_import_topiary_does_not_eagerly_import_parakeet():
     assert proc.returncode == 0, proc.stderr
 
 
+def test_parakeet_probe_uses_only_the_selected_backend_after_torch():
+    # An unwanted OpenMP initialization aborts Python before an exception
+    # can be raised. Keep this import-order check in a fresh interpreter.
+    proc = subprocess.run(
+        [sys.executable, "-c", """
+from importlib.util import find_spec
+if find_spec("torch"):
+    import torch
+import parakeet
+from topiary.self_kernels import parakeet_available
+with parakeet.options(backend="c"):
+    assert parakeet_available()
+with parakeet.options(backend="python"):
+    assert not parakeet_available()
+"""],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.parametrize("length", [1, 8, 9, 12])
 def test_encode_and_decode_kmer_keys_parakeet_matches_numpy(length):
     _require_parakeet()

@@ -56,19 +56,20 @@ CODE_TO_ASCII.flags.writeable = False
 AA21_CODES = tuple(AMINO_ACID_INDEX[ch] for ch in (AMINO_ACIDS + "U"))
 
 
-@lru_cache(maxsize=1)
 def parakeet_available() -> bool:
-    """Return True when ``parakeet`` is importable with a native compiled backend."""
-    try:
-        import parakeet as par
+    """Return whether Parakeet can initialize its configured native backend.
 
-        backends = par.available_backends()
+    Parakeet caches initialized backends. Enumerating all of them also
+    loads unused runtimes, which can abort a process that already loaded
+    PyTorch's copy of OpenMP on macOS (#1054).
+    """
+    try:
+        from parakeet.api import get_backend
+
+        get_backend()
     except Exception:
         return False
-    return any(
-        backends.get(name) == "ok"
-        for name in ("cuda", "threads", "openmp", "gcd", "c")
-    )
+    return True
 
 
 def _use_parakeet(backend: BackendChoice, work_units: int) -> bool:
@@ -430,8 +431,8 @@ def encode_kmer_keys(
             continue
         out = int(offsets[p])
         win = np.lib.stride_tricks.sliding_window_view(codes[s:e], length)
-        keys[out:out + n] = np.bitwise_or.reduce(
-            win.astype(np.uint64) << shifts, axis=1,
+        np.bitwise_or.reduce(
+            win.astype(np.uint64) << shifts, axis=1, out=keys[out:out + n],
         )
         rec_ids[out:out + n] = p
         positions[out:out + n] = np.arange(n, dtype=np.int32)

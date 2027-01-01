@@ -47,6 +47,7 @@ import re
 from typing import Any, Literal
 
 import mhcgnomes
+import numpy as np
 import pandas as pd
 
 from ..alleles import (
@@ -786,116 +787,146 @@ def load_cell_line_expression(
         Mapping from Ensembl ``gene_id`` (or ``transcript_id``) to linear TPM,
         plus provenance metadata. Returns ``(None, meta)`` when unavailable.
     """
-    if granularity not in ("gene", "transcript"):
-        raise ValueError(f"granularity must be 'gene' or 'transcript', got {granularity!r}.")
     raw = str(cell_line).strip()
-    if not raw:
-        return None, {"source": None, "granularity": granularity, "reason": "empty cell_line name"}
+    return load_cell_line_expression_batch([raw], granularity=granularity)[raw][granularity]
 
-    lookup_name, host_name = _expression_lookup_host(raw)
 
-    # 1. hitlist.line_expression (exact / parent / line-family tiers 1-3, strict granularity)
+def load_cell_line_expression_batch(
+    cell_lines: Sequence[str],
+    *,
+    granularity: Literal["gene", "transcript"] | None = None,
+) -> dict[str, dict[str, tuple[dict[str, float] | None, dict[str, Any]]]]:
+    """Read reference RNA once for a cohort, keeping gene and transcript TPM separate.
+
+    Parameters
+    ----------
+    cell_lines : sequence of str
+        Cell lines or engineered constructs. Constructs share their host's
+        expression key and retain their own provenance.
+    granularity : {"gene", "transcript"} or None
+        Request one level or both (the default). Only missing gene profiles
+        can fall back to the cached OncoRef HPA table.
+
+    Returns
+    -------
+    dict
+        Requested name to level to the same (TPM mapping, metadata) pair as
+        :func:`load_cell_line_expression`. Missing profiles have a None mapping.
+        An empty request returns an empty dictionary without reading any data.
+    """
+    if granularity not in (None, "gene", "transcript"):
+        raise ValueError(f"granularity must be 'gene' or 'transcript', got {granularity!r}.")
+    levels = (granularity,) if granularity else ("gene", "transcript")
+    names = dict.fromkeys(str(name).strip() for name in cell_lines)
+    if not names:
+        return {}
+    hosts = {name: _expression_lookup_host(name) for name in names}
+    anchors: dict[str, Any] = {}
+    profiles: dict[tuple[str, str], dict[str, float]] = {}
     le = _try_import_hitlist_line_expression()
     if le is not None:
-        try:
-            anchor = le.resolve_sample_expression_anchor(lookup_name)
-            tier = int(getattr(anchor, "expression_match_tier", 6) or 6)
-            line_key = str(getattr(anchor, "expression_key", "") or "")
-            if tier <= 3 and line_key:
-                try:
-                    le_df = le.load_line_expression(line_key=line_key, granularity=granularity)
-                except TypeError:
-                    le_df = le.load_line_expression(line_key=line_key)
-                if le_df is not None and not le_df.empty and "tpm" in le_df.columns:
-                    if "granularity" in le_df.columns:
-                        le_df = le_df.loc[le_df["granularity"].astype(str) == granularity]
-                    id_col = "transcript_id" if granularity == "transcript" else "gene_id"
-                    if not le_df.empty and id_col in le_df.columns:
-                        tpm_series = (
-                            le_df.assign(_tpm=pd.to_numeric(le_df["tpm"], errors="coerce"))
-                            .dropna(subset=[id_col, "_tpm"])
-                        )
-                        tpm_series = tpm_series.loc[stated_values(tpm_series[id_col])]
-                        grouped = tpm_series.groupby(id_col, sort=False)["_tpm"].median()
-                        if not grouped.empty:
-                            count_key = "n_transcripts" if granularity == "transcript" else "n_genes"
-                            meta: dict[str, Any] = {
-                                "source": "hitlist.line_expression",
-                                "granularity": granularity,
-                                "cell_line_requested": raw,
-                                "expression_key": line_key,
-                                "expression_backend": str(getattr(anchor, "expression_backend", "")),
-                                "expression_match_tier": tier,
-                                count_key: int(len(grouped)),
-                                "provenance": "cell_line_reference",
-                            }
-                            if host_name is not None:
-                                meta["expression_host"] = host_name
-                            return {str(k): float(v) for k, v in grouped.items()}, meta
-        except Exception as exc:
-            logger.debug("hitlist.line_expression lookup failed for %r (%s): %s", raw, granularity, exc)
+        for lookup in dict.fromkeys(host for host, _ in hosts.values()):
+            if not lookup:
+                continue
+            try:
+                anchor = le.resolve_sample_expression_anchor(lookup)
+            except Exception as exc:
+                logger.warning("Hitlist expression anchor lookup failed for %r: %s", lookup, exc)
+                continue
+            if int(getattr(anchor, "expression_match_tier", 6) or 6) <= 3 and getattr(anchor, "expression_key", None):
+                anchors[lookup] = anchor
 
-    if granularity == "transcript":
-        return None, {
-            "source": None,
-            "granularity": "transcript",
-            "cell_line_requested": raw,
-            "reason": (
-                f"No transcript-level RNA expression found in hitlist.line_expression for {raw!r}."
-            ),
-        }
+        keys = list(dict.fromkeys(str(a.expression_key) for a in anchors.values()))
+        if keys:
+            columns = ["line_key", "granularity", *(f"{level}_id" for level in levels), "tpm"]
+            try:
+                rows = le.load_line_expression(line_key=keys, granularity=granularity, columns=columns)
+            except Exception as exc:
+                logger.warning("Hitlist expression load failed for %d keys: %s", len(keys), exc)
+                rows = None
+            if rows is not None and not rows.empty:
+                for level in levels:
+                    id_col = f"{level}_id"
+                    if id_col not in rows:
+                        continue
+                    selected = rows.loc[rows["granularity"].eq(level), ["line_key", id_col, "tpm"]]
+                    selected["tpm"] = pd.to_numeric(selected["tpm"], errors="coerce")
+                    selected = selected.loc[selected["tpm"].notna() & stated_values(selected[id_col])]
+                    medians = selected.groupby(["line_key", id_col], sort=False)["tpm"].median()
+                    for key, values in medians.groupby(level=0, sort=False):
+                        profiles[str(key), level] = values.droplevel(0).astype(float).to_dict()
+                del rows
 
-    # 2. oncoref cached HPA v23 + CCLE human cell-line RNA (1,206 lines, Ensembl ENSG -> linear TPM)
+    missing_genes = {
+        _normalize_cell_line_lookup_key(lookup)
+        for lookup, _ in hosts.values()
+        if lookup and "gene" in levels
+        and (str(getattr(anchors.get(lookup), "expression_key", "")), "gene") not in profiles
+    }
+    hpa = _cached_hpa_profiles(missing_genes) if missing_genes else {}
+    result: dict[str, dict[str, tuple[dict[str, float] | None, dict[str, Any]]]] = {}
+    for raw, (lookup, host) in hosts.items():
+        result[raw] = {}
+        anchor = anchors.get(lookup)
+        key = str(getattr(anchor, "expression_key", ""))
+        for level in levels:
+            meta: dict[str, Any] = {"source": None, "granularity": level}
+            if not raw:
+                result[raw][level] = None, {**meta, "reason": "empty cell_line name"}
+                continue
+            meta["cell_line_requested"] = raw
+            values_map = profiles.get((key, level))
+            if values_map:
+                meta.update(
+                    source="hitlist.line_expression",
+                    expression_key=key,
+                    expression_backend=str(getattr(anchor, "expression_backend", "")),
+                    expression_match_tier=int(getattr(anchor, "expression_match_tier", 6)),
+                )
+            elif level == "transcript":
+                meta["reason"] = f"No transcript-level RNA expression found in hitlist.line_expression for {raw!r}."
+            else:
+                fallback = hpa.get(_normalize_cell_line_lookup_key(lookup))
+                if fallback and fallback[1]:
+                    matched, values_map = fallback
+                    meta.update(source="oncoref:hpa_cell_line_rna", cell_line_matched=matched)
+                else:
+                    meta["reason"] = (
+                        f"No reference cell-line RNA expression found in hitlist or cached oncoref HPA/CCLE "
+                        f"for {raw!r}; pass --transcript-tpm or --gene-tpm to attach measured RNA expression."
+                    )
+            if values_map:
+                meta[f"n_{level}s"] = len(values_map)
+                meta["provenance"] = "cell_line_reference"
+                if host is not None:
+                    meta["expression_host"] = host
+            result[raw][level] = values_map, meta
+    return result
+
+
+def _cached_hpa_profiles(targets: set[str]) -> dict[str, tuple[str, dict[str, float]]]:
+    """Stream the optional OncoRef table once, preserving first-match line names."""
+    profiles: dict[str, tuple[str, dict[str, float]]] = {}
     try:
         rd = importlib.import_module("oncoref.reference_data")
-        if rd.is_cached("hpa_cell_line_rna"):
-            hpa_path = rd.local_path("hpa_cell_line_rna")
-            norm_target = _normalize_cell_line_lookup_key(lookup_name)
-            all_lines = pd.read_csv(hpa_path, sep="\t", usecols=["Cell line"])["Cell line"].dropna().unique()
-            matched_line = next(
-                (str(line) for line in all_lines if _normalize_cell_line_lookup_key(str(line)) == norm_target),
-                None,
-            )
-            if matched_line is not None:
-                chunks = pd.read_csv(
-                    hpa_path,
-                    sep="\t",
-                    usecols=["Gene", "Cell line", "TPM"],
-                    chunksize=250_000,
-                )
-                gene_map: dict[str, float] = {}
-                for chunk in chunks:
-                    sub = chunk.loc[chunk["Cell line"] == matched_line]
-                    if sub.empty:
-                        continue
+        if not rd.is_cached("hpa_cell_line_rna"):
+            return {}
+        for chunk in pd.read_csv(
+            rd.local_path("hpa_cell_line_rna"), sep="\t",
+            usecols=["Gene", "Cell line", "TPM"], chunksize=250_000,
+        ):
+            for line, sub in chunk.groupby("Cell line", sort=False):
+                key = _normalize_cell_line_lookup_key(str(line))
+                if key not in targets:
+                    continue
+                matched, gene_map = profiles.setdefault(key, (str(line), {}))
+                if matched == line:
                     tpms = pd.to_numeric(sub["TPM"], errors="coerce")
-                    for gid, val in zip(sub["Gene"].astype(str).tolist(), tpms.tolist(), strict=True):
-                        if pd.notna(val):
-                            gene_map[gid] = float(val)
-                if gene_map:
-                    meta = {
-                        "source": "oncoref:hpa_cell_line_rna",
-                        "granularity": "gene",
-                        "cell_line_requested": raw,
-                        "cell_line_matched": matched_line,
-                        "n_genes": len(gene_map),
-                        "provenance": "cell_line_reference",
-                    }
-                    if host_name is not None:
-                        meta["expression_host"] = host_name
-                    return gene_map, meta
+                    gene_map.update(zip(sub["Gene"][tpms.notna()].astype(str), tpms.dropna().astype(float), strict=True))
     except Exception as exc:
-        logger.debug("oncoref HPA/CCLE expression lookup failed for %r: %s", raw, exc)
-
-    return None, {
-        "source": None,
-        "granularity": "gene",
-        "cell_line_requested": raw,
-        "reason": (
-            f"No reference cell-line RNA expression found in hitlist or cached oncoref HPA/CCLE "
-            f"for {raw!r}; pass --transcript-tpm or --gene-tpm to attach measured RNA expression."
-        ),
-    }
+        logger.warning("Cached OncoRef HPA/CCLE expression lookup failed: %s", exc)
+        return {}
+    return profiles
 
 
 def load_cell_line_bulk_proteomics(
@@ -1011,18 +1042,39 @@ def load_cell_line_multi_omic_expression(cell_line: str) -> dict[str, Any]:
     ``granularity="transcript"``) and :func:`load_cell_line_bulk_proteomics`
     into a single normalized dictionary for multi-cell-line proteome archives.
     """
-    gene_map, gene_meta = load_cell_line_expression(cell_line, granularity="gene")
-    tx_map, tx_meta = load_cell_line_expression(cell_line, granularity="transcript")
-    prot_df, prot_meta = load_cell_line_bulk_proteomics(cell_line)
-    return {
-        "cell_line": str(cell_line).strip(),
-        "gene_tpm": gene_map,
-        "gene_meta": gene_meta,
-        "transcript_tpm": tx_map,
-        "transcript_meta": tx_meta,
-        "bulk_proteomics": prot_df,
-        "bulk_proteomics_meta": prot_meta,
-    }
+    raw = str(cell_line).strip()
+    return load_cell_line_multi_omic_expression_batch([raw])[raw]
+
+
+def load_cell_line_multi_omic_expression_batch(cell_lines: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Load both RNA levels in one query and attach each line's bulk proteomics.
+
+    Parameters
+    ----------
+    cell_lines : sequence of str
+        Public cell lines or engineered constructs.
+
+    Returns
+    -------
+    dict
+        One :func:`load_cell_line_multi_omic_expression` bundle per stripped
+        cell-line name, or an empty dictionary for an empty request.
+    """
+    bundles = {}
+    for raw, levels in load_cell_line_expression_batch(cell_lines).items():
+        gene_map, gene_meta = levels["gene"]
+        tx_map, tx_meta = levels["transcript"]
+        prot_df, prot_meta = load_cell_line_bulk_proteomics(raw)
+        bundles[raw] = {
+            "cell_line": raw,
+            "gene_tpm": gene_map,
+            "gene_meta": gene_meta,
+            "transcript_tpm": tx_map,
+            "transcript_meta": tx_meta,
+            "bulk_proteomics": prot_df,
+            "bulk_proteomics_meta": prot_meta,
+        }
+    return bundles
 
 
 def lookup_hitlist_cell_line_ms_studies(cell_line: str) -> dict[str, Any]:
@@ -1033,6 +1085,35 @@ def lookup_hitlist_cell_line_ms_studies(cell_line: str) -> dict[str, Any]:
     PMIDs, and ProteomeXchange / MassIVE accessions.
     """
     raw = str(cell_line).strip()
+    return lookup_hitlist_cell_line_ms_studies_batch([raw])[raw]
+
+
+def lookup_hitlist_cell_line_ms_studies_batch(cell_lines: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Summarize curated studies for a cohort from one Hitlist registry snapshot.
+
+    Parameters
+    ----------
+    cell_lines : sequence of str
+        Requested public cell lines.
+
+    Returns
+    -------
+    dict
+        Study counts, acquisition modes and references by stripped name.
+        Missing registry data gives zero counts and no source.
+    """
+    names = dict.fromkeys(str(name).strip() for name in cell_lines)
+    if not names:
+        return {}
+    try:
+        registry = importlib.import_module("hitlist").generate_ms_samples_table()
+    except Exception as exc:
+        logger.debug("Hitlist study inventory unavailable: %s", exc)
+        registry = None
+    return {name: _summarize_ms_studies(name, registry) for name in names}
+
+
+def _summarize_ms_studies(raw: str, ms_df: pd.DataFrame | None) -> dict[str, Any]:
     empty: dict[str, Any] = {
         "cell_line": raw,
         "source": None,
@@ -1044,17 +1125,9 @@ def lookup_hitlist_cell_line_ms_studies(cell_line: str) -> dict[str, Any]:
         "acquisition_modes": [],
         "proteomics_accessions": [],
     }
-    if not raw:
+    if not raw or ms_df is None:
         return empty
-    try:
-        hitlist_mod = importlib.import_module("hitlist")
-        gen_fn = getattr(hitlist_mod, "generate_ms_samples_table", None)
-        if not callable(gen_fn):
-            return empty
-        ms_df = gen_fn()
-    except Exception:
-        return empty
-    if ms_df is None or ms_df.empty:
+    if ms_df.empty:
         return {**empty, "source": "hitlist.ms_samples"}
 
     # Match cell line name as a clean token in sample_label or mhc_genotype_cell
@@ -1143,198 +1216,162 @@ def load_hitlist_cell_line_ligands(
     study inventory from ``hitlist.generate_ms_samples_table()`` without
     fabricating observations.
     """
-    study_summary = lookup_hitlist_cell_line_ms_studies(cell_line)
-    req_modes = (
-        tuple(str(m).strip().upper() for m in acquisition_modes if str(m).strip())
-        if acquisition_modes is not None
-        else None
-    )
-    base_meta: dict[str, Any] = {
-        "cell_line": str(cell_line).strip(),
-        "requested_acquisition_modes": list(req_modes) if req_modes else None,
-        "mhc_class": mhc_class,
-        "curated_ms_studies": study_summary,
+    raw = str(cell_line).strip()
+    return load_hitlist_cell_line_ligands_batch(
+        [raw], bundle=bundle, acquisition_modes=acquisition_modes, mhc_class=mhc_class
+    )[raw]
+
+
+def load_hitlist_cell_line_ligands_batch(
+    cell_lines: Sequence[str],
+    *,
+    bundle: str | Path | None = None,
+    acquisition_modes: Sequence[str] | None = None,
+    mhc_class: str | None = None,
+    study_summaries: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, tuple[pd.DataFrame | None, dict[str, Any]]]:
+    """Read one Hitlist MS bundle and aggregate observations separately per line.
+
+    Parameters
+    ----------
+    cell_lines : sequence of str
+        Cell-line names to match against sample labels and genotype fields.
+    bundle : str or Path, optional
+        Local Hitlist bundle. Defaults to the latest local bundle.
+    acquisition_modes : sequence of str, optional
+        Keep observations matching any requested acquisition mode.
+    mhc_class : str, optional
+        Class filter passed through to Hitlist.
+    study_summaries : mapping, optional
+        Already loaded :func:`lookup_hitlist_cell_line_ms_studies_batch` result.
+
+    Returns
+    -------
+    dict
+        Stripped names mapped to (ligands, provenance). An unavailable
+        bundle gives None for each table. A loaded bundle with no matches
+        gives an empty table. An empty request performs no reads.
+    """
+    names = list(dict.fromkeys(str(name).strip() for name in cell_lines))
+    if not names:
+        return {}
+    if study_summaries is None:
+        study_summaries = lookup_hitlist_cell_line_ms_studies_batch(names)
+    modes = [str(m).strip().upper() for m in (acquisition_modes or ()) if str(m).strip()]
+    meta = {
+        name: {
+            "cell_line": name,
+            "requested_acquisition_modes": modes or None,
+            "mhc_class": mhc_class,
+            "curated_ms_studies": study_summaries[name],
+        }
+        for name in names
     }
+
+    def unavailable(status: str, source: str | None, reason: str):
+        return {
+            name: (None, {**info, "status": status, "source": source, "reason": reason})
+            for name, info in meta.items()
+        }
 
     try:
         hitlist_mod = importlib.import_module("hitlist")
     except ImportError:
-        return None, {
-            **base_meta,
-            "status": "hitlist_not_installed",
-            "source": None,
-            "reason": "hitlist is not installed; install hitlist to attach MS MHC ligand observations.",
-        }
+        return unavailable("hitlist_not_installed", None, "Install hitlist to attach MS MHC ligand observations.")
 
-    bundle_path_obj: Path | None = None
     if bundle is not None:
-        bundle_path_obj = Path(bundle).expanduser().resolve()
-        if not bundle_path_obj.exists():
-            raise FileNotFoundError(f"Hitlist bundle path not found: {bundle_path_obj}")
+        path = Path(bundle).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"Hitlist bundle path not found: {path}")
     else:
         try:
-            latest_fn = getattr(hitlist_mod, "latest_bundle", None)
-            if callable(latest_fn):
-                found = latest_fn()
-                if found is not None:
-                    bundle_path_obj = Path(str(found))
-        except Exception:
-            bundle_path_obj = None
+            found = hitlist_mod.latest_bundle()
+        except Exception as exc:
+            logger.debug("Hitlist bundle discovery failed: %s", exc)
+            found = None
+        if found is None:
+            return unavailable(
+                "bundle_not_built", "hitlist.ms_samples",
+                "No local Hitlist dataset bundle found. Run hitlist build or pass hitlist_bundle=<path>.",
+            )
+        path = Path(str(found))
 
-    if bundle_path_obj is None:
-        return None, {
-            **base_meta,
-            "status": "bundle_not_built",
-            "source": "hitlist.ms_samples",
-            "reason": (
-                f"No local Hitlist dataset bundle found (curated registry lists "
-                f"{study_summary['n_studies']} MS sample(s), {study_summary['n_dia_studies']} DIA). "
-                "Run `hitlist build` or pass hitlist_bundle=<path> to attach observed ligands."
-            ),
-        }
-
-    # Load MS ligands with sample context (which carries cell_line_name & acquisition_mode)
     load_ms = getattr(hitlist_mod, "load_ms_dataset", None)
     if not callable(load_ms):
-        return None, {
-            **base_meta,
-            "status": "unsupported_hitlist_version",
-            "source": str(bundle_path_obj),
-            "reason": "Installed hitlist does not expose load_ms_dataset().",
-        }
-
+        return unavailable("unsupported_hitlist_version", str(path), "Installed hitlist does not expose load_ms_dataset().")
     try:
-        ms_df = load_ms(
-            bundle=bundle_path_obj,
-            mhc_class=mhc_class,
-            with_sample_context=True,
-        )
+        rows = load_ms(bundle=path, mhc_class=mhc_class, with_sample_context=True)
     except Exception as exc:
-        return None, {
-            **base_meta,
-            "status": "load_failed",
-            "source": str(bundle_path_obj),
-            "reason": f"Failed to load Hitlist MS bundle at {bundle_path_obj}: {exc}",
-        }
+        return unavailable("load_failed", str(path), f"Failed to load Hitlist MS bundle at {path}: {exc}")
 
-    if ms_df is None or ms_df.empty or "peptide" not in ms_df.columns:
-        return pd.DataFrame(
-            columns=[
-                "peptide",
-                "hitlist_ms_observed",
-                "hitlist_dia_observed",
-                "hitlist_dda_observed",
-                "hitlist_acquisition_modes",
-                "hitlist_pmids",
-                "hitlist_n_observations",
-            ]
-        ), {
-            **base_meta,
-            "status": "loaded",
-            "source": str(bundle_path_obj),
-            "n_matched_peptides": 0,
-            "n_dia_peptides": 0,
-        }
+    columns = ["cell_line_name", "sample_label", "mhc_genotype_cell", "sample_name"]
+    if rows is None or rows.empty or "peptide" not in rows:
+        rows = pd.DataFrame(columns=["peptide"])
+    rows = rows.loc[:, [c for c in [*columns, "peptide", "acquisition_mode", "pmid"] if c in rows]]
+    if "acquisition_mode" not in rows:
+        rows = rows.assign(acquisition_mode="")
+    if "pmid" not in rows:
+        rows = rows.assign(pmid="")
+    if modes:
+        acq = rows["acquisition_mode"].fillna("").astype(str).str.upper()
+        rows = rows.loc[acq.str.contains("|".join(map(re.escape, modes)))]
 
-    raw = str(cell_line).strip()
-    norm_target = _normalize_cell_line_lookup_key(raw)
-    token_re = re.compile(
-        r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])",
-        re.IGNORECASE,
-    )
-    match_mask = pd.Series(False, index=ms_df.index)
-    for col in ("cell_line_name", "sample_label", "mhc_genotype_cell", "sample_name"):
-        if col not in ms_df.columns:
-            continue
-        vals = ms_df[col].fillna("").astype(str)
-        match_mask = match_mask | vals.str.contains(token_re) | (
-            vals.map(_normalize_cell_line_lookup_key) == norm_target
-        )
-    sub = ms_df.loc[match_mask].copy()
-
-    if sub.empty:
-        return pd.DataFrame(
-            columns=[
-                "peptide",
-                "hitlist_ms_observed",
-                "hitlist_dia_observed",
-                "hitlist_dda_observed",
-                "hitlist_acquisition_modes",
-                "hitlist_pmids",
-                "hitlist_n_observations",
-            ]
-        ), {
-            **base_meta,
-            "status": "loaded",
-            "source": str(bundle_path_obj),
-            "n_matched_peptides": 0,
-            "n_dia_peptides": 0,
-        }
-
-    acq_col = (
-        sub["acquisition_mode"].fillna("").astype(str)
-        if "acquisition_mode" in sub.columns
-        else pd.Series("", index=sub.index)
-    )
-    if req_modes:
-        mode_mask = pd.Series(False, index=sub.index)
-        acq_upper = acq_col.str.upper()
-        for mode_tok in req_modes:
-            mode_mask = mode_mask | acq_upper.str.contains(mode_tok, regex=False)
-        sub = sub.loc[mode_mask].copy()
-        acq_col = acq_col.loc[sub.index]
-
-    if sub.empty:
-        return pd.DataFrame(
-            columns=[
-                "peptide",
-                "hitlist_ms_observed",
-                "hitlist_dia_observed",
-                "hitlist_dda_observed",
-                "hitlist_acquisition_modes",
-                "hitlist_pmids",
-                "hitlist_n_observations",
-            ]
-        ), {
-            **base_meta,
-            "status": "loaded",
-            "source": str(bundle_path_obj),
-            "n_matched_peptides": 0,
-            "n_dia_peptides": 0,
-        }
-
-    sub["peptide"] = sub["peptide"].astype(str).str.strip().str.upper()
-    sub["_acq_upper"] = acq_col.str.upper()
-    sub["_is_dia"] = sub["_acq_upper"].str.contains("DIA", regex=False)
-    sub["_is_dda"] = sub["_acq_upper"].str.contains("DDA", regex=False)
-    sub["_pmid_str"] = (
-        sub["pmid"].fillna("").astype(str).str.strip()
-        if "pmid" in sub.columns
-        else ""
-    )
-
-    rows: list[dict[str, Any]] = []
-    for pep, grp in sub.groupby("peptide", sort=True):
-        modes_list = sorted({m.strip() for m in grp["_acq_upper"].tolist() if m.strip()})
-        pmids_list = sorted({p for p in grp["_pmid_str"].tolist() if p})
-        rows.append({
-            "peptide": str(pep),
-            "hitlist_ms_observed": True,
-            "hitlist_dia_observed": bool(grp["_is_dia"].any()),
-            "hitlist_dda_observed": bool(grp["_is_dda"].any()),
-            "hitlist_acquisition_modes": ";".join(modes_list),
-            "hitlist_pmids": ";".join(pmids_list),
-            "hitlist_n_observations": int(len(grp)),
-        })
-    out_df = pd.DataFrame(rows)
-    return out_df, {
-        **base_meta,
-        "status": "loaded",
-        "source": str(bundle_path_obj),
-        "n_matched_peptides": int(len(out_df)),
-        "n_dia_peptides": int(out_df["hitlist_dia_observed"].sum()),
-        "n_dda_peptides": int(out_df["hitlist_dda_observed"].sum()),
+    # Match each distinct label once. One observation can match multiple
+    # fields for a line, or legitimately refer to more than one line.
+    matches: dict[str, list[np.ndarray]] = {name: [] for name in names}
+    tokens = {
+        name: re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.I)
+        for name in names if name
     }
+    normalized = {name: _normalize_cell_line_lookup_key(name) for name in tokens}
+    for col in columns:
+        if col not in rows:
+            continue
+        for label, positions in rows.groupby(col, sort=False).indices.items():
+            norm = _normalize_cell_line_lookup_key(str(label))
+            for name, token in tokens.items():
+                if norm == normalized[name] or token.search(str(label)):
+                    matches[name].append(np.asarray(positions, dtype=np.intp))
+
+    observations = rows[["peptide", "acquisition_mode", "pmid"]]
+    result = {}
+    for name, groups in matches.items():
+        indices = np.unique(np.concatenate(groups)) if groups else np.empty(0, dtype=np.intp)
+        ligands = _aggregate_hitlist_ligands(observations.iloc[indices])
+        result[name] = ligands, {
+            **meta[name],
+            "status": "loaded",
+            "source": str(path),
+            "n_matched_peptides": len(ligands),
+            "n_dia_peptides": int(ligands["hitlist_dia_observed"].sum()),
+            "n_dda_peptides": int(ligands["hitlist_dda_observed"].sum()),
+        }
+    return result
+
+
+def _aggregate_hitlist_ligands(rows: pd.DataFrame) -> pd.DataFrame:
+    """Count every observation but list each mode and PMID only once per peptide."""
+    modes = rows["acquisition_mode"].fillna("").astype(str).str.strip().str.upper()
+    work = pd.DataFrame({
+        "peptide": rows["peptide"].astype(str).str.strip().str.upper(),
+        "hitlist_acquisition_modes": modes,
+        "hitlist_pmids": rows["pmid"].fillna("").astype(str).str.strip(),
+        "dia": modes.str.contains("DIA", regex=False),
+        "dda": modes.str.contains("DDA", regex=False),
+    })
+    out = work.groupby("peptide", sort=True).agg(
+        hitlist_dia_observed=("dia", "any"),
+        hitlist_dda_observed=("dda", "any"),
+        hitlist_n_observations=("dia", "size"),
+    )
+    out.insert(0, "hitlist_ms_observed", True)
+    for col in ("hitlist_acquisition_modes", "hitlist_pmids"):
+        distinct = work.loc[work[col].ne(""), ["peptide", col]].drop_duplicates().sort_values(col)
+        # Grouped string sum avoids a Python function call per peptide.
+        joined = (distinct[col] + ";").groupby(distinct["peptide"], sort=False).sum()
+        out[col] = joined.str.slice(stop=-1).reindex(out.index, fill_value="")
+    out["hitlist_n_observations"] = out.pop("hitlist_n_observations")
+    return out.reset_index()
 
 
 def describe_cell_line(name: str) -> CellLineProfile:

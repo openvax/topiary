@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.73.9
+
+- Check the configured Parakeet backend without loading unused OpenMP runtimes that can abort macOS processes after PyTorch imports (#1054).
+- Select the Linux MixMHC2pred executable and create the names that NetMHCIIpan launchers expect in repacked archives (#1049, #1050).
+- Group small context shards by worker capacity, keep separate run histories for distinct output archives and adjust throughput estimates. Cloud runs can share a GPU wave with Pepsickle (#1050).
+- Batch per-allele predictions and derive default MHCflurry haplotype tables when the archive covers every required allele and context. Custom predictors still run their own joint inference (#1050).
+- Read Hitlist RNA, the study inventory and the requested MS bundle once each per cohort. Keep separate expression levels and observation counts for every cell line (#1051).
+
 ## 6.73.7
 
 - Fix Turing T4 emulated `bf16` selection in `SPEARMINT` and avoid `DeepTAP` cuDNN `bfloat16` GRU failures on `torch_pmhc_gpu` (#1046):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping
 import json
 from pathlib import Path
@@ -717,9 +718,13 @@ def create_proteome_arg_parser() -> HelpArgumentParser:
     )
     exec_grp.add_argument(
         "--colocate-pepsickle-on-gpu",
-        action="store_true",
-        default=False,
-        help="Route Pepsickle onto an active PyTorch GPU wave instead of spawning a separate CPU wave.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Route Pepsickle onto an active PyTorch GPU wave instead of spawning "
+            "a separate CPU wave (default: auto — enabled on cloud backends when "
+            "a PyTorch GPU wave is active, disabled locally)."
+        ),
     )
     exec_grp.add_argument(
         "--detach",
