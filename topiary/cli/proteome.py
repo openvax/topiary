@@ -1234,9 +1234,9 @@ def main(args_list: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 0
-    if manifest.get("status") == "partial_failure":
-        dag_info = manifest.get("dag") or {}
-        failed_shards = list(dag_info.get("failed_shards") or [])
+    dag_info = manifest.get("dag") or {}
+    failed_shards = list(dag_info.get("failed_shards") or [])
+    if manifest.get("status") == "partial_failure" or failed_shards:
         failed_waves = sorted(
             {
                 str(fs.get("wave_name") or "unknown")
