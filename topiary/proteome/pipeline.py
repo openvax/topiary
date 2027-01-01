@@ -117,6 +117,9 @@ from .cloud_dag import (
 from .local_execution import (
     build_adaptive_prefilter,
     build_candidate_allele_mask,
+    is_predictor_complete_in_archive,
+    load_calibrator_from_archive,
+    release_predictor_gpu_memory,
     run_haplotype_predictor_local,
     run_predictor_local,
 )
@@ -2486,10 +2489,63 @@ def _execute_proteome_waves(
             for pf_cap, _ in pf_res:
                 caps_by_name.setdefault(pf_cap.name, pf_cap)
 
+        allowed_lens_map = {
+            cap.name: allowed_lengths_for_capability(
+                cap,
+                class1_lengths=c1_lengths,
+                class2_lengths=c2_lengths,
+                all_lengths=all_lengths,
+            )
+            for cap in caps_by_name.values()
+        }
         stage2_caps = [cap for cap, _ in resolved_preds if cap.name not in set(pf_pred_names)]
-        cal_pred_names = [
-            cap.name for cap in caps_by_name.values() if calibrate_ranks and cap.requires_calibration
-        ]
+        if resume and not corpus_changed:
+            # Skip already-complete predictors on cloud --resume so we never re-boot
+            # finished waves (e.g. dtu_cpu / proc_cpu) just to discover 0 missing rows (#1038).
+            pending_stage2_caps: list[PredictorCapability] = []
+            for cap in stage2_caps:
+                cap_als = compat_by_pred.get(cap.name, ()) if cap.is_allele_dependent else ()
+                done, n_cov = is_predictor_complete_in_archive(
+                    out_root,
+                    cap,
+                    enriched_contexts,
+                    cap_als,
+                    allowed_lengths=allowed_lens_map.get(cap.name),
+                    proteins_df=corpus.proteins_df,
+                    flank_length=plan.flank_length,
+                    require_calibrated_ranks=calibrate_ranks,
+                )
+                if done:
+                    predictor_audit[cap.name] = {
+                        "n_alleles": len(cap_als),
+                        "alleles_scored": 0,
+                        "alleles_reused": len(cap_als),
+                        "n_scored": 0,
+                        "n_reused": n_cov,
+                        "skipped_cloud_wave_already_complete": True,
+                    }
+                else:
+                    pending_stage2_caps.append(cap)
+            stage2_caps = pending_stage2_caps
+
+        pending_stage2_names = {cap.name for cap in stage2_caps} | set(pf_pred_names)
+        cal_pred_names: list[str] = []
+        for cap in caps_by_name.values():
+            if not (calibrate_ranks and cap.requires_calibration):
+                continue
+            if cap.name not in pending_stage2_names:
+                continue
+            if resume and not corpus_changed:
+                cal_obj, _ = load_calibrator_from_archive(
+                    out_root,
+                    cap,
+                    compat_by_pred.get(cap.name, plan.alleles),
+                    seed=calibration_seed,
+                )
+                if cal_obj is not None:
+                    continue
+            cal_pred_names.append(cap.name)
+
         rem_waves = build_wave_schedule(
             stage2_caps,
             colocate_pepsickle_on_gpu=colocate_pepsickle_on_gpu,
@@ -2504,15 +2560,6 @@ def _execute_proteome_waves(
             runplz_backend=runplz_backend_name,
             accept_noncommercial=accept_noncommercial,
         )
-        allowed_lens_map = {
-            cap.name: allowed_lengths_for_capability(
-                cap,
-                class1_lengths=c1_lengths,
-                class2_lengths=c2_lengths,
-                all_lengths=all_lengths,
-            )
-            for cap in caps_by_name.values()
-        }
         dag_receipt = dispatch_runplz_dag(
             wave_specs,
             runplz_backend=runplz_backend_name,
@@ -2688,29 +2735,33 @@ def _execute_proteome_waves(
                     else len(cap_contexts)
                 ),
             )
-            _, pstats = run_predictor_local(
-                cap,
-                cap_contexts,
-                cap_alleles,
-                archive_dir=out_root,
-                species=norm_species,
-                live_predictor=live_by_name.get(cap.name),
-                resume=cap_resume,
-                reuse_archives=normalized_reuse_archives,
-                allowed_lengths=cap_allowed_lens,
-                per_allele_peptides=cap_per_allele,
-                candidate_allele_mask=use_mask,
-                calibrate_ranks=calibrate_ranks,
-                calibration_n_peptides=calibration_n_peptides,
-                calibration_seed=calibration_seed,
-                float_precision=float_precision,
-                compact_ids=compact_ids,
-                return_frame=False,
-                dtu_cache=dtu_cache,
-                netmhcpan_tarball=netmhcpan_tarball,
-                proteins_df=corpus.proteins_df,
-                flank_length=plan.flank_length,
-            )
+            try:
+                _, pstats = run_predictor_local(
+                    cap,
+                    cap_contexts,
+                    cap_alleles,
+                    archive_dir=out_root,
+                    species=norm_species,
+                    live_predictor=live_by_name.get(cap.name),
+                    resume=cap_resume,
+                    reuse_archives=normalized_reuse_archives,
+                    allowed_lengths=cap_allowed_lens,
+                    per_allele_peptides=cap_per_allele,
+                    candidate_allele_mask=use_mask,
+                    calibrate_ranks=calibrate_ranks,
+                    calibration_n_peptides=calibration_n_peptides,
+                    calibration_seed=calibration_seed,
+                    float_precision=float_precision,
+                    compact_ids=compact_ids,
+                    return_frame=False,
+                    dtu_cache=dtu_cache,
+                    netmhcpan_tarball=netmhcpan_tarball,
+                    proteins_df=corpus.proteins_df,
+                    flank_length=plan.flank_length,
+                )
+            finally:
+                if len(remaining_caps) > 1 and live_by_name.get(cap.name) is None:
+                    release_predictor_gpu_memory()
             tracker.complete_predictor(
                 cap.name,
                 n_scored=int(pstats.get("n_scored", 0)),
