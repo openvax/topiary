@@ -112,6 +112,36 @@ def _parakeet_kernels() -> dict[str, Any]:
     """Lazily define and cache all ``@par.jit`` kernels on first use."""
     import parakeet as par
 
+    @par.jit
+    def index_prefixes(raw):
+        # Two linear passes keep peak memory independent of the number of
+        # distinct peptides. The second pass scatters in source order.
+        offsets = np.zeros(1048577, dtype=np.uint32)
+        positions = np.empty(len(raw), dtype=np.uint32)
+        for phase in range(2):
+            key = 0
+            valid = 0
+            for pos in range(len(raw)):
+                letter = int(raw[pos]) - 65
+                if 0 <= letter and letter < 26:
+                    key = ((key << 5) | letter) & 1048575
+                    valid += 1
+                    if valid >= 4:
+                        if phase == 0:
+                            offsets[key + 1] = np.uint32(int(offsets[key + 1]) + 1)
+                        else:
+                            positions[offsets[key]] = np.uint32(pos - 3)
+                            offsets[key] = np.uint32(int(offsets[key]) + 1)
+                else:
+                    valid = 0
+            if phase == 0:
+                for i in range(1048576):
+                    offsets[i + 1] = np.uint32(int(offsets[i + 1]) + int(offsets[i]))
+        for i in range(1048576):
+            offsets[1048576 - i] = offsets[1048575 - i]
+        offsets[0] = np.uint32(0)
+        return offsets, positions
+
     @par.jit(bounds_check=False)
     def pack_kmers_par(protein_codes, protein_starts, occ_offsets, k):
         n_proteins = len(protein_starts) - 1
@@ -295,6 +325,7 @@ def _parakeet_kernels() -> dict[str, Any]:
         return dists
 
     return {
+        "index_prefixes": index_prefixes,
         "pack_kmers": pack_kmers_par,
         "unpack_kmers": unpack_kmers_par,
         "extract_windows": extract_windows_par,
@@ -308,6 +339,46 @@ def _parakeet_kernels() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Packing / unpacking helpers (index build)
 # ---------------------------------------------------------------------------
+
+
+def protein_prefix_index(raw: np.ndarray, *, backend: BackendChoice = "auto") -> tuple[np.ndarray, np.ndarray]:
+    """Group positions by the first four uppercase ASCII letters.
+
+    Parameters
+    ----------
+    raw : ndarray
+        One-dimensional uint8 protein buffer. Every byte outside A to Z
+        interrupts a run, including NUL record separators.
+    backend : {"auto", "numpy", "parakeet"}
+        Computation backend. Buffers of 4 GiB or larger use 64-bit NumPy
+        positions.
+
+    Returns
+    -------
+    offsets, positions : pair of ndarrays
+        Prefix offsets and source positions in ascending order within each
+        bucket. A prefix key packs four five-bit values (A=0 to Z=25) with
+        the first letter in the high bits.
+    """
+    if raw.ndim != 1 or raw.dtype != np.uint8:
+        raise ValueError("Expected one-dimensional uint8 protein data")
+    if _use_parakeet(backend, len(raw)) and len(raw) < 2**32:
+        offsets, positions = _parakeet_kernels()["index_prefixes"](np.ascontiguousarray(raw))
+        return offsets, positions[:int(offsets[-1])]
+
+    dtype = np.uint32 if len(raw) < 2**32 else np.uint64
+    offsets = np.zeros(2**20 + 1, dtype=dtype)
+    if len(raw) < 4:
+        return offsets, np.empty(0, dtype=dtype)
+    codes = raw - np.uint8(65)
+    valid = codes < 26
+    positions = np.flatnonzero(valid[:-3] & valid[1:-2] & valid[2:-1] & valid[3:]).astype(dtype)
+    keys = codes[positions].astype(np.uint32)
+    for delta in range(1, 4):
+        keys <<= 5
+        keys |= codes[positions + delta]
+    np.cumsum(np.bincount(keys, minlength=2**20), out=offsets[1:])
+    return offsets, positions[np.argsort(keys, stable=True)]
 
 
 def pack_single_peptide(peptide: str) -> Optional[int]:
@@ -766,4 +837,5 @@ __all__ = [
     "packed_1ins_neighbors",
     "packed_1sub_neighbors",
     "parakeet_available",
+    "protein_prefix_index",
 ]
